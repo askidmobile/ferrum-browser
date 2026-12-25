@@ -827,6 +827,7 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
         return false;
     }
     let start = std::time::Instant::now();
+    let normal_frame = budget_ms.is_none_or(|b| b >= 4.0);
     let deadline = budget_ms.map(|b| rt.now_ms() + b);
     let mut ran = false;
     // Resize feedback may require another geometry snapshot. On the desktop
@@ -882,7 +883,15 @@ pub(crate) fn tick_with_budget(rt: &mut JsRuntime, budget_ms: Option<f64>) -> bo
                     }
                     return i_ran || ran;
                 }
-                let exceeded = deadline.is_some_and(|d| rt.now_ms() >= d)
+                // Once callbacks have mutated the document, complete the
+                // snapshot update even when the soft callback deadline has
+                // passed: deferring it leaves `view.prepared` stale and makes
+                // the next paint redo the same cascade/layout. The 80 ms wall
+                // guard and the two-reflow threshold still bound the loop.
+                let must_flush_callback =
+                    normal_frame && rt.pending_layout() && reflows == 0;
+                let exceeded = (!must_flush_callback
+                    && deadline.is_some_and(|d| rt.now_ms() >= d))
                     || (rt.view.observers.post_frame && reflows >= 2)
                     || start.elapsed().as_millis() > 80
                     || crate::interrupt::yield_requested();
@@ -1052,6 +1061,47 @@ mod tests {
             .capture(&rt.doc, &mut rt.node_bounds, &tree, styles, &mut rt.fonts);
         rt.view.layout = Some(tree);
         rt.after_layout();
+    }
+
+    #[test]
+    fn post_frame_callback_mutations_flush_before_tick_returns() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="a" style="width:80px;height:20px"></div><div id="b" style="width:80px;height:20px"></div>
+        </body></html>"#;
+        let doc = ferrum_html::parse_html(html);
+        let mut rt = JsRuntime::new(
+            doc,
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        publish_layout(&mut rt);
+        rt.use_post_frame_intersections();
+        rt.eval_script(
+            r#"
+            var box = document.getElementById('a');
+            var fired = 0;
+            window.__fired = function () { return fired; };
+            new ResizeObserver(function (entries) {
+                if (fired++ > 0) return;
+                // Exceed the 4 ms post-frame observer callback budget.
+                var t = performance.now();
+                while (performance.now() - t < 8) {}
+                document.getElementById('b').style.width = '120px';
+            }).observe(box);
+            "#,
+        )
+        .unwrap();
+        assert!(tick(&mut rt));
+        let a = rt.doc.get_element_by_id("a").unwrap();
+        let b = rt.doc.get_element_by_id("b").unwrap();
+        assert_eq!(rt.node_bounds[&a].2, 80.0);
+        assert_eq!(rt.node_bounds[&b].2, 120.0);
+        assert!(
+            !rt.pending_layout(),
+            "a callback mutation after the soft deadline must still be flushed before tick returns"
+        );
+        assert!(!rt.view.observers.dirty);
     }
 
     #[test]

@@ -629,7 +629,6 @@ impl JsRuntime {
             self.doc.layout_generation,
         );
         self.view.layout_styles = Rc::downgrade(&styles);
-        self.view.observers.dirty = true;
         self.view.prepared = true;
         self.view.layout_cost += started.elapsed();
         if debug {
@@ -831,8 +830,7 @@ impl JsRuntime {
             svg_sprites,
         );
         if prev_ver != version && !self.view.observers.active.is_empty() {
-            self.view.observers.dirty = true;
-        }
+            }
         if !prev_nodes.is_empty() {
             let live_styles = Rc::make_mut(&mut self.view.styles);
             for old in prev_nodes {
@@ -1536,7 +1534,6 @@ impl JsRuntime {
                                 rt.view.visual_generation = Some(rt.doc.visual_generation);
                                 rt.view.style_generation = Some(rt.doc.visual_generation);
                                 rt.view.layout_generation = Some(rt.doc.layout_generation);
-                                rt.view.observers.dirty = true;
                                 rt.view.prepared = true;
                                 rt.view.paint_only_prepared = true;
                                 rt.view.fallback_styles.clear();
@@ -2163,6 +2160,69 @@ mod tests {
             "width animation should stay on the incremental layout path"
         );
         assert!(!rt.animations_affect_font_metrics());
+    }
+
+    #[test]
+    fn observer_class_storm_uses_delta_cascade_and_paint_only_layout() {
+        let mut html = String::from(
+            r#"<style>
+               .wrap { width: 300px; }
+               .card { width: 20px; height: 10px; background: rgb(255, 255, 255); }
+               .card.hi { background: rgb(240, 240, 250); }
+               .card .name { color: rgb(10, 10, 10); }
+             </style><div class='wrap'>"#,
+        );
+        for i in 0..300 {
+            html.push_str(&format!(
+                "<div class='card' id='c{i}'><span class='name'>n{i}</span></div>"
+            ));
+        }
+        html.push_str("</div>");
+        let mut rt = JsRuntime::new(
+            parse_html(&html),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.eval_script(
+            r#"
+             window.__entries = 0;
+             var cards = Array.prototype.slice.call(document.querySelectorAll('.card'));
+             var ro = new ResizeObserver(function (es) {
+               window.__entries += es.length;
+               for (var i = 0; i < es.length; i++) es[i].target.classList.toggle('hi');
+             });
+             cards.forEach(function (c) { ro.observe(c); });
+            "#,
+        )
+        .unwrap();
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        let layout_ptr = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+        let total_styles = rt.view.styles.len();
+        assert!(total_styles > 600);
+        // Initial ResizeObserver delivery toggles every card's paint-only class.
+        rt.tick_timers_and_raf();
+        let entries = rt.eval_script("window.__entries").unwrap();
+        assert!(
+            rt.val_to_string(&entries).parse::<usize>().unwrap() >= 300,
+            "ResizeObserver callback must see all initial targets"
+        );
+        let hi = rt.eval_script("document.querySelectorAll('.card.hi').length").unwrap();
+        assert_eq!(rt.val_to_string(&hi), "300");
+        assert!(
+            rt.view.cascade.last_recomputed() <= 301,
+            "observer class storm should recompute changed cards only, got {} of {}",
+            rt.view.cascade.last_recomputed(),
+            total_styles
+        );
+        assert!(rt.view.cascade.last_recomputed() * 2 < total_styles);
+        assert_eq!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            layout_ptr,
+            "paint-only observer classes must not rebuild the layout tree"
+        );
+        assert!(!rt.pending_layout());
+        assert!(!rt.view.observers.dirty);
     }
 
     #[test]

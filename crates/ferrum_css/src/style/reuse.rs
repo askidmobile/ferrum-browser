@@ -1099,7 +1099,7 @@ impl StyleCache {
             || invalid.len() < 2
             || invalid.len() != nodes.invalid_count
             || nodes.changed_roots.is_empty()
-            || nodes.changed_roots.len() > 8
+            || nodes.changed_roots.len() > 8192
             || nodes.structural_changed
             || nodes.other_own_changes
             || doc.has_shadow_trees()
@@ -1112,15 +1112,19 @@ impl StyleCache {
             return None;
         }
         let html = doc.document_element()?;
-        let root_old: HashMap<NodeId, ElementData> = nodes
-            .changed_roots
-            .iter()
-            .filter(|(_, old)| old.namespace != Namespace::Svg && old.tag_name != "svg")
-            .cloned()
-            .collect();
-        if root_old.is_empty() {
+        let changed = std::mem::take(&mut nodes.changed_roots);
+        if changed.is_empty()
+            || changed
+                .iter()
+                .any(|(_, old)| old.namespace == Namespace::Svg || old.tag_name == "svg")
+        {
             return None;
         }
+        let changed_index: HashMap<NodeId, usize> = changed
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, i))
+            .collect();
         // Every invalid node must be a plain light-DOM element with a cached
         // style whose entry is still present.
         for &id in invalid {
@@ -1131,9 +1135,13 @@ impl StyleCache {
                 return None;
             }
         }
-        // Selector subjects whose ancestor compound may match the changed
-        // element before or after its attribute change.
-        let mut subjects: Vec<CompoundSelector> = Vec::new();
+        // Index the attribute differences of the changed roots so descendant
+        // selectors are invalidated only when an ancestor compound can actually
+        // change its match, not for every class carried by a changed element.
+        let changes = ChangedParts::build(doc, &changed)?;
+        // Selector subjects whose ancestor compound can match the changed
+        // element differently before and after its attribute change.
+        let mut subjects: Vec<(CompoundSelector, usize)> = Vec::new();
         for sheet in sheets {
             for rule in &sheet.rules {
                 for sel in &rule.selectors {
@@ -1149,21 +1157,36 @@ impl StyleCache {
                         continue;
                     }
                     let last = sel.parts.last()?;
-                    let changed_match = root_old.iter().any(|(node, old_el)| {
-                        let new_el = doc.as_element(*node);
-                        sel.parts[..sel.parts.len() - 1]
-                            .iter()
-                            .zip(&sel.combinators)
-                            .any(|(part, comb)| {
-                                matches!(comb, Combinator::Descendant | Combinator::Child)
-                                    && (compound_may_match(part, old_el)
-                                        || new_el.is_some_and(|el| compound_may_match(part, el)))
-                            })
-                    });
-                    if changed_match && !subjects.iter().any(|s| same_compound(s, last)) {
-                        subjects.push(last.clone());
-                        if subjects.len() > 128 {
-                            return None;
+                    let mut changed_depth: Option<usize> = None;
+                    for (part, comb) in sel.parts[..sel.parts.len() - 1]
+                        .iter()
+                        .zip(&sel.combinators)
+                    {
+                        if !matches!(comb, Combinator::Descendant | Combinator::Child) {
+                            continue;
+                        }
+                        if let Some(part_depth) = part_match_can_change(
+                            part,
+                            doc,
+                            &changed,
+                            &changed_index,
+                            &changes,
+                        ) {
+                            changed_depth = Some(
+                                changed_depth.map_or(part_depth, |d| d.min(part_depth)),
+                            );
+                        }
+                    }
+                    if let Some(part_depth) = changed_depth {
+                        if let Some((_, depth)) =
+                            subjects.iter_mut().find(|(s, _)| same_compound(s, last))
+                        {
+                            *depth = (*depth).min(part_depth);
+                        } else {
+                            subjects.push((last.clone(), part_depth));
+                            if subjects.len() > 128 {
+                                return None;
+                            }
                         }
                     }
                 }
@@ -1172,15 +1195,20 @@ impl StyleCache {
         // Topmost changed roots in document order from the preorder invalid list.
         let mut roots: Vec<NodeId> = Vec::new();
         for &id in invalid {
-            let Some((node, _)) = nodes.changed_roots.iter().find(|(n, _)| *n == id) else {
+            if !changed_index.contains_key(&id) {
                 continue;
-            };
-            let nested = root_old.keys().any(|other| {
-                *other != *node
-                    && is_flat_ancestor(doc, *other, *node)
-            });
-            if !nested && !roots.contains(node) {
-                roots.push(*node);
+            }
+            let mut nested = false;
+            let mut cur = flat_parent(doc, id);
+            while let Some(anc) = cur {
+                if changed_index.contains_key(&anc) {
+                    nested = true;
+                    break;
+                }
+                cur = flat_parent(doc, anc);
+            }
+            if !nested {
+                roots.push(id);
             }
         }
         if roots.is_empty() {
@@ -1189,6 +1217,16 @@ impl StyleCache {
         let filter_tree = !doc.has_shadow_trees();
         let mut overlay: HashMap<NodeId, ComputedStyle> = HashMap::with_capacity(invalid.len());
         let mut recomputed: Vec<NodeId> = Vec::new();
+        // Allow the delta while it still skips a meaningful share of the
+        // invalidated nodes; recomputing nearly all is cheaper as a full pass.
+        // A single attribute-only root (body/:root theme flip) aborts early
+        // once full recomputes exceed 512 and falls back to the full pass;
+        // multi-root batches (#133 observer storms) keep their 4/5 budget.
+        let mut budget = if changed_index.len() == 1 {
+            512usize
+        } else {
+            (invalid.len() * 4 / 5).max(160usize)
+        };
         for root in roots {
             // Reconstruct the ancestor chain's effective styles and cascade state.
             let mut chain = Vec::new();
@@ -1245,7 +1283,6 @@ impl StyleCache {
             let depth = if root == html { 0 } else { chain_len(doc, root)? };
             let incoming = VarDeltaNames::default();
             let mut cand_buf: Vec<&IndexedRule> = Vec::with_capacity(64);
-            let mut budget = 512usize;
             variable_delta_visit(
                 doc,
                 root,
@@ -1265,7 +1302,7 @@ impl StyleCache {
                 interaction,
                 sheets,
                 &nodes,
-                &root_old,
+                &changed_index,
                 &subjects,
                 &mut overlay,
                 &mut containers,
@@ -2468,9 +2505,10 @@ fn inherited_props_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.font_weight != b.font_weight
         || a.font_features != b.font_features
         || a.italic != b.italic
-        || (!(a.has_normal_line_height() && b.has_normal_line_height())
-            && a.line_height != b.line_height)
         || a.leading != b.leading
+        || (!a.has_normal_line_height()
+            && !b.has_normal_line_height()
+            && a.line_height != b.line_height)
         || a.letter_spacing != b.letter_spacing
         || a.text_align != b.text_align
         || a.legacy_center != b.legacy_center
@@ -2493,7 +2531,7 @@ fn inherited_props_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.dark_color_scheme != b.dark_color_scheme
 }
 
-fn compound_may_match(part: &CompoundSelector, el: &ElementData) -> bool {
+fn basic_compound_may_match(part: &CompoundSelector, el: &ElementData) -> bool {
     if let Some(tag) = &part.tag
         && !tag.eq_ignore_ascii_case(&el.tag_name)
     {
@@ -2509,6 +2547,13 @@ fn compound_may_match(part: &CompoundSelector, el: &ElementData) -> bool {
             return false;
         }
     }
+    true
+}
+
+fn compound_may_match(part: &CompoundSelector, el: &ElementData) -> bool {
+    if !basic_compound_may_match(part, el) {
+        return false;
+    }
     for attr in &part.attrs {
         if !el
             .attributes
@@ -2522,19 +2567,157 @@ fn compound_may_match(part: &CompoundSelector, el: &ElementData) -> bool {
     true
 }
 
-fn is_flat_ancestor(doc: &Document, ancestor: NodeId, mut node: NodeId) -> bool {
-    let mut steps = 0;
-    while let Some(parent) = flat_parent(doc, node) {
-        if parent == ancestor {
-            return true;
+#[derive(Default)]
+struct ChangedParts {
+    gained_by_class: HashMap<String, Vec<NodeId>>,
+    lost_by_class: HashMap<String, Vec<NodeId>>,
+    changed_ids: HashMap<String, Vec<NodeId>>,
+    changed_attrs: HashMap<String, Vec<NodeId>>,
+}
+
+impl ChangedParts {
+    fn build(doc: &Document, changed: &[(NodeId, ElementData)]) -> Option<Self> {
+        let mut out = Self::default();
+        for (id, old) in changed {
+            let new = doc.as_element(*id)?;
+            for class in &new.classes {
+                if !old.classes.iter().any(|c| c == class) {
+                    out.gained_by_class
+                        .entry(class.clone())
+                        .or_default()
+                        .push(*id);
+                }
+            }
+            for class in &old.classes {
+                if !new.classes.iter().any(|c| c == class) {
+                    out.lost_by_class
+                        .entry(class.clone())
+                        .or_default()
+                        .push(*id);
+                }
+            }
+            if old.id != new.id {
+                if let Some(id_value) = &old.id {
+                    out.changed_ids
+                        .entry(id_value.clone())
+                        .or_default()
+                        .push(*id);
+                }
+                if let Some(id_value) = &new.id {
+                    out.changed_ids
+                        .entry(id_value.clone())
+                        .or_default()
+                        .push(*id);
+                }
+            }
+            if old.attributes != new.attributes {
+                for key in old
+                    .attributes
+                    .iter()
+                    .map(|(k, _)| k)
+                    .chain(new.attributes.iter().map(|(k, _)| k))
+                {
+                    out.changed_attrs
+                        .entry(key.to_ascii_lowercase())
+                        .or_default()
+                        .push(*id);
+                }
+            }
         }
-        node = parent;
-        steps += 1;
-        if steps > 512 {
-            break;
+        Some(out)
+    }
+}
+
+/// True when `part` can match a changed root differently after the attribute
+/// update. Pure tag/universal ancestors never change; class/id parts only
+/// consult roots whose classes/id actually changed; attributes and pseudo
+/// classes stay conservative because their match can depend on values.
+fn part_match_can_change(
+    part: &CompoundSelector,
+    doc: &Document,
+    changed: &[(NodeId, ElementData)],
+    changed_index: &HashMap<NodeId, usize>,
+    changes: &ChangedParts,
+) -> Option<usize> {
+    if part.id.is_none()
+        && part.classes.is_empty()
+        && part.attrs.is_empty()
+        && part.pseudos.is_empty()
+    {
+        return None;
+    }
+    if !part.pseudos.is_empty() {
+        let mut best: Option<usize> = None;
+        for (id, old) in changed {
+            let matches = compound_may_match(part, old)
+                || doc
+                    .as_element(*id)
+                    .is_some_and(|el| compound_may_match(part, el));
+            if matches {
+                let depth = chain_len(doc, *id).unwrap_or(0);
+                best = Some(best.map_or(depth, |d| d.min(depth)));
+            }
+        }
+        return best;
+    }
+    let mut candidates: Vec<NodeId> = Vec::new();
+    let mut any_source = false;
+    if let Some(id) = &part.id
+        && let Some(list) = changes.changed_ids.get(id)
+    {
+        candidates.extend_from_slice(list);
+        any_source = true;
+    }
+    for class in &part.classes {
+        if let Some(list) = changes.gained_by_class.get(class) {
+            candidates.extend_from_slice(list);
+            any_source = true;
+        }
+        if let Some(list) = changes.lost_by_class.get(class) {
+            candidates.extend_from_slice(list);
+            any_source = true;
         }
     }
-    false
+    let mut attrs_changed = false;
+    for attr in &part.attrs {
+        let key = attr.name.to_ascii_lowercase();
+        if let Some(list) = changes.changed_attrs.get(&key) {
+            candidates.extend_from_slice(list);
+            any_source = true;
+            attrs_changed = true;
+        }
+    }
+    if !any_source {
+        return None;
+    }
+    candidates.sort_unstable_by_key(|id| id.0);
+    candidates.dedup();
+    let mut best: Option<usize> = None;
+    for id in candidates {
+        let Some(&at) = changed_index.get(&id) else {
+            continue;
+        };
+        let old = &changed[at].1;
+        let new = doc.as_element(id);
+        let changed_here = if attrs_changed
+            && !part.attrs.is_empty()
+            && (basic_compound_may_match(part, old)
+                || new.is_some_and(|el| basic_compound_may_match(part, el)))
+        {
+            // Attribute values (not only existence) participate in matching;
+            // any change under a matching ancestor is authoritative here.
+            true
+        } else {
+            let old_matches = compound_may_match(part, old);
+            let new_matches = new.is_some_and(|el| compound_may_match(part, el));
+            old_matches != new_matches
+        };
+        if changed_here {
+            let depth = chain_len(doc, id).unwrap_or(0);
+            best = Some(best.map_or(depth, |d| d.min(depth)));
+        }
+    }
+    best
 }
 
 fn chain_len(doc: &Document, node: NodeId) -> Option<usize> {
@@ -2572,8 +2755,8 @@ fn variable_delta_visit<'b>(
     interaction: &InteractionState,
     sheets: &[&Stylesheet],
     entries: &Elements,
-    root_old: &HashMap<NodeId, ElementData>,
-    subjects: &[CompoundSelector],
+    changed_index: &HashMap<NodeId, usize>,
+    subjects: &[(CompoundSelector, usize)],
     overlay: &mut HashMap<NodeId, ComputedStyle>,
     containers: &mut crate::container::Context<'_>,
     cand_buf: &mut Vec<&'b IndexedRule>,
@@ -2583,12 +2766,12 @@ fn variable_delta_visit<'b>(
     let entry = entries.entries.get(&node)?;
     let old_style = entry.style.clone()?;
     let el = doc.as_element(node)?;
-    let is_changed_root = root_old.contains_key(&node);
+    let is_changed_root = changed_index.contains_key(&node);
     let local_custom = old_style.custom_props != *parent_old_custom;
     let deps_hit = incoming.hits(old_style.var_deps.as_deref());
     let subject_hit = subjects
         .iter()
-        .any(|part| compound_may_match(part, el));
+        .any(|(part, ancestor_depth)| depth > *ancestor_depth && compound_may_match(part, el));
     if old_style.display == Display::None {
         // Hidden leaf (`<script>`, `<style>`, ...): keep its hidden status and
         // only patch inherited paint/custom properties. Any selector, variable
@@ -2733,7 +2916,7 @@ fn variable_delta_visit<'b>(
             interaction,
             sheets,
             entries,
-            root_old,
+            changed_index,
             subjects,
             overlay,
             containers,
@@ -4737,6 +4920,100 @@ mod tests {
             restored[&plain].custom_props.get("--ink"),
             Some("rgb(1, 2, 3)")
         );
+    }
+
+    #[test]
+    fn many_changed_roots_recompute_only_changed_cards_not_unrelated_descendants() {
+        let mut html = String::from("<html><body><div class='wrap'>");
+        for i in 0..700 {
+            html.push_str(&format!(
+                "<div class='card k0' id='c{i}'><span class='name'>n{i}</span><span class='price'>p{i}</span></div>"
+            ));
+        }
+        html.push_str("</div></body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            r#"
+            .wrap .k0 .name { line-height: 1.3; }
+            .card .name { color: rgb(10, 20, 30); }
+            .card .price { color: rgb(40, 50, 60); }
+            .card.tall { background: rgb(1, 2, 3); }
+            "#,
+        ));
+        let sheets = vec![sheet];
+        let mut cache = StyleCache::default();
+        let interaction = InteractionState::default();
+        let vp = MediaViewport::default();
+        let first = cache.compute(&doc, &sheets, vp, &interaction);
+        let cards: Vec<NodeId> = (0..700)
+            .map(|i| doc.get_element_by_id(&format!("c{i}")).unwrap())
+            .collect();
+        let names_before: Vec<ComputedStyle> = cards
+            .iter()
+            .map(|id| {
+                let child = doc.element_children(*id)[0];
+                first[&child].clone()
+            })
+            .collect();
+        // All 700 cards gain an unrelated class in one batch: the cache must
+        // take the multi-root delta path instead of a full document cascade.
+        for id in &cards {
+            doc.set_attribute(*id, "class", "card k0 tall");
+        }
+        let after = cache.compute(&doc, &sheets, vp, &interaction);
+        assert!(
+            cache.last_recomputed() <= 701,
+            "expected only the 700 changed cards, got {}",
+            cache.last_recomputed()
+        );
+        assert!(cache.last_recomputed() < after.len() / 2);
+        for (i, id) in cards.iter().enumerate() {
+            let child = doc.element_children(*id)[0];
+            assert!(
+                names_before[i].same_data(&after[&child]),
+                "name under an unchanged card selector must keep its cached style"
+            );
+        }
+        check(&mut cache, &doc, &sheets, &interaction, vp);
+    }
+
+    #[test]
+    fn many_changed_roots_recompute_descendants_when_selector_match_changes() {
+        let mut html = String::from("<html><body><div class='wrap'>");
+        for i in 0..550 {
+            html.push_str(&format!(
+                "<div class='card k0' id='c{i}'><span class='name'>n{i}</span><span class='price'>p{i}</span></div>"
+            ));
+        }
+        html.push_str("</div></body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            r#"
+            .card .name { color: rgb(10, 20, 30); }
+            .card .price { color: rgb(40, 50, 60); }
+            .card.tall .name { color: rgb(200, 10, 10); }
+            .card.tall { background: rgb(1, 2, 3); }
+            "#,
+        ));
+        let sheets = vec![sheet];
+        let mut cache = StyleCache::default();
+        let interaction = InteractionState::default();
+        let vp = MediaViewport::default();
+        cache.compute(&doc, &sheets, vp, &interaction);
+        let cards: Vec<NodeId> = (0..550)
+            .map(|i| doc.get_element_by_id(&format!("c{i}")).unwrap())
+            .collect();
+        for id in &cards {
+            doc.set_attribute(*id, "class", "card k0 tall");
+        }
+        let after = cache.compute(&doc, &sheets, vp, &interaction);
+        assert!(
+            cache.last_recomputed() <= 1101,
+            "changed cards and their matching names only, got {}",
+            cache.last_recomputed()
+        );
+        assert!(cache.last_recomputed() < after.len());
+        check(&mut cache, &doc, &sheets, &interaction, vp);
     }
 
     #[test]

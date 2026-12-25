@@ -5615,11 +5615,21 @@ impl Tab {
             let timer_due = media_due || self.last_js_tick_at.is_none_or(|last| {
                 js_start.duration_since(last) >= js_gap
             });
+            let tab_has_layout = self.layout.is_some();
+            let shared_layout = match (&self.layout, &js.view.layout) {
+                (Some(tab_tree), Some(view_tree)) => Rc::ptr_eq(tab_tree, view_tree),
+                _ => false,
+            };
+            if shared_layout {
+                // A synchronous reflow must update the retained tree in place
+                // instead of deep-cloning it while the tab still aliases it.
+                self.layout = None;
+            }
             if self.frames.ancestor_microtasks_pending
                 || self.frames.has_same_origin_descendant_microtasks(js)
             {
                 self.frames.with_children(js, JsRuntime::tick_microtasks_only);
-            } else if playing_media && self.layout.is_some()
+            } else if playing_media && tab_has_layout
                 && !media_due && self.deferred_tick_work
             {
                 js.tick_media_only();
@@ -5630,6 +5640,9 @@ impl Tab {
                 self.last_js_tick_cost = js_start.elapsed();
             } else {
                 self.frames.with_children(js, JsRuntime::tick_scroll_frame);
+            }
+            if shared_layout && self.layout.is_none() {
+                self.layout = js.view.layout.clone();
             }
             let canvas_changed = std::mem::take(&mut js.canvas_dirty);
             let anim_changed = js.animation_changed();
@@ -6046,6 +6059,13 @@ impl Tab {
 
             let old_fs_len = js.doc.fullscreen.len();
             let before_dirty_gen = js.doc.visual_generation;
+            let shared_layout = match (&self.layout, &js.view.layout) {
+                (Some(tab_tree), Some(view_tree)) => Rc::ptr_eq(tab_tree, view_tree),
+                _ => false,
+            };
+            if shared_layout {
+                self.layout = None;
+            }
             if self.frames.ancestor_microtasks_pending
                 || self.frames.has_same_origin_descendant_microtasks(js)
             {
@@ -6054,6 +6074,9 @@ impl Tab {
                 self.frames.with_children(js, JsRuntime::tick_scroll_presentation);
             } else {
                 self.frames.with_children(js, JsRuntime::tick_scroll_frame);
+            }
+            if shared_layout && self.layout.is_none() {
+                self.layout = js.view.layout.clone();
             }
 
             let canvas_changed = std::mem::take(&mut js.canvas_dirty);
@@ -13766,6 +13789,42 @@ mod scroll_blit_tests {
         tab.paint(&mut painter, &mut fonts, view, false);
         assert!(Rc::ptr_eq(&layout, tab.layout.as_ref().unwrap()));
         assert_eq!(painter.pixels[420*15 + 20] & 0xffffff, 0xff0000);
+    }
+
+    #[test]
+    fn timer_forced_reflow_mutates_shared_layout_in_place() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/detach-layout").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 420., 320.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><body style='margin:0'><div id='a' style='width:10px;height:10px;background:red'></div>".into(),
+            None, None, &mut storage,
+        );
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(420, 320);
+        let view = Rect { x: 0., y: 0., width: 420., height: 320. };
+        tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, view, false);
+        let before = Rc::as_ptr(tab.layout.as_ref().unwrap());
+        let view_layout = tab.js.as_ref().unwrap().view.layout.as_ref().unwrap();
+        assert!(
+            Rc::ptr_eq(tab.layout.as_ref().unwrap(), view_layout),
+            "tab and script view share the retained layout between frames"
+        );
+        tab.js.as_mut().unwrap().eval_script(
+            "setTimeout(function(){var a=document.getElementById('a'); a.style.width='20px'; a.getBoundingClientRect();}, 0);"
+        ).unwrap();
+        tab.tick(&mut storage);
+        let a = tab.doc().unwrap().get_element_by_id("a").unwrap();
+        assert_eq!(tab.js.as_ref().unwrap().node_bounds[&a].2, 20.0);
+        assert_eq!(
+            Rc::as_ptr(tab.layout.as_ref().unwrap()),
+            before,
+            "a timer forced reflow must update the shared layout tree in place instead of deep-cloning it"
+        );
+        tab.paint(&mut painter, &mut fonts, view, false);
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&a].width, 20.0);
     }
 
     #[test]
