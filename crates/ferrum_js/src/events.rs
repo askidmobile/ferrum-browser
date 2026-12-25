@@ -1196,6 +1196,7 @@ impl RelayEvent {
                         | "WheelEvent"
                         | "FocusEvent"
                         | "InputEvent"
+                        | "CompositionEvent"
                         | "SubmitEvent"
                         | "CustomEvent"
                         | "UIEvent"
@@ -1204,7 +1205,8 @@ impl RelayEvent {
             .or_else(|| {
                 [
                     "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "FocusEvent",
-                    "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent",
+                    "InputEvent", "CompositionEvent", "SubmitEvent", "CustomEvent",
+                    "UIEvent",
                 ]
                 .into_iter()
                 .find(|ty| prototype(rt, ty).is_some_and(|p| Some(p) == proto))
@@ -1567,7 +1569,8 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
         let Some(p) = proto else { break; };
         for name in [
             "MouseEvent", "KeyboardEvent", "PointerEvent", "WheelEvent", "FocusEvent",
-            "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent", "ProgressEvent",
+            "InputEvent", "CompositionEvent", "SubmitEvent", "CustomEvent", "UIEvent",
+            "ProgressEvent",
             "StorageEvent", "MessageEvent", "MediaQueryListEvent", "CloseEvent",
             "ErrorEvent", "HashChangeEvent", "PopStateEvent", "TransitionEvent",
             "AnimationEvent", "FormDataEvent", "Event",
@@ -1680,6 +1683,9 @@ fn apply_event_defaults(rt: &mut JsRuntime, ev: ObjId, interface: &str) {
     }
     if interface == "CustomEvent" {
         set_event_field(rt, ev, "detail", JsVal::Null);
+    }
+    if interface == "CompositionEvent" {
+        set_event_field(rt, ev, "data", JsVal::str(""));
     }
     if interface == "MessageEvent" {
         let ports = JsVal::Object(rt.alloc_frozen_array(Vec::new()));
@@ -1796,7 +1802,8 @@ fn event_brand_parent(interface: &str) -> Option<&'static str> {
     match interface {
         "Event" => None,
         "UIEvent" => Some("Event"),
-        "MouseEvent" | "KeyboardEvent" | "FocusEvent" | "InputEvent" => Some("UIEvent"),
+        "MouseEvent" | "KeyboardEvent" | "FocusEvent" | "InputEvent"
+        | "CompositionEvent" => Some("UIEvent"),
         "PointerEvent" | "WheelEvent" => Some("MouseEvent"),
         _ => Some("Event"),
     }
@@ -1944,6 +1951,7 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
         | "gotpointercapture" | "lostpointercapture" => "PointerEvent",
         "keydown" | "keyup" | "keypress" => "KeyboardEvent",
         "input" | "beforeinput" => "InputEvent",
+        "compositionstart" | "compositionupdate" | "compositionend" => "CompositionEvent",
         "submit" => "SubmitEvent",
         "focus" | "focusin" | "blur" | "focusout" => "FocusEvent",
         "wheel" => "WheelEvent",
@@ -1974,6 +1982,7 @@ const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
     ("PointerEvent", &[("pointerId",0), ("width",0), ("height",0), ("pressure",0), ("tiltX",0), ("tiltY",0), ("azimuthAngle",0), ("altitudeAngle",0), ("tangentialPressure",0), ("twist",0), ("pointerType",0), ("isPrimary",0), ("persistentDeviceId",0), ("constructor",3)]),
     ("FocusEvent", &[("relatedTarget",0), ("constructor",3)]),
     ("InputEvent", &[("data",0), ("isComposing",0), ("inputType",0), ("dataTransfer",0), ("constructor",3)]),
+    ("CompositionEvent", &[("data",0), ("constructor",3)]),
     ("WheelEvent", &[("deltaX",0), ("deltaY",0), ("deltaZ",0), ("deltaMode",0), ("wheelDeltaX",0), ("wheelDeltaY",0), ("wheelDelta",0), ("DOM_DELTA_PIXEL",2), ("DOM_DELTA_LINE",2), ("DOM_DELTA_PAGE",2), ("momentum",0), ("constructor",3)]),
     ("MessageEvent", &[("data",0), ("origin",0), ("lastEventId",0), ("source",0), ("ports",0), ("userActivation",0), ("initMessageEvent",1), ("constructor",3)]),
     ("CloseEvent", &[("wasClean",0), ("code",0), ("reason",0), ("constructor",3)]),
@@ -1999,6 +2008,7 @@ fn event_const(name: &str) -> f64 {
 fn event_attr_default(interface: &str, name: &str) -> JsVal {
     match (interface, name) {
         ("CustomEvent", "detail") => return JsVal::Null,
+        ("CompositionEvent", "data") => return JsVal::str(""),
         ("UIEvent", "detail") => return JsVal::Number(0.),
         ("StorageEvent", "key" | "oldValue" | "newValue") => return JsVal::Null,
         ("StorageEvent", "url") => return JsVal::str(""),
@@ -2269,6 +2279,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         ("PointerEvent", "MouseEvent"),
         ("FocusEvent", "UIEvent"),
         ("InputEvent", "UIEvent"),
+        ("CompositionEvent", "UIEvent"),
         ("WheelEvent", "MouseEvent"),
         ("MessageEvent", "Event"),
         ("CloseEvent", "Event"),
@@ -2343,6 +2354,8 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         } else if name == "UIEvent" {
             rt.set_prop_raw(proto, "detail", JsVal::Number(0.));
             rt.set_native_method(proto, "initUIEvent", init_ui_event);
+        } else if name == "CompositionEvent" {
+            rt.set_prop_raw(proto, "data", JsVal::str(""));
         }
         if name == "MouseEvent" {
             rt.set_native_method(proto, "getModifierState", get_modifier_state_mouse);

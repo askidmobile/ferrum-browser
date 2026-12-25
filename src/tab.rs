@@ -7881,6 +7881,10 @@ impl Tab {
     }
 
     pub fn ensure_layout(&mut self, _fonts: &mut FontSystem) {
+        self.ensure_layout_inner();
+    }
+
+    pub(super) fn ensure_layout_inner(&mut self) {
         // Adopt paint-only style patches computed while the tree was shared
         // with the script runtime. The host now owns the only handle, so the
         // retained tree is patched in place without cloning.

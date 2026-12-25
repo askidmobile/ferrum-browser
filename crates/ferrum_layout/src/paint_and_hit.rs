@@ -673,12 +673,18 @@ fn paint_placed_clip(
     {
         let sx = vp.x + caret.x * z - params.scroll_x;
         let sy = vp.y + caret.y * z - params.scroll_y;
+        let color = crate::content_editable::content_editable_caret_color(
+            params.layout,
+            params.styles,
+            params.focused_node,
+            caret,
+        );
         painter.fill_rect(
             sx,
             sy,
             (caret.width * z).max(1.5),
             caret.height * z,
-            [30, 30, 30, 255],
+            color,
         );
     }
 
