@@ -1,6 +1,7 @@
 //! Scratch-built CSS Layout Engine, Display Painter, and Hit-Tester for Ferrum Browser.
 
 pub mod box_model;
+mod content_editable;
 mod controls;
 mod effects;
 mod media;
@@ -19,6 +20,7 @@ pub use controls::{
     select_popup_geometry, select_popup_geometry_for_anchor,
     select_popup_hit_item, text_control_offset, SelectPopup, SelectPopupEntry, SelectPopupGeometry,
 };
+pub use content_editable::{content_editable_caret_rect, content_editable_offset};
 pub mod layout;
 pub mod paint_and_hit;
 
@@ -229,6 +231,7 @@ mod tests {
                 zoom: 1.0,
                 focused_node: None,
                 caret_visible: false,
+                caret_rect: None,
                 search_matches: &[],
                 active_match_idx: None,
                 selection_rects: &[],
@@ -368,6 +371,7 @@ mod tests {
                 zoom: 1.0,
                 focused_node: None,
                 caret_visible: false,
+                caret_rect: None,
                 search_matches: &[],
                 active_match_idx: None,
                 selection_rects: &[],
@@ -478,6 +482,7 @@ mod tests {
                 zoom: 1.0,
                 focused_node: None,
                 caret_visible: false,
+                caret_rect: None,
                 search_matches: &[],
                 active_match_idx: None,
                 selection_rects: &[],
@@ -505,6 +510,7 @@ mod tests {
                 zoom: 1.0,
                 focused_node: None,
                 caret_visible: false,
+                caret_rect: None,
                 search_matches: &[],
                 active_match_idx: None,
                 selection_rects: &[],
