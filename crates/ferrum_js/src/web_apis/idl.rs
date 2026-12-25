@@ -19,13 +19,13 @@ pub(crate) fn finish(
     if let Some(parent) = parent
         && let Some(base) = crate::events::prototype(rt, parent)
     {
-        rt.heap[proto.0].proto = Some(base);
+        rt.heap[proto.0].set_proto(Some(base));
         if let Some(JsVal::Object(c)) = rt.heap[base.0]
             .props
             .get("constructor")
             .map(|p| p.value.clone())
         {
-            rt.heap[ctor.0].proto = Some(c);
+            rt.heap[ctor.0].set_proto(Some(c));
         }
     }
     rt.heap[ctor.0].native_length = arity;

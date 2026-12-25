@@ -1718,3 +1718,37 @@ fn range_clone_or_extract(
 
     Ok(frag)
 }
+
+/// Clone the contents of a live range into a detached fragment (used by
+/// clipboard `text/html` extraction and editing helpers).
+pub(crate) fn clone_range_fragment(rt: &mut JsRuntime, idx: usize) -> Result<NodeId, JsVal> {
+    range_clone_or_extract(rt, idx, false)
+}
+
+/// Extract (delete) the contents of a live range with the same live-range
+/// notifications as `Range.deleteContents()`.
+pub(crate) fn delete_range_contents(rt: &mut JsRuntime, idx: usize) -> Result<(), JsVal> {
+    let before = rt.ranges[idx].clone();
+    let _ = range_clone_or_extract(rt, idx, true)?;
+    if rt.ranges[idx] != before {
+        crate::selection::notify_range_changed(rt, idx);
+    }
+    rt.dom_mutated = true;
+    Ok(())
+}
+
+/// Insert a node at a live range's start boundary with Range.insertNode
+/// splitting semantics and live-range notifications.
+pub(crate) fn insert_node_at_range(
+    rt: &mut JsRuntime,
+    idx: usize,
+    node: NodeId,
+) -> Result<(), JsVal> {
+    let before = rt.ranges[idx].clone();
+    range_insert_node(rt, idx, node)?;
+    if rt.ranges[idx] != before {
+        crate::selection::notify_range_changed(rt, idx);
+    }
+    rt.dom_mutated = true;
+    Ok(())
+}

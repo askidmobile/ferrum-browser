@@ -323,7 +323,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             rt.promise_proto
         };
         let p = rt.create_promise(PromiseState::Pending);
-        rt.heap[p.0].proto = Some(prototype);
+        rt.heap[p.0].set_proto(Some(prototype));
         rt.run_executor(p, executor, JsVal::Undefined);
         Ok(JsVal::Object(p))
     });

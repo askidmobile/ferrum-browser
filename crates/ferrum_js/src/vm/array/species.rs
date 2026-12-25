@@ -26,7 +26,7 @@ fn default_species(rt: &JsRuntime, source: &JsVal) -> bool {
     };
     let o = &rt.heap[id.0];
     if !matches!(o.kind, ObjectKind::Array(_))
-        || o.proto != Some(rt.array_proto)
+        || o.proto() != Some(rt.array_proto)
         || o.props.contains_key("constructor")
     {
         return false;
@@ -161,7 +161,7 @@ impl Output {
                     .iter()
                     .map(|i| self.cursor + (*i - start)),
             );
-            self.items.extend_from_slice(&a[start..end]);
+            self.items.extend((start..end).map(|i| a.get(i).unwrap()));
             self.cursor += end - start;
             return Ok(());
         }

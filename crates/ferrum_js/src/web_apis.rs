@@ -37,6 +37,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
         crate::interfaces::event_target(rt);
         crate::events::install_window(rt);
         crate::events::install(rt);
+        crate::clipboard_events::install(rt);
         codecs::install(rt);
         install_navigator(rt);
         rt.set_global_fn("fetch", crate::requests::fetch);
@@ -60,6 +61,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     install_dom_and_document(rt);
     crate::images::install(rt);
     crate::events::install(rt);
+    crate::clipboard_events::install(rt);
     codecs::install(rt);
     audio::install(rt);
     crate::media_query::install(rt);
@@ -1983,12 +1985,12 @@ fn navigator_languages_array(rt: &mut JsRuntime) -> ObjId {
             items
                 .iter()
                 .zip(default_pair)
-                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &**s == lang))
+                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &*s == lang))
         } else {
             items
                 .iter()
                 .zip(&rt.languages)
-                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &**s == lang.as_str()))
+                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &*s == lang.as_str()))
         })
     {
         return id;
@@ -4173,6 +4175,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     crate::interfaces::install(rt, node_global);
     crate::character_data::install(rt);
     crate::selection::install(rt);
+    crate::editing::install(rt);
     crate::components::install(rt);
     crate::view::install_document(rt);
     crate::forms::install(rt);
@@ -4213,7 +4216,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     let JsVal::Object(doc_obj) = wrap_dom_node(rt, doc_root) else {
         unreachable!()
     };
-    rt.heap[doc_obj.0].proto = Some(crate::interfaces::prototype_for(rt, doc_root));
+    let doc_proto = Some(crate::interfaces::prototype_for(rt, doc_root));
+    rt.heap[doc_obj.0].set_proto(doc_proto);
     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
     rt.set_prop_raw(doc_obj, "defaultCharset", JsVal::str("UTF-8"));
     rt.set_prop_raw(doc_obj, "referrer", JsVal::str(""));
@@ -6538,7 +6542,8 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
         .realm_for_doc(doc_id)
         .unwrap_or(rt.realms.current);
     rt.with_realm(target_realm, |rt| {
-        rt.heap[obj.0].proto = Some(crate::interfaces::prototype_for(rt, doc_id));
+        let proto = Some(crate::interfaces::prototype_for(rt, doc_id));
+        rt.heap[obj.0].set_proto(proto);
     });
     JsVal::Object(obj)
 }
@@ -8309,6 +8314,8 @@ pub struct DomEventInit {
     pub input_type: String,
     pub data: Option<String>,
     pub is_composing: bool,
+    /// Optional `InputEvent.dataTransfer` (clipboard paste/cut payload).
+    pub data_transfer: Option<ObjId>,
     pub submitter: Option<NodeId>,
     pub related_target: Option<NodeId>,
     pub movement: (f32, f32),
@@ -8415,6 +8422,9 @@ pub fn dispatch_dom_event(
             "data",
             init.data.map(JsVal::str).unwrap_or_else(|| JsVal::str("")),
         );
+    }
+    if let Some(dt) = init.data_transfer {
+        rt.set_prop_raw(ev_obj, "dataTransfer", JsVal::Object(dt));
     }
     if init.event_type == "submit" {
         let submitter = init.submitter.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null);

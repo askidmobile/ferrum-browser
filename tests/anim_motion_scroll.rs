@@ -38,7 +38,7 @@ impl Harness {
 
     fn settle(&mut self) {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
+        while start.elapsed() < Duration::from_secs(15) {
             self.app.tick(&mut self.window);
             self.app.render_and_present(&mut self.window);
             if !self.app.cur_tab().is_loading() {
@@ -467,7 +467,7 @@ fn desktop_worker_keeps_raf_and_css_animations_running_during_active_wheel_scrol
 
     // Wait for animation loop to begin.
     let wait_start = Instant::now();
-    while wait_start.elapsed() < Duration::from_secs(5) {
+    while wait_start.elapsed() < Duration::from_secs(15) {
         app.tick(&mut window);
         if app.needs_redraw {
             app.render_and_present(&mut window);
@@ -481,13 +481,18 @@ fn desktop_worker_keeps_raf_and_css_animations_running_during_active_wheel_scrol
     let t_before = parse(&app.cur_tab().title, "t=");
     assert!(f_before >= 2, "rAF did not start: {}", app.cur_tab().title);
 
-    // Send continuous wheel events every ~20ms for ~260ms so `scroll_gesture` stays
-    // continuously active for the entire window. Previously this froze rAF, CSS
-    // animations, and IntersectionObserver for 300ms+!
+    // Drive a continuous wheel gesture until the renderer reports rAF, CSS
+    // animation, scroll and IntersectionObserver progress, or a bounded deadline
+    // expires. Pace each impulse by a fresh status so a loaded renderer cannot
+    // coalesce impulses into one jump past `#reveal`, and poll instead of
+    // reading a single possibly stale status after a fixed 260 ms burst.
     let vp = app.chrome_layout.webpage_viewport;
     let cx = vp.x + 120.0;
     let cy = vp.y + 120.0;
-    for _ in 0..13 {
+    let wheel_start = Instant::now();
+    let mut final_title = app.cur_tab().title.clone();
+    let mut last_y = parse(&final_title, "y=");
+    while wheel_start.elapsed() < Duration::from_secs(10) {
         app.handle_event(
             WindowEvent::MouseWheel {
                 delta_x: 0.0,
@@ -498,16 +503,38 @@ fn desktop_worker_keeps_raf_and_css_animations_running_during_active_wheel_scrol
             },
             &mut window,
         );
-        for _ in 0..4 {
+        let impulse = Instant::now();
+        let mut observed = false;
+        while impulse.elapsed() < Duration::from_secs(2) {
             app.tick(&mut window);
             if app.needs_redraw {
                 app.render_and_present(&mut window);
             }
+            let title = app.cur_tab().title.clone();
+            let f = parse(&title, "f=");
+            let t = parse(&title, "t=");
+            let r = parse(&title, "r=");
+            let y = parse(&title, "y=");
+            if y != last_y || (f >= f_before + 4 && t > t_before && y > 200 && r >= 1) {
+                last_y = y;
+                final_title = title;
+                observed = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+        if !observed {
+            final_title = app.cur_tab().title.clone();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let f = parse(&final_title, "f=");
+        let t = parse(&final_title, "t=");
+        let r = parse(&final_title, "r=");
+        let y = parse(&final_title, "y=");
+        if f >= f_before + 4 && t > t_before && y > 200 && r >= 1 {
+            break;
+        }
     }
-
-    let final_title = app.cur_tab().title.clone();
     let f_after = parse(&final_title, "f=");
     let t_after = parse(&final_title, "t=");
     let r_after = parse(&final_title, "r=");

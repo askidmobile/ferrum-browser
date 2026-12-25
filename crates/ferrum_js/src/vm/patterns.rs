@@ -547,7 +547,7 @@ fn quick(rt: &JsRuntime, this: &JsVal) -> Option<std::sync::Arc<Pattern>> {
     let ObjectKind::Regex { rx } = &obj.kind else {
         return None;
     };
-    if obj.proto != Some(rt.regexp_proto) || obj.props.contains_key("exec") {
+    if obj.proto() != Some(rt.regexp_proto) || obj.props.contains_key("exec") {
         return None;
     }
     let method = rt.heap[rt.regexp_proto.0].props.get("exec")?;
@@ -1242,7 +1242,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
     rt.set_native_method(p, "compile", |rt, this, args| {
         let id = object(rt, &this)?;
         if !matches!(rt.heap[id.0].kind, ObjectKind::Regex { .. })
-            || rt.heap[id.0].proto != Some(rt.regexp_proto)
+            || rt.heap[id.0].proto() != Some(rt.regexp_proto)
         {
             return Err(rt.throw_str("TypeError: invalid compile receiver"));
         }

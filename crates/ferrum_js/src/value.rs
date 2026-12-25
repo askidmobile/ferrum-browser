@@ -13,6 +13,8 @@ pub(crate) mod float16;
 pub use bigint::BigInt;
 pub(crate) mod fxhash;
 pub(crate) use fxhash::{FxHashMap, fx_hash_map};
+mod array;
+pub use array::{ArrayIter, ArrayPayload};
 mod slots;
 pub use slots::Slots;
 mod arena;
@@ -44,6 +46,31 @@ impl ObjId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EnvId(pub usize);
+
+/// One-word prototype reference: `0` is `null`/absent, otherwise the slot
+/// index and the [[IsHTMLDDA]] bit are packed together. Keeping it in a `u64`
+/// halves the slot field compared with `Option<ObjId>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ProtoRef(u64);
+
+impl ProtoRef {
+    #[inline]
+    fn pack(proto: Option<ObjId>) -> Self {
+        match proto {
+            None => Self(0),
+            Some(id) => Self((((id.0 as u64) + 1) << 1) | u64::from(id.1)),
+        }
+    }
+
+    #[inline]
+    fn unpack(self) -> Option<ObjId> {
+        if self.0 == 0 {
+            return None;
+        }
+        let slot = ((self.0 >> 1) - 1) as usize;
+        Some(ObjId::allocated(slot, self.0 & 1 != 0))
+    }
+}
 
 pub type NativeFn = fn(&mut crate::vm::JsRuntime, JsVal, &[JsVal]) -> Result<JsVal, JsVal>;
 
@@ -563,7 +590,7 @@ pub enum ObjectKind {
     DomQuad,
     Storage { persistent: bool },
     Generator(Box<crate::vm::GeneratorState>),
-    Array(Vec<JsVal>),
+    Array(ArrayPayload),
     Function(JsFunction),
     Regex{rx:std::sync::Arc<crate::regexp::Pattern>},
     RegExpIterator(Box<RegExpIteratorData>),
@@ -731,7 +758,7 @@ pub struct SparseArray {
 
 #[derive(Debug, Clone)]
 pub struct JsObject {
-    pub proto: Option<ObjId>,
+    proto_ref: ProtoRef,
     pub props: Slots<PropSlot, JsString>,
     pub kind: ObjectKind,
     pub(crate) sparse: Option<Box<SparseArray>>,
@@ -753,10 +780,37 @@ pub struct JsObject {
 }
 
 const _: () = assert!(std::mem::size_of::<PropSlot>() <= 40);
-const _: () = assert!(std::mem::size_of::<ObjectKind>() <= 40);
-const _: () = assert!(std::mem::size_of::<JsObject>() <= 112);
+const _: () = assert!(std::mem::size_of::<ObjectKind>() <= 48);
+const _: () = assert!(std::mem::size_of::<JsObject>() <= 96);
+const _: () = assert!(std::mem::size_of::<ProtoRef>() == 8);
 
 impl JsObject {
+    #[inline]
+    pub fn proto(&self) -> Option<ObjId> {
+        self.proto_ref.unpack()
+    }
+
+    #[inline]
+    pub fn set_proto(&mut self, proto: Option<ObjId>) {
+        self.proto_ref = ProtoRef::pack(proto);
+    }
+
+    #[inline]
+    pub fn array_payload(&self) -> Option<&ArrayPayload> {
+        match &self.kind {
+            ObjectKind::Array(payload) => Some(payload),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn array_payload_mut(&mut self) -> Option<&mut ArrayPayload> {
+        match &mut self.kind {
+            ObjectKind::Array(payload) => Some(payload),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn array_holes(&self) -> &[usize] {
         self.sparse.as_deref().map_or(&[], |s| s.holes.as_slice())
@@ -897,7 +951,7 @@ impl JsObject {
 
     pub fn recycle(&mut self, retain_small_props: bool) {
         self.props.reset_for_pool(retain_small_props, 8);
-        self.proto = None;
+        self.proto_ref = ProtoRef::default();
         self.kind = ObjectKind::Ordinary;
         self.sparse = None;
         self.extensible = true;
@@ -924,7 +978,7 @@ impl JsObject {
             ObjectKind::Function(JsFunction::Native { name, .. }) => !name.is_empty(),
             _ => false,
         };
-        self.proto = proto;
+        self.proto_ref = ProtoRef::pack(proto);
         self.props.clear();
         if ordinary {
             self.props.set_shape(1);
@@ -958,7 +1012,7 @@ impl JsObject {
             props.set_shape(1);
         }
         Self {
-            proto,
+            proto_ref: ProtoRef::pack(proto),
             props,
             kind,
             sparse: None,

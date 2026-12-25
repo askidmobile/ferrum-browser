@@ -541,8 +541,8 @@ impl<'a> Compiler<'_, 'a> {
         }
         let mut entries = Vec::with_capacity(len);
         let mut fn_ast: Option<Arc<crate::ast::FunctionAst>> = None;
-        for item in items {
-            let JsVal::Object(fnid) = *item else {
+        for item in items.iter() {
+            let JsVal::Object(fnid) = item else {
                 return None;
             };
             let obj = &self.rt.heap[fnid.0];
@@ -652,7 +652,7 @@ impl<'a> Compiler<'_, 'a> {
                 return None;
             }
             shapes.push(shape);
-            protos.push(obj.proto);
+            protos.push(obj.proto());
         }
         let dump = table.objects.len() as f64;
         for reg in &table.dummy_regs {
@@ -770,14 +770,14 @@ impl<'a> Compiler<'_, 'a> {
     }
 
     fn proto_chain_absent(&self, oid: ObjId, prop: &str) -> Option<()> {
-        let mut proto = self.rt.heap[oid.0].proto;
+        let mut proto = self.rt.heap[oid.0].proto();
         let mut depth = 0usize;
         while let Some(pid) = proto {
             let p = &self.rt.heap[pid.0];
             if !matches!(p.kind, ObjectKind::Ordinary) || p.props.contains_key(prop) {
                 return None;
             }
-            proto = p.proto;
+            proto = p.proto();
             depth += 1;
             if depth > 64 {
                 return None;
@@ -2043,7 +2043,7 @@ impl<'a> Compiler<'_, 'a> {
         }
         let mut envs = Vec::with_capacity(meta.len);
         for (i, item) in items.iter().enumerate() {
-            let JsVal::Object(fnid) = *item else {
+            let JsVal::Object(fnid) = item else {
                 return None;
             };
             let f = &rt.heap[fnid.0];
@@ -2108,7 +2108,7 @@ impl<'a> Compiler<'_, 'a> {
             let o = &rt.heap[oid.0];
             if !matches!(o.kind, ObjectKind::Ordinary)
                 || o.shape_id() != meta.shapes[i]
-                || o.proto != meta.protos[i]
+                || o.proto() != meta.protos[i]
             {
                 return None;
             }
@@ -2279,14 +2279,14 @@ fn global_user_function_rt(rt: &JsRuntime, name: &str) -> Option<ObjId> {
 }
 
 fn proto_chain_absent_rt(rt: &JsRuntime, oid: ObjId, prop: &str) -> Option<()> {
-    let mut proto = rt.heap[oid.0].proto;
+    let mut proto = rt.heap[oid.0].proto();
     let mut depth = 0usize;
     while let Some(pid) = proto {
         let p = &rt.heap[pid.0];
         if !matches!(p.kind, ObjectKind::Ordinary) || p.props.contains_key(prop) {
             return None;
         }
-        proto = p.proto;
+        proto = p.proto();
         depth += 1;
         if depth > 64 {
             return None;

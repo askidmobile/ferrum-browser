@@ -814,8 +814,8 @@ fn install_scope(rt: &mut JsRuntime, name: String) {
         |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor"));
     let (_, scope) = channels::interface(rt, "WorkerGlobalScope", illegal, true);
     let (_, dedicated) = channels::interface(rt, "DedicatedWorkerGlobalScope", illegal, true);
-    rt.heap[dedicated.0].proto = Some(scope);
-    rt.heap[rt.global_obj.0].proto = Some(dedicated);
+    rt.heap[dedicated.0].set_proto(Some(scope));
+    rt.heap[rt.global_obj.0].set_proto(Some(dedicated));
     rt.set_global("name", JsVal::str(name));
     rt.set_global("origin", JsVal::str(rt.base_url.web_origin()));
     for name in ["onmessage", "onmessageerror", "onerror"] {

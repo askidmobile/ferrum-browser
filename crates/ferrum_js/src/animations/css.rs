@@ -149,7 +149,7 @@ impl Tracks {
             } else {
                 ("CSSAnimation", "animationName")
             };
-            rt.heap[id.0].proto = Some(rt.dom_interfaces[interface]);
+            rt.heap[id.0].set_proto(Some(rt.dom_interfaces[interface]));
             rt.set_prop_raw(id, attribute, JsVal::str(&item.name));
             if let ObjectKind::Animation(a) = &mut rt.heap[id.0].kind {
                 a.status = item.status;
@@ -258,7 +258,7 @@ impl Tracks {
         } else {
             ("CSSAnimation", "animationName")
         };
-        rt.heap[id.0].proto = Some(rt.dom_interfaces[interface]);
+        rt.heap[id.0].set_proto(Some(rt.dom_interfaces[interface]));
         rt.set_prop_raw(id, attribute, JsVal::str(&key.name));
         if spec.paused
             && let ObjectKind::Animation(a) = &mut rt.heap[id.0].kind
@@ -1255,6 +1255,6 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
 pub(super) fn install(rt: &mut JsRuntime, base: ObjId) {
     for name in ["CSSAnimation", "CSSTransition"] {
         let p = crate::element_maps::interface(rt, name);
-        rt.heap[p.0].proto = Some(base);
+        rt.heap[p.0].set_proto(Some(base));
     }
 }

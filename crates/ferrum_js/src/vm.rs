@@ -144,6 +144,7 @@ enum Job {
     Promise(Microtask),
     Thenable { promise: ObjId, then: ObjId, receiver: ObjId },
     Callback(ObjId),
+    CallbackValue(ObjId, JsVal),
     Mutations,
     SelectionChange,
 }
@@ -1017,7 +1018,8 @@ impl JsRuntime {
         self.function_proto = self.alloc_obj(Some(obj_p), ObjectKind::Function(JsFunction::Native {
             name: "", func: |_,_,_| Ok(JsVal::Undefined)
         }));
-        self.array_proto = self.alloc_obj(Some(obj_p), ObjectKind::Array(Vec::new()));
+        self.array_proto = self
+            .alloc_obj(Some(obj_p), ObjectKind::Array(ArrayPayload::default()));
         self.string_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
         self.number_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
         self.bigint_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
@@ -1669,7 +1671,10 @@ impl JsRuntime {
     }
 
     pub fn alloc_array(&mut self, items: Vec<JsVal>) -> ObjId {
-        self.alloc_obj(Some(self.array_proto), ObjectKind::Array(items))
+        self.alloc_obj(
+            Some(self.array_proto),
+            ObjectKind::Array(ArrayPayload::from_values(items)),
+        )
     }
 
     pub fn alloc_frozen_array(&mut self, items: Vec<JsVal>) -> ObjId {
@@ -2763,6 +2768,13 @@ impl JsRuntime {
                     mark_obj(*f,&mut obj_marked,&mut obj_work);
                     continue;
                 },
+                Job::CallbackValue(f, value)=>{
+                    mark_obj(*f,&mut obj_marked,&mut obj_work);
+                    if let JsVal::Object(a) = value {
+                        mark_obj(*a,&mut obj_marked,&mut obj_work);
+                    }
+                    continue;
+                },
                 Job::Thenable{promise,then,receiver}=>{
                     for id in [promise,then,receiver] {
                         mark_obj(*id,&mut obj_marked,&mut obj_work);
@@ -2948,7 +2960,7 @@ impl JsRuntime {
                         mark_obj(child, &mut obj_marked, &mut obj_work);
                     }
                 }
-                if let Some(p) = obj.proto {
+                if let Some(p) = obj.proto() {
                     mark_obj(p, &mut obj_marked, &mut obj_work);
                 }
                 obj.props.for_each_entry(|key, slot| {
@@ -3037,13 +3049,15 @@ impl JsRuntime {
                         for id in p.roots() { mark_obj(id, &mut obj_marked, &mut obj_work); }
                     }
                     ObjectKind::Array(items) => {
-                        heap_acc.array_bytes = heap_acc.array_bytes.saturating_add(
-                            (items.capacity() * std::mem::size_of::<JsVal>()) as u64,
-                        );
-                        for item in items {
-                            perf::account_value(item, &mut heap_acc);
-                            if let JsVal::Object(v) = *item {
-                                mark_obj(v, &mut obj_marked, &mut obj_work);
+                        heap_acc.array_bytes = heap_acc
+                            .array_bytes
+                            .saturating_add(items.heap_bytes() as u64);
+                        if let ArrayPayload::Values(values) = items {
+                            for item in values {
+                                perf::account_value(item, &mut heap_acc);
+                                if let JsVal::Object(v) = *item {
+                                    mark_obj(v, &mut obj_marked, &mut obj_work);
+                                }
                             }
                         }
                     }
@@ -3830,7 +3844,7 @@ impl JsRuntime {
                         match &o.kind {
                             ObjectKind::Array(items) if o.props.is_empty() && i<items.len()
                                 && o.array_holes().binary_search(&i).is_err() =>
-                                    return Ok(items[i].clone()),
+                                    return Ok(items.get(i).unwrap()),
                             ObjectKind::TypedArray {kind,view} => {
                                 return Ok(view.buffer.indexed(*kind,view.byte_offset,view.byte_length,i));
                             }
@@ -3915,7 +3929,7 @@ impl JsRuntime {
                             if x.is_nullish() {
                                 String::new()
                             } else {
-                                self.val_to_string(x)
+                                self.val_to_string(&x)
                             }
                         })
                         .collect();
@@ -3962,7 +3976,7 @@ impl JsRuntime {
             JsVal::Symbol(s) => symbols::display(s).to_string(),
             JsVal::Object(id) => match &self.heap[id.0].kind {
                 ObjectKind::Array(items) => {
-                    let head: Vec<JsVal> = items.iter().take(16).cloned().collect();
+                    let head: Vec<JsVal> = items.iter().take(16).collect();
                     let parts: Vec<String> = head
                         .iter()
                         .map(|v| self.format_console_val(v, depth + 1))
@@ -4955,6 +4969,13 @@ impl JsRuntime {
         self.microtasks.push_back(Job::Callback(callback));
     }
 
+    /// Queues a task-like microtask that invokes `callback` with one value
+    /// (used by `DataTransferItem.getAsString` and similar Web IDL callbacks).
+    pub(crate) fn enqueue_callback_value(&mut self, callback: ObjId, value: JsVal) {
+        self.flush_mutations();
+        self.microtasks.push_back(Job::CallbackValue(callback, value));
+    }
+
     /// Top-level native tasks get independent limits. DOM events dispatched
     /// from script, including during a checkpoint, share the caller's limit.
     pub(crate) fn task_budget(&self) -> usize {
@@ -5199,6 +5220,14 @@ impl JsRuntime {
                     *ran_any = true;
                     self.granted_catch_grace = false;
                     if let Err(e) = self.call_function(callback, JsVal::Undefined, &[]) {
+                        self.report_job_exception(e);
+                    }
+                }
+                Some(Job::CallbackValue(callback, value)) => {
+                    *jobs_left -= 1;
+                    *ran_any = true;
+                    self.granted_catch_grace = false;
+                    if let Err(e) = self.call_function(callback, JsVal::Undefined, &[value]) {
                         self.report_job_exception(e);
                     }
                 }
@@ -6409,7 +6438,7 @@ impl JsRuntime {
             if depth > 16 {
                 return false;
             }
-            let Some(p) = self.heap[obj.0].proto else {
+            let Some(p) = self.heap[obj.0].proto() else {
                 return false;
             };
             obj = p;
@@ -6436,7 +6465,7 @@ impl JsRuntime {
                 return (Some(slot), false);
             }
             ordinary &= matches!(obj.kind, ObjectKind::Ordinary | ObjectKind::DomNode(_));
-            let Some(next) = obj.proto else {
+            let Some(next) = obj.proto() else {
                 return (None, ordinary);
             };
             object = next;
@@ -6529,7 +6558,7 @@ impl JsRuntime {
                                 return Ok(JsVal::Number(items.len().max(o.sparse_len() as usize) as f64));
                             }
                         }
-                        if !o.props.contains_key(key) && o.proto == Some(self.array_proto) {
+                        if !o.props.contains_key(key) && o.proto() == Some(self.array_proto) {
                             if let Some(v) = self.proto_ic_fetch(self.array_proto, 6, key, ic) {
                                 return Ok(v);
                             }
@@ -6543,7 +6572,7 @@ impl JsRuntime {
                     }
                     if matches!(o.kind, ObjectKind::DomNode(_))
                         && !o.props.contains_key(key)
-                        && let Some(proto_id) = o.proto
+                        && let Some(proto_id) = o.proto()
                         && let Ok(proto_u32) = u32::try_from(proto_id.0)
                     {
                         if let Some((rid, tag, obj_index)) = ic.load_dom()
@@ -6637,7 +6666,7 @@ impl JsRuntime {
                                     // a layout mismatch falls back to the scan.
                                 }
                                 None => {
-                                    return match o.proto {
+                                    return match o.proto() {
                                         Some(proto) => {
                                             self.lookup_proto_prop(proto, target.clone(), key)
                                         }
@@ -6663,7 +6692,7 @@ impl JsRuntime {
                                 return Ok(slot.value.clone());
                             }
                         } else {
-                            return match o.proto {
+                            return match o.proto() {
                                 Some(proto) => self.lookup_proto_prop(proto, target.clone(), key),
                                 None => Ok(JsVal::Undefined),
                             };
@@ -6758,7 +6787,7 @@ impl JsRuntime {
             if has {
                 return true;
             }
-            cur = o.proto;
+            cur = o.proto();
         }
         false
     }
@@ -6824,7 +6853,7 @@ impl JsRuntime {
                                 // back to the scan below instead of guessing.
                             }
                             None => {
-                                return match o.proto {
+                                return match o.proto() {
                                     Some(proto) => {
                                         self.lookup_proto_prop(proto, receiver.clone(), key)
                                     }
@@ -6845,7 +6874,7 @@ impl JsRuntime {
                         }
                         return Ok(JsVal::Undefined);
                     }
-                    return match o.proto {
+                    return match o.proto() {
                         Some(proto) => self.lookup_proto_prop(proto, receiver.clone(), key),
                         None => Ok(JsVal::Undefined),
                     };
@@ -6892,7 +6921,7 @@ impl JsRuntime {
                             && let Some(value) = items.get(idx)
                             && self.heap[obj_id.0].array_holes().binary_search(&idx).is_err()
                         {
-                            return Ok(value.clone());
+                            return Ok(value);
                         }
                     }
                     ObjectKind::TypedArray {kind, view} => {
@@ -7109,7 +7138,7 @@ impl JsRuntime {
             if depth > 256 {
                 break;
             }
-            cur = self.heap[oid.0].proto;
+            cur = self.heap[oid.0].proto();
         }
         Ok(JsVal::Undefined)
     }
@@ -7220,7 +7249,7 @@ impl JsRuntime {
         }
         if walk_chain && matches!(self.heap[obj_id.0].kind,ObjectKind::Array(_))
             && array::index(key).is_some() && self.own_slot(obj_id,key).is_none()
-            && let Some(proto)=self.heap[obj_id.0].proto {
+            && let Some(proto)=self.heap[obj_id.0].proto() {
             return self.assign_through(proto,key,val,target,strict);
         }
         if key=="length" && matches!(self.heap[obj_id.0].kind,ObjectKind::Array(_)){
@@ -7350,7 +7379,7 @@ impl JsRuntime {
             if depth > 16 {
                 break;
             }
-            cur = self.heap[oid.0].proto;
+            cur = self.heap[oid.0].proto();
         }
 
         if matches!(self.heap[obj_id.0].kind,ObjectKind::Arguments{..}) {
@@ -8931,6 +8960,70 @@ impl JsRuntime {
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<JsVal, JsVal> {
+        // Small all-number literals (the common helper shape) build the compact
+        // inline payload directly and avoid a temporary element vector.
+        if elems.len() <= 4 {
+            let mut nums = [0.0f64; 4];
+            let mut len = 0usize;
+            let mut holes: Vec<usize> = Vec::new();
+            let mut values: Option<Vec<JsVal>> = None;
+            for el in elems {
+                match el {
+                    ArrayElem::Hole => {
+                        let vals = values.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(elems.len());
+                            v.extend(nums[..len].iter().map(|&n| JsVal::Number(n)));
+                            v
+                        });
+                        holes.push(vals.len());
+                        vals.push(JsVal::Undefined);
+                        len = vals.len();
+                    }
+                    ArrayElem::Single(e) => {
+                        let value = self.eval_expr(e, env, this_val)?;
+                        if let Some(vals) = &mut values {
+                            vals.push(value);
+                            len = vals.len();
+                        } else {
+                            match value {
+                                JsVal::Number(n) => {
+                                    nums[len] = n;
+                                    len += 1;
+                                }
+                                other => {
+                                    let mut vals = Vec::with_capacity(elems.len());
+                                    vals.extend(nums[..len].iter().map(|&n| JsVal::Number(n)));
+                                    vals.push(other);
+                                    len = vals.len();
+                                    values = Some(vals);
+                                }
+                            }
+                        }
+                    }
+                    ArrayElem::Spread(e) => {
+                        let value = self.eval_expr(e, env, this_val)?;
+                        let spread = self.collect_iterated(&value)?;
+                        let vals = values.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(elems.len());
+                            v.extend(nums[..len].iter().map(|&n| JsVal::Number(n)));
+                            v
+                        });
+                        vals.extend(spread);
+                        len = vals.len();
+                    }
+                }
+            }
+            let arr_id = if let Some(vals) = values {
+                self.alloc_array(vals)
+            } else {
+                let payload = ArrayPayload::from_numbers_slice(&nums[..len]);
+                self.alloc_obj(Some(self.array_proto), ObjectKind::Array(payload))
+            };
+            if !holes.is_empty() {
+                self.heap[arr_id.0].set_array_holes(holes);
+            }
+            return Ok(JsVal::Object(arr_id));
+        }
         let mut out = Vec::new();
         if out.try_reserve_exact(elems.len()).is_err() {
             return Err(self.throw_str("RangeError: array allocation failed"));
@@ -8972,8 +9065,8 @@ impl JsRuntime {
             match p {
                 PropDef::Prototype(expr) => {
                     match self.eval_expr(expr, env, this_val)? {
-                        JsVal::Object(proto) => self.heap[obj.0].proto = Some(proto),
-                        JsVal::Null => self.heap[obj.0].proto = None,
+                        JsVal::Object(proto) => self.heap[obj.0].set_proto(Some(proto)),
+                        JsVal::Null => self.heap[obj.0].set_proto(None),
                         _ => {}
                     }
                     self.heap[obj.0].invalidate_shape();
@@ -10241,7 +10334,7 @@ impl JsRuntime {
                 && let ObjectKind::Array(vec) = &rt.heap[arr_id.0].kind
                 && idx < vec.len()
             {
-                let v = vec[idx].clone();
+                let v = vec.get(idx).unwrap();
                 let _ = rt.set_prop(&this, "__idx__", JsVal::Number((idx + 1) as f64));
                 rt.set_prop_raw(res, "value", v);
                 rt.set_prop_raw(res, "done", JsVal::Bool(false));

@@ -17,7 +17,7 @@ fn revoke(rt: &mut JsRuntime, receiver: JsVal, _: &[JsVal]) -> Value {
             callable,
             constructible,
         };
-        rt.heap[id.0].proto = None;
+        rt.heap[id.0].set_proto(None);
     }
     Ok(JsVal::Undefined)
 }
@@ -28,7 +28,7 @@ fn create(rt: &mut JsRuntime, args: &[JsVal]) -> Result<ObjId, JsVal> {
         return Err(rt.throw_str("TypeError: expected a proxy target and handler"));
     };
     Ok(rt.alloc_obj(
-        rt.heap[target.0].proto,
+        rt.heap[target.0].proto(),
         ObjectKind::Proxy { target, handler },
     ))
 }
@@ -169,7 +169,7 @@ impl JsRuntime {
             {
                 return Ok(true);
             }
-            let Some(next) = self.heap[id.0].proto else {
+            let Some(next) = self.heap[id.0].proto() else {
                 return Ok(false);
             };
             id = next;
@@ -262,7 +262,7 @@ impl JsRuntime {
                 if !slot.writable {
                     return Ok(false);
                 }
-            } else if let Some(next) = self.heap[id.0].proto {
+            } else if let Some(next) = self.heap[id.0].proto() {
                 id = next;
                 continue;
             }

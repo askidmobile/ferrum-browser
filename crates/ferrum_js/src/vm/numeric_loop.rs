@@ -359,11 +359,7 @@ impl Sequence {
                 let ObjectKind::Array(a) = &rt.heap[id.0].kind else {
                     return None;
                 };
-                if let JsVal::Number(value) = a[i] {
-                    Some(value)
-                } else {
-                    None
-                }
+                a.get_number(i)
             }
             Elements::Typed(kind, _, offset, slot) => {
                 Some(kind.read_elem(bufs[*slot].as_slice(), *offset, i))
@@ -384,7 +380,7 @@ impl Sequence {
                     if i >= old {
                         a.resize(i + 1, JsVal::Undefined);
                     }
-                    a[i] = JsVal::Number(n);
+                    a.set_value(i, JsVal::Number(n));
                     (old, a.len())
                 };
                 if i > old_len {
@@ -1039,7 +1035,7 @@ impl Plan<'_> {
                     let mut snap = Vec::with_capacity(items.len());
                     let mut defined: Option<Vec<u8>> = None;
                     for (i, item) in items.iter().enumerate() {
-                        match *item {
+                        match item {
                             JsVal::Number(v) => snap.push(v),
                             _ => {
                                 snap.push(0.0);
@@ -1235,16 +1231,16 @@ impl Plan<'_> {
                 if written && let ObjectKind::Array(items) = &mut rt.heap[id.0].kind {
                     match bits {
                         None => {
-                            for (dst, v) in items.iter_mut().zip(snap) {
-                                *dst = JsVal::Number(v);
+                            for (i, v) in snap.into_iter().enumerate() {
+                                if i < items.len() {
+                                    items.set_value(i, JsVal::Number(v));
+                                }
                             }
                         }
                         Some(bits) => {
                             for (i, v) in snap.into_iter().enumerate() {
-                                if bits[i >> 3] & (1 << (i & 7)) != 0
-                                    && let Some(dst) = items.get_mut(i)
-                                {
-                                    *dst = JsVal::Number(v);
+                                if bits[i >> 3] & (1 << (i & 7)) != 0 && i < items.len() {
+                                    items.set_value(i, JsVal::Number(v));
                                 }
                             }
                             let len = items.len();

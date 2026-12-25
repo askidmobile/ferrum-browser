@@ -1801,7 +1801,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
                         true,
                     );
                     if let Some(&proto) = rt.dom_interfaces.get("OfflineAudioCompletionEvent") {
-                        rt.heap[ev.0].proto = Some(proto);
+                        rt.heap[ev.0].set_proto(Some(proto));
                     }
                     let mut slot = PropSlot::data(JsVal::Object(buffer));
                     slot.writable = false;
@@ -2963,10 +2963,10 @@ pub(super) fn install(rt: &mut JsRuntime) {
             let bubbles = rt.get_prop(&args[1], "bubbles")?.to_bool();
             let cancelable = rt.get_prop(&args[1], "cancelable")?.to_bool();
             let created = crate::events::create_as(rt, "OfflineAudioCompletionEvent", &ty, false);
-            if let Some(p) = rt.heap[ev.0].proto {
-                rt.heap[created.0].proto = Some(p);
+            if let Some(p) = rt.heap[ev.0].proto() {
+                rt.heap[created.0].set_proto(Some(p));
             } else if let Some(&proto) = rt.dom_interfaces.get("OfflineAudioCompletionEvent") {
-                rt.heap[created.0].proto = Some(proto);
+                rt.heap[created.0].set_proto(Some(proto));
             }
             rt.set_prop_raw(created, "bubbles", JsVal::Bool(bubbles));
             rt.set_prop_raw(created, "cancelable", JsVal::Bool(cancelable));

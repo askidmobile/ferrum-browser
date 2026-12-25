@@ -233,7 +233,7 @@ fn array_iterator_has_return(rt: &JsRuntime) -> bool {
         {
             return true;
         }
-        cur = obj.proto;
+        cur = obj.proto();
     }
     true
 }
@@ -270,7 +270,7 @@ fn array_step_at(
         && !o.has_holes()
         && index < a.len()
     {
-        a[index].clone()
+        a.get(index).unwrap()
     } else {
         rt.get_prop(&obj, &index.to_string())?
     };
@@ -329,7 +329,7 @@ fn array_step(rt: &mut JsRuntime, id: ObjId) -> Result<Option<JsVal>, JsVal> {
         && !o.has_holes()
         && index<a.len()
     {
-        a[index].clone()
+        a.get(index).unwrap()
     } else {
         rt.get_prop(&obj, &index.to_string())?
     };
@@ -426,7 +426,7 @@ impl JsRuntime {
                 && !o.has_holes() && o.sparse_len() == 0
                 && !o.props.iter().any(|(k, _)| array::index(k).is_some())
             {
-                return Ok(items.clone());
+                return Ok(items.to_vec());
             }
         }
         let len = array::length(self, v)?;

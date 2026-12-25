@@ -67,7 +67,7 @@ fn deliver(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
             let ObjectKind::Array(items) = &mut rt.heap[values.0].kind else {
                 unreachable!()
             };
-            items[*n as usize] = value;
+            items.set_value(*n as usize, value);
         }
         JsVal::Str(key) => rt.set_prop_raw(values, key, value),
         _ => unreachable!(),
@@ -114,7 +114,7 @@ impl Collection {
                 let ObjectKind::Array(items) = &mut rt.heap[self.values.0].kind else {
                     unreachable!()
                 };
-                items.push(JsVal::Undefined);
+                items.push_value(JsVal::Undefined);
             }
             JsVal::Str(key) => rt.set_prop_raw(self.values, key, JsVal::Undefined),
             _ => unreachable!(),

@@ -256,7 +256,7 @@ impl JsRuntime {
         let JsVal::Object(home) = self.lookup_ident(env, HOME)? else {
             return Err(self.throw_str("ReferenceError: super outside a method"));
         };
-        let base = self.heap[home.0].proto;
+        let base = self.heap[home.0].proto();
         let key = match computed {
             Some(v) => v,
             None => {
@@ -364,7 +364,7 @@ impl JsRuntime {
         if let JsVal::Object(id) = binding
             && let ObjectKind::DerivedThis(d) = &self.heap[id.0].kind
         {
-            return Ok(self.heap[d.owner.0].proto.map_or(JsVal::Null, JsVal::Object));
+            return Ok(self.heap[d.owner.0].proto().map_or(JsVal::Null, JsVal::Object));
         }
         Err(self.throw_str("ReferenceError: super outside derived constructor"))
     }
@@ -678,7 +678,7 @@ impl JsRuntime {
             unreachable!()
         };
         self.name_function(ctor, name.or(inferred).unwrap_or(""), MethodKind::Method);
-        self.heap[ctor.0].proto = Some(parent);
+        self.heap[ctor.0].set_proto(Some(parent));
         self.heap[ctor.0].put(
             "prototype",
             PropSlot {

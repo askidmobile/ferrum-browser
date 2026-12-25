@@ -73,6 +73,9 @@ pub(crate) struct State {
     fields: HashMap<ObjId, HashSet<String>>,
     exposed: HashMap<ObjId, HashSet<String>>,
     brands: HashMap<ObjId, &'static str>,
+    /// Internal brand slots for non-event Web IDL objects (DataTransfer,
+    /// DataTransferItem, DataTransferItemList). Never user properties.
+    pub(crate) webidl: HashMap<ObjId, &'static str>,
     pub(crate) storage: HashMap<ObjId, web_storage::Details>,
     counters: HashMap<ObjId, progress::Counters>,
     signals: HashMap<ObjId, Signal>,
@@ -164,6 +167,7 @@ impl State {
         self.fields.retain(|o, _| marked[o.0]);
         self.exposed.retain(|o, _| marked[o.0]);
         self.brands.retain(|o, _| marked[o.0]);
+        self.webidl.retain(|o, _| marked[o.0]);
         self.counters.retain(|o,_|marked[o.0]);
         self.storage.retain(|o, _| marked[o.0]);
     }
@@ -1181,7 +1185,7 @@ struct RelayEvent {
 
 impl RelayEvent {
     fn capture(rt: &JsRuntime, event: ObjId) -> Self {
-        let proto = rt.heap[event.0].proto;
+        let proto = rt.heap[event.0].proto();
         let interface = rt
             .events
             .brands
@@ -1564,13 +1568,13 @@ fn init(rt: &mut JsRuntime, ev: ObjId, name: &str, bubbles: bool, cancelable: bo
 /// Resolve the event interface name through the prototype chain so subclasses
 /// inherit the native base interface defaults and initialization behavior.
 fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
-    let mut proto = rt.heap[ev.0].proto;
+    let mut proto = rt.heap[ev.0].proto();
     for _ in 0..32 {
         let Some(p) = proto else { break; };
         for name in [
             "MouseEvent", "KeyboardEvent", "PointerEvent", "WheelEvent", "FocusEvent",
-            "InputEvent", "CompositionEvent", "SubmitEvent", "CustomEvent", "UIEvent",
-            "ProgressEvent",
+            "InputEvent", "ClipboardEvent", "CompositionEvent", "SubmitEvent",
+            "CustomEvent", "UIEvent", "ProgressEvent",
             "StorageEvent", "MessageEvent", "MediaQueryListEvent", "CloseEvent",
             "ErrorEvent", "HashChangeEvent", "PopStateEvent", "TransitionEvent",
             "AnimationEvent", "FormDataEvent", "Event",
@@ -1579,7 +1583,7 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
                 return name;
             }
         }
-        proto = rt.heap[p.0].proto;
+        proto = rt.heap[p.0].proto();
     }
     "Event"
 }
@@ -1709,6 +1713,25 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let interface = event_interface_for(rt, ev);
     set_event_brand(rt, ev, interface);
     apply_event_defaults(rt, ev, interface);
+    if matches!(interface, "ClipboardEvent" | "InputEvent")
+        && let Some(opts @ JsVal::Object(_)) = args.get(1)
+    {
+        let key = if interface == "ClipboardEvent" {
+            "clipboardData"
+        } else {
+            "dataTransfer"
+        };
+        let value = rt.get_prop(opts, key)?;
+        if !matches!(value, JsVal::Undefined | JsVal::Null) {
+            let valid = matches!(&value, JsVal::Object(id)
+                if crate::clipboard_events::is_transfer(rt, *id));
+            if !valid {
+                return Err(rt.throw_str(format!(
+                    "TypeError: {key} must be a DataTransfer"
+                )));
+            }
+        }
+    }
     if let Some(opts @ JsVal::Object(_)) = args.get(1) {
         for k in [
             "bubbles",
@@ -1773,7 +1796,14 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
             "loaded",
             "total",
             "lengthComputable",
+            "dataTransfer",
+            "clipboardData",
         ] {
+            if (k == "dataTransfer" && interface != "InputEvent")
+                || (k == "clipboardData" && interface != "ClipboardEvent")
+            {
+                continue;
+            }
             let v = rt.get_prop(opts, k)?;
             if !matches!(v, JsVal::Undefined) {
                 let v = if k == "ports" && interface == "MessageEvent" {
@@ -1952,6 +1982,7 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
         "keydown" | "keyup" | "keypress" => "KeyboardEvent",
         "input" | "beforeinput" => "InputEvent",
         "compositionstart" | "compositionupdate" | "compositionend" => "CompositionEvent",
+        "copy" | "cut" | "paste" => "ClipboardEvent",
         "submit" => "SubmitEvent",
         "focus" | "focusin" | "blur" | "focusout" => "FocusEvent",
         "wheel" => "WheelEvent",
@@ -1983,6 +2014,7 @@ const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
     ("FocusEvent", &[("relatedTarget",0), ("constructor",3)]),
     ("InputEvent", &[("data",0), ("isComposing",0), ("inputType",0), ("dataTransfer",0), ("constructor",3)]),
     ("CompositionEvent", &[("data",0), ("constructor",3)]),
+    ("ClipboardEvent", &[("clipboardData",0), ("constructor",3)]),
     ("WheelEvent", &[("deltaX",0), ("deltaY",0), ("deltaZ",0), ("deltaMode",0), ("wheelDeltaX",0), ("wheelDeltaY",0), ("wheelDelta",0), ("DOM_DELTA_PIXEL",2), ("DOM_DELTA_LINE",2), ("DOM_DELTA_PAGE",2), ("momentum",0), ("constructor",3)]),
     ("MessageEvent", &[("data",0), ("origin",0), ("lastEventId",0), ("source",0), ("ports",0), ("userActivation",0), ("initMessageEvent",1), ("constructor",3)]),
     ("CloseEvent", &[("wasClean",0), ("code",0), ("reason",0), ("constructor",3)]),
@@ -2018,7 +2050,7 @@ fn event_attr_default(interface: &str, name: &str) -> JsVal {
         "target" | "currentTarget" | "srcElement" | "relatedTarget" | "view"
         | "sourceCapabilities" | "pseudoTarget" | "fromElement" | "toElement"
         | "data" | "source" | "userActivation" | "storageArea" | "error"
-        | "state" | "submitter" | "dataTransfer" | "formData" => JsVal::Null,
+        | "state" | "submitter" | "dataTransfer" | "clipboardData" | "formData" => JsVal::Null,
         "bubbles" | "cancelable" | "defaultPrevented" | "composed" | "lengthComputable"
         | "ctrlKey" | "shiftKey" | "altKey" | "metaKey" | "repeat" | "isComposing"
         | "isPrimary" | "matches" => JsVal::Bool(false),
@@ -2280,6 +2312,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         ("FocusEvent", "UIEvent"),
         ("InputEvent", "UIEvent"),
         ("CompositionEvent", "UIEvent"),
+        ("ClipboardEvent", "Event"),
         ("WheelEvent", "MouseEvent"),
         ("MessageEvent", "Event"),
         ("CloseEvent", "Event"),

@@ -110,7 +110,7 @@ impl JsRuntime {
                     return Some(slot);
                 }
                 let i = array::index(k)?;
-                let mut slot = PropSlot::data(a.get(i)?.clone());
+                let mut slot = PropSlot::data(a.get(i)?);
                 if o.array_holes().binary_search(&i).is_ok() {
                     return None;
                 }
@@ -330,7 +330,7 @@ impl JsRuntime {
         self.own_keys(val, true, false)
     }
     pub(super) fn set_proto(&mut self, id: ObjId, p: Option<ObjId>) -> bool {
-        if self.heap[id.0].proto == p {
+        if self.heap[id.0].proto() == p {
             return true;
         }
         if id == self.object_proto || !self.heap[id.0].extensible {
@@ -340,7 +340,7 @@ impl JsRuntime {
         let mut cur = p;
         for _ in 0..256 {
             let Some(oid) = cur else {
-                self.heap[id.0].proto = p;
+                self.heap[id.0].set_proto(p);
                 return true;
             };
             if oid == id {
@@ -350,10 +350,10 @@ impl JsRuntime {
                 self.heap[oid.0].kind,
                 ObjectKind::Proxy { .. } | ObjectKind::RevokedProxy { .. }
             ) {
-                self.heap[id.0].proto = p;
+                self.heap[id.0].set_proto(p);
                 return true;
             }
-            cur = self.heap[oid.0].proto;
+            cur = self.heap[oid.0].proto();
         }
         false
     }
@@ -386,7 +386,7 @@ impl JsRuntime {
                 }
                 return slot.writable && (oid == id || o.extensible);
             }
-            cur = self.heap[oid.0].proto;
+            cur = self.heap[oid.0].proto();
         }
         o.extensible
     }
@@ -1029,7 +1029,7 @@ fn group_by(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal
         let ObjectKind::Array(values) = &mut rt.heap[bucket.0].kind else {
             unreachable!()
         };
-        values.push(v);
+        values.push_value(v);
         Ok(())
     })?;
     Ok(JsVal::Object(out))
