@@ -345,6 +345,7 @@ impl View {
         self.generation = None;
         self.visual_generation = None;
         self.style_generation = None;
+        self.pending_style_layout = false;
         self.fallback_styles.clear();
         self.fallback_key = None;
         self.prepared = false;
@@ -397,6 +398,7 @@ impl View {
         self.visual_generation = Some(doc.visual_generation);
         self.style_generation = Some(doc.visual_generation);
         self.layout_generation = Some(doc.layout_generation);
+        self.pending_style_layout = false;
         self.capture_epoch = self.capture_epoch.wrapping_add(1).max(1);
         self.prepared = false;
         self.observers.dirty = true;
@@ -1197,9 +1199,11 @@ impl JsRuntime {
         if self.view.layout_cost >= Duration::from_millis(60)
             && self.view.styles.contains_key(&id)
             && !self.restyled_since_layout(id)
+            && !self.view.cascade.node_style_stale(&self.doc, id)
         {
             return;
         }
+        let previous_styles = Rc::clone(&self.view.styles);
         let started = Instant::now();
         let vp = MediaViewport {
             width: self.viewport_size.0.max(120.),
@@ -1235,6 +1239,17 @@ impl JsRuntime {
                 s
             },
         );
+        let layout_changed = self.view.cascade.fresh_nodes().iter().any(|nid| {
+            match (previous_styles.get(nid), styles.get(nid)) {
+                (Some(old), Some(new)) => {
+                    !old.same_data(new) && !ferrum_layout::is_paint_only_change(old, new)
+                }
+                _ => true,
+            }
+        });
+        if layout_changed {
+            self.view.pending_style_layout = true;
+        }
         self.view.styles = Rc::new(styles);
         self.view.fallback_styles.clear();
         self.view.fallback_key = None;
@@ -1399,7 +1414,11 @@ impl JsRuntime {
             // A class, inline style or inherited custom property on a parent
             // can resize its descendants even if their own attributes did not
             // change. Reserve a few forced reads for these and new boxes.
-            if self.node_bounds.contains_key(&id) && !self.restyled_since_layout(id) {
+            if self.node_bounds.contains_key(&id)
+                && !self.view.pending_style_layout
+                && !self.restyled_since_layout(id)
+                && !self.view.cascade.node_style_stale(&self.doc, id)
+            {
                 return;
             }
             if self.view.pending_measurements > 0 {
@@ -1608,6 +1627,7 @@ impl JsRuntime {
                                 rt.view.visual_generation = Some(rt.doc.visual_generation);
                                 rt.view.style_generation = Some(rt.doc.visual_generation);
                                 rt.view.layout_generation = Some(rt.doc.layout_generation);
+                                rt.view.pending_style_layout = false;
                                 rt.view.prepared = true;
                                 rt.view.paint_only_prepared = true;
                                 rt.view.fallback_styles.clear();
@@ -1622,6 +1642,7 @@ impl JsRuntime {
                                 rt.view.visual_generation = Some(rt.doc.visual_generation);
                                 rt.view.style_generation = Some(rt.doc.visual_generation);
                                 rt.view.layout_generation = Some(rt.doc.layout_generation);
+                                rt.view.pending_style_layout = false;
                                 rt.view.prepared = true;
                                 rt.view.paint_only_prepared =
                                     !rt.view.pending_paint_styles.is_empty();
@@ -2552,6 +2573,168 @@ mod tests {
         );
         assert!(!rt.pending_layout());
         assert!(!rt.view.observers.dirty);
+    }
+
+    #[test]
+    fn budgeted_reads_see_sibling_and_checked_style_changes() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<!doctype html><style>
+                  :root { --ink: rgb(1, 2, 3); --bg: rgb(250, 250, 250); }
+                  body.flip { --ink: rgb(9, 8, 7); }
+                  .item { color: var(--ink); background: var(--bg); }
+                  .item .link { color: var(--ink); }
+                  #box.hot .child { font-weight: 700; }
+                  [data-state='on'] .child { padding-left: 7px; }
+                  .x + .b { width: 33px; }
+                  .x ~ .b .leaf { height: 21px; }
+                  input:checked + label { color: rgb(5, 6, 7); }
+                </style>
+                <body>
+                  <div id="box" class="item"><span class="child">c</span><span class="link">l</span></div>
+                  <div id="a" class="a">a</div>
+                  <div id="b" class="b">b<span class="leaf">x</span></div>
+                  <input id="cb" type="checkbox"><label id="lb">L</label>
+                </body>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let res = rt
+            .eval_script(
+                r#"
+                const byId = id => document.getElementById(id);
+                const cs = id => getComputedStyle(byId(id));
+                const out = [];
+                out.push(cs('box').color, cs('box').backgroundColor);
+                document.body.classList.add('flip');
+                out.push(cs('box').color, cs('box').backgroundColor);
+                document.documentElement.style.setProperty('--ink', 'rgb(4, 5, 6)');
+                out.push(cs('box').color);
+                document.body.classList.remove('flip');
+                out.push(cs('box').color);
+                byId('box').classList.add('hot');
+                out.push(getComputedStyle(byId('box').firstElementChild).fontWeight);
+                byId('box').dataset.state = 'on';
+                out.push(getComputedStyle(byId('box').firstElementChild).paddingLeft);
+                byId('a').className = 'x';
+                out.push(cs('b').width, getComputedStyle(byId('b').firstElementChild).height);
+                byId('cb').checked = true;
+                out.push(cs('lb').color);
+                out.join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&res),
+            "rgb(1, 2, 3)|rgb(250, 250, 250)|rgb(9, 8, 7)|rgb(250, 250, 250)|rgb(9, 8, 7)|rgb(4, 5, 6)|700|7px|33px|21px|rgb(5, 6, 7)"
+        );
+    }
+
+    #[test]
+    fn budgeted_reads_follow_inherited_state_and_sibling_updates_without_bypassing_budget() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<!doctype html><style>
+                  body { margin: 0; }
+                  #panel { --tone: rgb(10, 20, 30); width: 100px; height: 20px; }
+                  #panel.alt { --tone: rgb(40, 50, 60); }
+                  #inherit { color: var(--tone); }
+                  .toggle + .target { background-color: rgb(1, 2, 3); }
+                  .toggle.off + .target { background-color: rgb(4, 5, 6); }
+                  input:disabled + label.state { color: rgb(7, 8, 9); }
+                  .lead ~ .tail { height: 22px; }
+                  .lead ~ .tail .deep { width: 44px; }
+                  #unrelated { width: 55px; height: 10px; }
+                </style>
+                <body>
+                  <div id="panel"><div id="inherit">x</div></div>
+                  <div id="toggle" class="toggle off">t</div><div id="target" class="target">g</div>
+                  <input id="state" type="checkbox"><label id="label" class="state">L</label>
+                  <div id="lead" class="pre">l</div><div id="tail" class="tail"><span id="deep" class="deep">d</span></div>
+                  <div id="unrelated"></div>
+                </body>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let res = rt
+            .eval_script(
+                r#"
+                var byId = id => document.getElementById(id);
+                var cs = id => getComputedStyle(byId(id));
+                var out = [];
+                byId('panel').classList.add('alt');
+                out.push(cs('inherit').color);
+                byId('toggle').classList.remove('off');
+                out.push(cs('target').backgroundColor);
+                byId('state').disabled = true;
+                out.push(cs('label').color);
+                byId('lead').className = 'lead';
+                out.push(cs('tail').height, cs('deep').width);
+                out.join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&res),
+            "rgb(40, 50, 60)|rgb(1, 2, 3)|rgb(7, 8, 9)|22px|44px"
+        );
+        assert_eq!(rt.view.pending_measurements, 2, "one forced layout allowed");
+        let layout_ptr = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+        let styles_ptr = Rc::as_ptr(&rt.view.styles);
+        let pending = rt.view.pending_measurements;
+        let repeat = rt
+            .eval_script(
+                r#"
+                var byId = id => document.getElementById(id);
+                var cs = id => getComputedStyle(byId(id));
+                [cs('tail').height, cs('deep').width, cs('inherit').color].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&repeat), "22px|44px|rgb(40, 50, 60)");
+        assert_eq!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            layout_ptr,
+            "repeated queries must reuse the published layout"
+        );
+        assert_eq!(
+            Rc::as_ptr(&rt.view.styles),
+            styles_ptr,
+            "repeated queries must reuse the cached style map"
+        );
+        assert_eq!(rt.view.pending_measurements, pending);
+
+        // An unrelated geometry read is still refused once the turn budget is
+        // exhausted, even while sibling rules exist.
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let unrelated = rt
+            .eval_script(
+                r#"
+                var byId = id => document.getElementById(id);
+                byId('panel').classList.remove('alt');
+                getComputedStyle(byId('unrelated')).width
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&unrelated), "55px");
+        assert_eq!(
+            rt.view.pending_measurements, 3,
+            "unrelated forced layout must stay blocked by the budget"
+        );
+        assert_eq!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            layout_ptr,
+            "unrelated query must not rebuild the layout"
+        );
     }
 
     #[test]

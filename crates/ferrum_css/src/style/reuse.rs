@@ -442,6 +442,15 @@ impl SiblingIndex {
         }
     }
 
+    /// True when active selectors observe sibling identity (`+` / `~`), so a
+    /// change on one sibling can restyle its following siblings.
+    fn tracks_sibling_changes(&self) -> bool {
+        self.all_next
+            || self.all_subsequent
+            || !self.next_lhs.is_empty()
+            || !self.subsequent_lhs.is_empty()
+    }
+
     #[inline]
     fn classify(&self, el: &ElementData) -> u8 {
         if self.all_subsequent {
@@ -700,6 +709,184 @@ impl StyleCache {
     pub fn has_normal_line_height(&self) -> bool {
         self.summary_valid && self.summary.normal_line_height > 0
     }
+    /// Whether pending DOM mutations since the last cascade pass may change
+    /// the computed style of `id`: its own or inherited attributes/form state,
+    /// sibling combinator or positional invalidation, or relational `:has()`
+    /// dependencies. Mirrors the cache's invalidation rules by inspecting
+    /// cached entries and mutation stamps without running a cascade pass.
+    pub fn node_style_stale(&self, doc: &Document, id: NodeId) -> bool {
+        if self.doc_epoch != doc.epoch.get()
+            || !self.summary_valid
+            || self.nodes.entries.is_empty()
+        {
+            return true;
+        }
+        let Some(interaction) = self.last_interaction.as_ref() else {
+            return true;
+        };
+        let (within, active_chain) = interaction_sets(doc, interaction);
+        let mut node = id;
+        loop {
+            let Some(entry) = self.nodes.entries.get(&node) else {
+                return true;
+            };
+            if entry.invalid || entry.style.is_none() || entry.never_reuse {
+                return true;
+            }
+            let Some(el) = doc.as_element(node) else {
+                return true;
+            };
+            if !self.index.relational.is_empty()
+                && Relation::evaluate(&self.index.relational, doc, node, interaction)
+                    != entry.relations
+            {
+                // A `:has()` match on this node or an ancestor can flip after a
+                // descendant or following-sibling mutation.
+                return true;
+            }
+            if self.entry_changed(doc, node, el, entry, interaction, &within, &active_chain) {
+                return true;
+            }
+            if self.relational_crosses_siblings()
+                && doc.subtree_mutation(node) != entry.stamp
+            {
+                // Sibling-crossing `:has()` can depend on a following sibling
+                // that mutated without touching this subtree.
+                return true;
+            }
+            if self.preceding_siblings_restyle(doc, node, interaction, &within, &active_chain) {
+                return true;
+            }
+            match flat_parent(doc, node) {
+                Some(parent) if doc.as_element(parent).is_some() => node = parent,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Compares a cached entry with the live element: own attributes/style,
+    /// form and interaction state (`:checked`, `:disabled`, `:empty`, ...) and
+    /// element child order. Returns true when the cached cascade result can no
+    /// longer describe this element.
+    fn entry_changed(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        el: &ElementData,
+        entry: &Entry,
+        interaction: &InteractionState,
+        within: &HashSet<NodeId>,
+        active_chain: &HashSet<NodeId>,
+    ) -> bool {
+        if positional_inline_style(el) {
+            return true;
+        }
+        if doc.subtree_mutation(node) == entry.stamp && entry.element.ptr_eq(el) {
+            // No mutation reached this subtree and the element data still
+            // shares the cached allocation.
+            return false;
+        }
+        let state = element_state(doc, node, el, interaction, within, active_chain);
+        if entry.state != state {
+            return true;
+        }
+        let element_same = entry.element.ptr_eq(el)
+            || (entry.element.tag_name == el.tag_name
+                && entry.element.attributes == el.attributes
+                && entry.element.attr_ns == el.attr_ns
+                && entry.element.cssom_style == el.cssom_style);
+        if !element_same {
+            return true;
+        }
+        if !entry.children_populated {
+            return true;
+        }
+        let mut index = 0usize;
+        for child in doc.child_ids(node) {
+            if doc.as_element(child).is_none() {
+                continue;
+            }
+            if entry.children.get(index) != Some(&child) {
+                return true;
+            }
+            index += 1;
+        }
+        index != entry.children.len()
+    }
+
+    fn relational_crosses_siblings(&self) -> bool {
+        self.index.relational.iter().any(Relation::crosses_siblings)
+    }
+
+    /// Checks preceding siblings of `node` for mutations that can affect it
+    /// through `+` / `~` combinators or relational selectors. Positional list
+    /// changes are caught by comparing the parent's cached child list.
+    fn preceding_siblings_restyle(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        interaction: &InteractionState,
+        within: &HashSet<NodeId>,
+        active_chain: &HashSet<NodeId>,
+    ) -> bool {
+        if !self.siblings.tracks_sibling_changes() && self.index.relational.is_empty() {
+            return false;
+        }
+        let Some(parent) = flat_parent(doc, node) else {
+            return false;
+        };
+        // Shadow DOM siblings are not the light-DOM `prev_sibling` chain.
+        if doc.has_shadow_trees()
+            && (doc.shadow_scope(node).is_some()
+                || doc.assigned_slot(node).is_some()
+                || doc.is_slot(parent)
+                || doc.shadow_root(parent).is_some())
+        {
+            return true;
+        }
+        let sibling_relations = self.relational_crosses_siblings();
+        let mut sibling = doc.nodes[node.0].prev_sibling;
+        while let Some(id) = sibling {
+            sibling = doc.nodes[id.0].prev_sibling;
+            let Some(el) = doc.as_element(id) else {
+                continue;
+            };
+            let Some(entry) = self.nodes.entries.get(&id) else {
+                return true;
+            };
+            let unchanged = doc.subtree_mutation(id) == entry.stamp
+                && entry.element.ptr_eq(el);
+            if unchanged {
+                if sibling_relations
+                    && Relation::evaluate(&self.index.relational, doc, id, interaction)
+                        != entry.relations
+                {
+                    return true;
+                }
+                continue;
+            }
+            if !self.index.relational.is_empty()
+                && Relation::evaluate(&self.index.relational, doc, id, interaction)
+                    != entry.relations
+            {
+                return true;
+            }
+            if sibling_relations {
+                return true;
+            }
+            let mask = entry.sibling_trigger
+                | entry.sibling_mask
+                | self.siblings.classify(el);
+            if mask == 0 {
+                continue;
+            }
+            if self.entry_changed(doc, id, el, entry, interaction, within, active_chain) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether any styled element (or its generated content) references a CSS
     /// image asset after the last cascade. Lets the tab skip per-style URL
     /// scans on every frame when the page has no CSS images.

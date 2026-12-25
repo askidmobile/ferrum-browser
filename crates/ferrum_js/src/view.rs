@@ -36,6 +36,10 @@ pub struct View {
     pub(crate) capture_epoch: u64,
     prepared: bool,
     layout_cost: std::time::Duration,
+    /// A style-only flush changed a layout-affecting property after the last
+    /// published layout snapshot. Forced layout reads must still be allowed
+    /// through the per-turn measurement budget until the next capture.
+    pending_style_layout: bool,
     pending_measurements: u8,
     positioned_measurements: u8,
     overflow_measurements: u8,
@@ -141,6 +145,7 @@ impl View {
         self.visual_generation = Some(visual_generation);
         self.style_generation = Some(visual_generation);
         self.layout_generation = Some(layout_generation);
+        self.pending_style_layout = false;
     }
 
     pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {
