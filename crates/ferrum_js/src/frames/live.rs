@@ -1434,6 +1434,40 @@ pub(crate) fn adopt_out_of_mirror(rt: &mut JsRuntime, node: NodeId, _new_owner: 
     }
 }
 
+/// Propagates a CharacterData replacement on a mirrored node into the owning
+/// child-`Tab` runtime so its live ranges and observers stay in sync.
+pub(crate) fn replace_data_in_mirror(
+    rt: &mut JsRuntime,
+    node_local: NodeId,
+    offset: usize,
+    count: usize,
+    data: &str,
+) {
+    if rt.frames.mirrors.is_empty() {
+        return;
+    }
+    let sub = rt.doc.nodes[node_local.0].owner_doc;
+    if !rt
+        .frames
+        .mirrors
+        .get(&sub)
+        .is_some_and(|m| m.remote.contains_key(&node_local))
+    {
+        return;
+    }
+    let data = data.to_owned();
+    let _ = invoke(rt, node_local, |dest_child, remote| {
+        let _ = crate::character_data::replace_data_raw(
+            dest_child,
+            remote,
+            offset,
+            count,
+            &data,
+            false,
+        );
+    });
+}
+
 /// Propagates a `Text` node split (`Range.prototype.insertNode` inside a mirrored `Text` node)
 /// into `dest_child.doc` and binds `(remote_right, right_local)` before inserting at the split.
 pub(crate) fn split_text_in_mirror(
@@ -1455,18 +1489,44 @@ pub(crate) fn split_text_in_mirror(
     {
         return;
     }
+    let left = left_part.to_owned();
+    let right = right_part.to_owned();
     let remote_right = invoke(rt, text_local, |dest_child, remote_text| {
-        if let NodeKind::Text(t) = &mut dest_child.doc.nodes[remote_text.0].kind {
-            *t = left_part.to_owned();
-        }
+        let old_len = match &dest_child.doc.nodes[remote_text.0].kind {
+            NodeKind::Text(t) => crate::value::JsString::utf16_len_str(t),
+            _ => 0,
+        };
+        let _ = crate::character_data::replace_data_raw(
+            dest_child,
+            remote_text,
+            0,
+            old_len,
+            &left,
+            false,
+        );
         let owner = dest_child.doc.nodes[remote_text.0].owner_doc;
-        let rr = dest_child.doc.create_text(right_part);
+        let is_cdata = dest_child.doc.is_cdata(remote_text);
+        let rr = if is_cdata {
+            dest_child.doc.create_cdata_section(&right)
+        } else {
+            dest_child.doc.create_text(&right)
+        };
         dest_child.doc.nodes[rr.0].owner_doc = owner;
         if let Some(remote_parent) = dest_child.doc.nodes[remote_text.0].parent {
             let remote_after = dest_child.doc.nodes[remote_text.0].next_sibling;
+            let kids = dest_child.doc.children(remote_parent);
+            let index = kids
+                .iter()
+                .position(|&child| Some(child) == remote_after)
+                .unwrap_or(kids.len());
             dest_child
                 .doc
                 .insert_before(remote_parent, rr, remote_after);
+            crate::dom_traversal_range::notify_dom_post_insert(
+                dest_child,
+                remote_parent,
+                index,
+            );
         }
         dest_child.doc.mark_dirty();
         dest_child.dom_mutated = true;
