@@ -49,6 +49,15 @@ pub(crate) struct State {
     scripts: HashMap<NodeId, String>,
 }
 impl State {
+    pub(crate) fn pinned_nodes(&self, out: &mut HashSet<NodeId>) {
+        out.extend(self.scripts.keys().copied());
+    }
+    pub(crate) fn forget_nodes(&mut self, freed: &HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.scripts.retain(|node, _| !freed.contains(node));
+    }
     pub(crate) fn swap_realm_handles(
         &mut self,
         factory: &mut Option<ObjId>,

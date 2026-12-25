@@ -2906,6 +2906,7 @@ fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
 pub(crate) fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
     if let JsVal::Object(oid) = val
         && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
+        && rt.doc.contains(nid)
     {
         Some(nid)
     } else {
@@ -4901,7 +4902,7 @@ fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
                     JsVal::Number(n) if n >= 0.0 => Some(NodeId(n as usize)),
                     _ => None,
                 })
-                .filter(|&d| d.0 < rt.doc.nodes.len())
+                .filter(|&d| rt.doc.contains(d))
                 .unwrap_or_else(|| rt.current_doc_root()),
             _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
         };
@@ -6238,7 +6239,7 @@ pub fn drain_completed_frame_loads(rt: &mut JsRuntime) -> bool {
     }
     for res in completed {
         let frame_nid = res.frame_nid;
-        if frame_nid.0 >= rt.doc.nodes.len()
+        if !rt.doc.contains(frame_nid)
             || rt.loaded_frame_urls.get(&frame_nid) != Some(&res.url)
             || !is_connected_to_main_doc(&rt.doc, frame_nid)
         {

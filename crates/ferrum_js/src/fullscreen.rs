@@ -495,6 +495,20 @@ impl Default for State {
     }
 }
 impl State {
+    pub(crate) fn pinned_nodes(&self, out: &mut HashSet<NodeId>) {
+        out.extend(self.active_stack.iter().copied());
+        out.extend(self.completions.iter().filter_map(|(_, node)| *node));
+        out.extend(self.pending.iter().map(|(_, node)| *node));
+    }
+    pub(crate) fn forget_nodes(&mut self, freed: &HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.active_stack.retain(|node| !freed.contains(node));
+        self.completions
+            .retain(|(_, node)| node.is_none_or(|id| !freed.contains(&id)));
+        self.pending.retain(|(_, node)| !freed.contains(node));
+    }
     pub(crate) fn with_initial(initial: &[NodeId]) -> Self {
         Self {
             active_stack: initial.to_vec(),

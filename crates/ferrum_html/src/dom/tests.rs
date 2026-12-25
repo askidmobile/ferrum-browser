@@ -94,6 +94,64 @@ fn large_arenas_grow_gradually_and_parser_templates_are_bounded() {
 }
 
 #[test]
+fn slot_reuse_advances_generation_and_stale_ids_are_inert() {
+    let mut doc = parse_html("<body></body>");
+    let body = doc.body().unwrap();
+    let old = doc.create_text("old");
+    let (old_slot, old_generation) = (old.slot(), old.generation());
+    assert_eq!(doc.free_subtree(old), vec![old]);
+    assert!(!doc.contains(old));
+    assert!(doc.get(old).is_none());
+    assert!(doc.as_element(old).is_none());
+    assert!(matches!(doc.nodes[old.0].kind, NodeKind::DocumentFragment));
+    assert_eq!(doc.free_slot_count(), 1);
+
+    let fresh = doc.create_text("fresh");
+    assert_eq!(fresh.slot(), old_slot);
+    assert_ne!(fresh, old);
+    assert_eq!(fresh.generation(), old_generation.wrapping_add(1));
+    assert!(doc.contains(fresh));
+    assert!(doc.get(old).is_none());
+    assert_eq!(doc.text_content(fresh), "fresh");
+    assert_eq!(doc.free_slot_count(), 0);
+
+    // Attached nodes are rejected by free_subtree even with a valid ID.
+    doc.append_child(body, fresh);
+    assert!(doc.free_subtree(fresh).is_empty());
+    assert!(doc.contains(fresh));
+}
+
+#[test]
+fn reclaim_unreachable_frees_only_unreferenced_detached_trees() {
+    let mut doc = parse_html("<body><div id=keep></div></body>");
+    let body = doc.body().unwrap();
+    let keep = doc.get_element_by_id("keep").unwrap();
+    let detached = doc.create_element("section", Namespace::Html, vec![]);
+    let text = doc.create_text("gone");
+    doc.append_child(detached, text);
+    let live_detached = doc.create_element("section", Namespace::Html, vec![]);
+    let live_text = doc.create_text("alive");
+    doc.append_child(live_detached, live_text);
+
+    let mut live = std::collections::HashSet::new();
+    live.insert(keep);
+    live.insert(live_detached);
+    let freed = doc.reclaim_unreachable(&live);
+
+    assert!(freed.contains(&detached));
+    assert!(freed.contains(&text));
+    assert!(!doc.contains(detached));
+    assert!(!doc.contains(text));
+    assert!(doc.contains(live_detached));
+    assert!(doc.contains(live_text));
+    assert!(doc.contains(body));
+    assert!(doc.contains(keep));
+    assert_eq!(doc.free_slot_count(), freed.len());
+    assert!(doc.nodes.get(detached.0).is_none());
+    assert!(doc.nodes.get(live_text.0).is_some());
+}
+
+#[test]
 fn bogus_comments_preserve_exact_child_order_in_templates_inner_html_and_subdocuments() {
     let mut doc = parse_html(
         "<!doctype html><body><template id=t><!--?lit$1$--><?lit$2$><div id=a><?lit$3$></div></template><div id=host></div></body>",

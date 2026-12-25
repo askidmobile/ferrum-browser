@@ -39,7 +39,7 @@ impl SelectionState {
 }
 
 fn node_exists(rt: &JsRuntime, node: NodeId) -> bool {
-    rt.doc.nodes.get(node.0).is_some()
+    rt.doc.contains(node)
 }
 
 fn state_doc_root(rt: &JsRuntime, idx: usize) -> Option<NodeId> {
@@ -93,11 +93,8 @@ fn require_selection(rt: &mut JsRuntime, this: &JsVal) -> Result<usize, JsVal> {
 
 fn selection_obj(rt: &JsRuntime, idx: usize) -> Option<ObjId> {
     let oid = rt.selections.get(idx)?.wrapper?;
-    matches!(
-        rt.heap.get(oid.0).map(|o| &o.kind),
-        Some(ObjectKind::Selection(i)) if *i == idx
-    )
-    .then_some(oid)
+    let obj = rt.heap.get(oid.0)?;
+    (obj.alive && matches!(obj.kind, ObjectKind::Selection(i) if i == idx)).then_some(oid)
 }
 
 fn ensure_slot(rt: &mut JsRuntime, doc_root: NodeId) -> usize {
@@ -704,7 +701,8 @@ pub(crate) fn dispatch_pending(rt: &mut JsRuntime) {
     }
 }
 
-/// Drops selection state whose live JS object did not survive GC.
+/// Drops selection state whose live JS object did not survive GC and clears
+/// live ranges/selections that reference arena slots reclaimed by GC.
 pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
     for st in &mut rt.selections {
         let wrapper_alive = st
@@ -713,9 +711,49 @@ pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
         if !wrapper_alive {
             *st = SelectionState::empty(None);
         } else if let Some(doc_root) = st.doc_root
-            && !rt.doc.nodes.get(doc_root.0).is_some()
+            && !rt.doc.contains(doc_root)
         {
             *st = SelectionState::empty(None);
         }
+    }
+    // NodeArena frees detached slots with a generation bump. A range or a
+    // selection still holding such a stale NodeId must be reset before its
+    // slot can be reused; NodeId equality already prevents accidental matches,
+    // but storing dead handles would keep stale references in runtime tables.
+    let stale_ranges: Vec<usize> = rt
+        .ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if stale_ranges.is_empty() {
+        return;
+    }
+    let mut detached_selections = Vec::new();
+    for (idx, st) in rt.selections.iter_mut().enumerate() {
+        if st.range_idx.is_some_and(|ri| stale_ranges.contains(&ri)) {
+            st.range_idx = None;
+            st.owns_range = false;
+            st.backward = false;
+            detached_selections.push(idx);
+        }
+    }
+    for idx in detached_selections {
+        if let Some(oid) = rt.selections.get(idx).and_then(|st| st.wrapper)
+            && rt.heap.get(oid.0).is_some_and(|o| o.alive)
+        {
+            rt.heap[oid.0].props.remove("@@range");
+        }
+    }
+    for idx in stale_ranges {
+        rt.ranges[idx] = RangeState {
+            start_container: NodeId::ROOT,
+            start_offset: 0,
+            end_container: NodeId::ROOT,
+            end_offset: 0,
+        };
     }
 }

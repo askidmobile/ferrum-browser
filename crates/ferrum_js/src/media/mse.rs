@@ -19,6 +19,16 @@ pub(super) struct Registry {
     serial: u64,
 }
 impl Registry {
+    pub(super) fn pinned_nodes(&self, out: &mut std::collections::HashSet<NodeId>) {
+        out.extend(self.sources.values().filter_map(|media| media.node));
+    }
+    pub(super) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.sources
+            .retain(|_, media| media.node.is_none_or(|node| !freed.contains(&node)));
+    }
     pub(super) fn retained_bytes(&self) -> usize {
         self.buffers
             .values()

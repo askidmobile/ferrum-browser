@@ -2,7 +2,24 @@
 
 use ferrum_css::ComputedStyle;
 use ferrum_html::NodeId;
+use std::cell::Cell;
 use std::collections::HashMap;
+
+thread_local! {
+    /// Layout epoch of an in-progress layout pass. `translate_subtree` stamps
+    /// `moved_epoch` with it so delta capture can refresh reused boxes that
+    /// were moved by a fresh ancestor or visual placement pass.
+    static ACTIVE_LAYOUT_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Sets the active layout epoch and returns the previous value.
+pub(crate) fn set_active_layout_epoch(epoch: u64) -> u64 {
+    ACTIVE_LAYOUT_EPOCH.with(|cell| cell.replace(epoch))
+}
+
+fn active_layout_epoch() -> u64 {
+    ACTIVE_LAYOUT_EPOCH.with(Cell::get)
+}
 
 /// Borrow per-element scroll positions in CSS pixels. Existing Y-only
 /// clients can pass their map directly. A horizontal map is only consulted
@@ -252,6 +269,10 @@ pub struct LayoutNode {
     /// Layout epoch in which this box was last laid out from scratch (not
     /// wholesale-reused). Used by the incremental CSSOM capture path.
     pub(crate) fresh_epoch: u64,
+    /// Layout epoch in which this box was translated, including reused
+    /// subtrees moved by a fresh ancestor. Delta capture refreshes their
+    /// bounds without falling back to a full-tree copy.
+    pub(crate) moved_epoch: u64,
 }
 
 impl LayoutNode {
@@ -301,6 +322,7 @@ impl LayoutNode {
             has_list_item: false,
             has_inline_relative: false,
             fresh_epoch: 0,
+            moved_epoch: 0,
         }
     }
 
@@ -419,6 +441,7 @@ impl LayoutNode {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
+        self.moved_epoch = active_layout_epoch();
         self.dims.translate(dx, dy);
         if let Some(m) = &mut self.list_marker {
             m.0 += dx;
@@ -520,8 +543,9 @@ pub struct LayoutTree {
     /// Inputs of the most recent pass (build or update). `None` when the
     /// caller did not record them; incremental updates then refuse to run.
     pub fingerprint: Option<LayoutFingerprint>,
-    /// DOM nodes whose boxes were dropped during the most recent
-    /// incremental update (removed children). Empty after a full build.
+    /// DOM nodes and inline fragment ids whose boxes were dropped during the
+    /// most recent incremental update (removed children, hidden fragments).
+    /// Empty after a full build.
     pub pruned_dom_ids: Vec<NodeId>,
     /// Monotonic identity of this tree's layout pass. Incremental updates
     /// advance it; a full build starts at 1.
@@ -530,12 +554,18 @@ pub struct LayoutTree {
     /// build). A CSSOM snapshot captured from exactly `capture_delta_base`
     /// may be patched incrementally instead of rebuilt.
     pub(crate) capture_delta_base: Option<u64>,
-    /// True when unchanged boxes may have moved (reused subtrees translated
-    /// or layout-affecting styles changed), so node bounds need a full copy.
+    /// True when a full rebuild produced the tree or a chained incremental
+    /// pass inherited a full-bounds fallback, so node bounds need a full copy.
     pub(crate) capture_bounds_full: bool,
     /// DOM ids owned by freshly laid out boxes (including inline fragments)
-    /// whose `node_bounds` entries must be refreshed on a delta capture.
+    /// and moved reused subtrees whose `node_bounds` entries must be refreshed
+    /// on a delta capture.
     pub(crate) capture_updated: Vec<NodeId>,
+    /// Epoch of this tree acknowledged by the owning CSSOM snapshot
+    /// (`View::capture`). Chained incremental updates without an intervening
+    /// capture inherit one delta base; an acknowledged tree starts the next
+    /// update from its own epoch.
+    pub(crate) capture_ack_epoch: Cell<Option<u64>>,
     /// Lazily built per-band paint candidate index, cleared whenever
     /// tree structure, geometry, stacking or band classification changes.
     /// Pure paint-only style patches keep it: step indices, y ranges and
@@ -549,6 +579,13 @@ impl LayoutTree {
     pub fn capture_delta_base(&self) -> Option<u64> { self.capture_delta_base }
     pub fn capture_bounds_full(&self) -> bool { self.capture_bounds_full }
     pub fn capture_updated(&self) -> &[NodeId] { &self.capture_updated }
+    /// Marks this tree epoch as captured by the owning CSSOM snapshot.
+    /// Chained incremental updates then start a fresh delta base.
+    pub fn mark_captured(&self) { self.capture_ack_epoch.set(Some(self.epoch)); }
+    /// True when this epoch was already captured by its owning `View`.
+    pub(crate) fn capture_acknowledged(&self) -> bool {
+        self.capture_ack_epoch.get() == Some(self.epoch)
+    }
 
     /// Query size is physical content-box geometry in CSS pixels. Never
     /// measure a transformed rect, borders, or scrolling overflow here.

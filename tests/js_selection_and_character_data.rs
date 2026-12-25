@@ -1,7 +1,7 @@
 //! T-008b: live Selection/Range and CharacterData editing primitives used by
 //! VisualEditor and ordinary content editing.
 use ferrum_html::parse_html;
-use ferrum_js::JsRuntime;
+use ferrum_js::{JsRuntime, wrap_dom_node};
 use ferrum_net::{HttpClient, Url};
 
 fn runtime(html: &str) -> JsRuntime {
@@ -369,6 +369,157 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
             "[window.__events.length, window.__sel.anchorOffset, window.__sel.focusOffset, window.__sel.isCollapsed].join('|')"
         ),
         "1|1|1|true"
+    );
+}
+
+#[test]
+fn stale_and_reused_dom_slots_do_not_alias_selection_or_character_data() {
+    let mut rt = runtime("<!doctype html><html><body></body></html>");
+    let body = rt.doc.body().unwrap();
+    let old = rt.doc.create_text("old");
+    let stale = wrap_dom_node(&mut rt, old);
+    assert_eq!(rt.doc.free_subtree(old), vec![old]);
+    let fresh = rt.doc.create_text("fresh");
+    assert_eq!(fresh.slot(), old.slot());
+    assert_ne!(fresh, old);
+    assert!(!rt.doc.contains(old));
+    rt.doc.append_child(body, fresh);
+    rt.set_global("staleNode", stale);
+    let fresh_wrapper = wrap_dom_node(&mut rt, fresh);
+    rt.set_global("freshNode", fresh_wrapper);
+    let out = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const sel = window.getSelection();
+            const out = [];
+            const names = [];
+            try { sel.collapse(staleNode, 0); } catch (e) { names.push(e.name); }
+            try { sel.containsNode(staleNode); } catch (e) { names.push(e.name); }
+            try { sel.extend(staleNode, 0); } catch (e) { names.push(e.name); }
+            try { sel.selectAllChildren(staleNode); } catch (e) { names.push(e.name); }
+            try { staleNode.appendData('x'); } catch (e) { names.push(e.name); }
+            try { staleNode.splitText(0); } catch (e) { names.push(e.name); }
+            try { staleNode.normalize(); } catch (e) { names.push(e.name); }
+            out.push(names.join(','));
+            sel.setBaseAndExtent(freshNode, 0, freshNode, 5);
+            out.push(sel.rangeCount, sel.anchorNode === freshNode, sel.toString(),
+                freshNode.data, staleNode === freshNode);
+            return out.join('|');
+        })();
+        "#,
+    );
+    assert_eq!(
+        out,
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|1|true|fresh|fresh|false"
+    );
+    rt.drain_microtasks();
+    rt.collect_garbage();
+    assert_eq!(
+        eval(
+            &mut rt,
+            "[window.getSelection().toString(), freshNode.data, staleNode === freshNode].join('|')"
+        ),
+        "fresh|fresh|false"
+    );
+    assert!(rt.doc.contains(fresh));
+}
+
+#[test]
+fn gc_resets_stale_range_slots_without_aliasing_reused_nodes() {
+    let mut rt = runtime("<!doctype html><html><body><p id='p'>keep</p></body></html>");
+    let junk = rt.doc.create_text("junk");
+    let junk_wrapper = wrap_dom_node(&mut rt, junk);
+    rt.set_global("junkNode", junk_wrapper);
+    eval(
+        &mut rt,
+        r#"
+        (() => {
+            window.__staleRange = document.createRange();
+            window.__staleRange.selectNodeContents(junkNode);
+        })();
+        "#,
+    );
+    assert_eq!(rt.doc.free_subtree(junk), vec![junk]);
+    let reuse = rt.doc.create_text("fresh");
+    assert_eq!(reuse.slot(), junk.slot());
+    assert_ne!(reuse, junk);
+    let p = rt.doc.get_element_by_id("p").unwrap();
+    rt.doc.append_child(p, reuse);
+    let reuse_wrapper = wrap_dom_node(&mut rt, reuse);
+    rt.set_global("freshNode", reuse_wrapper);
+    rt.collect_garbage();
+    assert!(!rt.doc.contains(junk));
+    assert!(rt.doc.contains(reuse));
+    for range in &rt.ranges {
+        assert!(
+            rt.doc.contains(range.start_container) && rt.doc.contains(range.end_container),
+            "stale NodeId left in rt.ranges: {:?} -> {:?}",
+            range.start_container,
+            range.end_container
+        );
+    }
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => {
+                const r = window.__staleRange;
+                return [r.startContainer === document, r.endContainer === document,
+                    r.toString(), freshNode.data, r.startContainer === freshNode].join('|');
+            })();
+            "#
+        ),
+        "true|true||fresh|false"
+    );
+}
+
+#[test]
+fn gc_clears_stale_selection_and_range_references() {
+    let mut rt = runtime("<!doctype html><html><body><p id='p'>keep</p></body></html>");
+    eval(
+        &mut rt,
+        r#"
+        (() => {
+            window.__sel = window.getSelection();
+            const p = document.getElementById('p');
+            window.__sel.selectAllChildren(p);
+            window.__oldRange = window.__sel.getRangeAt(0);
+        })();
+        "#,
+    );
+    let p = rt.doc.get_element_by_id("p").unwrap();
+    // Simulate an untracked teardown freeing the selected subtree's arena slots.
+    rt.doc.detach(p);
+    let freed = rt.doc.free_subtree(p);
+    assert!(!freed.is_empty());
+    assert!(!rt.doc.contains(p));
+    let reuse = rt.doc.create_text("fresh");
+    assert!(freed.iter().any(|id| id.slot() == reuse.slot()));
+    rt.collect_garbage();
+    for range in &rt.ranges {
+        assert!(
+            rt.doc.contains(range.start_container) && rt.doc.contains(range.end_container),
+            "stale NodeId left in rt.ranges: {:?} -> {:?}",
+            range.start_container,
+            range.end_container
+        );
+    }
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => [
+                window.__sel.rangeCount,
+                window.__sel.anchorNode === null,
+                window.__sel.type,
+                window.__oldRange.startContainer === document,
+                window.__oldRange.endContainer === document,
+                window.__oldRange.toString(),
+            ].join('|'))();
+            "#
+        ),
+        "0|true|None|true|true|"
     );
 }
 

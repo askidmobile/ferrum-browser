@@ -231,6 +231,21 @@ impl State {
             .chain(self.dispatching.iter().copied())
             .chain(self.mse.roots())
     }
+    pub(crate) fn pinned_nodes(&self, out: &mut std::collections::HashSet<NodeId>) {
+        out.extend(self.items.keys().copied());
+        out.extend(self.queue.iter().map(|task| task.id));
+        out.extend(self.dirty_nodes.iter().copied());
+        self.mse.pinned_nodes(out);
+    }
+    pub(crate) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.items.retain(|node, _| !freed.contains(node));
+        self.queue.retain(|task| !freed.contains(&task.id));
+        self.dirty_nodes.retain(|node| !freed.contains(node));
+        self.mse.forget_nodes(freed);
+    }
     pub fn owners(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.mse.owners()
     }

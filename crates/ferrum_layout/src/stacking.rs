@@ -20,6 +20,11 @@ pub(crate) struct Step {
     pub phase: Phase,
     /// Exclusive end of this stacking group, only set on its first step.
     pub group_end: u32,
+    /// Nesting depth of the stacking group that owns this step. The root
+    /// group has depth 0; steps inside stacking contexts (positioned,
+    /// z-index, opacity, transforms, filters, etc.) have depth >= 1 and stay
+    /// in the always-painted candidate list.
+    pub group_depth: u16,
     /// Conservative page-space Y range `[cull_y_min, cull_y_max]` covering all
     /// steps in `first..group_end` when `cull_y_min <= cull_y_max`.
     pub cull_y_min: f32,
@@ -116,6 +121,7 @@ impl Planner<'_> {
                 index,
                 phase,
                 group_end: 0,
+                group_depth: 0,
                 cull_y_min: f32::INFINITY,
                 cull_y_max: f32::NEG_INFINITY,
             }),
@@ -425,14 +431,20 @@ impl Planner<'_> {
         top.map_or(local, |layer| (outer, layer))
     }
 
-    fn emit(&self, group: usize, output: &mut Vec<Step>) -> Option<(f32, f32)> {
+    fn emit(
+        &self,
+        group: usize,
+        output: &mut Vec<Step>,
+        depth: u16,
+    ) -> Option<(f32, f32)> {
         let first = output.len();
         let mut all_cullable = true;
         let mut y_min = f32::INFINITY;
         let mut y_max = f32::NEG_INFINITY;
         for &(_, item) in &self.groups[group] {
             match item {
-                Item::Paint(step) => {
+                Item::Paint(mut step) => {
+                    step.group_depth = depth;
                     let info = self.cull_info[step.index];
                     let bounds = if step.phase == Phase::Text {
                         info.text_y
@@ -448,7 +460,7 @@ impl Planner<'_> {
                     output.push(step);
                 }
                 Item::Group(child) => {
-                    if let Some((mn, mx)) = self.emit(child, output) {
+                    if let Some((mn, mx)) = self.emit(child, output, depth.saturating_add(1)) {
                         y_min = y_min.min(mn);
                         y_max = y_max.max(mx);
                     } else {
@@ -480,7 +492,7 @@ pub(crate) fn prepare(root: &LayoutNode, modal_dialogs: &[NodeId]) -> PreparedPl
         group.sort_by_key(|&(layer, _)| layer);
     }
     let mut steps = Vec::with_capacity(planner.count);
-    let _ = planner.emit(root_group, &mut steps);
+    let _ = planner.emit(root_group, &mut steps, 0);
     PreparedPlan {
         steps,
         static_nodes: planner.static_nodes,
@@ -713,11 +725,28 @@ pub(crate) struct PlacedItem {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PaintBandCache {
-    scroll_y_bits: u32,
     scale_bits: u32,
     band_size: f32,
+    /// Step count the cache was built for; a mismatch forces a rebuild.
+    plan_len: usize,
+    /// Step positions (indices into `LayoutTree::plan`) bucketed by the
+    /// vertical page-space band of their box/text bounds. Scroll and zoom
+    /// changes only alter the queried bands; they never rebuild this index.
     bands: Vec<Vec<u32>>,
     always: Vec<u32>,
+    #[cfg(test)]
+    build_id: u64,
+}
+
+#[cfg(test)]
+static PAINT_BAND_BUILD_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn next_paint_band_build_id() -> u64 {
+    PAINT_BAND_BUILD_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1)
 }
 
 impl PaintBandCache {
@@ -917,11 +946,12 @@ impl LayoutTree {
         self.placement_cache.borrow_mut().nodes.clear();
     }
 
-    /// Returns the sorted step indices that may paint inside `clip` (painter
-    /// pixel coordinates). Root-level effect-free boxes/text outside the
-    /// clip's vertical bands are skipped; stacking groups, transforms,
-    /// filters, fixed/sticky subtrees and everything unproven stay in the
-    /// always list. `None` means the caller should walk the full plan.
+    /// Returns sorted positions into `LayoutTree::plan` for steps that may
+    /// paint inside `clip` (painter pixel coordinates). Root-level
+    /// effect-free boxes/text outside the clip's vertical page bands are
+    /// skipped; stacking groups, transforms, filters, fixed/sticky subtrees
+    /// and everything unproven stay in the always list. `None` means the
+    /// caller should walk the full plan.
     pub(crate) fn paint_candidates(
         &self,
         placed: &PlacedView<'_>,
@@ -932,44 +962,45 @@ impl LayoutTree {
         vp: Rect,
     ) -> Option<Vec<u32>> {
         let n = self.static_nodes.len();
-        if n < 256 || placed.items.len() != n || (scale - 1.0).abs() > 0.001 {
+        if n < 256
+            || self.plan.len() != n
+            || placed.items.len() != n
+            || !(scale > 0.0)
+            || !scale.is_finite()
+        {
             return None;
         }
-        let key_y = scroll_y.to_bits();
         let key_scale = scale.to_bits();
         {
             let cache = self.paint_bands.borrow();
             if let Some(c) = cache.as_ref()
-                && c.scroll_y_bits == key_y
                 && c.scale_bits == key_scale
+                && c.plan_len == n
             {
                 return c.query(scroll_y, scale, clip, vp, n);
             }
         }
-        // Build: mark whole stacking group ranges (plus their exclusive end
-        // index where pending layers are finished) as always-on, then index
-        // simple root-level steps into 256 CSS-px vertical bands.
+        // Build: index simple root-level steps into 256 CSS-px vertical
+        // bands keyed by page-space Y. Stacking groups (group_depth > 0),
+        // fixed/sticky/transformed/filtered/outset-painted nodes and all
+        // other uncertain cases stay in the always list. Scroll changes only
+        // re-query these page-space bands; the index is reused between frames.
         const BAND: f32 = 256.0;
-        let mut cover = vec![false; n];
-        for (idx, step) in self.plan.iter().enumerate() {
-            let end = step.group_end as usize;
-            if end > idx {
-                let last = end.min(n.saturating_sub(1));
-                for k in idx..=last {
-                    cover[k] = true;
-                }
-            }
-        }
         let mut always: Vec<u32> = Vec::new();
         let mut ranged: Vec<(u32, i32, i32)> = Vec::new();
-        for index in 0..n {
-            let step = self.plan[index];
-            let sn = &self.static_nodes[index];
+        for (pos, step) in self.plan.iter().enumerate() {
+            let index = step.index;
+            let Some(sn) = self.static_nodes.get(index) else {
+                return None;
+            };
             let item = placed.item(index);
             let node = placed.node(index);
-            let simple = !cover[index]
+            let simple = step.group_depth == 0
                 && step.group_end == 0
-                && matches!(step.phase, Phase::Box | Phase::Text | Phase::Replaced | Phase::Outline | Phase::Scrollbar)
+                && matches!(
+                    step.phase,
+                    Phase::Box | Phase::Text | Phase::Replaced | Phase::Outline | Phase::Scrollbar
+                )
                 && item.local == Affine::IDENTITY
                 && item.opacity >= 1.0
                 && !item.fixed
@@ -985,14 +1016,15 @@ impl LayoutTree {
                 && item.local_y == 0.0
                 && node.style.mask_gradients.is_none()
                 && node.style.box_shadows.is_empty()
+                && node.style.text_shadow.is_none()
                 && !node.style.outline_visible;
             if !simple {
-                always.push(index as u32);
+                always.push(pos as u32);
                 continue;
             }
             let (y0, y1) = if step.phase == Phase::Text {
                 let Some(tb) = node.text_bounds else {
-                    always.push(index as u32);
+                    always.push(pos as u32);
                     continue;
                 };
                 (tb.y - item.extra_y, tb.y - item.extra_y + tb.height)
@@ -1000,13 +1032,13 @@ impl LayoutTree {
                 let bb = sn.border_box;
                 (bb.y - item.extra_y, bb.y - item.extra_y + bb.height)
             };
-            let pad = 48.0 / scale.max(0.05) + 8.0;
+            let pad = 48.0 / scale.min(1.0) + 8.0;
             let b0 = (((y0 - pad) / BAND).floor() as i32).max(0);
             let b1 = (((y1 + pad) / BAND).floor() as i32).max(0);
             if b1 - b0 > 24 {
-                always.push(index as u32);
+                always.push(pos as u32);
             } else {
-                ranged.push((index as u32, b0, b1));
+                ranged.push((pos as u32, b0, b1));
             }
         }
         let max_band = ranged.iter().map(|&(_, _, b1)| b1 + 1).max().unwrap_or(0) as usize;
@@ -1020,11 +1052,13 @@ impl LayoutTree {
             }
         }
         let cache = PaintBandCache {
-            scroll_y_bits: key_y,
             scale_bits: key_scale,
             always,
             bands,
             band_size: BAND,
+            plan_len: n,
+            #[cfg(test)]
+            build_id: next_paint_band_build_id(),
         };
         let result = cache.query(scroll_y, scale, clip, vp, n);
         *self.paint_bands.borrow_mut() = Some(cache);
@@ -1086,6 +1120,17 @@ impl LayoutTree {
                     debug_assert_eq!(nodes.len(), n);
                 }
             } else {
+                // The band index is keyed by page-space Y, not viewport
+                // scroll, so scrolling or extending the viewport clip keeps
+                // it. Element-scroll offsets change the page-space Y of
+                // descendants (and band simplicity), and a node-count change
+                // means the plan/geometry was rebuilt: drop it then.
+                let keep_bands = cache.items.len() == n
+                    && scroll_matches(&cache.horizontal_entries, horizontal)
+                    && scroll_matches(&cache.scroll_entries, scroll);
+                if !keep_bands {
+                    self.paint_bands.borrow_mut().take();
+                }
                 collect_node_refs(&self.root, &mut nodes);
                 let viewport = Rect {
                     x: 0.,
@@ -1112,7 +1157,6 @@ impl LayoutTree {
                 cache.views.clear();
                 cache.views.resize(n, root_view);
 
-                self.paint_bands.borrow_mut().take();
                 for (index, sn) in self.static_nodes.iter().enumerate() {
                     // CSS Masking 1: `clip-path` clips all non-top-layer descendants in the
                     // element's subtree, including out-of-flow `absolute`/`fixed` descendants
@@ -2861,6 +2905,166 @@ mod tests {
             tree.paint_bands.borrow().is_none(),
             "opacity/stacking change must drop the band index"
         );
+    }
+
+    #[test]
+    fn paint_band_cache_filters_candidates_and_is_reused_across_scroll_frames() {
+        let mut html = String::from("<body style=\"margin:0;background:#fff\">");
+        for i in 0..300 {
+            html.push_str(&format!(
+                "<div id='n{i}' style='height:20px;background:rgb(10,20,30)'></div>"
+            ));
+        }
+        html.push_str(
+            "<div id='fixed' style='position:fixed;top:5px;left:5px;width:20px;height:20px;background:red'></div>\
+             <div id='tf' style='transform:translateX(4px);width:20px;height:20px;background:blue'></div></body>",
+        );
+        let doc = parse_html(&html);
+        let sheet = parse_stylesheet("body{margin:0}");
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 400.,
+                height: 300.,
+                ..Default::default()
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 300.,
+        });
+        let n = tree.static_nodes.len();
+        assert!(n >= 300);
+        let pos_of = |id: ferrum_html::NodeId| -> usize {
+            let node_idx = *tree
+                .dom_to_index
+                .get(&id)
+                .unwrap_or_else(|| panic!("missing node {id:?}"));
+            tree.plan
+                .iter()
+                .position(|step| step.index == node_idx)
+                .expect("node missing from paint plan")
+        };
+        let n0 = pos_of(doc.get_element_by_id("n0").unwrap());
+        let n150 = pos_of(doc.get_element_by_id("n150").unwrap());
+        let fixed = pos_of(doc.get_element_by_id("fixed").unwrap());
+        let tf = pos_of(doc.get_element_by_id("tf").unwrap());
+        let clip = Rect {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 300.,
+        };
+        let band_stats = |tree: &crate::LayoutTree| -> (u64, usize, usize, usize, usize) {
+            let cache = tree.paint_bands.borrow();
+            let c = cache.as_ref().expect("band cache");
+            (
+                c.build_id,
+                c.plan_len,
+                c.bands.len(),
+                c.bands.iter().map(Vec::len).sum(),
+                c.always.len(),
+            )
+        };
+
+        let placed0 = tree.placements(0., 0., None);
+        let list0 = tree
+            .paint_candidates(&placed0, 0., 0., 1.0, clip, clip)
+            .expect("filtered candidates expected for a large simple tree");
+        assert!(list0.contains(&(n0 as u32)), "top row must be a candidate");
+        assert!(list0.contains(&(fixed as u32)), "fixed overlay must stay in always list");
+        assert!(list0.contains(&(tf as u32)), "transformed layer must stay in always list");
+        assert!(
+            !list0.contains(&(n150 as u32)),
+            "far row must be skipped by the vertical band filter"
+        );
+        assert!(
+            list0.len() * 2 < n,
+            "band filter must skip most of the 300-row page ({} of {n})",
+            list0.len()
+        );
+        let candidates: std::collections::HashSet<u32> = list0.iter().copied().collect();
+        for (pos, step) in tree.plan.iter().enumerate() {
+            if candidates.contains(&(pos as u32)) {
+                continue;
+            }
+            assert_eq!(step.group_depth, 0, "culled step {pos} belongs to a stacking group");
+            assert_eq!(step.group_end, 0, "culled step {pos} is a group head");
+            let sn = &tree.static_nodes[step.index];
+            let item = placed0.item(step.index);
+            let node = placed0.node(step.index);
+            assert!(
+                !sn.node_is_fixed
+                    && !sn.is_sticky_or_fixed_subtree
+                    && sn.position != ferrum_css::Position::Sticky
+                    && !sn.is_top_layer
+                    && !sn.has_transform
+                    && !sn.has_filter
+                    && !sn.has_outset_paint
+                    && item.local == ferrum_css::matrix::Affine::IDENTITY
+                    && item.opacity >= 1.0
+                    && node.style.mask_gradients.is_none()
+                    && node.style.box_shadows.is_empty()
+                    && node.style.text_shadow.is_none()
+                    && !node.style.outline_visible,
+                "conservative step {pos} must stay in the always list"
+            );
+            let (y0, y1) = if step.phase == crate::stacking::Phase::Text {
+                let tb = node.text_bounds.expect("simple text step has bounds");
+                (tb.y, tb.y + tb.height)
+            } else {
+                let bb = sn.border_box;
+                (bb.y, bb.y + bb.height)
+            };
+            assert!(
+                y1 + 56.0 < 0.0 || y0 - 56.0 > 300.0,
+                "culled step {pos} overlaps the clip's vertical range ({y0}..{y1})"
+            );
+        }
+        drop(placed0);
+        let (build0, plan_len0, bands_len0, entries0, always0) = band_stats(&tree);
+
+        // Scrolling re-computes placements but must reuse the page-space
+        // band index: same build id and unchanged storage.
+        let mut last_build = build0;
+        for (step, scroll_y) in [300., 1500., 3000., 4500., 6000.0f32].into_iter().enumerate() {
+            let placed = tree.placements(0., scroll_y, None);
+            let list = tree
+                .paint_candidates(&placed, 0., scroll_y, 1.0, clip, clip)
+                .unwrap_or_else(|| panic!("candidates missing at scroll_y={scroll_y}"));
+            assert!(
+                list.contains(&(fixed as u32)),
+                "fixed overlay must remain a candidate at step {step}"
+            );
+            let (build, plan_len, bands_len, entries, always) = band_stats(&tree);
+            assert_eq!(build, last_build, "band cache must not rebuild on scroll frame {step}");
+            assert_eq!((plan_len, bands_len, entries, always), (plan_len0, bands_len0, entries0, always0));
+            last_build = build;
+            if scroll_y > 4500. {
+                let n299 = pos_of(doc.get_element_by_id("n299").unwrap());
+                assert!(list.contains(&(n299 as u32)), "bottom row must be visible near page end");
+                assert!(!list.contains(&(n0 as u32)), "top row must be culled near page end");
+            }
+        }
+
+        // Zoom changes the band padding scale: rebuild once, then reuse.
+        let placed = tree.placements(0., 0., None);
+        let zoomed = tree
+            .paint_candidates(&placed, 0., 0., 1.5, clip, clip)
+            .expect("band filter must work at non-unit zoom");
+        assert!(zoomed.contains(&(n0 as u32)));
+        let (build_zoom, _, _, _, _) = band_stats(&tree);
+        assert_ne!(build_zoom, last_build, "zoom change must rebuild the padded index");
+        let _ = tree.paint_candidates(&placed, 0., 0., 1.5, clip, clip);
+        assert_eq!(band_stats(&tree).0, build_zoom, "same zoom must reuse the index");
     }
 }
 
