@@ -473,6 +473,11 @@ struct StyleSummary {
     inline_relative_ruby: usize,
     floats: usize,
     normal_line_height: usize,
+    /// Styles (or their generated pseudo blocks) carrying CSS image assets:
+    /// background/mask URLs or generated `content: url(...)`.
+    image_assets: usize,
+    /// Top-level styles with `background-attachment: fixed`.
+    fixed_background: usize,
 }
 
 fn style_has_motion(s: &ComputedStyle) -> bool {
@@ -511,6 +516,31 @@ fn style_has_normal_line_height(s: &ComputedStyle) -> bool {
             .any(|p| p.as_deref().is_some_and(|p| p.has_normal_line_height()))
 }
 
+fn style_has_image_assets(s: &ComputedStyle) -> bool {
+    let own = s.background_image_url.is_some()
+        || s.mask_image_url.is_some()
+        || s.content_url.is_some()
+        || s.background_layers.iter().any(|layer| {
+            matches!(layer.image, crate::BackgroundLayerImage::Url(_))
+        });
+    own || [&s.before_block, &s.after_block]
+        .into_iter()
+        .any(|p| {
+            p.as_deref().is_some_and(|p| {
+                p.background_image_url.is_some()
+                    || p.mask_image_url.is_some()
+                    || p.content_url.is_some()
+                    || p.background_layers.iter().any(|layer| {
+                        matches!(layer.image, crate::BackgroundLayerImage::Url(_))
+                    })
+            })
+        })
+}
+
+fn style_has_fixed_background(s: &ComputedStyle) -> bool {
+    s.background_fixed || s.background_layers.iter().any(|layer| layer.fixed)
+}
+
 impl StyleSummary {
     fn add(&mut self, s: &ComputedStyle) {
         self.count += 1;
@@ -520,6 +550,8 @@ impl StyleSummary {
         self.inline_relative_ruby += usize::from(style_has_inline_relative_or_ruby(s));
         self.floats += usize::from(style_has_float(s));
         self.normal_line_height += usize::from(style_has_normal_line_height(s));
+        self.image_assets += usize::from(style_has_image_assets(s));
+        self.fixed_background += usize::from(style_has_fixed_background(s));
     }
     fn remove(&mut self, s: &ComputedStyle) {
         self.count = self.count.saturating_sub(1);
@@ -535,6 +567,12 @@ impl StyleSummary {
         self.normal_line_height = self
             .normal_line_height
             .saturating_sub(usize::from(style_has_normal_line_height(s)));
+        self.image_assets = self
+            .image_assets
+            .saturating_sub(usize::from(style_has_image_assets(s)));
+        self.fixed_background = self
+            .fixed_background
+            .saturating_sub(usize::from(style_has_fixed_background(s)));
     }
     fn recompute(styles: &HashMap<NodeId, ComputedStyle>) -> Self {
         let mut out = Self::default();
@@ -651,6 +689,15 @@ impl StyleCache {
     pub fn has_float(&self) -> bool { self.summary_valid && self.summary.floats > 0 }
     pub fn has_normal_line_height(&self) -> bool {
         self.summary_valid && self.summary.normal_line_height > 0
+    }
+    /// Whether any styled element (or its generated content) references a CSS
+    /// image asset after the last cascade. Lets the tab skip per-style URL
+    /// scans on every frame when the page has no CSS images.
+    pub fn has_image_assets(&self) -> bool {
+        self.summary_valid && self.summary.image_assets > 0
+    }
+    pub fn has_fixed_background(&self) -> bool {
+        self.summary_valid && self.summary.fixed_background > 0
     }
     /// Number of nodes whose styles were freshly computed in the last pass.
     pub fn last_recomputed(&self) -> usize { self.last_recomputed }
@@ -769,6 +816,11 @@ impl StyleCache {
         let sheets: Vec<_> = std::iter::once(ua_stylesheet())
             .chain(author.iter().map(Rc::as_ref))
             .collect();
+        let dbg = super::perf_debug::enabled();
+        let dbg_start = dbg.then(std::time::Instant::now);
+        if dbg {
+            super::perf_debug::reset();
+        }
         if self.doc_epoch != doc.epoch.get() {
             // A different arena must never reuse cached entries.
             self.nodes = Elements::default();
@@ -820,13 +872,24 @@ impl StyleCache {
         // always recompute fresh (never_reuse), while pure light-DOM subtrees
         // safely reuse cached styles even when the document has shadow roots.
         let dirty_containers = std::mem::take(&mut self.dirty_containers);
-        if !self.nodes.prepare(
+        let t_prepare = dbg.then(std::time::Instant::now);
+        let prepared_ok = self.nodes.prepare(
             doc,
             interaction,
             &self.index.relational,
             &self.siblings,
             &dirty_containers,
-        ) {
+        );
+        if let Some(t) = t_prepare {
+            eprintln!(
+                "[style-debug] prepare: {:.2}ms invalid={} roots={} structural={}",
+                t.elapsed().as_secs_f64() * 1000.0,
+                self.nodes.invalid_count,
+                self.nodes.changed_roots.len(),
+                self.nodes.structural_changed
+            );
+        }
+        if !prepared_ok {
             self.nodes = Elements::default();
             self.doc_epoch = doc.epoch.get();
             self.summary = StyleSummary::default();
@@ -859,6 +922,7 @@ impl StyleCache {
                 }
             });
         if delta_eligible {
+            let t_delta = dbg.then(std::time::Instant::now);
             let mut overlay: HashMap<NodeId, ComputedStyle> =
                 HashMap::with_capacity(invalid.len());
             let mut ok = true;
@@ -942,14 +1006,23 @@ impl StyleCache {
                     self.summary_valid = true;
                     self.last_recomputed = invalid.len();
                     self.last_fresh = invalid;
+                    if let (Some(t), Some(start)) = (t_delta, dbg_start) {
+                        eprintln!(
+                            "[style-debug] fast-delta: {:.2}ms recomputed={} total={:.2}ms",
+                            t.elapsed().as_secs_f64() * 1000.0,
+                            self.last_recomputed,
+                            start.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
                     return styles;
                 }
                 // Should be unreachable after the eligibility check; keep the
                 // cache consistent and fall through to the full pass.
             }
         }
-        if invalid.len() > FAST_DELTA_MAX
-            && let Some(styles) = Self::try_variable_delta(
+        if invalid.len() > FAST_DELTA_MAX {
+            let t_var = dbg.then(std::time::Instant::now);
+            if let Some(styles) = Self::try_variable_delta(
                 doc,
                 &sheets,
                 viewport,
@@ -963,12 +1036,38 @@ impl StyleCache {
                 self.summary_valid,
                 &mut self.last_recomputed,
                 &mut self.last_fresh,
-            )
-        {
-            return styles;
+            ) {
+                if let (Some(t), Some(start)) = (t_var, dbg_start) {
+                    eprintln!(
+                        "[style-debug] variable-delta: {:.2}ms recomputed={} total={:.2}ms",
+                        t.elapsed().as_secs_f64() * 1000.0,
+                        self.last_recomputed,
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                    super::perf_debug::report("variable-delta");
+                }
+                return styles;
+            }
+            if let Some(t) = t_var {
+                eprintln!(
+                    "[style-debug] variable-delta REFUSED: {:.2}ms invalid={}",
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    invalid.len()
+                );
+            }
         }
+        let t_pass = dbg.then(std::time::Instant::now);
         let styles = pass.run(doc.root(), Some(&mut self.nodes), lanes);
         let fresh = self.nodes.take_fresh_nodes();
+        if let (Some(t), Some(start)) = (t_pass, dbg_start) {
+            eprintln!(
+                "[style-debug] full-pass: {:.2}ms fresh={} total={:.2}ms",
+                t.elapsed().as_secs_f64() * 1000.0,
+                fresh.len(),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            super::perf_debug::report("full-pass");
+        }
         self.finish_styles(styles, fresh)
     }
 
@@ -1116,11 +1215,18 @@ impl StyleCache {
             return None;
         }
         let filter_tree = !doc.has_shadow_trees();
-        let mut overlay: HashMap<NodeId, ComputedStyle> = HashMap::new();
+        let mut overlay: HashMap<NodeId, ComputedStyle> = HashMap::with_capacity(invalid.len());
         let mut recomputed: Vec<NodeId> = Vec::new();
         // Allow the delta while it still skips a meaningful share of the
         // invalidated nodes; recomputing nearly all is cheaper as a full pass.
-        let mut budget = (invalid.len() * 4 / 5).max(160usize);
+        // A single attribute-only root (body/:root theme flip) aborts early
+        // once full recomputes exceed 512 and falls back to the full pass;
+        // multi-root batches (#133 observer storms) keep their 4/5 budget.
+        let mut budget = if changed_index.len() == 1 {
+            512usize
+        } else {
+            (invalid.len() * 4 / 5).max(160usize)
+        };
         for root in roots {
             // Reconstruct the ancestor chain's effective styles and cascade state.
             let mut chain = Vec::new();
@@ -1189,6 +1295,7 @@ impl StyleCache {
                 anc_filter,
                 &incoming,
                 false,
+                false,
                 &mut root_font_size,
                 &index,
                 viewport,
@@ -1215,16 +1322,23 @@ impl StyleCache {
                 .clone();
             styles.insert(id, style);
         }
+        let mut changed_nodes = Vec::new();
         for (&id, style) in &overlay {
             let old = nodes.entries.get(&id).and_then(|e| e.style.as_ref());
-            if let Some(old) = old {
-                summary.remove(old);
+            match old {
+                Some(old) => {
+                    if !old.same_data(style) {
+                        changed_nodes.push(id);
+                    }
+                    summary.remove(old);
+                }
+                None => changed_nodes.push(id),
             }
             summary.add(style);
             nodes.set_style_valid(id, style);
         }
         *last_recomputed = recomputed.len();
-        *last_fresh = recomputed;
+        *last_fresh = changed_nodes;
         Some(styles)
     }
 
@@ -2634,6 +2748,7 @@ fn variable_delta_visit<'b>(
     filter_parent: Filter,
     incoming: &VarDeltaNames,
     parent_inherited_changed: bool,
+    parent_only_color: bool,
     root_font_size: &mut f32,
     index: &'b RuleIndex,
     viewport: MediaViewport,
@@ -2650,9 +2765,6 @@ fn variable_delta_visit<'b>(
 ) -> Option<()> {
     let entry = entries.entries.get(&node)?;
     let old_style = entry.style.clone()?;
-    if old_style.display == Display::None {
-        return None;
-    }
     let el = doc.as_element(node)?;
     let is_changed_root = changed_index.contains_key(&node);
     let local_custom = old_style.custom_props != *parent_old_custom;
@@ -2660,11 +2772,46 @@ fn variable_delta_visit<'b>(
     let subject_hit = subjects
         .iter()
         .any(|(part, ancestor_depth)| depth > *ancestor_depth && compound_may_match(part, el));
-    let recompute = is_changed_root
-        || parent_inherited_changed
+    if old_style.display == Display::None {
+        // Hidden leaf (`<script>`, `<style>`, ...): keep its hidden status and
+        // only patch inherited paint/custom properties. Any selector, variable
+        // or structural change could reveal it, so fall back to the full pass.
+        if is_changed_root
+            || deps_hit
+            || subject_hit
+            || (local_custom && !incoming.names.is_empty())
+            || !entry.children.is_empty()
+            || (parent_inherited_changed
+                && !(parent_only_color
+                    && !old_style.own_color
+                    && super::can_patch_inherited_color(&old_style)))
+        {
+            return None;
+        }
+        let mut s = old_style.clone();
+        if parent_inherited_changed {
+            s.color = parent_style.color;
+            super::finalize_box_paint(&mut s);
+        }
+        if parent_style.custom_props != old_style.custom_props {
+            s.custom_props = parent_style.custom_props.clone();
+        }
+        overlay.insert(node, s);
+        return Some(());
+    }
+    let forced_recompute = is_changed_root
         || deps_hit
         || subject_hit
         || (local_custom && !incoming.names.is_empty());
+    // Descendants that only inherit a changed `color` and have no own color
+    // declaration (or variable dependency / selector change) can patch the
+    // inherited color in place instead of running the full cascade for the node.
+    let fast_color_inherit = !forced_recompute
+        && parent_inherited_changed
+        && parent_only_color
+        && !old_style.own_color
+        && super::can_patch_inherited_color(&old_style);
+    let recompute = forced_recompute || (parent_inherited_changed && !fast_color_inherit);
     let filter_tree = !doc.has_shadow_trees();
     let filter = if filter_tree {
         Filter::element(filter_parent, el)
@@ -2705,10 +2852,15 @@ fn variable_delta_visit<'b>(
             return None;
         }
         s
-    } else if parent_style.custom_props != old_style.custom_props {
+    } else if fast_color_inherit || parent_style.custom_props != old_style.custom_props {
         let mut s = old_style.clone();
-        let data = &mut *s;
-        data.custom_props = parent_style.custom_props.clone();
+        if fast_color_inherit {
+            s.color = parent_style.color;
+            super::finalize_box_paint(&mut s);
+        }
+        if parent_style.custom_props != old_style.custom_props {
+            s.custom_props = parent_style.custom_props.clone();
+        }
         s
     } else {
         old_style.clone()
@@ -2728,6 +2880,7 @@ fn variable_delta_visit<'b>(
         diff_custom_props(&old_style.custom_props, &new_style.custom_props)
     };
     let inherited_changed = inherited_props_differ(&old_style, &new_style);
+    let outgoing_only_color = super::inherited_only_color_diff(&old_style, &new_style);
     let next_item = matches!(
         new_style.display,
         Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
@@ -2756,6 +2909,7 @@ fn variable_delta_visit<'b>(
             filter,
             &outgoing,
             inherited_changed,
+            outgoing_only_color,
             root_font_size,
             index,
             viewport,
@@ -4511,6 +4665,59 @@ mod tests {
         for (id, st) in &s2 {
             assert_eq!(st, &expected[id], "theme delta mismatch on {id:?}");
         }
+    }
+
+    #[test]
+    fn variable_delta_inherited_color_patch_matches_full_cascade() {
+        let mut html = String::from("<body>");
+        for i in 0..130 {
+            html.push_str(&format!(
+                "<div class=item id=i{i}><span class=plain>p{i}</span><span class=own>o{i}</span><span class=w>w{i}</span><span class=tag>t{i}</span></div>"
+            ));
+        }
+        html.push_str("</body>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --ink: #111; --bg: #fff; --w: 10px; }\
+             body.flip { --ink: #eee; --bg: #111; --w: 20px; }\
+             body { color: var(--ink); background: var(--bg); }\
+             .item { padding: 1px 0; color: var(--ink); background: var(--bg); }\
+             .item .own { color: var(--ink); }\
+             .item .plain { font-weight: 600; }\
+             .item .w { width: var(--w); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        // Force the single-lane variable-delta path regardless of host parallelism.
+        cache.set_cpu_pressure_probe(|| true);
+        let s0 = cache.compute(&doc, &sheets, vp, &state);
+        assert!(cache.last_recomputed() > 512, "test must exercise the large delta path");
+        let body = doc.body().unwrap();
+        doc.set_attribute(body, "class", "flip");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert!(cache.last_recomputed() < s0.len(), "inherited color patch must skip full recomputes");
+        let expected =
+            compute_styles_from_root(&doc, doc.root(), sheets.iter().map(Rc::as_ref), vp, &state);
+        assert_eq!(s1.len(), expected.len());
+        for (id, st) in &s1 {
+            assert_eq!(st, &expected[id], "variable delta mismatch on {id:?}");
+        }
+        let plain = doc.get_element_by_id("i0").unwrap();
+        let plain = doc
+            .element_children(plain)
+            .into_iter()
+            .find(|&id| doc.as_element(id).is_some_and(|el| el.classes.iter().any(|c| c == "plain")))
+            .unwrap();
+        assert_ne!(s0[&plain].color, s1[&plain].color);
+        assert_eq!(s1[&plain].color, crate::CssColor::rgb(0xee, 0xee, 0xee));
+        let w = doc
+            .element_children(doc.get_element_by_id("i0").unwrap())
+            .into_iter()
+            .find(|&id| doc.as_element(id).is_some_and(|el| el.classes.iter().any(|c| c == "w")))
+            .unwrap();
+        assert_eq!(s1[&w].width, LengthVal::Px(20.0));
     }
 
     #[test]

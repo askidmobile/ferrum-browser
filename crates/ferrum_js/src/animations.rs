@@ -1580,6 +1580,12 @@ fn all(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> V {
     Ok(JsVal::Object(rt.alloc_array(result)))
 }
 impl JsRuntime {
+    /// Any running Web Animation/CSS transition or mirrored effect that may
+    /// rewrite computed styles after the cascade pass.
+    pub fn has_active_web_animations(&self) -> bool {
+        !self.animations.active.is_empty() || !self.animations.mirrored.is_empty()
+    }
+
     pub fn any_node_has_active_animation(&self, nodes: &HashMap<NodeId, ComputedStyle>) -> bool {
         self.animations.active.iter().any(|&id| {
             animation(self, id)

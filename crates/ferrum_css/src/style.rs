@@ -16,6 +16,54 @@ use crate::values::{
 use ferrum_html::{Document, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+/// Diagnostics enabled by `FERRUM_STYLE_DEBUG=1`: per-phase timings of
+/// `compute_node` accumulated between `StyleCache::compute` calls.
+pub(crate) mod perf_debug {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub fn enabled() -> bool {
+        static ONCE: OnceLock<bool> = OnceLock::new();
+        *ONCE.get_or_init(|| std::env::var_os("FERRUM_STYLE_DEBUG").is_some())
+    }
+    pub static PHASES_NS: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+    pub fn reset() {
+        for phase in &PHASES_NS {
+            phase.store(0, Ordering::Relaxed);
+        }
+        CALLS.store(0, Ordering::Relaxed);
+    }
+    pub fn add(index: usize, elapsed: std::time::Duration) {
+        PHASES_NS[index].fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+    }
+    pub fn mark(last: &mut Option<Instant>, index: usize) {
+        if let Some(prev) = last.as_mut() {
+            let now = Instant::now();
+            add(index, now.saturating_duration_since(*prev));
+            *prev = now;
+        }
+    }
+    pub fn report(tag: &str) {
+        let calls = CALLS.load(Ordering::Relaxed).max(1);
+        let ms = |i: usize| PHASES_NS[i].load(Ordering::Relaxed) as f64 / 1e6;
+        eprintln!(
+            "[style-debug] {tag}: calls={calls} inherit={:.2}ms cand={:.2}ms decl={:.2}ms pseudo={:.2}ms total={:.2}ms",
+            ms(0),
+            ms(1),
+            ms(2),
+            ms(3),
+            ms(0) + ms(1) + ms(2) + ms(3)
+        );
+    }
+}
 mod grid;
 pub use grid::{GridLine, GridPlacement};
 mod background;
@@ -804,6 +852,10 @@ pub struct StyleData {
     pub vertical_align: VerticalAlign,
 
     pub color: CssColor,
+    /// True when this element's own cascade declarations set `color` (or `all`),
+    /// so it overrides the inherited color and cannot take the inherited-color
+    /// fast path in the custom-property delta cascade.
+    pub own_color: bool,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
     pub vector: Option<std::sync::Arc<VectorStyle>>,
@@ -1010,6 +1062,7 @@ impl Default for StyleData {
             vertical_align: VerticalAlign::Baseline,
 
             color: CssColor::rgb(24, 24, 27),
+            own_color: false,
             fill: SvgPaint::Unspecified,
             stroke: SvgPaint::Unspecified,
             vector: None,
@@ -2151,6 +2204,70 @@ fn mark_svg_paths(doc: &Document, root: NodeId, out: &mut HashSet<NodeId>) -> bo
 }
 
 #[allow(clippy::too_many_arguments)]
+/// True when the only inherited property that changed between `old` and `new`
+/// is `color` (custom properties are tracked separately). Used by the
+/// custom-property delta cascade to patch descendants that do not declare
+/// their own `color`.
+pub(crate) fn inherited_only_color_diff(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    old.color != new.color
+        && old.fill == new.fill
+        && old.stroke == new.stroke
+        && old.vector == new.vector
+        && old.visibility_hidden == new.visibility_hidden
+        && old.font_family == new.font_family
+        && old.font_size == new.font_size
+        && old.font_weight == new.font_weight
+        && old.font_features == new.font_features
+        && old.italic == new.italic
+        && (old.has_normal_line_height() && new.has_normal_line_height()
+            || old.line_height == new.line_height)
+        && old.leading == new.leading
+        && old.letter_spacing == new.letter_spacing
+        && old.text_align == new.text_align
+        && old.legacy_center == new.legacy_center
+        && old.direction_rtl == new.direction_rtl
+        && old.underline == new.underline
+        && old.explicit_decoration_inherit == new.explicit_decoration_inherit
+        && old.line_through == new.line_through
+        && old.text_transform == new.text_transform
+        && old.white_space == new.white_space
+        && old.text_wrap_balance == new.text_wrap_balance
+        && old.list_style_type == new.list_style_type
+        && old.border_collapse == new.border_collapse
+        && old.border_spacing == new.border_spacing
+        && old.border_spacing_y == new.border_spacing_y
+        && old.caption_bottom == new.caption_bottom
+        && old.cursor_pointer == new.cursor_pointer
+        && old.cursor == new.cursor
+        && old.pointer_events_none == new.pointer_events_none
+        && old.pointer_events == new.pointer_events
+        && old.accent_color == new.accent_color
+        && old.dark_color_scheme == new.dark_color_scheme
+}
+
+/// True when a style has no fields whose computed value may embed the
+/// inherited `color` (currentColor shadows/borders/gradients/pseudos), so a
+/// fast inherited-color patch plus `finalize_box_paint` is exact.
+pub(crate) fn can_patch_inherited_color(st: &ComputedStyle) -> bool {
+    st.placeholder.is_none()
+        && st.before_block.is_none()
+        && st.after_block.is_none()
+        && st.after_positioned.is_none()
+        && st.first_letter.is_none()
+        && st.first_line.is_none()
+        && st.filters.is_none()
+        && st.text_shadow.is_none()
+        && st.box_shadows.is_empty()
+        && st.background_gradient.is_none()
+        && st.mask_gradients.is_none()
+        && st.background_layers.is_empty()
+        && st.background_image_url.is_none()
+        && st.mask_image_url.is_none()
+        && st.vector.is_none()
+        && st.background_color.a == 0
+}
+
+/// Computes the cascaded style for a single element from the rule index.
 fn compute_node<'a, 'b>(
     doc: &Document,
     node: NodeId,
@@ -2169,6 +2286,15 @@ fn compute_node<'a, 'b>(
         return ComputedStyle::inherit_from(parent_style);
     };
 
+    let dbg = perf_debug::enabled();
+    let mut dbg_last = dbg.then(std::time::Instant::now);
+    macro_rules! dbg_mark {
+        ($index:expr) => {
+            if dbg {
+                perf_debug::mark(&mut dbg_last, $index);
+            }
+        };
+    }
     crate::variables::begin_tracking();
     let mut style = ComputedStyle::inherit_from(parent_style);
     if parent_style.legacy_center && el.namespace == ferrum_html::Namespace::Html && el.tag_name == "table" {
@@ -2176,6 +2302,7 @@ fn compute_node<'a, 'b>(
         style.margin_left = LengthVal::Auto;
         style.margin_right = LengthVal::Auto;
     }
+    dbg_mark!(0);
     let mut matched: Vec<MatchedDecl<'_>> = Vec::with_capacity(32);
 
     // UA rules apply in all trees. Author rules stay in their tree, with
@@ -2291,6 +2418,7 @@ fn compute_node<'a, 'b>(
     }
 
     matched.sort_by_key(|m| m.key);
+    dbg_mark!(1);
 
     // Resolve this element's custom properties before processing other
     // declarations. Descendants inherit the computed values.
@@ -2742,9 +2870,14 @@ fn compute_node<'a, 'b>(
             parent_unit_ctx,
         );
     }
+    dbg_mark!(2);
     if el.namespace == ferrum_html::Namespace::Html && el.tag_name == "center" {
         style.legacy_center = style.text_align == TextAlign::Center;
     }
+    style.own_color = matched.iter().any(|m| {
+        m.pseudo_el.is_none()
+            && (m.decl.property == "color" || m.decl.property == "all")
+    });
     style.finish_line_height();
     finish_text_decoration(&mut style, parent_style);
     finalize_box_paint(&mut style);
@@ -3052,10 +3185,24 @@ fn compute_node<'a, 'b>(
     (style.overflow_x,style.overflow_y)=(style.overflow_x.computed(style.overflow_y),style.overflow_y.computed(style.overflow_x));
     style.motion = crate::motion::intern_motion(style.motion.take());
     style.var_deps = crate::variables::end_tracking();
+    dbg_mark!(3);
+    if dbg {
+        perf_debug::CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     style
 }
 
 fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaration> {
+    if el.namespace == ferrum_html::Namespace::Html
+        && !el.attributes.iter().any(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "dir" | "width" | "height" | "bgcolor" | "color" | "valign" | "align" | "cellspacing"
+            )
+        })
+    {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let tag = el.tag_name.as_str();
     if let Some(dir) = el.get_attr("dir")

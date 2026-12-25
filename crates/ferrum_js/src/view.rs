@@ -71,6 +71,13 @@ pub struct View {
     /// animated paint layers (copy-on-write fork). The host adopts the fork
     /// instead of rebuilding layout.
     forked: bool,
+    /// Paint-only style patches computed while the layout tree was shared with
+    /// the host tab. Applied to the tree when the host adopts the snapshot,
+    /// avoiding a deep tree clone on every paint-only geometry read.
+    pending_paint_styles: HashMap<NodeId, ComputedStyle>,
+    /// True when `prepared` carries a paint-only snapshot whose tree styles
+    /// still need the pending patches applied by the host.
+    paint_only_prepared: bool,
 }
 impl View {
     /// Returns `true` once after the script runtime forked the layout snapshot

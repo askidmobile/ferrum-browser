@@ -7864,6 +7864,28 @@ impl Tab {
     }
 
     pub fn ensure_layout(&mut self, _fonts: &mut FontSystem) {
+        // Adopt paint-only style patches computed while the tree was shared
+        // with the script runtime. The host now owns the only handle, so the
+        // retained tree is patched in place without cloning.
+        let mut pending_paint_flushed = false;
+        if let Some(js) = &mut self.js {
+            if js.has_pending_paint_styles() {
+                if self.layout.is_some() {
+                    js.flush_pending_paint_styles(&mut self.layout);
+                    if !js.view.styles.is_empty() {
+                        self.styles = Rc::clone(&js.view.styles);
+                        js.view.layout_styles = Rc::downgrade(&self.styles);
+                    }
+                    pending_paint_flushed = true;
+                } else {
+                    js.clear_pending_paint_styles();
+                }
+            }
+        }
+        if pending_paint_flushed {
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+        }
         if !self.needs_style_and_layout && self.hover_style_dirty {
             self.apply_hover_styles();
         }
@@ -7926,6 +7948,8 @@ impl Tab {
         let mut measured = js.view.take_prepared(
             &js.doc, &combined_sheets, css_vp, &self.interaction,
         );
+        let mut paint_only_applied =
+            measured.is_some() && js.view.take_paint_only_prepared();
         js.view.sources.interaction.clone_from(&self.interaction);
         let prev_styles = self.styles.clone();
         self.styles = if measured.is_some() {
@@ -8022,13 +8046,17 @@ impl Tab {
                 remember(u);
             }
         };
-        for st in self.styles.values() {
-            collect_style_urls(st);
-            if let Some(ref b) = st.before_block {
-                collect_style_urls(b);
-            }
-            if let Some(ref a) = st.after_block {
-                collect_style_urls(a);
+        let scan_css_urls = !js.view.cascade.summary_valid()
+            || js.view.cascade.has_image_assets();
+        if scan_css_urls {
+            for st in self.styles.values() {
+                collect_style_urls(st);
+                if let Some(ref b) = st.before_block {
+                    collect_style_urls(b);
+                }
+                if let Some(ref a) = st.after_block {
+                    collect_style_urls(a);
+                }
             }
         }
         let mut pending_inline_imgs: Vec<(String, Vec<u8>, Option<String>)> = Vec::new();
@@ -8339,8 +8367,27 @@ impl Tab {
         }
 
         let lay_t1 = std::time::Instant::now();
+        // Paint-only fast path: profile/class/style mutations that only alter
+        // paint properties (colors, backgrounds, shadows, opacity, custom
+        // properties feeding them) must not run layout or rebuild boxes.
+        // The script-side tree is patched in place and geometry stays valid.
+        if measured.is_none() {
+            paint_only_applied = js.try_apply_paint_only_layout(
+                &mut self.layout,
+                prev_styles.as_ref(),
+                Rc::clone(&self.styles),
+                &combined_sheets,
+                &self.interaction,
+                css_vp,
+            );
+        }
         let mut tree = match measured {
             Some(t) => t,
+            None if paint_only_applied => Rc::clone(
+                self.layout
+                    .as_ref()
+                    .expect("paint-only update keeps the retained tree"),
+            ),
             None => {
                 if let Some(updated) = try_incremental_layout(
                     js, &mut self.layout, &prev_styles, &self.styles, &self.images,
@@ -8354,22 +8401,31 @@ impl Tab {
                 }
             }
         };
-        // Adopted trees already carry their pass fingerprint; fresh full
-        // builds record this pass's inputs so the next pass can update.
-        if tree.fingerprint.is_none()
-            && let Some(t) = Rc::get_mut(&mut tree)
-        {
-            t.fingerprint = Some(layout_fingerprint(
-                js, &self.styles, &self.images, &self.interaction, &combined_sheets, css_vp,
-            ));
+        if paint_only_applied {
+            js.acknowledge_animation();
+        } else {
+            // Adopted trees already carry their pass fingerprint; fresh full
+            // builds record this pass's inputs so the next pass can update.
+            if tree.fingerprint.is_none()
+                && let Some(t) = Rc::get_mut(&mut tree)
+            {
+                t.fingerprint = Some(layout_fingerprint(
+                    js, &self.styles, &self.images, &self.interaction, &combined_sheets, css_vp,
+                ));
+            }
+            js.acknowledge_animation();
+            view::publish(js, &tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
+            js.view.svg_sprites = Rc::clone(&self.svg_sprites);
+            js.view.layout = Some(Rc::clone(&tree));
+            js.sync_in_heap_frame_viewports();
         }
-        js.acknowledge_animation();
-        view::publish(js, &tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
-        js.view.svg_sprites = Rc::clone(&self.svg_sprites);
-        js.view.layout = Some(Rc::clone(&tree));
-        js.sync_in_heap_frame_viewports();
-        layout_elapsed_us = layout_elapsed_us
-            .saturating_add(lay_t1.elapsed().as_micros().min(u32::MAX as u128) as u32);
+        let lay_elapsed_us = lay_t1.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        if paint_only_applied {
+            // Patching paint styles is style work: keep the layout stage at zero.
+            style_elapsed_us = style_elapsed_us.saturating_add(lay_elapsed_us);
+        } else {
+            layout_elapsed_us = layout_elapsed_us.saturating_add(lay_elapsed_us);
+        }
         let styled_len = self.styles.len();
         let boxes_len = tree.node_bounds.len();
         if style_elapsed_us >= ferrum_js::SLOW_FRAME_THRESHOLD_US {
@@ -8397,12 +8453,18 @@ impl Tab {
             .cum_layout_us
             .wrapping_add(u64::from(layout_elapsed_us));
         self.telemetry.style_recalcs = self.telemetry.style_recalcs.saturating_add(1);
-        self.telemetry.layout_passes = self.telemetry.layout_passes.saturating_add(1);
+        if !paint_only_applied {
+            self.telemetry.layout_passes = self.telemetry.layout_passes.saturating_add(1);
+        }
         self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
         self.layout = Some(tree);
-        self.has_fixed_bg = self.styles.values().any(|s| {
-            s.background_fixed || s.background_layers.iter().any(|l| l.fixed)
-        });
+        self.has_fixed_bg = if js.view.cascade.summary_valid() {
+            js.view.cascade.has_fixed_background()
+        } else {
+            self.styles.values().any(|s| {
+                s.background_fixed || s.background_layers.iter().any(|l| l.fixed)
+            })
+        };
         self.pointer.request_retest();
         self.needs_style_and_layout = false;
         self.layout_deferrable = false;
@@ -16139,6 +16201,98 @@ mod scroll_blit_tests {
             "layout transition layers must update the tree incrementally"
         );
         tab.paint(&mut painter, &mut fonts, vp, false);
+    }
+
+    #[test]
+    fn paint_only_class_toggle_skips_layout_and_preserves_geometry() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>\
+             :root { --ink: #111; --bg: #fff; }\
+             body { color: var(--ink); background: var(--bg); }\
+             body.flip { --ink: #eee; --bg: #111; }\
+             .item { padding: 1px 0; color: var(--ink); background: var(--bg); }\
+             .item.hot { width: 120px; }\
+             .item .name { font-weight: 600; }\
+             .item .link { color: #0055aa; }\
+             </style></head><body><div id='probe'>",
+        );
+        for i in 0..140 {
+            html.push_str(&format!(
+                "<div class='item' id='i{i}'><span class='name'>n{i}</span><a class='link' href='#l{i}'>l{i}</a></div>"
+            ));
+        }
+        html.push_str("</div></body></html>");
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/paint-only-body").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 420.0, height: 320.0 };
+        let mut tab = Tab::empty(71, url.clone(), http, &storage, vp.width, vp.height);
+        tab.install_html_document(url, html, None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(420, 320);
+        let _ = tab.tick(&mut storage);
+        tab.ensure_layout(&mut fonts);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+
+        let layout_before = Rc::as_ptr(tab.layout.as_ref().unwrap()) as usize;
+        let bounds_before = tab.layout.as_ref().unwrap().node_bounds.clone();
+        let passes_before = tab.telemetry.layout_passes;
+        let body = tab.doc().unwrap().body().unwrap();
+        assert_eq!(tab.styles[&body].color, ferrum_css::CssColor::rgb(0x11, 0x11, 0x11));
+        let probe = tab.doc().unwrap().get_element_by_id("probe").unwrap();
+        let probe_height = bounds_before[&probe].height;
+
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.body.classList.toggle('flip')")
+            .unwrap();
+        let _ = tab.tick(&mut storage);
+        assert!(tab.needs_style_and_layout, "class toggle must schedule style");
+        tab.ensure_layout(&mut fonts);
+        assert_eq!(
+            tab.telemetry.layout_passes, passes_before,
+            "paint-only body class toggle must not run layout"
+        );
+        assert_eq!(
+            Rc::as_ptr(tab.layout.as_ref().unwrap()) as usize,
+            layout_before,
+            "paint-only toggle must patch the retained tree in place"
+        );
+        assert_eq!(tab.telemetry.layout_us, 0, "paint-only toggle must not bill layout time");
+        assert_eq!(tab.styles[&body].color, ferrum_css::CssColor::rgb(0xee, 0xee, 0xee));
+        assert_eq!(tab.styles[&body].background_color, ferrum_css::CssColor::rgb(0x11, 0x11, 0x11));
+        assert_eq!(
+            tab.layout.as_ref().unwrap().node_bounds, bounds_before,
+            "paint-only update must not move boxes"
+        );
+        let js = tab.js.as_mut().unwrap();
+        assert_eq!(
+            js.view.styles.get(&body).unwrap().color,
+            ferrum_css::CssColor::rgb(0xee, 0xee, 0xee)
+        );
+        let height = js
+            .eval_script("document.getElementById('probe').offsetHeight")
+            .unwrap();
+        assert_eq!(height.to_number(), f64::from(probe_height.round()));
+        let computed = js.eval_script("getComputedStyle(document.body).color").unwrap();
+        assert_eq!(js.val_to_string(&computed), "rgb(238, 238, 238)");
+
+        // A layout-affecting class toggle still runs layout and moves boxes.
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('i0').classList.toggle('hot')")
+            .unwrap();
+        let _ = tab.tick(&mut storage);
+        assert!(tab.needs_style_and_layout);
+        tab.ensure_layout(&mut fonts);
+        assert!(
+            tab.telemetry.layout_passes > passes_before,
+            "width change must run layout"
+        );
+        let i0 = tab.doc().unwrap().get_element_by_id("i0").unwrap();
+        assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&i0].width, 120.0);
     }
 
 }
