@@ -357,6 +357,190 @@ impl JsRuntime {
     }
 }
 
+/// Exact accounting snapshot of one runtime's JS heap, including out-of-line
+/// property tables, string buffers, dense array elements, lexical
+/// environments, the deferred-release queue and dedicated workers owned by
+/// the runtime. `peak_*` values are high-water marks since runtime creation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeapMemoryStats {
+    pub live_objects: usize,
+    pub live_envs: usize,
+    pub heap_pages: usize,
+    pub heap_slots: usize,
+    pub heap_span_slots: usize,
+    pub peak_live_objects: usize,
+    pub peak_heap_pages: usize,
+    /// Object-arena pages: slot storage plus chunk metadata.
+    pub object_bytes: u64,
+    /// Out-of-line property table entries and promoted hash indexes.
+    pub prop_bytes: u64,
+    /// Out-of-line string buffers, deduplicated per shared allocation.
+    pub string_bytes: u64,
+    /// Dense array element buffers and sparse-hole index storage.
+    pub array_bytes: u64,
+    /// Lexical environment slots and binding tables.
+    pub env_bytes: u64,
+    /// Other accounted payloads: ArrayBuffer/Canvas backing stores, v2
+    /// descriptors, boxed kind payloads and retained freelist buffers.
+    pub other_bytes: u64,
+    /// Retired buffers and page allocations still owned by the deferred
+    /// release queue (drained outside the GC pause). Payloads inside wholly
+    /// dead pages are destroyed as part of page release and are not charged
+    /// separately until the queue drains.
+    pub deferred_bytes: u64,
+    pub deferred_buffers: usize,
+    pub deferred_pages: usize,
+    /// Heap totals published by dedicated workers owned by this runtime.
+    pub worker_objects: usize,
+    pub worker_bytes: u64,
+    /// Total accounted payload bytes: own components + deferred queue +
+    /// workers (allocator metadata is not included).
+    pub total_bytes: u64,
+}
+
+impl HeapMemoryStats {
+    /// Bytes owned by this runtime itself, excluding dedicated workers.
+    #[inline]
+    pub fn own_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.worker_bytes)
+    }
+}
+
+/// Accumulator shared by the on-demand scan and the GC mark phase.
+#[derive(Default)]
+pub(crate) struct HeapAccountAcc {
+    pub prop_bytes: u64,
+    pub string_bytes: u64,
+    pub array_bytes: u64,
+    pub env_bytes: u64,
+    pub other_bytes: u64,
+    seen_strings: std::collections::HashSet<usize>,
+}
+
+impl HeapAccountAcc {
+    #[inline]
+    pub(crate) fn add_string(&mut self, value: &JsString) {
+        if let Some(id) = value.allocation_ptr()
+            && self.seen_strings.insert(id)
+        {
+            self.string_bytes = self
+                .string_bytes
+                .saturating_add(value.buffer_bytes() as u64);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn account_value(value: &JsVal, acc: &mut HeapAccountAcc) {
+    match value {
+        JsVal::Str(s) => acc.add_string(s),
+        JsVal::Symbol(s) => {
+            acc.other_bytes = acc.other_bytes.saturating_add(
+                (2 * std::mem::size_of::<usize>() + s.len()) as u64,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Per-object out-of-line headers: property-table capacity and sparse index.
+pub(crate) fn account_object_header(obj: &JsObject, acc: &mut HeapAccountAcc) {
+    acc.prop_bytes = acc
+        .prop_bytes
+        .saturating_add(obj.props.accounted_bytes() as u64);
+    if let Some(sparse) = obj.sparse.as_deref() {
+        acc.array_bytes = acc.array_bytes.saturating_add(
+            (std::mem::size_of::<SparseArray>()
+                + sparse.holes.capacity() * std::mem::size_of::<usize>())
+                as u64,
+        );
+    }
+}
+
+/// Kind-specific payload bytes other than dense array elements. Kept separate
+/// so the GC mark phase can account arrays inside its existing element walk
+/// without visiting them twice.
+pub(crate) fn account_kind_extra(kind: &ObjectKind, acc: &mut HeapAccountAcc) {
+    match kind {
+        ObjectKind::RawJson(s) | ObjectKind::StringIterator { text: s, .. } => acc.add_string(s),
+        ObjectKind::Arguments { names, .. } => {
+            acc.other_bytes = acc.other_bytes.saturating_add(
+                (names.len() * std::mem::size_of::<Option<JsString>>()) as u64,
+            );
+            for name in names.iter().flatten() {
+                acc.add_string(name);
+            }
+        }
+        ObjectKind::Function(JsFunction::Bound(b)) => {
+            acc.other_bytes = acc.other_bytes.saturating_add(
+                (std::mem::size_of::<BoundFunction>()
+                    + b.bound_args.capacity() * std::mem::size_of::<JsVal>())
+                    as u64,
+            );
+            account_value(&b.bound_this, acc);
+            for arg in &b.bound_args {
+                account_value(arg, acc);
+            }
+        }
+        ObjectKind::Function(JsFunction::WasmExport(w)) => {
+            acc.other_bytes = acc.other_bytes.saturating_add(
+                (std::mem::size_of::<WasmExportFn>() + w.export_name.capacity()) as u64,
+            );
+        }
+        ObjectKind::Promise(p) => {
+            acc.other_bytes = acc.other_bytes.saturating_add(
+                (std::mem::size_of::<PromiseData>()
+                    + p.reactions.capacity() * std::mem::size_of::<PromiseReaction>())
+                    as u64,
+            );
+            if let PromiseState::Fulfilled(v) | PromiseState::Rejected(v) = &p.state {
+                account_value(v, acc);
+            }
+        }
+        ObjectKind::PerformanceList(entries) => {
+            acc.other_bytes = acc.other_bytes.saturating_add(
+                (entries.capacity() * std::mem::size_of::<crate::performance::Entry>()) as u64,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Adds the out-of-line storage owned by one dense array to the accumulator.
+pub(crate) fn account_array_items(items: &[JsVal], capacity: usize, acc: &mut HeapAccountAcc) {
+    acc.array_bytes = acc.array_bytes.saturating_add(
+        (capacity * std::mem::size_of::<JsVal>()) as u64,
+    );
+    for item in items {
+        account_value(item, acc);
+    }
+}
+
+/// Adds the out-of-line storage owned by one object to the accumulator.
+pub(crate) fn account_object(obj: &JsObject, acc: &mut HeapAccountAcc) {
+    account_object_header(obj, acc);
+    obj.props.for_each_entry(|key, slot| {
+        acc.add_string(key);
+        account_value(&slot.value, acc);
+    });
+    if let ObjectKind::Array(items) = &obj.kind {
+        account_array_items(items, items.capacity(), acc);
+    } else {
+        account_kind_extra(&obj.kind, acc);
+    }
+}
+
+/// Adds the binding table and string payloads owned by one lexical scope.
+pub(crate) fn account_env(env: &LexEnv, acc: &mut HeapAccountAcc) {
+    acc.env_bytes = acc
+        .env_bytes
+        .saturating_add(env.bindings.accounted_bytes() as u64);
+    env.bindings.for_each_entry(|key, entry| {
+        acc.add_string(key);
+        account_value(&entry.val, acc);
+    });
+}
+
 impl JsRuntime {
     /// Enables or disables the diagnostic timer/idle trace ring
     /// (`FERRUM_TIMER_TRACE=1` enables it for every new runtime).
@@ -411,30 +595,18 @@ impl JsRuntime {
         self.perf.long_tasks.clear();
     }
 
-    /// Fast O(buffers + canvases) estimate of live JS object count and backing memory bytes.
+    /// Live JS object count (including owned workers) and accounted heap
+    /// bytes for the Performance panel and telemetry. Unlike the previous
+    /// flat `112 + 64` estimate, this walks occupied slots and charges the
+    /// actual out-of-line property tables, string buffers, array elements,
+    /// environments, deferred queue and worker heaps.
     pub fn approx_heap_stats(&self) -> (u32, u64) {
-        let live_objs = self.heap.live_slots() as u32;
-        let live_envs = self.envs.len().saturating_sub(self.free_envs.len());
-        // Charge the physical page slots actually retained by the arena plus
-        // an estimate for out-of-line property/element storage of live cells.
-        let mut bytes = (self.heap.capacity() as u64) * (std::mem::size_of::<JsObject>() as u64)
-            + (live_objs as u64) * 64
-            + (live_envs as u64) * (std::mem::size_of::<LexEnv>() as u64 + 32);
-        for &id in self.buffer_objects.values() {
-            if let Some(obj) = self.heap.get(id.0)
-                && obj.alive
-                && let ObjectKind::ArrayBuffer(buf) = &obj.kind
-            {
-                bytes = bytes.saturating_add(buf.len() as u64);
-            }
-        }
-        for c in self.canvas2d_map.values() {
-            bytes = bytes.saturating_add((c.surface.data.len() as u64) * 2);
-        }
-        for c in self.webgl_map.values() {
-            bytes = bytes.saturating_add((c.color_buffer.len() as u64) * 3);
-        }
-        (live_objs, bytes)
+        let stats = self.heap_memory_stats();
+        let objects = stats
+            .live_objects
+            .saturating_add(stats.worker_objects)
+            .min(u32::MAX as usize) as u32;
+        (objects, stats.total_bytes)
     }
 }
 

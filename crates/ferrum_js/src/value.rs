@@ -16,7 +16,7 @@ pub(crate) use fxhash::{FxHashMap, fx_hash_map};
 mod slots;
 pub use slots::Slots;
 mod arena;
-pub use arena::{CHUNK_SHIFT, CHUNK_SIZE, HeapArena, HeapChunk};
+pub use arena::{CHUNK_SHIFT, CHUNK_SIZE, HeapArena, HeapArenaStats, HeapChunk};
 pub(crate) const SMALL_OBJECT_LIMIT: usize = slots::SMALL;
 mod string;
 pub use string::JsString;

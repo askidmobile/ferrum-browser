@@ -64,6 +64,30 @@ pub struct HeapArena {
     live: usize,
     /// Present chunks, i.e. allocated pages.
     present: usize,
+    /// High-water occupied slots since the arena was created.
+    peak_live: usize,
+    /// High-water allocated pages since the arena was created.
+    peak_present: usize,
+}
+
+/// Snapshot of the object arena's structural usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeapArenaStats {
+    /// Physical chunks (pages) currently allocated.
+    pub pages: usize,
+    /// Physical slots currently allocated (`pages * CHUNK_SIZE`).
+    pub slots: usize,
+    /// Logical slot span (`chunks.len() * CHUNK_SIZE`), including released
+    /// pages kept as index placeholders.
+    pub span_slots: usize,
+    /// Occupied slots (not-yet-swept dead cells included).
+    pub live_slots: usize,
+    /// High-water occupied slots since the runtime started.
+    pub peak_live_slots: usize,
+    /// High-water allocated pages since the runtime started.
+    pub peak_pages: usize,
+    /// Bytes owned by the allocated pages: slot storage plus chunk metadata.
+    pub page_bytes: u64,
 }
 
 impl Default for HeapArena {
@@ -80,6 +104,46 @@ impl HeapArena {
             empty: Vec::new(),
             live: 0,
             present: 0,
+            peak_live: 0,
+            peak_present: 0,
+        }
+    }
+
+    /// Bytes owned by one physical page: the chunk struct and its slot buffer.
+    pub const fn page_allocation_bytes() -> usize {
+        std::mem::size_of::<HeapChunk>() + CHUNK_SIZE * std::mem::size_of::<JsObject>()
+    }
+
+    /// Structural snapshot (pages, physical/logical slots, peaks, page bytes).
+    pub fn stats(&self) -> HeapArenaStats {
+        HeapArenaStats {
+            pages: self.present,
+            slots: self.present * CHUNK_SIZE,
+            span_slots: self.len(),
+            live_slots: self.live,
+            peak_live_slots: self.peak_live,
+            peak_pages: self.peak_present,
+            page_bytes: (self.present as u64) * (Self::page_allocation_bytes() as u64),
+        }
+    }
+
+    /// Visits each alive object in every present page (used by heap accounting).
+    pub fn for_each_live(&self, mut f: impl FnMut(usize, &JsObject)) {
+        for (cid, chunk) in self.chunks.iter().enumerate() {
+            let Some(chunk) = chunk.as_deref() else { continue };
+            let base = cid * CHUNK_SIZE;
+            for (wi, &word) in chunk.used.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let off = (wi << 6) + bit;
+                    let obj = &chunk.slots[off];
+                    if obj.alive {
+                        f(base + off, obj);
+                    }
+                }
+            }
         }
     }
 
@@ -158,6 +222,7 @@ impl HeapArena {
                 self.partial.push(cid);
             }
             self.live += 1;
+            self.peak_live = self.peak_live.max(self.live);
             return (cid as usize) * CHUNK_SIZE + off;
         }
         while let Some(cid) = self.empty.pop() {
@@ -169,7 +234,9 @@ impl HeapArena {
             chunk.used_count = 1;
             self.chunks[cid as usize] = Some(chunk);
             self.present += 1;
+            self.peak_present = self.peak_present.max(self.present);
             self.live += 1;
+            self.peak_live = self.peak_live.max(self.live);
             self.partial.push(cid);
             return (cid as usize) * CHUNK_SIZE;
         }
@@ -179,7 +246,9 @@ impl HeapArena {
         chunk.used_count = 1;
         self.chunks.push(Some(chunk));
         self.present += 1;
+        self.peak_present = self.peak_present.max(self.present);
         self.live += 1;
+        self.peak_live = self.peak_live.max(self.live);
         self.partial.push(cid);
         (cid as usize) * CHUNK_SIZE
     }

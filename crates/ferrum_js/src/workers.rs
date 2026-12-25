@@ -27,6 +27,15 @@ const MAX_TASKS: usize = 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 type ResultValue = Result<JsVal, JsVal>;
 
+/// Heap accounting published by a worker thread for its owner runtime.
+/// Updated at most twice a second so exact scans stay off the worker's
+/// hot timer/message path.
+#[derive(Default)]
+pub(crate) struct WorkerHeapStats {
+    objects: AtomicU64,
+    bytes: AtomicU64,
+}
+
 struct Slot;
 impl Slot {
     fn reserve() -> Option<Self> {
@@ -149,6 +158,7 @@ struct Pipe {
     control: Interrupt,
     active_transfers: Arc<Mutex<Vec<Transfer>>>,
     activity_gen: Arc<AtomicU64>,
+    heap: Arc<WorkerHeapStats>,
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
@@ -164,10 +174,14 @@ struct Scope {
     closing: bool,
     active_transfers: Arc<Mutex<Vec<Transfer>>>,
     activity_gen: Arc<AtomicU64>,
+    heap: Arc<WorkerHeapStats>,
     parent_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Drop for Scope {
     fn drop(&mut self) {
+        // The worker thread is gone: stop reporting its heap to the owner.
+        self.heap.objects.store(0, Ordering::Relaxed);
+        self.heap.bytes.store(0, Ordering::Relaxed);
         let remaining = std::mem::take(
             &mut *self
                 .active_transfers
@@ -244,6 +258,20 @@ impl State {
             .flatten()
             .fold(self.local_activity_gen, |acc, p| {
                 acc.wrapping_add(p.activity_gen.load(Ordering::Relaxed))
+            })
+    }
+
+    /// Sum of live object counts and accounted heap bytes published by
+    /// dedicated workers owned by this runtime.
+    pub(crate) fn heap_totals(&self) -> (usize, u64) {
+        self.children
+            .values()
+            .flatten()
+            .fold((0usize, 0u64), |(objects, bytes), p| {
+                (
+                    objects.saturating_add(p.heap.objects.load(Ordering::Relaxed) as usize),
+                    bytes.saturating_add(p.heap.bytes.load(Ordering::Relaxed)),
+                )
             })
     }
     pub(crate) fn collect_active_transfers(&self, out: &mut Vec<Transfer>) {
@@ -334,6 +362,7 @@ fn start(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
     };
     let active_transfers = Arc::new(Mutex::new(initial_active));
     let activity_gen = Arc::new(AtomicU64::new(1));
+    let heap = Arc::new(WorkerHeapStats::default());
     let shared_waker = Arc::clone(&rt.workers.net_waker);
     let parent_waker: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(move || {
         if let Some(w) = shared_waker
@@ -352,6 +381,7 @@ fn start(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
         control: Interrupt::default(),
         active_transfers: Arc::clone(&active_transfers),
         activity_gen: Arc::clone(&activity_gen),
+        heap: Arc::clone(&heap),
     };
     let scope = Scope {
         incoming: pipe.input.clone(),
@@ -360,6 +390,7 @@ fn start(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
         closing: false,
         active_transfers,
         activity_gen,
+        heap,
         parent_waker,
     };
     let control = pipe.control.clone();
@@ -587,6 +618,7 @@ fn run(init: loader::Init, scope: Scope) {
     }
     let credentials = loaded.credentials;
     let source = loaded.source;
+    let heap_stats = Arc::clone(&scope.heap);
     let state = State {
         scope: Some(scope),
         isolated: loaded.isolated,
@@ -618,6 +650,7 @@ fn run(init: loader::Init, scope: Scope) {
     rt.document_base_url = loaded.url;
     install_scope(&mut rt, loaded.name);
     let mut last_net_gen = 0u64;
+    let mut last_heap_publish = -1.0f64;
     let status = if module {
         run_module(
             &mut rt,
@@ -627,6 +660,8 @@ fn run(init: loader::Init, scope: Scope) {
             &activity_gen,
             &parent_waker,
             &mut last_net_gen,
+            &heap_stats,
+            &mut last_heap_publish,
             &source,
             credentials,
         )
@@ -651,6 +686,7 @@ fn run(init: loader::Init, scope: Scope) {
         }
         return;
     }
+    publish_worker_heap(&rt, &heap_stats, &mut last_heap_publish);
     while !rt.workers.closing() {
         if let Some(langs) = input.take_languages() {
             rt.set_languages(langs);
@@ -671,6 +707,7 @@ fn run(init: loader::Init, scope: Scope) {
                 rt.set_languages(langs);
             }
             rt.tick_timers_and_raf();
+            publish_worker_heap(&rt, &heap_stats, &mut last_heap_publish);
         }
         for entry in rt.console.drain(..).take(128) {
             out.send(Task::Log(entry));
@@ -697,11 +734,14 @@ fn run_module(
     activity_gen: &AtomicU64,
     parent_waker: &Option<Arc<dyn Fn() + Send + Sync>>,
     last_net_gen: &mut u64,
+    heap_stats: &WorkerHeapStats,
+    last_heap_publish: &mut f64,
     text: &str,
     credentials: Credentials,
 ) -> Result<(), JsVal> {
     let root = rt.worker_module(text, credentials)?;
     sync_worker_transfers(rt, out, active_slot, activity_gen, parent_waker, last_net_gen);
+    publish_worker_heap(rt, heap_stats, last_heap_publish);
     while !rt.workers.closing() {
         if let Some(langs) = input.take_languages() {
             rt.set_languages(langs);
@@ -710,13 +750,32 @@ fn run_module(
         if rt.poll_worker_module(root)? {
             rt.drain_microtasks();
             sync_worker_transfers(rt, out, active_slot, activity_gen, parent_waker, last_net_gen);
+            publish_worker_heap(rt, heap_stats, last_heap_publish);
             break;
         }
         rt.tick_timers_and_raf();
         sync_worker_transfers(rt, out, active_slot, activity_gen, parent_waker, last_net_gen);
+        publish_worker_heap(rt, heap_stats, last_heap_publish);
         std::thread::sleep(Duration::from_millis(2));
     }
     Ok(())
+}
+
+/// Publishes the worker heap totals to the owner at most twice a second.
+/// Workers are independent runtimes; their owner reads these atomics without
+/// touching the worker thread.
+fn publish_worker_heap(rt: &JsRuntime, heap: &WorkerHeapStats, last_ms: &mut f64) {
+    let now = rt.now_ms();
+    if *last_ms >= 0.0 && now - *last_ms < 500.0 {
+        return;
+    }
+    *last_ms = now;
+    let stats = rt.heap_memory_stats();
+    heap.objects.store(
+        (stats.live_objects.saturating_add(stats.worker_objects)) as u64,
+        Ordering::Relaxed,
+    );
+    heap.bytes.store(stats.total_bytes, Ordering::Relaxed);
 }
 pub(crate) fn install(rt: &mut JsRuntime) {
     let (_, proto) = channels::interface(rt, "Worker", start, true);

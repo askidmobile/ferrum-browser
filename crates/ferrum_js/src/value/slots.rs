@@ -301,19 +301,49 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
         self.iter().map(|(_, v)| v)
     }
 
-    /// Zero-branch inner loop value visitor (used by GC mark phase).
+    /// Visits every `(key, value)` entry; used by GC marking and heap
+    /// accounting (key strings are part of the accounted payload).
     #[inline]
-    pub(crate) fn for_each_value(&self, mut f: impl FnMut(&V)) {
+    pub(crate) fn for_each_entry(&self, mut f: impl FnMut(&K, &V)) {
         match &self.0 {
             Store::Small(_, v) => {
-                for (_, val) in v {
-                    f(val);
+                for (key, val) in v {
+                    f(key, val);
                 }
             }
             Store::Large(h) => {
-                for (_, val) in &h.entries {
-                    f(val);
+                for (key, val) in &h.entries {
+                    f(key, val);
                 }
+            }
+        }
+    }
+
+    /// Heap bytes owned outside the inline `Slots` value (the backing entry
+    /// vector and, after promotion, the hash index). Mirrors the exact
+    /// capacities rather than the number of live entries so memory retained
+    /// by grown-but-emptied tables is accounted too.
+    pub(crate) fn accounted_bytes(&self) -> usize {
+        match &self.0 {
+            Store::Small(_, v) => v.capacity().saturating_mul(std::mem::size_of::<(K, V)>()),
+            Store::Large(h) => {
+                let entries = h
+                    .entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(K, V)>());
+                // hashbrown stores one control byte per bucket and keeps
+                // capacity at ~7/8 of buckets. Count one entry-sized slot plus
+                // the control byte per bucket, rounded up.
+                let buckets = h
+                    .index
+                    .capacity()
+                    .saturating_mul(8)
+                    .div_ceil(7)
+                    .max(usize::from(!h.index.is_empty()));
+                let index = buckets.saturating_mul(std::mem::size_of::<(K, usize)>() + 1);
+                std::mem::size_of::<LargeStore<V, K>>()
+                    .saturating_add(entries)
+                    .saturating_add(index)
             }
         }
     }

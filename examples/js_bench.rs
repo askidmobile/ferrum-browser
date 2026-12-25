@@ -146,8 +146,9 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
         // exact count: slots recycled via the freelist and implicit
         // collecting drains between jobs do not grow `heap.len()`. The
         // sweep afterwards truncates the arena to the last live slot,
-        // which bounds the post-GC footprint from above. Property/array
-        // payload memory is outside the arena and is not counted here.
+        // which bounds the post-GC footprint from above. The exact
+        // post-GC breakdown (properties, strings, arrays, envs, deferred
+        // queue) comes from the runtime's heap accounting.
         rt.collect_garbage();
         let before = rt.heap.len();
         let evals = 4;
@@ -161,10 +162,21 @@ fn measure(label: &str, setup: &str, source: &str, expected: f64) {
         }
         let per_eval = (rt.heap.len() - before) / evals;
         rt.collect_garbage();
+        let memory = rt.heap_memory_stats();
         println!(
-            "{label:18} arena_growth/eval={per_eval:6} slots_after_gc={:6} arena_bytes_after_gc={}",
+            "{label:18} arena_growth/eval={per_eval:6} slots_after_gc={:6} arena_bytes_after_gc={} heap_pages={} live_objects={} heap_bytes={} object_bytes={} prop_bytes={} string_bytes={} array_bytes={} env_bytes={} other_bytes={} deferred_bytes={}",
             rt.heap.len(),
             rt.heap.len() * std::mem::size_of::<ferrum_js::value::JsObject>(),
+            memory.heap_pages,
+            memory.live_objects,
+            memory.total_bytes,
+            memory.object_bytes,
+            memory.prop_bytes,
+            memory.string_bytes,
+            memory.array_bytes,
+            memory.env_bytes,
+            memory.other_bytes,
+            memory.deferred_bytes,
         );
         return;
     }
