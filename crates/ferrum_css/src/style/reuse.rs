@@ -14,6 +14,7 @@ use ferrum_html::{Document, ElementData, Namespace, NodeId, NodeKind};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
+    sync::Arc,
 };
 
 impl Stylesheet {
@@ -605,6 +606,15 @@ pub struct StyleCache {
     line_height_epoch: Option<u64>,
     /// Nodes recomputed by the last cascade pass (fresh or invalidated).
     last_fresh: Vec<NodeId>,
+    /// Interaction snapshot from the last full cascade pass; lets the
+    /// attribute-only fast path prove that no pseudo-class state changed.
+    last_interaction: Option<InteractionState>,
+    /// Document-level style state snapshots from the last pass.
+    last_fullscreen: Option<Vec<NodeId>>,
+    last_modal_dialogs: Option<Vec<NodeId>>,
+    /// `Document::subtree_mutation` stamp of the document node at the last pass.
+    /// Any mutation inside the document tree bumps it.
+    root_stamp: u64,
 }
 
 impl StyleCache {
@@ -813,6 +823,27 @@ impl StyleCache {
         viewport: MediaViewport,
         interaction: &InteractionState,
     ) -> HashMap<NodeId, ComputedStyle> {
+        let styles = self.compute_inner(doc, author, viewport, interaction);
+        if self.last_interaction.as_ref() != Some(interaction) {
+            self.last_interaction = Some(interaction.clone());
+        }
+        if self.last_fullscreen.as_deref() != Some(doc.fullscreen.as_slice()) {
+            self.last_fullscreen = Some(doc.fullscreen.clone());
+        }
+        if self.last_modal_dialogs.as_deref() != Some(doc.modal_dialogs.as_slice()) {
+            self.last_modal_dialogs = Some(doc.modal_dialogs.clone());
+        }
+        self.root_stamp = doc.subtree_mutation(doc.root());
+        styles
+    }
+
+    fn compute_inner(
+        &mut self,
+        doc: &Document,
+        author: &[Rc<Stylesheet>],
+        viewport: MediaViewport,
+        interaction: &InteractionState,
+    ) -> HashMap<NodeId, ComputedStyle> {
         let sheets: Vec<_> = std::iter::once(ua_stylesheet())
             .chain(author.iter().map(Rc::as_ref))
             .collect();
@@ -834,11 +865,11 @@ impl StyleCache {
             self.reindex(doc, author, &sheets, viewport);
             self.dirty_containers.clear();
         }
-        let pass = parallel::Pass {
-            doc, sheets: &sheets, index: &self.index, viewport, interaction, sizes: &self.sizes,
-        };
-        let lanes = parallel::available_lanes(doc, self.cpu_busy);
         if self.index.relational.len() > MAX_RELATIONAL {
+            let pass = parallel::Pass {
+                doc, sheets: &sheets, index: &self.index, viewport, interaction, sizes: &self.sizes,
+            };
+            let lanes = parallel::available_lanes(doc, self.cpu_busy);
             self.nodes = Elements::default();
             self.doc_epoch = doc.epoch.get();
             self.dirty_containers.clear();
@@ -850,6 +881,10 @@ impl StyleCache {
         // On cold start, cascade first so `display: none` subtrees (such as a
         // 130K-option `<datalist>`) are never materialized into `Elements`.
         if self.nodes.entries.is_empty() {
+            let pass = parallel::Pass {
+                doc, sheets: &sheets, index: &self.index, viewport, interaction, sizes: &self.sizes,
+            };
+            let lanes = parallel::available_lanes(doc, self.cpu_busy);
             self.dirty_containers.clear();
             self.line_height_epoch = None;
             let styles = pass.run(doc.root(), None, lanes);
@@ -868,6 +903,23 @@ impl StyleCache {
             let fresh: Vec<NodeId> = styles.keys().copied().collect();
             return self.finish_styles(styles, fresh);
         }
+        // Attribute-only fast path: find changed roots via subtree mutation
+        // stamps and run the custom-property delta without the O(N)
+        // `Elements::prepare` walk. Any unprovable case falls through below.
+        if let Some(styles) = self.try_incremental_attribute_delta(
+            doc,
+            &sheets,
+            viewport,
+            interaction,
+            dbg,
+            dbg_start,
+        ) {
+            return styles;
+        }
+        let pass = parallel::Pass {
+            doc, sheets: &sheets, index: &self.index, viewport, interaction, sizes: &self.sizes,
+        };
+        let lanes = parallel::available_lanes(doc, self.cpu_busy);
         // Shadow hosts, shadow-scoped nodes, and slotted light-DOM children
         // always recompute fresh (never_reuse), while pure light-DOM subtrees
         // safely reuse cached styles even when the document has shadow roots.
@@ -1020,7 +1072,7 @@ impl StyleCache {
                 // cache consistent and fall through to the full pass.
             }
         }
-        if invalid.len() > FAST_DELTA_MAX {
+        if invalid.len() > FAST_DELTA_MAX && dirty_containers.is_empty() {
             let t_var = dbg.then(std::time::Instant::now);
             if let Some(styles) = Self::try_variable_delta(
                 doc,
@@ -1030,6 +1082,7 @@ impl StyleCache {
                 &invalid,
                 &self.index,
                 &self.sizes,
+                lanes,
                 &self.siblings,
                 &mut self.nodes,
                 &mut self.summary,
@@ -1088,6 +1141,7 @@ impl StyleCache {
         invalid: &[NodeId],
         index: &RuleIndex,
         sizes: &crate::container::Sizes,
+        lanes: usize,
         siblings: &SiblingIndex,
         nodes: &mut Elements,
         summary: &mut StyleSummary,
@@ -1111,7 +1165,6 @@ impl StyleCache {
         if sib.all_next || sib.all_subsequent || !sib.next_lhs.is_empty() || !sib.subsequent_lhs.is_empty() {
             return None;
         }
-        let html = doc.document_element()?;
         let changed = std::mem::take(&mut nodes.changed_roots);
         if changed.is_empty()
             || changed
@@ -1120,11 +1173,6 @@ impl StyleCache {
         {
             return None;
         }
-        let changed_index: HashMap<NodeId, usize> = changed
-            .iter()
-            .enumerate()
-            .map(|(i, (id, _))| (*id, i))
-            .collect();
         // Every invalid node must be a plain light-DOM element with a cached
         // style whose entry is still present.
         for &id in invalid {
@@ -1135,73 +1183,87 @@ impl StyleCache {
                 return None;
             }
         }
+        let forced = HashSet::new();
+        Self::run_attribute_delta(
+            doc,
+            sheets,
+            viewport,
+            interaction,
+            index,
+            sizes,
+            lanes,
+            nodes,
+            changed,
+            &forced,
+            Some(invalid),
+            summary,
+            last_recomputed,
+            last_fresh,
+        )
+    }
+
+    /// Shared custom-property/attribute delta cascade. `changed` holds the
+    /// pre-change element data of attribute-only roots; `forced` holds extra
+    /// roots invalidated by sibling combinators (`+` / `~`). Returns `None`
+    /// whenever any dependency cannot be proven exactly.
+    #[allow(clippy::too_many_arguments)]
+    fn run_attribute_delta(
+        doc: &Document,
+        sheets: &[&Stylesheet],
+        viewport: MediaViewport,
+        interaction: &InteractionState,
+        index: &RuleIndex,
+        sizes: &crate::container::Sizes,
+        lanes: usize,
+        nodes: &mut Elements,
+        changed: Vec<(NodeId, ElementData)>,
+        forced: &HashSet<NodeId>,
+        expected_invalid: Option<&[NodeId]>,
+        summary: &mut StyleSummary,
+        last_recomputed: &mut usize,
+        last_fresh: &mut Vec<NodeId>,
+    ) -> Option<HashMap<NodeId, ComputedStyle>> {
+        if (changed.is_empty() && forced.is_empty())
+            || changed.len() > 8192
+            || forced.len() > 8192
+            || doc.has_shadow_trees()
+            || !index.relational.is_empty()
+            || sheets
+                .iter()
+                .any(|sheet| sheet.scope.is_some() || !sheet.scope_limits.is_empty())
+            || changed
+                .iter()
+                .any(|(_, old)| old.namespace == Namespace::Svg || old.tag_name == "svg")
+        {
+            return None;
+        }
+        let html = doc.document_element()?;
+        let changed_index: HashMap<NodeId, usize> = changed
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, i))
+            .collect();
         // Index the attribute differences of the changed roots so descendant
         // selectors are invalidated only when an ancestor compound can actually
         // change its match, not for every class carried by a changed element.
         let changes = ChangedParts::build(doc, &changed)?;
-        // Selector subjects whose ancestor compound can match the changed
-        // element differently before and after its attribute change.
-        let mut subjects: Vec<(CompoundSelector, usize)> = Vec::new();
-        for sheet in sheets {
-            for rule in &sheet.rules {
-                for sel in &rule.selectors {
-                    if sel.parts.len() < 2 {
-                        continue;
-                    }
-                    if sel.combinators.iter().any(|c| {
-                        matches!(
-                            c,
-                            Combinator::NextSibling | Combinator::SubsequentSibling
-                        )
-                    }) {
-                        continue;
-                    }
-                    let last = sel.parts.last()?;
-                    let mut changed_depth: Option<usize> = None;
-                    for (part, comb) in sel.parts[..sel.parts.len() - 1]
-                        .iter()
-                        .zip(&sel.combinators)
-                    {
-                        if !matches!(comb, Combinator::Descendant | Combinator::Child) {
-                            continue;
-                        }
-                        if let Some(part_depth) = part_match_can_change(
-                            part,
-                            doc,
-                            &changed,
-                            &changed_index,
-                            &changes,
-                        ) {
-                            changed_depth = Some(
-                                changed_depth.map_or(part_depth, |d| d.min(part_depth)),
-                            );
-                        }
-                    }
-                    if let Some(part_depth) = changed_depth {
-                        if let Some((_, depth)) =
-                            subjects.iter_mut().find(|(s, _)| same_compound(s, last))
-                        {
-                            *depth = (*depth).min(part_depth);
-                        } else {
-                            subjects.push((last.clone(), part_depth));
-                            if subjects.len() > 128 {
-                                return None;
-                            }
-                        }
-                    }
-                }
+        let subjects = build_subjects(doc, sheets, viewport, &changed, &changed_index, &changes)?;
+        // Topmost roots among changed and sibling-forced nodes.
+        let mut candidates: Vec<NodeId> = changed.iter().map(|(id, _)| *id).collect();
+        let mut forced_sorted: Vec<NodeId> = forced.iter().copied().collect();
+        forced_sorted.sort_unstable_by_key(|id| id.0);
+        for id in forced_sorted {
+            if !candidates.contains(&id) {
+                candidates.push(id);
             }
         }
-        // Topmost changed roots in document order from the preorder invalid list.
+        let candidate_set: HashSet<NodeId> = candidates.iter().copied().collect();
         let mut roots: Vec<NodeId> = Vec::new();
-        for &id in invalid {
-            if !changed_index.contains_key(&id) {
-                continue;
-            }
+        for id in candidates {
             let mut nested = false;
             let mut cur = flat_parent(doc, id);
             while let Some(anc) = cur {
-                if changed_index.contains_key(&anc) {
+                if candidate_set.contains(&anc) {
                     nested = true;
                     break;
                 }
@@ -1215,38 +1277,40 @@ impl StyleCache {
             return None;
         }
         let filter_tree = !doc.has_shadow_trees();
-        let mut overlay: HashMap<NodeId, ComputedStyle> = HashMap::with_capacity(invalid.len());
+        let overlay_cap = changed
+            .len()
+            .saturating_mul(8)
+            .max(16)
+            .min(nodes.entries.len().max(16));
+        let mut overlay: HashMap<NodeId, ComputedStyle> = HashMap::with_capacity(overlay_cap);
         let mut recomputed: Vec<NodeId> = Vec::new();
         // Allow the delta while it still skips a meaningful share of the
-        // invalidated nodes; recomputing nearly all is cheaper as a full pass.
-        // A single attribute-only root (body/:root theme flip) aborts early
-        // once full recomputes exceed 512 and falls back to the full pass;
-        // multi-root batches (#133 observer storms) keep their 4/5 budget.
-        let mut budget = if changed_index.len() == 1 {
-            512usize
-        } else {
-            (invalid.len() * 4 / 5).max(160usize)
-        };
+        // document; recomputing nearly everything is cheaper as a full pass.
+        let mut budget = DeltaBudget::new(summary.count.max(1));
+        let dbg = super::perf_debug::enabled();
+        let t_traverse = dbg.then(std::time::Instant::now);
         for root in roots {
             // Reconstruct the ancestor chain's effective styles and cascade state.
             let mut chain = Vec::new();
-            let mut cur = flat_parent(doc, root);
-            while let Some(id) = cur {
-                if doc.as_element(id).is_some() {
-                    chain.push(id);
+            if root != html {
+                let mut cur = flat_parent(doc, root);
+                while let Some(id) = cur {
+                    if doc.as_element(id).is_some() {
+                        chain.push(id);
+                    }
+                    if id == html {
+                        break;
+                    }
+                    cur = flat_parent(doc, id);
+                    if chain.len() > 512 {
+                        return None;
+                    }
                 }
-                if id == html {
-                    break;
-                }
-                cur = flat_parent(doc, id);
-                if chain.len() > 512 {
+                if chain.last().copied() != Some(html) {
                     return None;
                 }
+                chain.reverse();
             }
-            if chain.last().copied() != Some(html) {
-                return None;
-            }
-            chain.reverse();
             let mut parent_style = ComputedStyle::default();
             let mut root_font_size = 16.0f32;
             let mut item = false;
@@ -1283,6 +1347,7 @@ impl StyleCache {
             let depth = if root == html { 0 } else { chain_len(doc, root)? };
             let incoming = VarDeltaNames::default();
             let mut cand_buf: Vec<&IndexedRule> = Vec::with_capacity(64);
+            let split_depth = if lanes >= 2 { 2 } else { 0 };
             variable_delta_visit(
                 doc,
                 root,
@@ -1303,17 +1368,29 @@ impl StyleCache {
                 sheets,
                 &nodes,
                 &changed_index,
+                forced,
                 &subjects,
                 &mut overlay,
                 &mut containers,
                 &mut cand_buf,
                 &mut recomputed,
                 &mut budget,
+                split_depth,
+                lanes,
             )?;
         }
-        if invalid.iter().any(|id| !overlay.contains_key(id)) {
+        if changed.iter().any(|(id, _)| !overlay.contains_key(id))
+            || forced.iter().any(|id| !overlay.contains_key(id))
+        {
             return None;
         }
+        if let Some(expected) = expected_invalid
+            && expected.iter().any(|id| !overlay.contains_key(id))
+        {
+            return None;
+        }
+        let traverse_ms = t_traverse.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        let t_map = dbg.then(std::time::Instant::now);
         let mut styles = HashMap::with_capacity(nodes.entries.len());
         for (&id, entry) in &nodes.entries {
             let style = overlay
@@ -1322,24 +1399,208 @@ impl StyleCache {
                 .clone();
             styles.insert(id, style);
         }
-        let mut changed_nodes = Vec::new();
+        let map_ms = t_map.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        let t_commit = dbg.then(std::time::Instant::now);
+        let mut changed_nodes = Vec::with_capacity(overlay.len());
+        // Only nodes that ran the full cascade can change the aggregate
+        // summary flags; inherited color/custom-property patches keep motion,
+        // container, ch, float, line-height and image-asset fields intact.
+        let all_recomputed = recomputed.len() == overlay.len();
+        let recomputed_set: HashSet<NodeId> = if all_recomputed {
+            HashSet::new()
+        } else {
+            recomputed.iter().copied().collect()
+        };
         for (&id, style) in &overlay {
-            let old = nodes.entries.get(&id).and_then(|e| e.style.as_ref());
-            match old {
+            let Some(entry) = nodes.entries.get_mut(&id) else {
+                continue;
+            };
+            let changed = match entry.style.as_ref() {
+                Some(old) if old.same_data(style) => false,
                 Some(old) => {
-                    if !old.same_data(style) {
-                        changed_nodes.push(id);
+                    if all_recomputed || recomputed_set.contains(&id) {
+                        summary.remove(old);
+                        summary.add(style);
                     }
-                    summary.remove(old);
+                    true
                 }
-                None => changed_nodes.push(id),
+                None => {
+                    summary.add(style);
+                    true
+                }
+            };
+            if changed {
+                changed_nodes.push(id);
             }
-            summary.add(style);
-            nodes.set_style_valid(id, style);
+            entry.style = Some(style.clone());
+            entry.invalid = false;
+        }
+        if let (Some(traverse_ms), Some(map_ms), Some(tc)) = (traverse_ms, map_ms, t_commit) {
+            eprintln!(
+                "[style-debug] delta-split: traverse={traverse_ms:.2}ms map={map_ms:.2}ms commit={:.2}ms overlay={} recomputed={}",
+                tc.elapsed().as_secs_f64() * 1000.0,
+                overlay.len(),
+                recomputed.len()
+            );
         }
         *last_recomputed = recomputed.len();
         *last_fresh = changed_nodes;
         Some(styles)
+    }
+
+    /// Attribute-only fast path: detects changed nodes through
+    /// `Document::subtree_mutation` stamps (O(changed path), not O(document))
+    /// and runs the custom-property delta without the full `Elements::prepare`
+    /// walk. Returns `None` to fall back to the regular prepare/full-pass path.
+    fn try_incremental_attribute_delta(
+        &mut self,
+        doc: &Document,
+        sheets: &[&Stylesheet],
+        viewport: MediaViewport,
+        interaction: &InteractionState,
+        dbg: bool,
+        dbg_start: Option<std::time::Instant>,
+    ) -> Option<HashMap<NodeId, ComputedStyle>> {
+        if !self.summary_valid
+            || self.nodes.entries.is_empty()
+            || self.nodes.entries.len() != self.summary.count
+            || !self.dirty_containers.is_empty()
+            || !self.index.relational.is_empty()
+            || doc.has_shadow_trees()
+            || sheets
+                .iter()
+                .any(|sheet| sheet.scope.is_some() || !sheet.scope_limits.is_empty())
+            || self.last_interaction.as_ref() != Some(interaction)
+            || self.last_fullscreen.as_deref() != Some(doc.fullscreen.as_slice())
+            || self.last_modal_dialogs.as_deref() != Some(doc.modal_dialogs.as_slice())
+        {
+            return None;
+        }
+        let t_detect = dbg.then(std::time::Instant::now);
+        let detection = detect_attribute_changes(
+            &self.nodes,
+            doc,
+            interaction,
+            &self.siblings,
+            self.root_stamp,
+        );
+        let detect_ms = t_detect.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        match detection {
+            Detection::Unsupported => {
+                if let Some(ms) = detect_ms {
+                    eprintln!("[style-debug] incremental-delta REFUSED: detect={ms:.2}ms");
+                }
+                None
+            }
+            Detection::Unchanged { visited } => {
+                let mut styles = HashMap::with_capacity(self.nodes.entries.len());
+                for (&id, entry) in &self.nodes.entries {
+                    if entry.invalid {
+                        return None;
+                    }
+                    let style = entry.style.as_ref()?;
+                    styles.insert(id, style.clone());
+                }
+                for id in visited {
+                    if let Some(entry) = self.nodes.entries.get_mut(&id) {
+                        entry.stamp = doc.subtree_mutation(id);
+                        if let Some(el) = doc.as_element(id) {
+                            entry.element = el.clone();
+                        }
+                    }
+                }
+                self.nodes.dom_generation = doc.dirty_generation;
+                self.nodes.invalid_count = 0;
+                self.last_recomputed = 0;
+                self.last_fresh.clear();
+                if let (Some(ms), Some(start)) = (detect_ms, dbg_start) {
+                    eprintln!(
+                        "[style-debug] incremental-delta noop: detect={ms:.2}ms total={:.2}ms",
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                Some(styles)
+            }
+            Detection::Changed {
+                changes,
+                visited,
+                forced,
+            } => {
+                let changed: Vec<(NodeId, ElementData)> = changes
+                    .iter()
+                    .map(|change| (change.node, change.old.clone()))
+                    .collect();
+                let mut last_recomputed = 0usize;
+                let mut last_fresh = Vec::new();
+                let mut summary = std::mem::take(&mut self.summary);
+                let lanes = parallel::available_lanes(doc, self.cpu_busy);
+                let result = Self::run_attribute_delta(
+                    doc,
+                    sheets,
+                    viewport,
+                    interaction,
+                    &self.index,
+                    &self.sizes,
+                    lanes,
+                    &mut self.nodes,
+                    changed,
+                    &forced,
+                    None,
+                    &mut summary,
+                    &mut last_recomputed,
+                    &mut last_fresh,
+                );
+                let Some(styles) = result else {
+                    self.summary = summary;
+                    if let Some(ms) = detect_ms {
+                        eprintln!(
+                            "[style-debug] incremental-delta REFUSED: detect={ms:.2}ms changed={} forced={}",
+                            changes.len(),
+                            forced.len()
+                        );
+                    }
+                    return None;
+                };
+                self.summary = summary;
+                self.summary_valid = true;
+                self.last_recomputed = last_recomputed;
+                self.last_fresh = last_fresh;
+                for change in &changes {
+                    if let Some(entry) = self.nodes.entries.get_mut(&change.node) {
+                        entry.element = change.new.clone();
+                        entry.sibling_mask = change.new_mask;
+                        entry.sibling_trigger = change.old_mask | change.new_mask;
+                        entry.own_changed = true;
+                    }
+                }
+                for id in visited {
+                    if let Some(entry) = self.nodes.entries.get_mut(&id) {
+                        entry.stamp = doc.subtree_mutation(id);
+                        // Sync non-style ElementData fields refreshed in place.
+                        if let Some(el) = doc.as_element(id) {
+                            entry.element = el.clone();
+                        }
+                    }
+                }
+                self.nodes.dom_generation = doc.dirty_generation;
+                self.nodes.invalid_count = 0;
+                self.nodes.invalid_nodes.clear();
+                self.nodes.changed_roots.clear();
+                self.nodes.structural_changed = false;
+                self.nodes.other_own_changes = false;
+                if let (Some(ms), Some(start)) = (detect_ms, dbg_start) {
+                    eprintln!(
+                        "[style-debug] incremental-delta: detect={ms:.2}ms recomputed={} changed={} forced={} total={:.2}ms",
+                        self.last_recomputed,
+                        changes.len(),
+                        forced.len(),
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                    super::perf_debug::report("incremental-delta");
+                }
+                Some(styles)
+            }
+        }
     }
 
     fn finish_styles(
@@ -1820,6 +2081,10 @@ struct Entry {
     sheet_changed: bool,
     never_reuse: bool,
     svg_descendants: Option<bool>,
+    /// `Document::subtree_mutation` stamp observed at the last pass. An
+    /// unchanged stamp proves that neither this node nor any descendant was
+    /// mutated, so `prepare` may skip the whole subtree.
+    stamp: u64,
     invalid: bool,
     seen: bool,
     style: Option<ComputedStyle>,
@@ -1844,6 +2109,7 @@ impl Entry {
             sheet_changed: false,
             never_reuse: false,
             svg_descendants: None,
+            stamp: 0,
             invalid: true,
             seen: false,
             style: None,
@@ -2070,6 +2336,7 @@ impl Elements {
             entry.relations = relations;
             entry.never_reuse = shadow_affected;
             entry.svg_descendants = svg_descendants;
+            entry.stamp = doc.subtree_mutation(node);
             entry.invalid = shadow_affected || style.is_none();
             entry.style = if shadow_affected { None } else { style };
             if skip_children {
@@ -2168,6 +2435,7 @@ impl Elements {
                 .entries
                 .entry(node)
                 .or_insert_with(|| Entry::new(el, state, siblings.classify(el)));
+            e.stamp = doc.subtree_mutation(node);
             let element_same = e.element.ptr_eq(el)
                 || (e.element.tag_name == el.tag_name
                     && e.element.attributes == el.attributes
@@ -2445,10 +2713,355 @@ impl Elements {
     }
 }
 
+/// Work budget for the custom-property delta. Besides a hard cap it aborts
+/// when a large share of the document is being recomputed anyway, because a
+/// full pass is then cheaper and parallelizable.
+struct DeltaBudget {
+    remaining: usize,
+    visited: usize,
+    total: usize,
+}
+
+impl DeltaBudget {
+    fn new(total: usize) -> Self {
+        let total = total.max(1);
+        Self {
+            remaining: total.max(512),
+            visited: 0,
+            total,
+        }
+    }
+    fn visit(&mut self) {
+        self.visited = self.visited.saturating_add(1);
+    }
+    fn spend(&mut self, recomputed: usize) -> bool {
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining == 0 {
+            return false;
+        }
+        if recomputed >= 512
+            && recomputed.saturating_mul(4) >= self.total
+            && recomputed.saturating_mul(10) >= self.visited.saturating_mul(9)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+struct DetectedChange {
+    node: NodeId,
+    old: ElementData,
+    new: ElementData,
+    old_mask: u8,
+    new_mask: u8,
+}
+
+enum Detection {
+    Unsupported,
+    Unchanged {
+        visited: Vec<NodeId>,
+    },
+    Changed {
+        changes: Vec<DetectedChange>,
+        visited: Vec<NodeId>,
+        forced: HashSet<NodeId>,
+    },
+}
+
+fn interaction_sets(
+    doc: &Document,
+    interaction: &InteractionState,
+) -> (HashSet<NodeId>, HashSet<NodeId>) {
+    let within: HashSet<_> = interaction
+        .focused
+        .into_iter()
+        .flat_map(|id| doc.ancestors(id))
+        .collect();
+    let active_chain: HashSet<_> = interaction
+        .active
+        .into_iter()
+        .flat_map(|id| std::iter::once(id).chain(doc.event_path(id, true)))
+        .collect();
+    (within, active_chain)
+}
+
+fn element_state(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    interaction: &InteractionState,
+    within: &HashSet<NodeId>,
+    active_chain: &HashSet<NodeId>,
+) -> State {
+    State {
+        namespace: el.namespace,
+        parent: doc.nodes[node.0].parent,
+        flags: [
+            el.input_value.is_empty(),
+            el.checked,
+            el.selected,
+            el.disabled,
+            is_empty_element(doc, node),
+            doc.fullscreen.contains(&node),
+            interaction.focused == Some(node),
+            active_chain.contains(&node),
+            interaction.hovered.contains(&node),
+            within.contains(&node),
+            el.tag_name == "a"
+                && el
+                    .get_attr("href")
+                    .is_some_and(|h| interaction.visited_hrefs.contains(h)),
+            doc.shadow_root(node).is_some(),
+            doc.is_modal_dialog(node),
+            doc.is_defined_element(node),
+        ],
+    }
+}
+
+/// Detects attribute-only changes through `Document::subtree_mutation` stamps.
+/// Only subtrees whose stamp changed are visited; an unchanged stamp proves
+/// that neither the node nor any descendant was mutated. Any structural,
+/// state, shadow, SVG or unprovable change returns [`Detection::Unsupported`]
+/// so the caller falls back to the regular `prepare` walk.
+fn detect_attribute_changes(
+    nodes: &Elements,
+    doc: &Document,
+    interaction: &InteractionState,
+    siblings: &SiblingIndex,
+    last_root_stamp: u64,
+) -> Detection {
+    if doc.has_shadow_trees() {
+        return Detection::Unsupported;
+    }
+    let Some(html) = doc.document_element() else {
+        return Detection::Unsupported;
+    };
+    let root_stamp = doc.subtree_mutation(doc.root());
+    let html_stamp = doc.subtree_mutation(html);
+    let Some(html_entry) = nodes.entries.get(&html) else {
+        return Detection::Unsupported;
+    };
+    if root_stamp == last_root_stamp {
+        if html_stamp != html_entry.stamp {
+            return Detection::Unsupported;
+        }
+        // A few form-control setters mutate ElementData in place without
+        // marking the node (`option.selected`, callers' bookkeeping fields).
+        // The cached entry shares the last ElementData Arc, so any in-place
+        // mutation detaches it and is caught here before trusting a no-op.
+        for (&id, entry) in &nodes.entries {
+            let Some(el) = doc.as_element(id) else {
+                return Detection::Unsupported;
+            };
+            if !entry.element.ptr_eq(el) {
+                return Detection::Unsupported;
+            }
+        }
+        return Detection::Unchanged {
+            visited: Vec::new(),
+        };
+    }
+    if html_stamp == html_entry.stamp {
+        // The document node changed without any change inside <html>
+        // (custom element registration, adopted sheets, ...): not provable.
+        return Detection::Unsupported;
+    }
+    let (within, active_chain) = interaction_sets(doc, interaction);
+    let mut stack = vec![html];
+    let mut visited: Vec<NodeId> = Vec::new();
+    let mut changes: Vec<DetectedChange> = Vec::new();
+    while let Some(node) = stack.pop() {
+        if visited.len() >= 16384 {
+            return Detection::Unsupported;
+        }
+        let Some(entry) = nodes.entries.get(&node) else {
+            return Detection::Unsupported;
+        };
+        if doc.subtree_mutation(node) == entry.stamp {
+            continue;
+        }
+        if entry.never_reuse || !entry.children_populated {
+            return Detection::Unsupported;
+        }
+        let Some(el) = doc.as_element(node) else {
+            return Detection::Unsupported;
+        };
+        if el.namespace == Namespace::Svg || el.tag_name == "svg" {
+            return Detection::Unsupported;
+        }
+        visited.push(node);
+        // Any element child list change is structural and goes to the full
+        // prepare path (which handles order shapes, sibling masks and pruning).
+        let mut child_index = 0usize;
+        for child in doc.child_ids(node) {
+            if doc.as_element(child).is_none() {
+                continue;
+            }
+            if entry.children.get(child_index) != Some(&child) {
+                return Detection::Unsupported;
+            }
+            child_index += 1;
+        }
+        if child_index != entry.children.len() {
+            return Detection::Unsupported;
+        }
+        let state = element_state(doc, node, el, interaction, &within, &active_chain);
+        if entry.state != state || positional_inline_style(el) {
+            return Detection::Unsupported;
+        }
+        let element_same = entry.element.ptr_eq(el)
+            || (entry.element.tag_name == el.tag_name
+                && entry.element.attributes == el.attributes
+                && entry.element.attr_ns == el.attr_ns
+                && entry.element.cssom_style == el.cssom_style);
+        if !element_same {
+            let Some(old_style) = entry.style.as_ref() else {
+                return Detection::Unsupported;
+            };
+            if old_style.display == Display::None {
+                return Detection::Unsupported;
+            }
+            changes.push(DetectedChange {
+                node,
+                old: entry.element.clone(),
+                new: el.clone(),
+                old_mask: entry.sibling_mask,
+                new_mask: siblings.classify(el),
+            });
+        }
+        for &child in &entry.children {
+            let Some(child_entry) = nodes.entries.get(&child) else {
+                return Detection::Unsupported;
+            };
+            if doc.subtree_mutation(child) != child_entry.stamp {
+                stack.push(child);
+            }
+        }
+    }
+    // Any ElementData replaced outside the stamped paths (unmarked
+    // `as_element_mut` state writes) must also go through the full prepare.
+    if visited.len() < nodes.entries.len() {
+        let visited_set: HashSet<NodeId> = visited.iter().copied().collect();
+        for (&id, entry) in &nodes.entries {
+            let Some(el) = doc.as_element(id) else {
+                return Detection::Unsupported;
+            };
+            if !entry.element.ptr_eq(el) && !visited_set.contains(&id) {
+                return Detection::Unsupported;
+            }
+        }
+    }
+    if changes.is_empty() {
+        // A stamped mutation that changed no element attributes or state
+        // (e.g. text data that keeps `:empty` unchanged) cannot alter styles.
+        return Detection::Unchanged { visited };
+    }
+    if changes.len() > 8192 {
+        return Detection::Unsupported;
+    }
+    // Sibling combinators (`+` / `~`): a changed element that matches the
+    // left-hand compound invalidates following siblings exactly like
+    // `prepare` propagates `sibling_trigger`.
+    let mut forced: HashSet<NodeId> = HashSet::new();
+    for change in &changes {
+        let trigger = change.old_mask | change.new_mask;
+        if trigger == 0 {
+            continue;
+        }
+        let mut all = trigger & SIBLING_SUBSEQUENT != 0;
+        let mut next = trigger & SIBLING_NEXT != 0;
+        let mut cur = doc.nodes[change.node.0].next_sibling;
+        while let Some(sib) = cur {
+            if doc.as_element(sib).is_some() {
+                if !all && !next {
+                    break;
+                }
+                if forced.len() >= 512 {
+                    return Detection::Unsupported;
+                }
+                forced.insert(sib);
+                if !all {
+                    let Some(sib_entry) = nodes.entries.get(&sib) else {
+                        return Detection::Unsupported;
+                    };
+                    let sib_trigger = sib_entry.sibling_trigger | sib_entry.sibling_mask;
+                    if sib_trigger & SIBLING_SUBSEQUENT != 0 {
+                        all = true;
+                    } else if sib_trigger & SIBLING_NEXT == 0 {
+                        next = false;
+                    }
+                }
+            }
+            cur = doc.nodes[sib.0].next_sibling;
+        }
+    }
+    Detection::Changed {
+        changes,
+        visited,
+        forced,
+    }
+}
+
+/// Selector subjects whose ancestor compound can match a changed root
+/// differently before and after its attribute change. Sibling combinators are
+/// included: the changed root can affect a following sibling's subtree, which
+/// the delta reaches through the forced sibling roots.
+fn build_subjects(
+    doc: &Document,
+    sheets: &[&Stylesheet],
+    viewport: MediaViewport,
+    changed: &[(NodeId, ElementData)],
+    changed_index: &HashMap<NodeId, usize>,
+    changes: &ChangedParts,
+) -> Option<Vec<(CompoundSelector, usize)>> {
+    let mut subjects: Vec<(CompoundSelector, usize)> = Vec::new();
+    let mut media = HashMap::new();
+    for sheet in sheets {
+        for rule in &sheet.rules {
+            if let Some(cond) = &rule.media_condition
+                && !*media
+                    .entry(cond)
+                    .or_insert_with(|| crate::parser::matches_media_query(cond, viewport))
+            {
+                continue;
+            }
+            for sel in &rule.selectors {
+                if sel.parts.len() < 2 {
+                    continue;
+                }
+                let last = sel.parts.last()?;
+                let mut changed_depth: Option<usize> = None;
+                for part in &sel.parts[..sel.parts.len() - 1] {
+                    if let Some(part_depth) =
+                        part_match_can_change(part, doc, changed, changed_index, changes)
+                    {
+                        changed_depth =
+                            Some(changed_depth.map_or(part_depth, |d| d.min(part_depth)));
+                    }
+                }
+                if let Some(part_depth) = changed_depth {
+                    if let Some((_, depth)) =
+                        subjects.iter_mut().find(|(s, _)| same_compound(s, last))
+                    {
+                        *depth = (*depth).min(part_depth);
+                    } else {
+                        subjects.push((last.clone(), part_depth));
+                        if subjects.len() > 128 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(subjects)
+}
+
 #[derive(Default, Clone)]
 struct VarDeltaNames {
-    names: Vec<String>,
-    hashes: Vec<u64>,
+    names: Arc<[String]>,
+    hashes: Arc<[u64]>,
 }
 
 impl VarDeltaNames {
@@ -2458,7 +3071,10 @@ impl VarDeltaNames {
         let mut hashes: Vec<u64> = names.iter().map(|n| name_hash(n)).collect();
         hashes.sort_unstable();
         hashes.dedup();
-        Self { names, hashes }
+        Self {
+            names: Arc::from(names),
+            hashes: Arc::from(hashes),
+        }
     }
     fn hits(&self, deps: Option<&[u64]>) -> bool {
         let Some(deps) = deps else { return false };
@@ -2610,17 +3226,39 @@ impl ChangedParts {
                         .push(*id);
                 }
             }
-            if old.attributes != new.attributes {
-                for key in old
-                    .attributes
-                    .iter()
-                    .map(|(k, _)| k)
-                    .chain(new.attributes.iter().map(|(k, _)| k))
-                {
-                    out.changed_attrs
-                        .entry(key.to_ascii_lowercase())
-                        .or_default()
-                        .push(*id);
+            if old.attributes != new.attributes || old.attr_ns != new.attr_ns {
+                let mut keys: Vec<String> = Vec::new();
+                for (key, old_value) in &old.attributes {
+                    let now = new
+                        .attributes
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .map(|(_, v)| v);
+                    if now != Some(old_value) {
+                        keys.push(key.to_ascii_lowercase());
+                    }
+                }
+                for (key, _) in &new.attributes {
+                    if !old
+                        .attributes
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(key))
+                    {
+                        keys.push(key.to_ascii_lowercase());
+                    }
+                }
+                if old.attr_ns != new.attr_ns {
+                    keys.extend(
+                        old.attributes
+                            .iter()
+                            .chain(new.attributes.iter())
+                            .map(|(k, _)| k.to_ascii_lowercase()),
+                    );
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                for key in keys {
+                    out.changed_attrs.entry(key).or_default().push(*id);
                 }
             }
         }
@@ -2756,17 +3394,24 @@ fn variable_delta_visit<'b>(
     sheets: &[&Stylesheet],
     entries: &Elements,
     changed_index: &HashMap<NodeId, usize>,
+    forced: &HashSet<NodeId>,
     subjects: &[(CompoundSelector, usize)],
     overlay: &mut HashMap<NodeId, ComputedStyle>,
     containers: &mut crate::container::Context<'_>,
     cand_buf: &mut Vec<&'b IndexedRule>,
     recomputed: &mut Vec<NodeId>,
-    budget: &mut usize,
+    budget: &mut DeltaBudget,
+    split_depth: u8,
+    lanes: usize,
 ) -> Option<()> {
+    budget.visit();
     let entry = entries.entries.get(&node)?;
     let old_style = entry.style.clone()?;
     let el = doc.as_element(node)?;
-    let is_changed_root = changed_index.contains_key(&node);
+    if el.namespace == Namespace::Svg || el.tag_name == "svg" {
+        return None;
+    }
+    let is_changed_root = changed_index.contains_key(&node) || forced.contains(&node);
     let local_custom = old_style.custom_props != *parent_old_custom;
     let deps_hit = incoming.hits(old_style.var_deps.as_deref());
     let subject_hit = subjects
@@ -2784,6 +3429,7 @@ fn variable_delta_visit<'b>(
             || (parent_inherited_changed
                 && !(parent_only_color
                     && !old_style.own_color
+                    && !old_style.color_ambiguous
                     && super::can_patch_inherited_color(&old_style)))
         {
             return None;
@@ -2793,11 +3439,14 @@ fn variable_delta_visit<'b>(
             s.color = parent_style.color;
             super::finalize_box_paint(&mut s);
         }
-        if parent_style.custom_props != old_style.custom_props {
+        if !incoming.names.is_empty() && !local_custom {
             s.custom_props = parent_style.custom_props.clone();
         }
         overlay.insert(node, s);
         return Some(());
+    }
+    if !entry.children_populated {
+        return None;
     }
     let forced_recompute = is_changed_root
         || deps_hit
@@ -2810,8 +3459,18 @@ fn variable_delta_visit<'b>(
         && parent_inherited_changed
         && parent_only_color
         && !old_style.own_color
+        && !old_style.color_ambiguous
         && super::can_patch_inherited_color(&old_style);
-    let recompute = forced_recompute || (parent_inherited_changed && !fast_color_inherit);
+    // An element with its own independent `color` and no currentColor-dependent
+    // fields is unaffected by the inherited color change entirely.
+    let fast_own_color = !forced_recompute
+        && parent_inherited_changed
+        && parent_only_color
+        && old_style.own_color
+        && !old_style.color_ambiguous
+        && super::can_patch_inherited_color(&old_style);
+    let recompute =
+        forced_recompute || (parent_inherited_changed && !fast_color_inherit && !fast_own_color);
     let filter_tree = !doc.has_shadow_trees();
     let filter = if filter_tree {
         Filter::element(filter_parent, el)
@@ -2847,40 +3506,38 @@ fn variable_delta_visit<'b>(
             return None;
         }
         recomputed.push(node);
-        *budget = budget.saturating_sub(1);
-        if *budget == 0 {
+        if !budget.spend(recomputed.len()) {
             return None;
         }
         s
-    } else if fast_color_inherit || parent_style.custom_props != old_style.custom_props {
+    } else if fast_color_inherit
+        || fast_own_color
+        || (!incoming.names.is_empty() && !local_custom)
+    {
         let mut s = old_style.clone();
         if fast_color_inherit {
             s.color = parent_style.color;
             super::finalize_box_paint(&mut s);
         }
-        if parent_style.custom_props != old_style.custom_props {
+        if !incoming.names.is_empty() && !local_custom {
             s.custom_props = parent_style.custom_props.clone();
         }
         s
     } else {
         old_style.clone()
     };
-    // Changed custom properties visible to children.
-    let inherited_only = old_style.custom_props == *parent_old_custom
-        && new_style.custom_props == *parent_new_custom;
-    let outgoing = if inherited_only {
-        let mut names = Vec::new();
-        for name in &incoming.names {
-            if old_style.custom_props.get(name) != new_style.custom_props.get(name) {
-                names.push(name.clone());
-            }
-        }
-        VarDeltaNames::from_names(names)
+    // Changed custom properties visible to children. When this node simply
+    // inherits the parent's new scope, the changed names are exactly the
+    // parent's outgoing set (shared Arc slices, no per-node allocation).
+    let inherits_parent_new = new_style.custom_props == *parent_new_custom;
+    let outgoing = if !local_custom && inherits_parent_new {
+        incoming.clone()
     } else {
         diff_custom_props(&old_style.custom_props, &new_style.custom_props)
     };
     let inherited_changed = inherited_props_differ(&old_style, &new_style);
-    let outgoing_only_color = super::inherited_only_color_diff(&old_style, &new_style);
+    let outgoing_only_color = inherited_changed
+        && super::inherited_only_color_diff(&old_style, &new_style);
     let next_item = matches!(
         new_style.display,
         Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
@@ -2891,9 +3548,151 @@ fn variable_delta_visit<'b>(
     let old_custom_for_children = old_style.custom_props.clone();
     let new_custom_for_children = new_style.custom_props.clone();
     containers.enter(node, &new_style);
+    if split_depth > 0 && lanes >= 2 && entry.children.len() >= 2 {
+        let weights: Vec<(NodeId, usize)> = entry
+            .children
+            .iter()
+            .map(|&child| (child, subtree_entry_count(entries, child)))
+            .collect();
+        let total_weight: usize = weights.iter().map(|(_, weight)| *weight).sum();
+        if total_weight >= 1024 {
+            let bin_count = lanes.min(entry.children.len());
+            let mut bins: Vec<(Vec<NodeId>, usize)> =
+                (0..bin_count).map(|_| (Vec::new(), 0usize)).collect();
+            for (child, weight) in weights {
+                let idx = bins
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, weight))| *weight)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                bins[idx].0.push(child);
+                bins[idx].1 += weight;
+            }
+            let bins: Vec<(Vec<NodeId>, usize)> = bins
+                .into_iter()
+                .filter(|(nodes, _)| !nodes.is_empty())
+                .collect();
+            if bins.len() >= 2 {
+                let base_containers = containers.clone();
+                let branch_root_font = *root_font_size;
+                let child_split_depth = split_depth.saturating_sub(1);
+                let child_lanes = if child_split_depth > 0 { 2 } else { 1 };
+                overlay.reserve(total_weight);
+                recomputed.reserve(total_weight);
+                let run_bin = |bin: &[NodeId],
+                               bin_weight: usize|
+                 -> Option<(HashMap<NodeId, ComputedStyle>, Vec<NodeId>)> {
+                        let mut b_overlay =
+                            HashMap::with_capacity(bin.len().saturating_mul(8).max(16));
+                        let mut b_recomputed = Vec::new();
+                        let mut b_containers = base_containers.clone();
+                        let mut b_cand_buf: Vec<&IndexedRule> = Vec::with_capacity(64);
+                        let mut b_budget = DeltaBudget::new(bin_weight);
+                        let mut b_root_font = branch_root_font;
+                        for &child in bin {
+                            let child_entry = entries.entries.get(&child)?;
+                            if child_entry.never_reuse || child_entry.style.is_none() {
+                                return None;
+                            }
+                            variable_delta_visit(
+                                doc,
+                                child,
+                                &new_style,
+                                &old_custom_for_children,
+                                &new_custom_for_children,
+                                depth + 1,
+                                next_item,
+                                next_inlinify,
+                                filter,
+                                &outgoing,
+                                inherited_changed,
+                                outgoing_only_color,
+                                &mut b_root_font,
+                                index,
+                                viewport,
+                                interaction,
+                                sheets,
+                                entries,
+                                changed_index,
+                                forced,
+                                subjects,
+                                &mut b_overlay,
+                                &mut b_containers,
+                                &mut b_cand_buf,
+                                &mut b_recomputed,
+                                &mut b_budget,
+                                child_split_depth,
+                                child_lanes,
+                            )?;
+                        }
+                        Some((b_overlay, b_recomputed))
+                    };
+                let results: Vec<Option<(HashMap<NodeId, ComputedStyle>, Vec<NodeId>)>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        let mut iter = bins.iter();
+                        let first = iter.next().expect("bins non-empty");
+                        for (bin, weight) in iter {
+                            let run_bin = &run_bin;
+                            let weight = *weight;
+                            let spawned = std::thread::Builder::new()
+                                .name("ferrum-style-delta".into())
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn_scoped(scope, move || run_bin(bin, weight));
+                            match spawned {
+                                Ok(handle) => handles.push(handle),
+                                Err(_) => return Vec::new(),
+                            }
+                        }
+                        let mut out = Vec::with_capacity(handles.len() + 1);
+                        out.push(run_bin(&first.0, first.1));
+                        for handle in handles {
+                            out.push(handle.join().unwrap());
+                        }
+                        out
+                    });
+                let mut failed = false;
+                if results.is_empty() {
+                    for (bin, weight) in &bins {
+                        match run_bin(bin, *weight) {
+                            Some((b_overlay, b_recomputed)) => {
+                                budget.remaining =
+                                    budget.remaining.saturating_sub(b_recomputed.len());
+                                recomputed.extend(b_recomputed);
+                                overlay.extend(b_overlay);
+                            }
+                            None => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for result in results {
+                        match result {
+                            Some((b_overlay, b_recomputed)) => {
+                                budget.remaining =
+                                    budget.remaining.saturating_sub(b_recomputed.len());
+                                recomputed.extend(b_recomputed);
+                                overlay.extend(b_overlay);
+                            }
+                            None => failed = true,
+                        }
+                    }
+                }
+                budget.visited = budget.visited.saturating_add(total_weight);
+                containers.truncate(depth);
+                if failed {
+                    return None;
+                }
+                return Some(());
+            }
+        }
+    }
     for &child in &entry.children {
         let child_entry = entries.entries.get(&child)?;
-        if !child_entry.invalid {
+        if child_entry.never_reuse || child_entry.style.is_none() {
             containers.truncate(depth);
             return None;
         }
@@ -2917,16 +3716,35 @@ fn variable_delta_visit<'b>(
             sheets,
             entries,
             changed_index,
+            forced,
             subjects,
             overlay,
             containers,
             cand_buf,
             recomputed,
             budget,
+            split_depth,
+            lanes,
         )?;
     }
     containers.truncate(depth);
     Some(())
+}
+
+fn subtree_entry_count(entries: &Elements, root: NodeId) -> usize {
+    let mut stack = vec![root];
+    let mut count = 0usize;
+    while let Some(id) = stack.pop() {
+        let Some(entry) = entries.entries.get(&id) else {
+            continue;
+        };
+        count += 1;
+        if count > 65536 {
+            return count;
+        }
+        stack.extend(entry.children.iter().copied());
+    }
+    count
 }
 
 #[cfg(test)]
@@ -5061,5 +5879,782 @@ mod tests {
             dark[&doc.get_element_by_id("u").unwrap()].color,
             crate::CssColor::rgb(70, 80, 90)
         );
+    }
+
+    fn assert_exact(
+        doc: &Document,
+        sheets: &[Rc<Stylesheet>],
+        vp: MediaViewport,
+        state: &InteractionState,
+        got: &HashMap<NodeId, ComputedStyle>,
+        what: &str,
+    ) {
+        let expected = compute_styles_from_root(
+            doc,
+            doc.root(),
+            sheets.iter().map(Rc::as_ref),
+            vp,
+            state,
+        );
+        assert_eq!(got.len(), expected.len(), "{what}: style count");
+        for (id, style) in &expected {
+            let actual = got.get(id).unwrap_or_else(|| panic!("{what}: missing {id:?}"));
+            assert_eq!(actual, style, "{what}: stale node {id:?}");
+        }
+    }
+
+    fn assert_exact_with_sizes(
+        doc: &Document,
+        sheets: &[Rc<Stylesheet>],
+        vp: MediaViewport,
+        state: &InteractionState,
+        sizes: &crate::container::Sizes,
+        got: &HashMap<NodeId, ComputedStyle>,
+        what: &str,
+    ) {
+        let all: Vec<&Stylesheet> = std::iter::once(ua_stylesheet())
+            .chain(sheets.iter().map(Rc::as_ref))
+            .collect();
+        let index = RuleIndex::build(&all, vp);
+        let expected = parallel::Pass {
+            doc,
+            sheets: &all,
+            index: &index,
+            viewport: vp,
+            interaction: state,
+            sizes,
+        }
+        .run(doc.root(), None, 1);
+        assert_eq!(got.len(), expected.len(), "{what}: style count");
+        for (id, style) in &expected {
+            let actual = got.get(id).unwrap_or_else(|| panic!("{what}: missing {id:?}"));
+            assert_eq!(actual, style, "{what}: stale node {id:?}");
+        }
+    }
+
+    fn transition_color_doc(items: usize) -> (Document, Rc<Stylesheet>) {
+        let mut css = String::from(
+            ":root { --ink: #111; --bg: #fff; --accent: #0055aa; }\n\
+             body { font-family: sans-serif; font-size: 14px; color: var(--ink); background: var(--bg); }\n\
+             body.flip { --ink: #eee; --bg: #111; --accent: #ffcc00; }\n\
+             .item { padding: 1px 0; border-bottom: 1px solid #ddd; color: var(--ink); background: var(--bg); }\n\
+             .item .link { color: var(--accent); }\n\
+             .item .name { font-weight: 600; }\n\
+             .item .price { margin-left: 6px; }\n\
+             .item .meta { color: var(--ink); }\n",
+        );
+        for i in 0..items {
+            css.push_str(&format!(
+                ".c{i} > .item span.name {{ color: var(--ink, #111); }}\n"
+            ));
+            css.push_str(&format!(
+                "#i{i} .item__row .link, .item .meta .c{} {{ padding: {}px 2px; }}\n",
+                300 + i,
+                i % 5
+            ));
+        }
+        let mut html = String::from("<!doctype html><html><head><style>");
+        html.push_str(&css);
+        html.push_str("</style></head><body><div id='list'>");
+        for i in 0..items {
+            html.push_str(&format!(
+                "<div class='item' id='i{i}'>a{i}<span class='name'>n{i}</span>b<span class='price'>p{i}</span>c<span class='meta'>m{i}</span>d<a class='link' href='#l{i}'>l{i}</a>e<span class='tag'>t{i}</span>f<span class='num'>q{i}</span>g</div>"
+            ));
+        }
+        html.push_str("</div></body></html>");
+        (parse_html(&html), Rc::new(parse_stylesheet(&css)))
+    }
+
+    #[test]
+    fn incremental_delta_transition_color_toggle_matches_full_cascade() {
+        let (mut doc, sheet) = transition_color_doc(900);
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let before = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(cache.style_count(), before.len());
+        let body = doc.body().unwrap();
+        doc.set_attribute(body, "class", "flip");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "transition_color flip");
+        assert_eq!(cache.style_count(), after.len());
+        assert!(cache.last_recomputed() > 0);
+        assert!(
+            cache.last_recomputed() * 3 < after.len() * 2,
+            "delta must skip non-dependent nodes: recomputed={} total={}",
+            cache.last_recomputed(),
+            after.len()
+        );
+        let item = doc.get_element_by_id("i0").unwrap();
+        assert_eq!(after[&item].color, crate::CssColor::rgb(0xee, 0xee, 0xee));
+        assert_eq!(after[&item].background_color, crate::CssColor::rgb(0x11, 0x11, 0x11));
+
+        // Toggling the class back restores the original values exactly.
+        doc.set_attribute(body, "class", "");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &restored, "transition_color restore");
+        assert_eq!(restored[&item].color, before[&item].color);
+        assert_eq!(restored[&item].background_color, before[&item].background_color);
+        assert!(cache.last_recomputed() * 3 < restored.len() * 2);
+    }
+
+    #[test]
+    fn incremental_delta_tracks_root_and_body_custom_properties() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>\
+             :root { --ink: rgb(1, 2, 3); --accent: rgb(4, 5, 6); }\
+             html.theme { --ink: rgb(7, 8, 9); }\
+             body.flip { --ink: rgb(200, 100, 50); --accent: rgb(9, 8, 7); }\
+             body { color: var(--ink); }\
+             .used { color: var(--ink); outline-color: var(--accent); }\
+             .item { color: rgb(20, 20, 20); }\
+             </style></head><body><span class='used' id='u'>u</span>",
+        );
+        for i in 0..700 {
+            html.push_str(&format!(
+                "<div class='item' id='i{i}'><span class='plain'>p{i}</span></div>"
+            ));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            r#"
+            :root { --ink: rgb(1, 2, 3); --accent: rgb(4, 5, 6); }
+            html.theme { --ink: rgb(7, 8, 9); }
+            body.flip { --ink: rgb(200, 100, 50); --accent: rgb(9, 8, 7); }
+            body { color: var(--ink); }
+            .used { color: var(--ink); outline-color: var(--accent); }
+            .item { color: rgb(20, 20, 20); }
+            "#,
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let html_id = doc.document_element().unwrap();
+        let body = doc.body().unwrap();
+        let used = doc.get_element_by_id("u").unwrap();
+        let plain = doc.get_element_by_id("i300").unwrap();
+
+        // `:root`/html class toggle changes inherited custom properties.
+        doc.set_attribute(html_id, "class", "theme");
+        let themed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &themed, "html theme toggle");
+        assert_eq!(themed[&used].color, crate::CssColor::rgb(7, 8, 9));
+        assert_eq!(
+            themed[&plain].custom_props.get("--ink"),
+            Some("rgb(7, 8, 9)")
+        );
+        assert!(
+            cache.last_recomputed() < themed.len() / 2,
+            "root variable delta must skip unrelated nodes, got {}",
+            cache.last_recomputed()
+        );
+
+        // Body class toggle overrides the root variables for its subtree.
+        doc.set_attribute(body, "class", "flip");
+        let flipped = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &flipped, "body flip toggle");
+        assert_eq!(flipped[&used].color, crate::CssColor::rgb(200, 100, 50));
+        assert_eq!(
+            flipped[&used].outline_color,
+            Some(crate::CssColor::rgb(9, 8, 7))
+        );
+        assert_eq!(
+            flipped[&plain].custom_props.get("--ink"),
+            Some("rgb(200, 100, 50)")
+        );
+        assert!(cache.last_recomputed() < flipped.len() / 2);
+
+        // Inline `style` custom property on <body> overrides both root and
+        // class-driven values for its subtree.
+        doc.set_attribute(body, "class", "");
+        doc.set_attribute(body, "style", "--ink: rgb(11, 22, 33);");
+        let inline = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &inline, "body inline var");
+        assert_eq!(inline[&used].color, crate::CssColor::rgb(11, 22, 33));
+        assert_eq!(
+            inline[&plain].custom_props.get("--ink"),
+            Some("rgb(11, 22, 33)")
+        );
+        assert!(cache.last_recomputed() < inline.len() / 2);
+
+        // Removing the inline override restores the inherited value.
+        doc.remove_attribute(body, "style");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &restored, "body inline var removal");
+        assert_eq!(restored[&used].color, crate::CssColor::rgb(7, 8, 9));
+    }
+
+    #[test]
+    fn incremental_delta_propagates_root_and_body_font_size_changes() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>             :root { --size: 10px; }             html.big { font-size: 20px; }             body.flip { --size: 24px; }             .em { font-size: var(--size); }             .rem { font-size: 2rem; width: 3em; }             .item { color: rgb(20, 20, 20); }             </style></head><body>             <span class='em' id='em1'>e</span><span class='rem' id='rem1'>r</span>",
+        );
+        for i in 0..700 {
+            html.push_str(&format!("<div class='item' id='i{i}'>p{i}</div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --size: 10px; }              html.big { font-size: 20px; }              body.flip { --size: 24px; }              .em { font-size: var(--size); }              .rem { font-size: 2rem; width: 3em; }              .item { color: rgb(20, 20, 20); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let html_id = doc.document_element().unwrap();
+        let body = doc.body().unwrap();
+        let em1 = doc.get_element_by_id("em1").unwrap();
+        let rem1 = doc.get_element_by_id("rem1").unwrap();
+
+        // Root font-size change alters `rem` descendants deeply.
+        doc.set_attribute(html_id, "class", "big");
+        let big = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &big, "root font-size change");
+        assert_eq!(big[&rem1].font_size, 40.0);
+        assert_eq!(big[&rem1].width, LengthVal::Px(120.0));
+
+        // Body custom property change alters em-based descendants only.
+        doc.set_attribute(body, "class", "flip");
+        let flip = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &flip, "body em var change");
+        assert_eq!(flip[&em1].font_size, 24.0);
+        assert_eq!(flip[&rem1].font_size, 40.0);
+
+        // Color-only body toggle on a selector overriding every descendant.
+        doc.set_attribute(body, "class", "wrap");
+        let wrap = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &wrap, "body class change");
+    }
+
+    #[test]
+    fn incremental_delta_updates_inherited_custom_properties_for_skipped_nodes() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>             :root { --ink: rgb(1, 2, 3); }             body.dark { --ink: rgb(240, 240, 240); --pad: 4px; }             .leaf { color: var(--ink); }             .box { padding: var(--pad, 0px); }             .plain { color: rgb(20, 20, 20); }             </style></head><body>",
+        );
+        for i in 0..700 {
+            html.push_str(&format!(
+                "<div class='plain' id='p{i}'><span class='leaf'>l{i}</span></div>"
+            ));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --ink: rgb(1, 2, 3); }              body.dark { --ink: rgb(240, 240, 240); --pad: 4px; }              .leaf { color: var(--ink); }              .box { padding: var(--pad, 0px); }              .plain { color: rgb(20, 20, 20); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let body = doc.body().unwrap();
+        doc.set_attribute(body, "class", "dark");
+        let dark = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &dark, "body dark vars");
+        for i in [0usize, 350, 699] {
+            let card = doc.get_element_by_id(&format!("p{i}")).unwrap();
+            let leaf = doc.element_children(card)[0];
+            assert_eq!(
+                dark[&card].color,
+                crate::CssColor::rgb(20, 20, 20),
+                "unrelated card must keep its own color"
+            );
+            assert_eq!(
+                dark[&card].custom_props.get("--pad"),
+                Some("4px"),
+                "skipped card must inherit the new custom property scope"
+            );
+            assert_eq!(
+                dark[&leaf].color,
+                crate::CssColor::rgb(240, 240, 240),
+                "variable-dependent leaf must recompute"
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_delta_handles_class_id_and_attribute_selector_changes() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>\
+             .box { color: rgb(10, 10, 10); }\
+             .box.hot { color: rgb(200, 10, 10); }\
+             #renamed .child { font-weight: 700; }\
+             [data-state='on'] .child { width: 42px; }\
+             [data-flag] { height: 17px; }\
+             </style></head><body>",
+        );
+        for i in 0..600 {
+            html.push_str(&format!(
+                "<div class='box' id='b{i}'><span class='child'>c{i}</span></div>"
+            ));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ".box { color: rgb(10, 10, 10); } \
+             .box.hot { color: rgb(200, 10, 10); } \
+             #renamed .child { font-weight: 700; } \
+             [data-state='on'] .child { width: 42px; } \
+             [data-flag] { height: 17px; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let b0 = doc.get_element_by_id("b0").unwrap();
+        let child = doc.element_children(b0)[0];
+
+        // Leaf class toggle.
+        doc.set_attribute(b0, "class", "box hot");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s1, "leaf class toggle");
+        assert_eq!(s1[&b0].color, crate::CssColor::rgb(200, 10, 10));
+        assert!(cache.last_recomputed() <= 2);
+
+        // ID change affects a descendant selector.
+        doc.set_attribute(b0, "id", "renamed");
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s2, "id change");
+        assert_eq!(s2[&child].font_weight, 700);
+        assert!(cache.last_recomputed() <= 2);
+
+        // Attribute value change affects a descendant selector.
+        doc.set_attribute(b0, "data-state", "on");
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s3, "attribute value change");
+        assert_eq!(s3[&child].width, LengthVal::Px(42.0));
+        assert!(cache.last_recomputed() <= 2);
+
+        // Attribute presence change affects the element itself.
+        doc.set_attribute(b0, "data-flag", "");
+        let s4 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s4, "attribute presence change");
+        assert_eq!(s4[&b0].height, LengthVal::Px(17.0));
+        assert!(cache.last_recomputed() <= 1);
+
+        // Removing the attribute reverts the match.
+        doc.remove_attribute(b0, "data-flag");
+        let s5 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s5, "attribute removal");
+        assert_ne!(s5[&b0].height, LengthVal::Px(17.0));
+    }
+
+    #[test]
+    fn incremental_delta_handles_sibling_combinators_and_attribute_pseudos() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>\
+             .x + .y { color: rgb(1, 2, 3); }\
+             .x + .y .leaf { font-weight: 700; }\
+             .hit ~ .item { width: 22px; }\
+             .hit ~ .item .leaf { height: 9px; }\
+             :dir(rtl) .dir-target { color: rgb(4, 5, 6); }\
+             </style></head><body><div id='p'>\
+             <span id='a' class='z'>a</span>\
+             <span id='b' class='y'>b<span id='leaf' class='leaf'>l</span></span>\
+             <span id='c' class='item'>c<span class='leaf'>l</span></span>\
+             <span id='d' class='item'>d<span class='leaf'>l</span></span>\
+             </div><div id='dir'><span id='dt' class='dir-target'>t</span></div>",
+        );
+        for i in 0..600 {
+            html.push_str(&format!("<div class='item' id='filler{i}'><span class='leaf'>f{i}</span></div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ".x + .y { color: rgb(1, 2, 3); } \
+             .x + .y .leaf { font-weight: 700; } \
+             .hit ~ .item { width: 22px; } \
+             .hit ~ .item .leaf { height: 9px; } \
+             :dir(rtl) .dir-target { color: rgb(4, 5, 6); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let leaf = doc.get_element_by_id("leaf").unwrap();
+        let c = doc.get_element_by_id("c").unwrap();
+        let d = doc.get_element_by_id("d").unwrap();
+        let dir = doc.get_element_by_id("dir").unwrap();
+        let dt = doc.get_element_by_id("dt").unwrap();
+
+        // `+` selector: changing the left-hand sibling restyles the next
+        // sibling and its descendant subject.
+        doc.set_attribute(a, "class", "x");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s1, "next sibling class");
+        assert_eq!(s1[&b].color, crate::CssColor::rgb(1, 2, 3));
+        assert_eq!(s1[&leaf].font_weight, 700);
+        // The sibling filter is a conservative bloom mask, so a following
+        // sibling may be recomputed too; the delta must still stay local.
+        assert!(cache.last_recomputed() <= 6);
+
+        // `~` selector: all following siblings and their subjects update.
+        doc.set_attribute(a, "class", "x hit");
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s2, "subsequent sibling class");
+        assert_eq!(s2[&c].width, LengthVal::Px(22.0));
+        assert_eq!(s2[&d].width, LengthVal::Px(22.0));
+        let c_leaf = doc.element_children(c)[0];
+        assert_eq!(s2[&c_leaf].height, LengthVal::Px(9.0));
+
+        // Attribute-driven ancestor pseudo-class (`:dir`).
+        doc.set_attribute(dir, "dir", "rtl");
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s3, "dir attribute pseudo");
+        assert_eq!(s3[&dt].color, crate::CssColor::rgb(4, 5, 6));
+        assert!(cache.last_recomputed() <= 2);
+    }
+
+    #[test]
+    fn incremental_delta_falls_back_for_state_relational_shadow_container_and_structural_changes() {
+        // State pseudo-class (`:checked`/`:disabled`) changes are not
+        // attribute-only: the full prepare path must stay exact.
+        let mut doc = parse_html(
+            "<body><input id='cb' type='checkbox'><label id='lb' for='cb'>L</label>\
+             <div id='anchor'><span id='flag' class='flag'></span></div>\
+             <div id='target' class='t'>T</div>\
+             <div id='box' class='box'><span id='child' class='child'>c</span></div></body>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "input:checked + label { color: rgb(1, 2, 3); } \
+             input:disabled { width: 31px; } \
+             #anchor:has(.flag) + #target { height: 44px; } \
+             .box { container-type: inline-size; } \
+             .box .child { color: rgb(10, 10, 10); } \
+             @container (min-width: 100px) { .box .child { color: rgb(9, 8, 7); } }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let cb = doc.get_element_by_id("cb").unwrap();
+        let lb = doc.get_element_by_id("lb").unwrap();
+        let target = doc.get_element_by_id("target").unwrap();
+        let box_id = doc.get_element_by_id("box").unwrap();
+        let child = doc.get_element_by_id("child").unwrap();
+
+        // `:checked` via attribute change.
+        doc.set_attribute(cb, "checked", "");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s1, "checked pseudo");
+        assert_eq!(s1[&lb].color, crate::CssColor::rgb(1, 2, 3));
+
+        // `:disabled` via attribute change.
+        doc.set_attribute(cb, "disabled", "");
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s2, "disabled pseudo");
+        assert_eq!(s2[&cb].width, LengthVal::Px(31.0));
+
+        // `:has()` relational selector: delta must refuse and stay exact.
+        doc.set_attribute(doc.get_element_by_id("flag").unwrap(), "class", "flag on");
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s3, "relational has");
+        assert_eq!(s3[&target].height, LengthVal::Px(44.0));
+
+        // Container size change combined with a class change.
+        let sizes: crate::container::Sizes = [(box_id, (120.0, 40.0))].into_iter().collect();
+        cache.update_sizes(sizes.clone());
+        doc.set_attribute(box_id, "class", "box alt");
+        let s4 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact_with_sizes(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &sizes,
+            &s4,
+            "container size change",
+        );
+        assert_eq!(s4[&child].color, crate::CssColor::rgb(9, 8, 7));
+
+        // Structural change (append) must fall back and stay exact.
+        let extra = doc.create_element("div", Namespace::Html, vec![("class".into(), "box".into())]);
+        doc.append_child(doc.body().unwrap(), extra);
+        let s5 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact_with_sizes(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &sizes,
+            &s5,
+            "structural append",
+        );
+
+        // Shadow trees disable the incremental path but stay exact.
+        let host = doc.get_element_by_id("anchor").unwrap();
+        let shadow = doc
+            .attach_shadow(ferrum_html::ShadowRoot {
+                host,
+                closed: false,
+                declarative: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+            })
+            .unwrap();
+        let slot = doc.create_element("slot", Namespace::Html, vec![]);
+        doc.append_child(shadow, slot);
+        doc.set_attribute(host, "class", "shadowed");
+        let s6 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact_with_sizes(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &sizes,
+            &s6,
+            "shadow tree change",
+        );
+    }
+
+    #[test]
+    fn incremental_delta_updates_motion_summary_and_transition_values() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>\
+             :root { --dur: 0s; --ink: rgb(1, 2, 3); }\
+             body.anim { --dur: 1s; --ink: rgb(9, 8, 7); }\
+             .item { color: var(--ink); transition: color var(--dur) linear; }\
+             </style></head><body>",
+        );
+        for i in 0..100 {
+            html.push_str(&format!("<div class='item' id='i{i}'>x</div>"));
+        }
+        for i in 0..600 {
+            html.push_str(&format!("<div class='plain' id='p{i}'>p</div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --dur: 0s; --ink: rgb(1, 2, 3); } \
+             body.anim { --dur: 1s; --ink: rgb(9, 8, 7); } \
+             .item { color: var(--ink); transition: color var(--dur) linear; } \
+             .plain { color: rgb(20, 20, 20); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let before = cache.compute(&doc, &sheets, vp, &state);
+        assert!(!cache.has_motion(), "0s transition must stay inert");
+        assert!(!before[&doc.get_element_by_id("i0").unwrap()].has_active_motion());
+
+        let body = doc.body().unwrap();
+        doc.set_attribute(body, "class", "anim");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "transition var toggle");
+        assert!(cache.has_motion(), "active transition must be reported");
+        assert!(after[&doc.get_element_by_id("i0").unwrap()].has_active_motion());
+        assert!(cache.last_recomputed() < after.len() / 2);
+
+        doc.set_attribute(body, "class", "");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &restored, "transition var restore");
+        assert!(!cache.has_motion(), "inert transition must clear motion summary");
+        assert!(!restored[&doc.get_element_by_id("i0").unwrap()].has_active_motion());
+    }
+
+    #[test]
+    fn incremental_delta_keeps_inherited_and_currentcolor_styles_exact() {
+        let doc_html = "<!doctype html><html><head><style>             :root { --ink: rgb(1, 2, 3); }             body { color: var(--ink); }             body.flip { --ink: rgb(9, 8, 7); }             .follow { color: inherit; }             .cur { color: currentcolor; }             .own { color: rgb(0, 0, 0); }             .revert { color: revert; }             </style></head><body>             <div id='follow' class='follow'>f</div>             <div id='cur' class='cur'>c</div>             <div id='own' class='own'>o</div>             <button id='btn' class='revert'>b</button>             </body></html>";
+        let mut doc = parse_html(doc_html);
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --ink: rgb(1, 2, 3); }              body { color: var(--ink); }              body.flip { --ink: rgb(9, 8, 7); }              .follow { color: inherit; }              .cur { color: currentcolor; }              .own { color: rgb(0, 0, 0); }              .revert { color: revert; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let body = doc.body().unwrap();
+        let follow = doc.get_element_by_id("follow").unwrap();
+        let cur = doc.get_element_by_id("cur").unwrap();
+        let own = doc.get_element_by_id("own").unwrap();
+        let revert = doc.get_element_by_id("btn").unwrap();
+        doc.set_attribute(body, "class", "flip");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "inherit/currentcolor");
+        assert_eq!(after[&follow].color, crate::CssColor::rgb(9, 8, 7));
+        assert_eq!(after[&cur].color, crate::CssColor::rgb(9, 8, 7));
+        assert_eq!(after[&own].color, crate::CssColor::rgb(0, 0, 0));
+        // `revert` falls back to the UA button color, not the parent color.
+        assert_eq!(after[&revert].color, crate::CssColor::rgb(0, 0, 0));
+    }
+
+    #[test]
+    fn incremental_delta_detects_unmarked_form_state_mutations() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>             option:checked { color: rgb(3, 4, 5); }             </style></head><body><select id='sel'>             <option id='o1' selected>one</option>             <option id='o2'>two</option>             </select>",
+        );
+        for i in 0..500 {
+            html.push_str(&format!("<div class='filler' id='f{i}'>x</div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet("option:checked { color: rgb(3, 4, 5); }"));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let o1 = doc.get_element_by_id("o1").unwrap();
+        let o2 = doc.get_element_by_id("o2").unwrap();
+        assert_eq!(cache.compute(&doc, &sheets, vp, &state)[&o1].color, crate::CssColor::rgb(3, 4, 5));
+        // Simulate `select_option`: it writes `option.selected` in place and
+        // only stamps the parent <select>.
+        doc.as_element_mut(o1).unwrap().selected = false;
+        doc.as_element_mut(o2).unwrap().selected = true;
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "unmarked option selection");
+        assert_ne!(after[&o1].color, crate::CssColor::rgb(3, 4, 5));
+        assert_eq!(after[&o2].color, crate::CssColor::rgb(3, 4, 5));
+    }
+
+    #[test]
+    fn incremental_delta_falls_back_when_interaction_state_changes() {
+        let mut doc = parse_html(
+            "<body><div id='host'><span id='a' class='a'>a</span><span id='b' class='b'>b</span></div></body>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".a:hover { color: rgb(1, 2, 3); }              .b:hover { width: 17px; }              .host:hover .a { font-weight: 700; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let mut state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let a = doc.get_element_by_id("host").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        state.hovered.insert(b);
+        doc.set_attribute(a, "class", "host");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "hover + attribute change");
+        assert_eq!(after[&b].width, LengthVal::Px(17.0));
+        // The next pass with unchanged interaction still works incrementally.
+        doc.set_attribute(b, "class", "b hot");
+        let next = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &next, "pass after hover change");
+    }
+
+    #[test]
+    fn incremental_delta_falls_back_for_display_none_and_svg_subtrees() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>             .box { color: rgb(1, 2, 3); }             .box.hide .hidden-child { display: none; }             .box.hide { width: 44px; }             .box svg { color: rgb(4, 5, 6); }             </style></head><body><div id='box' class='box'>             <span id='hidden' class='hidden-child'>h</span>             <svg id='icon' width='10' height='10'><rect id='rect' width='2' height='2'/></svg>             </div>",
+        );
+        for i in 0..500 {
+            html.push_str(&format!("<div class='filler' id='f{i}'>x</div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ".box { color: rgb(1, 2, 3); }              .box.hide .hidden-child { display: none; }              .box.hide { width: 44px; }              .box svg { color: rgb(4, 5, 6); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let box_id = doc.get_element_by_id("box").unwrap();
+        let hidden = doc.get_element_by_id("hidden").unwrap();
+
+        // Hiding a descendant makes the delta refuse and fall back cleanly.
+        doc.set_attribute(box_id, "class", "box hide");
+        let hidden_styles = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &hidden_styles, "hide descendant");
+        assert_eq!(hidden_styles[&hidden].display, Display::None);
+        assert_eq!(hidden_styles[&box_id].width, LengthVal::Px(44.0));
+
+        // Showing it again must materialize the descendant style again.
+        doc.set_attribute(box_id, "class", "box");
+        let shown = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &shown, "show descendant");
+        assert_ne!(shown[&hidden].display, Display::None);
+
+        // A changed subtree containing an <svg> element falls back.
+        doc.set_attribute(box_id, "class", "box svg-on");
+        let svg_styles = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &svg_styles, "svg subtree toggle");
+    }
+
+    #[test]
+    fn incremental_delta_falls_back_for_scoped_stylesheets() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>             @scope (.theme) { .item { color: rgb(7, 8, 9); } }             .item { color: rgb(1, 1, 1); }             </style></head><body><div id='wrap' class='wrap'>",
+        );
+        for i in 0..600 {
+            html.push_str(&format!("<div class='item' id='i{i}'>x</div>"));
+        }
+        html.push_str("</div></body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            "@scope (.theme) { .item { color: rgb(7, 8, 9); } }              .item { color: rgb(1, 1, 1); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let wrap = doc.get_element_by_id("wrap").unwrap();
+        let item = doc.get_element_by_id("i0").unwrap();
+        assert_eq!(
+            cache.compute(&doc, &sheets, vp, &state)[&item].color,
+            crate::CssColor::rgb(1, 1, 1)
+        );
+        doc.set_attribute(wrap, "class", "wrap theme");
+        let themed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &themed, "scope root class");
+        assert_eq!(themed[&item].color, crate::CssColor::rgb(7, 8, 9));
+    }
+
+    #[test]
+    fn incremental_delta_handles_container_style_queries_and_noop_passes() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>\
+             :root { --mode: off; }\
+             body.on { --mode: on; }\
+             .box { container-type: inline-size; }\
+             @container style(--mode: on) { .box .child { color: rgb(7, 8, 9); } }\
+             .box .child { color: rgb(1, 1, 1); }\
+             </style></head><body><div class='box' id='box'><span class='child' id='child'>c</span></div>",
+        );
+        for i in 0..600 {
+            html.push_str(&format!("<div class='box' id='b{i}'><span class='child'>c{i}</span></div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --mode: off; } \
+             body.on { --mode: on; } \
+             .box { container-type: inline-size; } \
+             .box .child { color: rgb(1, 1, 1); } \
+             @container style(--mode: on) { .box .child { color: rgb(7, 8, 9); } }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let child = doc.get_element_by_id("child").unwrap();
+        let body = doc.body().unwrap();
+        doc.set_attribute(body, "class", "on");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "container style query");
+        assert_eq!(after[&child].color, crate::CssColor::rgb(7, 8, 9));
+
+        // A pass with no DOM mutation returns the cached styles without
+        // recomputing anything.
+        let noop = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &noop, "noop pass");
+        assert_eq!(cache.last_recomputed(), 0);
     }
 }
