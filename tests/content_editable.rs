@@ -542,6 +542,88 @@ fn contenteditable_caret_is_painted_and_moves() {
 }
 
 #[test]
+fn contenteditable_caret_paints_with_text_transform_and_multibyte_text() {
+    // Regression for the review critical: a fallback run window in the second
+    // word used to slice through a UTF-8 character and panic in paint.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <div id="ed" contenteditable="true" style="width:420px;height:60px;font-size:24px;line-height:32px;color:#112233;background:#fff;text-transform:uppercase">привет мир</div>
+        </body>"#,
+    );
+    p.eval("var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, 9)");
+    p.app.render_and_present(&mut p.window);
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let rect = {
+        let tab = p.app.cur_tab();
+        let id = tab.doc().unwrap().get_element_by_id("ed").unwrap();
+        tab.layout.as_ref().unwrap().node_bounds[&id]
+    };
+    let scan = |p: &Page| -> Option<usize> {
+        let w = p.app.painter.width as usize;
+        let h = p.app.painter.height as usize;
+        let left = (vp.x + rect.x).floor().max(0.0) as usize;
+        let right = (vp.x + rect.x + rect.width).ceil().max(0.0) as usize;
+        let top = (vp.y + rect.y).floor().max(0.0) as usize;
+        let bottom = (vp.y + rect.y + rect.height).ceil().max(0.0) as usize;
+        let mut found = None;
+        for y in top..bottom.min(h) {
+            for x in left..right.min(w) {
+                if p.app.painter.pixels[y * w + x] & 0x00ff_ffff == 0x0011_2233 {
+                    found = Some(x);
+                }
+            }
+        }
+        found
+    };
+    let x_start = scan(&p).expect("caret must paint in the uppercased Cyrillic text");
+    p.key(Key::End, 35, Modifiers::default(), None);
+    p.app.render_and_present(&mut p.window);
+    let x_end = scan(&p).expect("caret must paint at the end of the transformed text");
+    assert!(
+        x_end > x_start,
+        "caret should move right across the transformed text: {x_start} -> {x_end}"
+    );
+
+    // Lowercase, capitalize and emoji text must also lay out a caret without
+    // panicking or mapping to a non-boundary offset.
+    for (transform, text, offset) in [
+        ("lowercase", "ПРИВЕТ МИР", 9),
+        ("capitalize", "привет мир", 9),
+        ("none", "😀 мир", 5),
+    ] {
+        let mut q = Page::new(&format!(
+            r#"<!doctype html><body style="margin:0;background:#fff"><div id="ed" contenteditable="true" style="width:420px;height:60px;font-size:24px;line-height:32px;color:#112233;background:#fff;text-transform:{transform}">{text}</div></body>"#
+        ));
+        q.eval(&format!(
+            "var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, {offset})"
+        ));
+        q.app.render_and_present(&mut q.window);
+        let vp = q.app.chrome_layout.webpage_viewport;
+        let rect = {
+            let tab = q.app.cur_tab();
+            let id = tab.doc().unwrap().get_element_by_id("ed").unwrap();
+            tab.layout.as_ref().unwrap().node_bounds[&id]
+        };
+        let mut painted = false;
+        let w = q.app.painter.width as usize;
+        let h = q.app.painter.height as usize;
+        let left = (vp.x + rect.x).floor().max(0.0) as usize;
+        let right = (vp.x + rect.x + rect.width).ceil().max(0.0) as usize;
+        let top = (vp.y + rect.y).floor().max(0.0) as usize;
+        let bottom = (vp.y + rect.y + rect.height).ceil().max(0.0) as usize;
+        'outer: for y in top..bottom.min(h) {
+            for x in left..right.min(w) {
+                if q.app.painter.pixels[y * w + x] & 0x00ff_ffff == 0x0011_2233 {
+                    painted = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(painted, "caret must paint for text-transform:{transform}");
+    }
+}
+
+#[test]
 fn contenteditable_up_down_preserves_goal_x_and_shift_selection() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">

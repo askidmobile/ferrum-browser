@@ -675,6 +675,7 @@ fn paint_placed_clip(
         let sy = vp.y + caret.y * z - params.scroll_y;
         let color = crate::content_editable::content_editable_caret_color(
             params.layout,
+            params.doc,
             params.styles,
             params.focused_node,
             caret,
