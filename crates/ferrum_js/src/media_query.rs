@@ -158,7 +158,7 @@ pub(crate) fn install_screen(rt: &mut JsRuntime) {
         && let Some(JsVal::Object(et_ctor)) =
             rt.heap[et_proto.0].props.get("constructor").map(|s| s.value.clone())
     {
-        rt.heap[orient_ctor.0].proto = Some(et_ctor);
+        rt.heap[orient_ctor.0].set_proto(Some(et_ctor));
     }
     rt.set_hidden(proto, "onchange", JsVal::Null);
     let ty = rt.alloc_native_fn("get type", |rt, this, _| {
@@ -194,7 +194,7 @@ pub(crate) fn install_screen(rt: &mut JsRuntime) {
     rt.queries.landscape = Some(is_landscape(rt));
     let global = JsVal::Object(rt.global_obj);
     if let Ok(JsVal::Object(screen)) = rt.get_prop(&global, "screen") {
-        rt.heap[screen.0].proto = Some(screen_proto);
+        rt.heap[screen.0].set_proto(Some(screen_proto));
         rt.heap[screen.0].props.remove("orientation");
     }
     let get = rt.alloc_native_fn("get orientation", |rt, this, _| {
@@ -204,7 +204,7 @@ pub(crate) fn install_screen(rt: &mut JsRuntime) {
             (JsVal::Object(recv), Ok(JsVal::Object(scr))) if *recv == scr
         ) || matches!(
             (&this, rt.dom_interfaces.get("Screen")),
-            (JsVal::Object(recv), Some(&sp)) if rt.heap[recv.0].proto == Some(sp)
+            (JsVal::Object(recv), Some(&sp)) if rt.heap[recv.0].proto() == Some(sp)
         );
         if !is_screen {
             return Err(rt.throw_str("TypeError: Illegal invocation"));

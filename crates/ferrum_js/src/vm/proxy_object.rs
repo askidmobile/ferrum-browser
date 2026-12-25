@@ -100,7 +100,7 @@ impl JsRuntime {
     }
     pub(super) fn object_prototype(&mut self, id: ObjId) -> ResultOf<Option<ObjId>> {
         let Some((target, handler)) = self.proxy_pair(id)? else {
-            return Ok(self.heap[id.0].proto);
+            return Ok(self.heap[id.0].proto());
         };
         let Some(f) = self.trap(handler, "getPrototypeOf")? else {
             return self.object_prototype(target);

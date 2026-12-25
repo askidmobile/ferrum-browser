@@ -2985,7 +2985,8 @@ fn create_unframed_realm(
         _ => ObjId::new(0),
     };
     if doc_obj.0 != 0 {
-        rt.heap[doc_obj.0].proto = Some(crate::interfaces::prototype_for(rt, sub_doc));
+        let proto = Some(crate::interfaces::prototype_for(rt, sub_doc));
+        rt.heap[doc_obj.0].set_proto(proto);
     }
     if let Some(Some(slot)) = rt.realms.slots.get_mut(new_id as usize) {
         slot.meta.global_obj = global_obj;

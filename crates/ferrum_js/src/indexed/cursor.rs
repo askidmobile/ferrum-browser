@@ -232,7 +232,7 @@ fn get(rt: &mut JsRuntime, this: JsVal, k: &str) -> ResultVal {
 pub(super) fn install(rt: &mut JsRuntime) {
     let (_, p) = interface(rt, "IDBCursor", false);
     let (_, v) = interface(rt, "IDBCursorWithValue", false);
-    rt.heap[v.0].proto = Some(p);
+    rt.heap[v.0].set_proto(Some(p));
     getters!(
         rt,
         p,

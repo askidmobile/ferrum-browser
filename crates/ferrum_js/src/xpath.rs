@@ -603,7 +603,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         if let Some(JsVal::Object(arr_id)) = rt.heap[oid.0].props.get(SLOT_RESULT_NODES).map(|s| &s.value)
             && let ObjectKind::Array(items) = &rt.heap[arr_id.0].kind
         {
-            return Ok(items.first().cloned().unwrap_or(JsVal::Null));
+            return Ok(items.get(0).unwrap_or(JsVal::Null));
         }
         Ok(JsVal::Null)
     });
@@ -657,7 +657,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             rt.heap[oid.0].props.get(SLOT_RESULT_NODES).map(|s| &s.value)
             && let ObjectKind::Array(items) = &rt.heap[arr_id.0].kind
         {
-            items.get(idx).cloned()
+            items.get(idx)
         } else {
             None
         };
@@ -680,7 +680,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             rt.heap[oid.0].props.get(SLOT_RESULT_NODES).map(|s| &s.value)
             && let ObjectKind::Array(items) = &rt.heap[arr_id.0].kind
         {
-            return Ok(items.get(idx).cloned().unwrap_or(JsVal::Null));
+            return Ok(items.get(idx).unwrap_or(JsVal::Null));
         }
         Ok(JsVal::Null)
     });

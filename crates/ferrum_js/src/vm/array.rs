@@ -31,8 +31,8 @@ pub(crate) fn delete(rt: &mut JsRuntime, id: ObjId, key: &str) -> bool {
     let Some(i) = index(key) else { return false };
     let target = &mut rt.heap[id.0];
     let cleared = if let ObjectKind::Array(items) = &mut target.kind {
-        if let Some(slot) = items.get_mut(i) {
-            *slot = JsVal::Undefined;
+        if i < items.len() {
+            items.set_value(i, JsVal::Undefined);
             true
         } else {
             false
@@ -148,7 +148,7 @@ fn fill(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         && let ObjectKind::Array(items) = &mut o.kind
         && end <= items.len()
     {
-        items[start..end].fill(val);
+        items.fill(start, end, val);
     } else {
         for i in start..end {
             rt.check_budget()?;
@@ -220,7 +220,7 @@ fn element(rt: &mut JsRuntime, target: &JsVal, i: usize) -> Result<Option<JsVal>
         && rt.heap[id.0].props.is_empty()
     {
         if i < items.len() && rt.heap[id.0].array_holes().binary_search(&i).is_err() {
-            return Ok(Some(items[i].clone()));
+            return Ok(Some(items.get(i).unwrap()));
         }
     }
     // HasProperty is observable on proxies. A resizable view may also
@@ -335,7 +335,8 @@ fn move_items(
         && let ObjectKind::Array(a) = &mut o.kind
         && a.len() == n
     {
-        a.splice(start..start + count, insert.iter().cloned());
+        a.as_vec_mut()
+            .splice(start..start + count, insert.iter().cloned());
         return Ok(());
     }
     if add < count {
@@ -503,7 +504,7 @@ fn plain_search(rt: &JsRuntime, target: &JsVal, end: usize) -> Option<ObjId> {
     if !obj.has_holes() {
         return Some(id);
     }
-    let mut parent = obj.proto;
+    let mut parent = obj.proto();
     for _ in 0..8 {
         let Some(next) = parent else { return Some(id) };
         let obj = &rt.heap[next.0];
@@ -515,7 +516,7 @@ fn plain_search(rt: &JsRuntime, target: &JsVal, end: usize) -> Option<ObjId> {
         if obj.props.iter().any(|(k, _)| index(k).is_some()) {
             return None;
         }
-        parent = obj.proto;
+        parent = obj.proto();
     }
     None
 }
@@ -584,9 +585,10 @@ fn search(
             let hit = if hole {
                 includes && matches!(needle, JsVal::Undefined)
             } else {
-                items[i].strict_eq(needle)
+                let v = items.get(i).unwrap();
+                v.strict_eq(needle)
                     || includes
-                        && matches!((&items[i],needle),(JsVal::Number(a),JsVal::Number(b)) if a.is_nan()&&b.is_nan())
+                        && matches!((&v,needle),(JsVal::Number(a),JsVal::Number(b)) if a.is_nan()&&b.is_nan())
             };
             if hit {
                 return Ok(if includes {

@@ -94,7 +94,7 @@ fn dense_join(
             let sep_bytes = separator.len();
             let mut total = sep_bytes.saturating_mul(len.saturating_sub(1));
             let mut all_ascii = true;
-            for slot in items {
+            for slot in items.iter() {
                 match slot {
                     JsVal::Str(s) => {
                         if let Some(n) = s.ascii_len() {
@@ -126,7 +126,7 @@ fn dense_join(
                             text.push_str(separator);
                         }
                         if let JsVal::Str(s) = slot {
-                            text.push_str(s);
+                            text.push_str(&s);
                         }
                     }
                     AsciiStep::Done(JsVal::Str(JsString::from_ascii_owned(text)))
@@ -155,19 +155,23 @@ fn dense_join(
             let ObjectKind::Array(items) = &o.kind else {
                 return Ok(None);
             };
-            for slot in &items[i..end] {
+            for j in i..end {
+                let Some(slot) = items.get(j) else {
+                    status = DenseStep::Fallback;
+                    break;
+                };
                 if !first && !out.push(separator) {
                     status = DenseStep::Overflow;
                     break;
                 }
                 first = false;
                 let ok = match slot {
-                    JsVal::Str(s) => out.push(s),
+                    JsVal::Str(s) => out.push(&s),
                     JsVal::Number(n) => {
-                        let text = crate::vm::format_js_number(*n);
+                        let text = crate::vm::format_js_number(n);
                         out.push_text(&text)
                     }
-                    JsVal::Bool(b) => out.push_text(if *b { "true" } else { "false" }),
+                    JsVal::Bool(b) => out.push_text(if b { "true" } else { "false" }),
                     JsVal::Null | JsVal::Undefined => true,
                     _ => {
                         status = DenseStep::Fallback;

@@ -204,13 +204,13 @@ pub(crate) fn event_target(rt: &mut JsRuntime) -> ObjId {
     crate::events::methods(rt, target);
     crate::profiler::install(rt, target);
     if let Some(&perf) = rt.dom_interfaces.get("Performance") {
-        rt.heap[perf.0].proto = Some(target);
+        rt.heap[perf.0].set_proto(Some(target));
         if let Some(JsVal::Object(perf_ctor)) =
             rt.heap[perf.0].props.get("constructor").map(|s| s.value.clone())
             && let Some(JsVal::Object(et_ctor)) =
                 rt.heap[target.0].props.get("constructor").map(|s| s.value.clone())
         {
-            rt.heap[perf_ctor.0].proto = Some(et_ctor);
+            rt.heap[perf_ctor.0].set_proto(Some(et_ctor));
         }
     }
     target
@@ -220,7 +220,7 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     let target = event_target(rt);
     crate::media_query::install_screen(rt);
     let node = rt.dom_proto;
-    rt.heap[node.0].proto = Some(target);
+    rt.heap[node.0].set_proto(Some(target));
     rt.set_prop_raw(node, "constructor", JsVal::Object(node_ctor));
     interface(rt, "Attr", node);
     interface(rt, "NamedNodeMap", rt.object_proto);
@@ -443,12 +443,13 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     interface(rt, "DocumentType", node);
     interface(rt, "Selection", rt.object_proto);
     let window = interface(rt, "Window", target);
-    rt.heap[rt.global_obj.0].proto = Some(window);
+    rt.heap[rt.global_obj.0].set_proto(Some(window));
     descriptors(rt);
     let cur_realm = rt.realms.current;
     for (&id, &obj) in &rt.dom_wrappers {
         if rt.heap[obj.0].realm == cur_realm {
-            rt.heap[obj.0].proto = Some(prototype_for(rt, id));
+            let proto = Some(prototype_for(rt, id));
+            rt.heap[obj.0].set_proto(proto);
         }
     }
     let prototypes: Vec<_> = rt.dom_interfaces.values().copied().collect();

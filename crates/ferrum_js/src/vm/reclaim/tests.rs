@@ -134,17 +134,26 @@ fn budget_overflow_and_non_inert_values_are_reclaimed_immediately() {
         JsVal::symbol("unique"),
         JsVal::str("z".repeat(MAX_BUFFER_BYTES)),
     ] {
-        let mut item = JsObject::new(None, ObjectKind::Array(vec![value]));
+        let mut item = JsObject::new(
+            None,
+            ObjectKind::Array(crate::value::ArrayPayload::from_values(vec![value])),
+        );
         q.detach(&mut item, false);
         assert!(!q.busy());
     }
     let value = JsVal::str("x".repeat(8192));
     for _ in 0..MAX_BYTES / 8192 + 1 {
-        let mut item = JsObject::new(None, ObjectKind::Array(vec![value.clone()]));
+        let mut item = JsObject::new(
+            None,
+            ObjectKind::Array(crate::value::ArrayPayload::from_values(vec![value.clone()])),
+        );
         q.detach(&mut item, false);
     }
     assert!(q.bytes <= MAX_BYTES && q.bytes > MAX_BYTES - MAX_BUFFER_BYTES);
-    let mut excess = JsObject::new(None, ObjectKind::Array(vec![value]));
+    let mut excess = JsObject::new(
+        None,
+        ObjectKind::Array(crate::value::ArrayPayload::from_values(vec![value])),
+    );
     q.detach(&mut excess, false);
     assert!(matches!(excess.kind, ObjectKind::Array(ref items) if items.len()==1));
     let count = q.work.len();
