@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### Google legacy: процентные колонки таблиц, `cellpadding`, legacy-выравнивание и высота футера
+
+- `crates/ferrum_layout/src/layout/table.rs`: в auto-таблицах процентные ширины колонок/ячеек считаются долями собственной использованной ширины таблицы (ширина из не-процентного содержимого ограничивается containing block; при сумме процентов ≥100% остаток распределяется последовательно). `form table` на фикстурах Google: 1012/1004 px (Chrome 159) вместо 1162/1158.
+- `crates/ferrum_css/src/style.rs`: `cellpadding` таблицы маппится в presentational-подсказку padding ячеек `td`/`th` (0 → 0px, авторские правила и inline-стили приоритетнее, вложенные таблицы без атрибута сохраняют UA 1px); дублирующая правка padding в layout удалена. `getComputedStyle(td).padding*` совпадает с Chrome.
+- `crates/ferrum_css/src/style.rs`, `crates/ferrum_css/src/ua.rs`, `crates/ferrum_js/src/declarations.rs`: добавлены legacy-значения `TextAlign::WebkitLeft/WebkitCenter/WebkitRight` (сериализуются как `-webkit-*`); presentational `align` и UA `center` используют их, на `table` они нормализуются в `start` (как в Blink). `table` больше не задаёт UA `text-align:left` и наследует выравнивание.
+- `crates/ferrum_layout/src/layout.rs`, `crates/ferrum_layout/src/layout/table.rs`, `crates/ferrum_layout/src/box_model.rs`: legacy-центрирование блочных таблиц по `-webkit-center` выполняется сдвигом в layout (с `ReuseCtx::centered` для инкрементального переиспользования), без подмены computed-маргиналов на `auto`: `getComputedStyle(table).marginLeft/Right` = `0px`, центрирование сохранено (включая явную ширину/`margin:0`).
+- `crates/ferrum_layout/src/layout.rs`: нижний margin последнего блочного ребёнка при ненулевом `min-height`: если высоту определяет `min-height` (контент ниже минимума), margin поглощается минимумом как в Blink; иначе margin схлопывается наружу. Высота `body`/`center` на фикстурах Google совпадает с Chrome в пределах 1 px (443.93/383.93 и 441.93/381.93 против 444.47/384.47 и 442.47/382.47).
+- Тесты: `tests/visual_fixture_regressions.rs` — убраны `*`-пропуски и нормализация `text-align`; проверяются ширина и margin-поля таблицы, padding/выравнивание ячеек, высоты `body`/`center`, точные `-webkit-center`/`-webkit-left`/`start`. `ferrum_layout` `html_center_alignment_reaches_a_table_inside_a_form` — ширина 480 px, позиция query и центрирование таблицы с явным `margin:0` (сверено с Chrome 159).
+
 ### Память JS и GC: точный учёт, панель «Куча JS» и root-set аудит
 
 - `crates/ferrum_js/src/value/arena.rs`, `value/slots.rs`, `value/string.rs`: `HeapArena::stats` (`HeapArenaStats`: страницы, физические/логические слоты, high-water `peak_live_slots`/`peak_pages`, байты страниц), `Slots::accounted_bytes` (capacity малых таблиц и записи/индекс продвинутых), `JsString::allocation_ptr` для дедупликации строк; `HeapArena::for_each_live` обходит только занятые слоты.

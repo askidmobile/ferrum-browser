@@ -782,7 +782,7 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             .as_deref()
             .map(|cp| cp.css_text())
             .unwrap_or_else(|| "none".into()),
-        "text-align" => keyword(s.text_align),
+        "text-align" => s.text_align.css_text().to_owned(),
         "vertical-align" => match &s.vertical_align {
             ferrum_css::VerticalAlign::Offset(ferrum_css::LengthVal::Percent(p)) => format!("{p}%"),
             ferrum_css::VerticalAlign::Offset(v) => px(v.resolve_or(s.line_height,0.)),

@@ -249,6 +249,12 @@ pub enum TextAlign {
     Center,
     Right,
     Justify,
+    /// Blink's legacy `-webkit-*` aliases. They serialize verbatim and
+    /// `-webkit-center` additionally centers block-level tables; `physical`
+    /// maps them to the matching standard alignment for rendering.
+    WebkitLeft,
+    WebkitCenter,
+    WebkitRight,
 }
 
 impl TextAlign {
@@ -256,7 +262,28 @@ impl TextAlign {
         match (self, rtl) {
             (Self::Start, false) | (Self::End, true) => Self::Left,
             (Self::Start, true) | (Self::End, false) => Self::Right,
+            (Self::WebkitLeft, _) => Self::Left,
+            (Self::WebkitCenter, _) => Self::Center,
+            (Self::WebkitRight, _) => Self::Right,
             _ => self,
+        }
+    }
+
+    pub fn is_webkit(self) -> bool {
+        matches!(self, Self::WebkitLeft | Self::WebkitCenter | Self::WebkitRight)
+    }
+
+    pub fn css_text(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::End => "end",
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::Justify => "justify",
+            Self::WebkitLeft => "-webkit-left",
+            Self::WebkitCenter => "-webkit-center",
+            Self::WebkitRight => "-webkit-right",
         }
     }
 }
@@ -884,9 +911,6 @@ pub struct StyleData {
     leading: FontLineHeight,
     pub letter_spacing: f32,
     pub text_align: TextAlign,
-    // HTML center alignment can cross a form or another block wrapper.
-    // Plain CSS text-align:center alone does not align block tables.
-    pub(crate) legacy_center: bool,
     pub direction_rtl: bool,
     pub unicode_bidi: UnicodeBidi,
     pub underline: bool,
@@ -1092,7 +1116,6 @@ impl Default for StyleData {
             leading: FontLineHeight::Normal,
             letter_spacing: 0.0,
             text_align: TextAlign::Start,
-            legacy_center: false,
             direction_rtl: false,
             unicode_bidi: UnicodeBidi::Normal,
             underline: false,
@@ -1460,7 +1483,6 @@ impl ComputedStyle {
             leading: parent.leading,
             letter_spacing: parent.letter_spacing,
             text_align: parent.text_align,
-            legacy_center: parent.legacy_center,
             direction_rtl: parent.direction_rtl,
             underline: parent.underline,
             line_through: parent.line_through,
@@ -2229,7 +2251,6 @@ pub(crate) fn inherited_only_color_diff(old: &ComputedStyle, new: &ComputedStyle
         && old.leading == new.leading
         && old.letter_spacing == new.letter_spacing
         && old.text_align == new.text_align
-        && old.legacy_center == new.legacy_center
         && old.direction_rtl == new.direction_rtl
         && old.underline == new.underline
         && old.explicit_decoration_inherit == new.explicit_decoration_inherit
@@ -2302,11 +2323,6 @@ fn compute_node<'a, 'b>(
     }
     crate::variables::begin_tracking();
     let mut style = ComputedStyle::inherit_from(parent_style);
-    if parent_style.legacy_center && el.namespace == ferrum_html::Namespace::Html && el.tag_name == "table" {
-        // Apply before declarations, so explicit author margins still win.
-        style.margin_left = LengthVal::Auto;
-        style.margin_right = LengthVal::Auto;
-    }
     dbg_mark!(0);
     let mut matched: Vec<MatchedDecl<'_>> = Vec::with_capacity(32);
 
@@ -2383,7 +2399,22 @@ fn compute_node<'a, 'b>(
     }
 
     // 2. HTML presentational attributes
-    let pres_decls = extract_presentational_attrs(el);
+    let mut pres_decls = extract_presentational_attrs(el);
+    // The table's `cellpadding` attribute maps to the padding of its cells.
+    // It is a presentational hint (below author rules) and does not affect
+    // nested tables without their own attribute.
+    if el.namespace == ferrum_html::Namespace::Html
+        && matches!(el.tag_name.as_str(), "td" | "th")
+        && let Some(pad) = table_cellpadding(doc, node)
+    {
+        for property in ["padding-top", "padding-right", "padding-bottom", "padding-left"] {
+            pres_decls.push(Declaration {
+                property: property.to_owned(),
+                value: format!("{pad}px"),
+                important: false,
+            });
+        }
+    }
     for (di, d) in pres_decls.iter().enumerate() {
         matched.push(MatchedDecl {
             key: (1, 0, 0, 0, Specificity(0, 0, 0), 0, di as u16),
@@ -2921,8 +2952,14 @@ fn compute_node<'a, 'b>(
         );
     }
     dbg_mark!(2);
-    if el.namespace == ferrum_html::Namespace::Html && el.tag_name == "center" {
-        style.legacy_center = style.text_align == TextAlign::Center;
+    // Blink normalizes the legacy `-webkit-*` alignment aliases to `start`
+    // on the `table` element itself; the alias still centers the table as a
+    // block child of its parent.
+    if el.namespace == ferrum_html::Namespace::Html
+        && el.tag_name == "table"
+        && style.text_align.is_webkit()
+    {
+        style.text_align = TextAlign::Start;
     }
     style.own_color = own_color;
     style.color_ambiguous = color_ambiguous;
@@ -3344,13 +3381,67 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
         }
     }
     if let Some(al) = el.get_attr("align") {
-        out.push(Declaration {
-            property: String::from("text-align"),
-            value: al.to_owned(),
-            important: false,
-        });
+        let low = al.trim().to_ascii_lowercase();
+        let mapped = match low.as_str() {
+            "left" => Some("-webkit-left"),
+            "center" | "middle" => Some("-webkit-center"),
+            "right" => Some("-webkit-right"),
+            "justify" => Some("justify"),
+            _ => None,
+        };
+        if let Some(value) = mapped {
+            out.push(Declaration {
+                property: String::from("text-align"),
+                value: value.to_owned(),
+                important: false,
+            });
+        }
+        if tag == "table" && matches!(low.as_str(), "center" | "middle") {
+            for property in ["margin-left", "margin-right"] {
+                out.push(Declaration {
+                    property: property.to_owned(),
+                    value: String::from("auto"),
+                    important: false,
+                });
+            }
+        }
     }
     out
+}
+
+/// Parsed `cellpadding` of the nearest ancestor `<table>`, if any. Invalid
+/// values clamp to zero like Blink; an empty attribute keeps the UA default.
+fn table_cellpadding(doc: &Document, node: NodeId) -> Option<f32> {
+    let mut parent = doc.nodes[node.0].parent;
+    while let Some(id) = parent {
+        if let Some(el) = doc.as_element(id) {
+            if el.namespace == ferrum_html::Namespace::Html && el.tag_name == "table" {
+                let raw = el.get_attr("cellpadding")?.trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                let bytes = raw.as_bytes();
+                let mut end = 0;
+                if matches!(bytes.first(), Some(b'+') | Some(b'-')) {
+                    end = 1;
+                }
+                let digits = end;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_digit() || bytes[end] == b'.')
+                {
+                    end += 1;
+                }
+                let value = if end > digits {
+                    raw[..end].parse::<f32>().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                return Some(value.max(0.0));
+            }
+        }
+        parent = doc.nodes[id.0].parent;
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -4944,14 +5035,16 @@ fn apply_declaration(
             }
         }
         "text-align" => {
-            st.legacy_center = false;
-            st.text_align = match val.to_ascii_lowercase().as_str() {
+            st.text_align = match val.trim().to_ascii_lowercase().as_str() {
                 "left" => TextAlign::Left,
                 "start" => TextAlign::Start,
                 "center" => TextAlign::Center,
                 "right" => TextAlign::Right,
                 "end" => TextAlign::End,
                 "justify" => TextAlign::Justify,
+                "-webkit-left" => TextAlign::WebkitLeft,
+                "-webkit-center" => TextAlign::WebkitCenter,
+                "-webkit-right" => TextAlign::WebkitRight,
                 _ => st.text_align,
             };
         }
