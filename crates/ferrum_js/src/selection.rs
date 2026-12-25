@@ -701,6 +701,51 @@ pub(crate) fn dispatch_pending(rt: &mut JsRuntime) {
     }
 }
 
+/// Snapshot of the live selection range for `doc_root`, if it has one.
+pub(crate) fn document_range(rt: &JsRuntime, doc_root: NodeId) -> Option<RangeState> {
+    let idx = rt
+        .selections
+        .iter()
+        .position(|s| s.doc_root == Some(doc_root))?;
+    state_range(rt, idx)
+}
+
+/// Index of the live `RangeState` backing the selection for `doc_root`.
+pub(crate) fn document_range_index(rt: &JsRuntime, doc_root: NodeId) -> Option<usize> {
+    let idx = rt
+        .selections
+        .iter()
+        .position(|s| s.doc_root == Some(doc_root))?;
+    let range_idx = rt.selections.get(idx)?.range_idx?;
+    let r = rt.ranges.get(range_idx)?;
+    (node_exists(rt, r.start_container) && node_exists(rt, r.end_container))
+        .then_some(range_idx)
+}
+
+/// Sets the document selection range (creating its slot when needed) and
+/// returns the range index that now backs it.
+pub(crate) fn set_document_range(
+    rt: &mut JsRuntime,
+    doc_root: NodeId,
+    start_container: NodeId,
+    start_offset: usize,
+    end_container: NodeId,
+    end_offset: usize,
+    backward: bool,
+) -> Option<usize> {
+    let idx = ensure_slot(rt, doc_root);
+    set_range(
+        rt,
+        idx,
+        start_container,
+        start_offset,
+        end_container,
+        end_offset,
+        backward,
+    );
+    rt.selections[idx].range_idx
+}
+
 /// Drops selection state whose live JS object did not survive GC and clears
 /// live ranges/selections that reference arena slots reclaimed by GC.
 pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {

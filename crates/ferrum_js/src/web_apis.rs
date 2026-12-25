@@ -37,6 +37,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
         crate::interfaces::event_target(rt);
         crate::events::install_window(rt);
         crate::events::install(rt);
+        crate::clipboard_events::install(rt);
         codecs::install(rt);
         install_navigator(rt);
         rt.set_global_fn("fetch", crate::requests::fetch);
@@ -60,6 +61,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     install_dom_and_document(rt);
     crate::images::install(rt);
     crate::events::install(rt);
+    crate::clipboard_events::install(rt);
     codecs::install(rt);
     audio::install(rt);
     crate::media_query::install(rt);
@@ -4170,6 +4172,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     crate::interfaces::install(rt, node_global);
     crate::character_data::install(rt);
     crate::selection::install(rt);
+    crate::editing::install(rt);
     crate::components::install(rt);
     crate::view::install_document(rt);
     crate::forms::install(rt);
@@ -8305,6 +8308,8 @@ pub struct DomEventInit {
     pub repeat: bool,
     pub input_type: String,
     pub data: Option<String>,
+    /// Optional `InputEvent.dataTransfer` (clipboard paste/cut payload).
+    pub data_transfer: Option<ObjId>,
     pub submitter: Option<NodeId>,
     pub related_target: Option<NodeId>,
     pub movement: (f32, f32),
@@ -8405,6 +8410,9 @@ pub fn dispatch_dom_event(
     if !init.input_type.is_empty() {
         rt.set_prop_raw(ev_obj, "inputType", JsVal::str(init.input_type));
         rt.set_prop_raw(ev_obj, "data", init.data.map(JsVal::str).unwrap_or(JsVal::Null));
+    }
+    if let Some(dt) = init.data_transfer {
+        rt.set_prop_raw(ev_obj, "dataTransfer", JsVal::Object(dt));
     }
     if init.event_type == "submit" {
         let submitter = init.submitter.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null);

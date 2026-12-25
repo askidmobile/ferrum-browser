@@ -73,6 +73,9 @@ pub(crate) struct State {
     fields: HashMap<ObjId, HashSet<String>>,
     exposed: HashMap<ObjId, HashSet<String>>,
     brands: HashMap<ObjId, &'static str>,
+    /// Internal brand slots for non-event Web IDL objects (DataTransfer,
+    /// DataTransferItem, DataTransferItemList). Never user properties.
+    pub(crate) webidl: HashMap<ObjId, &'static str>,
     pub(crate) storage: HashMap<ObjId, web_storage::Details>,
     counters: HashMap<ObjId, progress::Counters>,
     signals: HashMap<ObjId, Signal>,
@@ -164,6 +167,7 @@ impl State {
         self.fields.retain(|o, _| marked[o.0]);
         self.exposed.retain(|o, _| marked[o.0]);
         self.brands.retain(|o, _| marked[o.0]);
+        self.webidl.retain(|o, _| marked[o.0]);
         self.counters.retain(|o,_|marked[o.0]);
         self.storage.retain(|o, _| marked[o.0]);
     }
@@ -1567,7 +1571,7 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
         let Some(p) = proto else { break; };
         for name in [
             "MouseEvent", "KeyboardEvent", "PointerEvent", "WheelEvent", "FocusEvent",
-            "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent", "ProgressEvent",
+            "InputEvent", "ClipboardEvent", "SubmitEvent", "CustomEvent", "UIEvent", "ProgressEvent",
             "StorageEvent", "MessageEvent", "MediaQueryListEvent", "CloseEvent",
             "ErrorEvent", "HashChangeEvent", "PopStateEvent", "TransitionEvent",
             "AnimationEvent", "FormDataEvent", "Event",
@@ -1703,6 +1707,25 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let interface = event_interface_for(rt, ev);
     set_event_brand(rt, ev, interface);
     apply_event_defaults(rt, ev, interface);
+    if matches!(interface, "ClipboardEvent" | "InputEvent")
+        && let Some(opts @ JsVal::Object(_)) = args.get(1)
+    {
+        let key = if interface == "ClipboardEvent" {
+            "clipboardData"
+        } else {
+            "dataTransfer"
+        };
+        let value = rt.get_prop(opts, key)?;
+        if !matches!(value, JsVal::Undefined | JsVal::Null) {
+            let valid = matches!(&value, JsVal::Object(id)
+                if crate::clipboard_events::is_transfer(rt, *id));
+            if !valid {
+                return Err(rt.throw_str(format!(
+                    "TypeError: {key} must be a DataTransfer"
+                )));
+            }
+        }
+    }
     if let Some(opts @ JsVal::Object(_)) = args.get(1) {
         for k in [
             "bubbles",
@@ -1767,7 +1790,14 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
             "loaded",
             "total",
             "lengthComputable",
+            "dataTransfer",
+            "clipboardData",
         ] {
+            if (k == "dataTransfer" && interface != "InputEvent")
+                || (k == "clipboardData" && interface != "ClipboardEvent")
+            {
+                continue;
+            }
             let v = rt.get_prop(opts, k)?;
             if !matches!(v, JsVal::Undefined) {
                 let v = if k == "ports" && interface == "MessageEvent" {
@@ -1944,6 +1974,7 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
         | "gotpointercapture" | "lostpointercapture" => "PointerEvent",
         "keydown" | "keyup" | "keypress" => "KeyboardEvent",
         "input" | "beforeinput" => "InputEvent",
+        "copy" | "cut" | "paste" => "ClipboardEvent",
         "submit" => "SubmitEvent",
         "focus" | "focusin" | "blur" | "focusout" => "FocusEvent",
         "wheel" => "WheelEvent",
@@ -1974,6 +2005,7 @@ const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
     ("PointerEvent", &[("pointerId",0), ("width",0), ("height",0), ("pressure",0), ("tiltX",0), ("tiltY",0), ("azimuthAngle",0), ("altitudeAngle",0), ("tangentialPressure",0), ("twist",0), ("pointerType",0), ("isPrimary",0), ("persistentDeviceId",0), ("constructor",3)]),
     ("FocusEvent", &[("relatedTarget",0), ("constructor",3)]),
     ("InputEvent", &[("data",0), ("isComposing",0), ("inputType",0), ("dataTransfer",0), ("constructor",3)]),
+    ("ClipboardEvent", &[("clipboardData",0), ("constructor",3)]),
     ("WheelEvent", &[("deltaX",0), ("deltaY",0), ("deltaZ",0), ("deltaMode",0), ("wheelDeltaX",0), ("wheelDeltaY",0), ("wheelDelta",0), ("DOM_DELTA_PIXEL",2), ("DOM_DELTA_LINE",2), ("DOM_DELTA_PAGE",2), ("momentum",0), ("constructor",3)]),
     ("MessageEvent", &[("data",0), ("origin",0), ("lastEventId",0), ("source",0), ("ports",0), ("userActivation",0), ("initMessageEvent",1), ("constructor",3)]),
     ("CloseEvent", &[("wasClean",0), ("code",0), ("reason",0), ("constructor",3)]),
@@ -2008,7 +2040,7 @@ fn event_attr_default(interface: &str, name: &str) -> JsVal {
         "target" | "currentTarget" | "srcElement" | "relatedTarget" | "view"
         | "sourceCapabilities" | "pseudoTarget" | "fromElement" | "toElement"
         | "data" | "source" | "userActivation" | "storageArea" | "error"
-        | "state" | "submitter" | "dataTransfer" | "formData" => JsVal::Null,
+        | "state" | "submitter" | "dataTransfer" | "clipboardData" | "formData" => JsVal::Null,
         "bubbles" | "cancelable" | "defaultPrevented" | "composed" | "lengthComputable"
         | "ctrlKey" | "shiftKey" | "altKey" | "metaKey" | "repeat" | "isComposing"
         | "isPrimary" | "matches" => JsVal::Bool(false),
@@ -2269,6 +2301,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         ("PointerEvent", "MouseEvent"),
         ("FocusEvent", "UIEvent"),
         ("InputEvent", "UIEvent"),
+        ("ClipboardEvent", "Event"),
         ("WheelEvent", "MouseEvent"),
         ("MessageEvent", "Event"),
         ("CloseEvent", "Event"),

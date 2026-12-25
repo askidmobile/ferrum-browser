@@ -144,6 +144,7 @@ enum Job {
     Promise(Microtask),
     Thenable { promise: ObjId, then: ObjId, receiver: ObjId },
     Callback(ObjId),
+    CallbackValue(ObjId, JsVal),
     Mutations,
     SelectionChange,
 }
@@ -2757,6 +2758,13 @@ impl JsRuntime {
                     mark_obj(*f,&mut obj_marked,&mut obj_work);
                     continue;
                 },
+                Job::CallbackValue(f, value)=>{
+                    mark_obj(*f,&mut obj_marked,&mut obj_work);
+                    if let JsVal::Object(a) = value {
+                        mark_obj(*a,&mut obj_marked,&mut obj_work);
+                    }
+                    continue;
+                },
                 Job::Thenable{promise,then,receiver}=>{
                     for id in [promise,then,receiver] {
                         mark_obj(*id,&mut obj_marked,&mut obj_work);
@@ -4949,6 +4957,13 @@ impl JsRuntime {
         self.microtasks.push_back(Job::Callback(callback));
     }
 
+    /// Queues a task-like microtask that invokes `callback` with one value
+    /// (used by `DataTransferItem.getAsString` and similar Web IDL callbacks).
+    pub(crate) fn enqueue_callback_value(&mut self, callback: ObjId, value: JsVal) {
+        self.flush_mutations();
+        self.microtasks.push_back(Job::CallbackValue(callback, value));
+    }
+
     /// Top-level native tasks get independent limits. DOM events dispatched
     /// from script, including during a checkpoint, share the caller's limit.
     pub(crate) fn task_budget(&self) -> usize {
@@ -5193,6 +5208,14 @@ impl JsRuntime {
                     *ran_any = true;
                     self.granted_catch_grace = false;
                     if let Err(e) = self.call_function(callback, JsVal::Undefined, &[]) {
+                        self.report_job_exception(e);
+                    }
+                }
+                Some(Job::CallbackValue(callback, value)) => {
+                    *jobs_left -= 1;
+                    *ran_any = true;
+                    self.granted_catch_grace = false;
+                    if let Err(e) = self.call_function(callback, JsVal::Undefined, &[value]) {
                         self.report_job_exception(e);
                     }
                 }

@@ -16,7 +16,9 @@ mod streams;
 mod multipart;
 mod character_data;
 mod children;
+mod clipboard_events;
 mod components;
+mod editing;
 mod selection;
 pub mod collections;
 mod date;
@@ -90,6 +92,11 @@ pub use vm::{
 pub use web_apis::{
     DomEventInit, ScriptBlockKind, classify_script_element, dispatch_dom_event,
     is_js_mime_essence_exact, script_source_attr, wrap_dom_node,
+};
+pub use editing::{
+    ClipboardCopyResult, ClipboardPasteResult, clipboard_copy_event, clipboard_default_cut,
+    clipboard_default_paste, clipboard_input_transfer, clipboard_paste_action,
+    clipboard_paste_event,
 };
 
 /// Active execution backend for compiled numeric-loop bytecode.
