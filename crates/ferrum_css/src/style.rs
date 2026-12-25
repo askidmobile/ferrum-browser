@@ -852,10 +852,14 @@ pub struct StyleData {
     pub vertical_align: VerticalAlign,
 
     pub color: CssColor,
-    /// True when this element's own cascade declarations set `color` (or `all`),
-    /// so it overrides the inherited color and cannot take the inherited-color
-    /// fast path in the custom-property delta cascade.
+    /// True when this element's winning `color` (or `all`) declaration resolves
+    /// independently of the inherited color, so it cannot take the
+    /// inherited-color fast path in the custom-property delta cascade.
     pub own_color: bool,
+    /// True when the winning `color`/`all` declaration is `revert`/
+    /// `revert-layer` (or an unresolved inline override): the result may or may
+    /// not depend on the inherited color, so the delta must recompute.
+    pub color_ambiguous: bool,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
     pub vector: Option<std::sync::Arc<VectorStyle>>,
@@ -1063,6 +1067,7 @@ impl Default for StyleData {
 
             color: CssColor::rgb(24, 24, 27),
             own_color: false,
+            color_ambiguous: false,
             fill: SvgPaint::Unspecified,
             stroke: SvgPaint::Unspecified,
             vector: None,
@@ -2598,6 +2603,10 @@ fn compute_node<'a, 'b>(
     let mut ua_snapshot: Option<ComputedStyle> = None;
     let mut sheet_snapshot = layers::Rollback::new(&rollback_levels);
     let mut cached_sibling_index: Option<i32> = None;
+    // Whether the winning `color`/`all` declaration resolves independently of
+    // the inherited color (used by the custom-property delta cascade).
+    let mut own_color = false;
+    let mut color_ambiguous = false;
     for m in &matched {
         if m.pseudo_el == Some(PseudoElement::Placeholder) {
             if el.is_text_control() {
@@ -2672,6 +2681,10 @@ fn compute_node<'a, 'b>(
                     if prop == "display" {
                         legacy_box = false;
                     }
+                }
+                if m.decl.property == "color" || m.decl.property == "all" {
+                    own_color = false;
+                    color_ambiguous = true;
                 }
                 continue;
             }
@@ -2809,6 +2822,10 @@ fn compute_node<'a, 'b>(
                     if !owned.contains(&item.property.as_str()) {
                         continue;
                     }
+                    if item.property == "color" || item.property == "all" {
+                        own_color = false;
+                        color_ambiguous = true;
+                    }
                     let iv = item.value.trim();
                     if matches!(
                         item.property.as_str(),
@@ -2861,6 +2878,39 @@ fn compute_node<'a, 'b>(
             grid::apply(&mut style, &m.decl.property, trimmed_val, unit_ctx, sib_idx);
             continue;
         }
+        if m.pseudo_el.is_none() {
+            let low = trimmed_val.to_ascii_lowercase();
+            if m.decl.property == "color" {
+                if matches!(low.as_str(), "revert" | "revert-layer") {
+                    own_color = false;
+                    color_ambiguous = true;
+                } else if matches!(
+                    low.as_str(),
+                    "inherit" | "unset" | "currentcolor"
+                ) || low.contains("currentcolor")
+                {
+                    own_color = false;
+                    color_ambiguous = false;
+                } else if low == "initial"
+                    || parse_color_themed(trimmed_val, parent_style.color, style.dark_color_scheme)
+                        .is_some()
+                {
+                    own_color = true;
+                    color_ambiguous = false;
+                }
+            } else if m.decl.property == "all" {
+                if low == "initial" {
+                    own_color = true;
+                    color_ambiguous = false;
+                } else if matches!(low.as_str(), "revert" | "revert-layer") {
+                    own_color = false;
+                    color_ambiguous = true;
+                } else if matches!(low.as_str(), "inherit" | "unset") {
+                    own_color = false;
+                    color_ambiguous = false;
+                }
+            }
+        }
         apply_declaration(
             &mut style,
             parent_style,
@@ -2874,10 +2924,8 @@ fn compute_node<'a, 'b>(
     if el.namespace == ferrum_html::Namespace::Html && el.tag_name == "center" {
         style.legacy_center = style.text_align == TextAlign::Center;
     }
-    style.own_color = matched.iter().any(|m| {
-        m.pseudo_el.is_none()
-            && (m.decl.property == "color" || m.decl.property == "all")
-    });
+    style.own_color = own_color;
+    style.color_ambiguous = color_ambiguous;
     style.finish_line_height();
     finish_text_decoration(&mut style, parent_style);
     finalize_box_paint(&mut style);
