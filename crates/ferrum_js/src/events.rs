@@ -11,6 +11,7 @@ use std::hash::Hasher;
 
 pub(crate) mod web_storage;
 mod progress;
+mod promise_rejection;
 
 #[derive(Clone, Copy)]
 pub struct Listener {
@@ -2368,6 +2369,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         web_storage::install(rt);
     }
     progress::install(rt);
+    promise_rejection::install(rt);
     install_signals(rt);
 }
 

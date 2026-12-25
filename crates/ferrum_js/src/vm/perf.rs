@@ -10,6 +10,8 @@ use std::time::Instant;
 
 /// Maximum number of slow-frame / long-task attribution entries retained per tab.
 pub const LONG_TASK_RING_CAP: usize = 24;
+/// Diagnostic ring capacity for executed timer/idle callbacks (`FERRUM_TIMER_TRACE=1`).
+pub const TIMER_TRACE_RING_CAP: usize = 4096;
 /// Threshold (`16.7 ms` = `16_700 us`) for recording a 60 FPS frame-budget overrun.
 pub const SLOW_FRAME_THRESHOLD_US: u32 = 16_700;
 /// W3C Long Tasks threshold (`50.0 ms` = `50_000 us`).
@@ -115,18 +117,70 @@ impl JsTickTelemetry {
     }
 }
 
+/// Timing of one `run_scheduled` turn split into the callback itself and the
+/// following microtask checkpoint / GC settlement.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ScheduledTiming {
+    pub callback_us: u32,
+    pub settle_us: u32,
+}
+
+/// Detailed diagnostic record for one executed timer or idle callback.
+/// Only collected when `FERRUM_TIMER_TRACE=1` or `set_timer_trace(true)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimerTraceRecord {
+    pub kind: &'static str,
+    pub label: String,
+    pub due_ms: f64,
+    pub start_ms: f64,
+    pub due_latency_ms: f64,
+    pub wall_us: u32,
+    pub callback_us: u32,
+    pub settle_us: u32,
+    pub microtasks_us: u32,
+    pub gc_us: u32,
+    pub style_us: u32,
+    pub layout_us: u32,
+    pub events_us: u32,
+    pub eval_us: u32,
+    pub pending: u32,
+    pub due_count: u32,
+    /// Idle callbacks only: whether the timeout expired and the deadline given.
+    pub idle_timeout: bool,
+    pub idle_remaining_ms: f64,
+}
+
+pub(crate) fn timer_trace_from_env() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        matches!(
+            std::env::var("FERRUM_TIMER_TRACE").as_deref(),
+            Ok("1") | Ok("on") | Ok("true")
+        )
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct JsPerfTracker {
     pub(super) functions: Option<Box<super::quick::profile::Tracker>>,
     pub(super) compile_client: super::quick::pool::Client,
     pub(super) active_stage: PerfStage,
     stage_entered: Option<Instant>,
-    tick: JsTickTelemetry,
+    pub(super) tick: JsTickTelemetry,
     long_tasks: VecDeque<LongTaskRecord>,
     pub(crate) script_label: Option<String>,
+    pub(super) timer_trace: bool,
+    pub(super) timer_records: VecDeque<TimerTraceRecord>,
 }
 
 impl JsPerfTracker {
+    pub(super) fn push_timer_record(&mut self, rec: TimerTraceRecord) {
+        if self.timer_records.len() >= TIMER_TRACE_RING_CAP {
+            self.timer_records.pop_front();
+        }
+        self.timer_records.push_back(rec);
+    }
+
     pub(crate) fn push_record(&mut self, mut rec: LongTaskRecord) {
         if rec.detail.chars().count() > 96 {
             let truncated: String = rec.detail.chars().take(93).collect();
@@ -244,6 +298,77 @@ impl JsRuntime {
             }
         }
         String::from(prefix)
+    }
+
+    /// Diagnostic label with bound-function unwrapping and script/line info.
+    pub(crate) fn fn_trace_label(&self, cb: ObjId, prefix: &str) -> String {
+        let mut id = cb;
+        let mut bound = false;
+        for _ in 0..8 {
+            match self.heap.get(id.0).map(|o| &o.kind) {
+                Some(ObjectKind::Function(JsFunction::Bound(b))) => {
+                    bound = true;
+                    id = b.target;
+                }
+                _ => break,
+            }
+        }
+        let Some(obj) = self.heap.get(id.0) else {
+            return format!("{prefix} (<freed>)");
+        };
+        let ObjectKind::Function(func) = &obj.kind else {
+            return format!("{prefix} (<not function>)");
+        };
+        let (name, location) = match func {
+            JsFunction::Native { name, .. } => ((*name).to_owned(), String::new()),
+            JsFunction::User { ast, .. } => {
+                let name = ast
+                    .name
+                    .clone()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| String::from("anonymous"));
+                let location = ast
+                    .source
+                    .as_ref()
+                    .map(|src| {
+                        let url = src
+                            .origin
+                            .resolved_url()
+                            .map(shorten_url_tail)
+                            .unwrap_or_default();
+                        let line = src.origin.line_col(src.start).0;
+                        if url.is_empty() {
+                            format!(":{}", line)
+                        } else {
+                            format!("@{url}:{line}")
+                        }
+                    })
+                    .unwrap_or_default();
+                (name, location)
+            }
+            JsFunction::Bound(_) => (String::from("bound"), String::new()),
+            JsFunction::WasmExport(w) => (w.export_name.clone(), String::from("@wasm")),
+            JsFunction::Forward(_) => (String::from("forward"), String::new()),
+        };
+        let bound_tag = if bound { "bound:" } else { "" };
+        let text = format!("{prefix} ({bound_tag}{name}{location})");
+        text.chars().take(160).collect()
+    }
+}
+
+impl JsRuntime {
+    /// Enables or disables the diagnostic timer/idle trace ring
+    /// (`FERRUM_TIMER_TRACE=1` enables it for every new runtime).
+    pub fn set_timer_trace(&mut self, enabled: bool) {
+        self.perf.timer_trace = enabled;
+        if !enabled {
+            self.perf.timer_records.clear();
+        }
+    }
+
+    /// Drains the diagnostic timer/idle trace ring (oldest first).
+    pub fn take_timer_trace(&mut self) -> Vec<TimerTraceRecord> {
+        self.perf.timer_records.drain(..).collect()
     }
 
     /// Drains and resets the accumulated per-stage JS microsecond counters.
