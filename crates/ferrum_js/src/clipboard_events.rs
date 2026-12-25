@@ -687,4 +687,3 @@ pub(crate) fn dispatch_event(
     rt.set_prop_raw(ev, "clipboardData", JsVal::Object(dt));
     rt.with_canvas_batch(|rt| events::dispatch_dom(rt, target, ev))
 }
-
