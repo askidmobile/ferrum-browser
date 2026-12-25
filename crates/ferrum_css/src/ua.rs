@@ -50,7 +50,7 @@ div, form, fieldset, address, center {
     display: block;
 }
 center {
-    text-align: center;
+    text-align: -webkit-center;
 }
 
 h1 { display: block; font-size: 2em; font-weight: 700; margin: 0.67em 0; }
@@ -119,7 +119,6 @@ sub { vertical-align: sub; }
 table {
     display: table;
     border-spacing: 2px;
-    text-align: left;
     box-sizing: border-box;
 }
 thead { display: table-header-group; vertical-align: middle; }

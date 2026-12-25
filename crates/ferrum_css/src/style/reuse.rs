@@ -1720,7 +1720,6 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
             && old.line_height != new.line_height)
         || old.letter_spacing != new.letter_spacing
         || old.text_align != new.text_align
-        || old.legacy_center != new.legacy_center
         || old.direction_rtl != new.direction_rtl
         || old.underline != new.underline
         || old.explicit_decoration_inherit != new.explicit_decoration_inherit
@@ -2511,7 +2510,6 @@ fn inherited_props_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
             && a.line_height != b.line_height)
         || a.letter_spacing != b.letter_spacing
         || a.text_align != b.text_align
-        || a.legacy_center != b.legacy_center
         || a.direction_rtl != b.direction_rtl
         || a.underline != b.underline
         || a.line_through != b.line_through

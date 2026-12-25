@@ -4916,7 +4916,17 @@ fn layout_normal_flow(
         }
         Display::Table | Display::InlineTable => {
             ctx.consumed_first_line = true;
-            layout_table_children(ctx, ln, child_pos_cb)
+            let centered = matches!(ln.style.display, Display::Table)
+                && ln.style.float == FloatMode::None
+                && !is_out_of_flow(&ln.style)
+                && ln
+                    .dom_node
+                    .and_then(|dom_id| ctx.doc.nodes.get(dom_id.0)?.parent)
+                    .and_then(|parent| ctx.styles.get(&parent))
+                    .is_some_and(|parent| {
+                        parent.text_align == ferrum_css::TextAlign::WebkitCenter
+                    });
+            layout_table_children(ctx, ln, child_pos_cb, available_w, centered)
         }
         _ => layout_block_and_inline_children(ctx, ln, child_pos_cb, own_definite_h.is_some(), incoming_typo),
     };
@@ -6878,6 +6888,10 @@ fn layout_block_and_inline_children(
             cb_h_definite: cb_height_definite,
             ordinal: ctx.list_ordinal(child_id) as u32,
             floats_clear,
+            centered: ln.style.text_align == ferrum_css::TextAlign::WebkitCenter
+                && matches!(cst.display, Display::Table)
+                && cst.float == FloatMode::None
+                && !is_out_of_flow(&cst),
         };
         let reuse_ok = reused
             && old_style_matches
@@ -7178,25 +7192,27 @@ fn layout_block_and_inline_children(
     } else {
         cursor_y
     };
-    let min_h_zero = ln
-        .style
-        .min_height
-        .resolve(pos_cb.height)
-        .is_none_or(|h| h <= 0.0);
-    // CSS 2.1 §8.3.1 & §10.6.3: the bottom margin of an auto-height,
-    // zero-min-height block box with no bottom border/padding collapses with
-    // its last in-flow child's bottom margin, so it is excluded from the
-    // parent's content height and folded into the parent's own margin.
+    let min_h = ln.style.min_height.resolve(pos_cb.height);
+    let min_h_zero = min_h.is_none_or(|h| h <= 0.0);
+    // CSS 2.1 §8.3.1 & §10.6.3: the bottom margin of an auto-height block box
+    // with no bottom border/padding collapses with its last in-flow child's
+    // bottom margin, so it is excluded from the parent's content height and
+    // folded into the parent's own margin. Blink does the same for a non-zero
+    // min-height that does not bind, and absorbs the trailing margin instead
+    // when min-height sets the height.
     if !establishes_bfc
         && ln.style.height.is_auto()
-        && min_h_zero
         && ln.style.aspect_ratio.is_none()
         && ln.dims.border.bottom == 0.0
         && ln.dims.padding.bottom == 0.0
         && has_prev_block
     {
-        auto_h -= prev_margin_bottom;
-        ln.dims.margin.bottom = collapse_margin_set([ln.dims.margin.bottom, prev_margin_bottom]);
+        let content_h = auto_h - prev_margin_bottom;
+        auto_h = content_h;
+        let min_h = min_h.unwrap_or(0.0).max(0.0);
+        if min_h_zero || content_h >= min_h {
+            ln.dims.margin.bottom = collapse_margin_set([ln.dims.margin.bottom, prev_margin_bottom]);
+        }
     }
     let zero_height = match resolve_height_len(&ln.style.height, pos_cb.height) {
         Some(h) => h <= 0.0,
