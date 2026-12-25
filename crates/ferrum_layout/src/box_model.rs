@@ -289,6 +289,14 @@ impl LayoutNode {
         self.fresh_epoch == epoch
     }
 
+    /// True when this box was laid out from scratch after `base_epoch`, the
+    /// epoch of the snapshot a delta capture starts from. Chained incremental
+    /// passes advance the epoch several times before a capture; a box laid
+    /// out in any intermediate pass is newer than that snapshot.
+    pub fn laid_out_after(&self, base_epoch: u64) -> bool {
+        self.fresh_epoch > base_epoch
+    }
+
     /// Appends a child. Only usable on detached trees: outside the crate no
     /// `&mut` to a plan-connected node is reachable (the root and the
     /// children field are crate-private), and in-crate layout code pairs
