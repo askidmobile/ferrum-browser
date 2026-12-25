@@ -2598,17 +2598,20 @@ fn variable_delta_visit<'b>(
             || subject_hit
             || (local_custom && !incoming.names.is_empty())
             || !entry.children.is_empty()
-            || (parent_inherited_changed && !(parent_only_color && !old_style.own_color))
+            || (parent_inherited_changed
+                && !(parent_only_color
+                    && !old_style.own_color
+                    && super::can_patch_inherited_color(&old_style)))
         {
             return None;
         }
         let mut s = old_style.clone();
-        let data = &mut *s;
         if parent_inherited_changed {
-            data.color = parent_style.color;
+            s.color = parent_style.color;
+            super::finalize_box_paint(&mut s);
         }
         if parent_style.custom_props != old_style.custom_props {
-            data.custom_props = parent_style.custom_props.clone();
+            s.custom_props = parent_style.custom_props.clone();
         }
         overlay.insert(node, s);
         return Some(());
@@ -2623,7 +2626,8 @@ fn variable_delta_visit<'b>(
     let fast_color_inherit = !forced_recompute
         && parent_inherited_changed
         && parent_only_color
-        && !old_style.own_color;
+        && !old_style.own_color
+        && super::can_patch_inherited_color(&old_style);
     let recompute = forced_recompute || (parent_inherited_changed && !fast_color_inherit);
     let filter_tree = !doc.has_shadow_trees();
     let filter = if filter_tree {
@@ -2667,12 +2671,12 @@ fn variable_delta_visit<'b>(
         s
     } else if fast_color_inherit || parent_style.custom_props != old_style.custom_props {
         let mut s = old_style.clone();
-        let data = &mut *s;
         if fast_color_inherit {
-            data.color = parent_style.color;
+            s.color = parent_style.color;
+            super::finalize_box_paint(&mut s);
         }
         if parent_style.custom_props != old_style.custom_props {
-            data.custom_props = parent_style.custom_props.clone();
+            s.custom_props = parent_style.custom_props.clone();
         }
         s
     } else {

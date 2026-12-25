@@ -2245,6 +2245,28 @@ pub(crate) fn inherited_only_color_diff(old: &ComputedStyle, new: &ComputedStyle
         && old.dark_color_scheme == new.dark_color_scheme
 }
 
+/// True when a style has no fields whose computed value may embed the
+/// inherited `color` (currentColor shadows/borders/gradients/pseudos), so a
+/// fast inherited-color patch plus `finalize_box_paint` is exact.
+pub(crate) fn can_patch_inherited_color(st: &ComputedStyle) -> bool {
+    st.placeholder.is_none()
+        && st.before_block.is_none()
+        && st.after_block.is_none()
+        && st.after_positioned.is_none()
+        && st.first_letter.is_none()
+        && st.first_line.is_none()
+        && st.filters.is_none()
+        && st.text_shadow.is_none()
+        && st.box_shadows.is_empty()
+        && st.background_gradient.is_none()
+        && st.mask_gradients.is_none()
+        && st.background_layers.is_empty()
+        && st.background_image_url.is_none()
+        && st.mask_image_url.is_none()
+        && st.vector.is_none()
+        && st.background_color.a == 0
+}
+
 /// Computes the cascaded style for a single element from the rule index.
 fn compute_node<'a, 'b>(
     doc: &Document,
