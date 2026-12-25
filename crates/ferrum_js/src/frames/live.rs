@@ -90,6 +90,30 @@ fn permitted(parent: &JsRuntime, frame: NodeId, child: &JsRuntime) -> bool {
 }
 
 impl Mirror {
+    pub(super) fn pinned_nodes(&self, out: &mut std::collections::HashSet<NodeId>) {
+        out.insert(self.frame);
+        if let Some(node) = self.focused {
+            out.insert(node);
+        }
+        out.extend(self.local.keys().copied());
+        out.extend(self.local.values().copied());
+        out.extend(self.remote.keys().copied());
+        out.extend(self.remote.values().copied());
+    }
+
+    pub(super) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.local
+            .retain(|source, local| !freed.contains(source) && !freed.contains(local));
+        self.remote
+            .retain(|local, remote| !freed.contains(local) && !freed.contains(remote));
+        if self.focused.is_some_and(|node| freed.contains(&node)) {
+            self.focused = None;
+        }
+    }
+
     fn remember(&mut self, child: NodeId, local: NodeId) {
         self.local.insert(child, local);
         self.remote.insert(local, child);

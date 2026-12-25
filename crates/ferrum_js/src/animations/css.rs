@@ -63,6 +63,20 @@ pub(super) struct Tracks {
     pub(super) pending_mirror_notices: Vec<CssAnimationNotice>,
 }
 impl Tracks {
+    pub(super) fn pinned_nodes(&self, out: &mut std::collections::HashSet<NodeId>) {
+        out.extend(self.tracked.keys().map(|key| key.node));
+        out.extend(self.notices.iter().map(|notice| notice.node));
+        out.extend(self.pending_mirror_notices.iter().map(|notice| notice.node));
+    }
+    pub(super) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.tracked.retain(|key, _| !freed.contains(&key.node));
+        self.notices.retain(|notice| !freed.contains(&notice.node));
+        self.pending_mirror_notices
+            .retain(|notice| !freed.contains(&notice.node));
+    }
     pub(super) fn snapshot(
         &self,
         rt: &JsRuntime,

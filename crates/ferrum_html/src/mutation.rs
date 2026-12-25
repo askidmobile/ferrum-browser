@@ -1,6 +1,6 @@
 //! DOM mutation records. The arena has no JS dependency. Only interested
 //! observers receive records and the VM schedules delivery at a checkpoint.
-use crate::dom::{Document, Node, NodeId, NodeKind};
+use crate::dom::{Document, NodeId, NodeKind};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -98,9 +98,29 @@ impl Observers {
     pub fn roots(&self) -> impl Iterator<Item = usize> + '_ {
         self.subscriptions.iter().map(|s| s.id)
     }
-    /// Pending records keep the referenced nodes observable until delivery,
-    /// even when script removes their subtree before the next checkpoint.
+    /// Pending records and subscriptions keep the referenced nodes observable
+    /// until delivery, even when script removes their subtree before the next
+    /// checkpoint or an arena collection runs.
     pub fn trace_nodes(&self, mut visit: impl FnMut(NodeId)) {
+        for entry in &self.subscriptions {
+            visit(entry.root);
+            for &node in &entry.transient {
+                visit(node);
+            }
+        }
+        for (&target, batch) in &self.batches {
+            visit(target);
+            for node in batch
+                .children
+                .added
+                .iter()
+                .chain(&batch.children.removed)
+                .chain(&batch.children.previous)
+                .chain(&batch.children.next)
+            {
+                visit(*node);
+            }
+        }
         for record in self.records.values().flatten() {
             visit(record.target);
             if let Change::ChildList(kids) = record.change.as_ref() {
@@ -111,6 +131,37 @@ impl Observers {
                 }
             }
         }
+    }
+    /// Drops records, batches and subscriptions whose nodes were reclaimed.
+    pub fn forget_nodes(&mut self, freed: &HashSet<NodeId>) {
+        self.recent_content.retain(|(_, node)| !freed.contains(node));
+        self.batches.retain(|target, _| !freed.contains(target));
+        for subscription in &mut self.subscriptions {
+            subscription.transient.retain(|node| !freed.contains(node));
+        }
+        self.subscriptions
+            .retain(|entry| !freed.contains(&entry.root));
+        for records in self.records.values_mut() {
+            records.retain_mut(|record| {
+                if freed.contains(&record.target) {
+                    return false;
+                }
+                if let Some(change) = Arc::get_mut(&mut record.change)
+                    && let Change::ChildList(kids) = change
+                {
+                    kids.added.retain(|node| !freed.contains(node));
+                    kids.removed.retain(|node| !freed.contains(node));
+                    if kids.previous.is_some_and(|node| freed.contains(&node)) {
+                        kids.previous = None;
+                    }
+                    if kids.next.is_some_and(|node| freed.contains(&node)) {
+                        kids.next = None;
+                    }
+                }
+                true
+            });
+        }
+        self.records.retain(|_, records| !records.is_empty());
     }
     pub fn take(&mut self, id: usize) -> Vec<Record> {
         self.records.remove(&id).unwrap_or_default()
@@ -154,7 +205,7 @@ impl Observers {
             self.batches.entry(target).or_default().depth += 1;
         }
     }
-    fn push(&mut self, nodes: &[Node], target: NodeId, change: Change, old: Option<&str>) {
+    fn push(&mut self, nodes: &crate::dom::NodeArena, target: NodeId, change: Change, old: Option<&str>) {
         if self.subscriptions.is_empty() {
             return;
         }

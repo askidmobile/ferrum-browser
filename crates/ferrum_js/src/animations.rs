@@ -114,6 +114,9 @@ impl Effect {
     pub(crate) fn owner(&self) -> Option<ObjId> {
         self.owner
     }
+    pub(crate) fn target(&self) -> Option<NodeId> {
+        self.target
+    }
 }
 /// Preserved CSS animation/transition playback state and prior computed styles
 /// extracted from a visual mirror before snapshot refresh, keyed by live `NodeId`
@@ -264,6 +267,19 @@ impl State {
             .chain(self.active.iter().copied())
             .chain(self.notices.iter().map(|m| m.0))
             .chain(self.css.roots())
+    }
+    pub(crate) fn pinned_nodes(&self, out: &mut HashSet<NodeId>) {
+        out.extend(self.underlying.keys().copied());
+        out.extend(self.mirrored.iter().map(|m| m.target));
+        self.css.pinned_nodes(out);
+    }
+    pub(crate) fn forget_nodes(&mut self, freed: &HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.underlying.retain(|node, _| !freed.contains(node));
+        self.mirrored.retain(|m| !freed.contains(&m.target));
+        self.css.forget_nodes(freed);
     }
 }
 fn animation(rt: &JsRuntime, id: ObjId) -> Option<&Playback> {

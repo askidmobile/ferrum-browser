@@ -177,6 +177,17 @@ struct Definition {
     shadow_disabled: bool,
 }
 impl Registry {
+    pub(crate) fn forget_nodes(&mut self, freed: &HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.assignments.retain(|key, nodes| {
+            nodes.retain(|node| !freed.contains(node));
+            !freed.contains(key) && !nodes.is_empty()
+        });
+        self.elements.retain(|node, _| !freed.contains(node));
+        self.failed.retain(|node| !freed.contains(node));
+    }
     pub(crate) fn swap_realm(&mut self, other: &mut RealmRegistry) {
         std::mem::swap(&mut self.definitions, &mut other.definitions);
         std::mem::swap(&mut self.names, &mut other.names);

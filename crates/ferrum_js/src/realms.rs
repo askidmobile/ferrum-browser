@@ -393,6 +393,81 @@ impl Default for RealmTable {
 }
 
 impl RealmTable {
+    pub(crate) fn pinned_nodes(&self, out: &mut HashSet<NodeId>) {
+        for entry in self.slots.iter().flatten() {
+            let meta = &entry.meta;
+            out.insert(meta.document_root);
+            if let Some(node) = meta.frame_node {
+                out.insert(node);
+            }
+            out.extend(meta.layout_nodes.iter().copied());
+            out.extend(meta.live_to_mirror.keys().copied());
+            out.extend(meta.live_to_mirror.values().copied());
+            out.extend(meta.mirror_to_live.keys().copied());
+            out.extend(meta.mirror_to_live.values().copied());
+            if let Some(node) = meta.awaiting_script {
+                out.insert(node);
+            }
+            out.extend(meta.pending_async_scripts.iter().copied());
+            out.extend(meta.pending_remote_frames.iter().copied());
+            out.extend(meta.pending_in_heap_children.iter().copied());
+            out.extend(meta.settled_mirror_styles.iter().copied());
+            out.extend(meta.fired_mirror_links.keys().copied());
+            if let Some((node, _)) = meta.defer_finish_frame {
+                out.insert(node);
+            }
+            for script in &meta.pending_parser_scripts {
+                match script {
+                    ChildParserScript::Inline(node)
+                    | ChildParserScript::External(node)
+                    | ChildParserScript::Module(node) => {
+                        out.insert(*node);
+                    }
+                    ChildParserScript::WaitForStyles(nodes) => out.extend(nodes.iter().copied()),
+                }
+            }
+        }
+        out.extend(self.by_frame.keys().copied());
+        out.extend(self.by_doc.keys().copied());
+        out.extend(self.pending_nav_seq.keys().copied());
+        out.extend(self.pending_navs.iter().map(|(node, _, _)| *node));
+    }
+
+    pub(crate) fn forget_nodes(&mut self, freed: &HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        for entry in self.slots.iter_mut().flatten() {
+            let meta = &mut entry.meta;
+            if meta.frame_node.is_some_and(|node| freed.contains(&node)) {
+                meta.frame_node = None;
+            }
+            meta.layout_nodes.retain(|node| !freed.contains(node));
+            meta.live_to_mirror
+                .retain(|live, mirror| !freed.contains(live) && !freed.contains(mirror));
+            meta.mirror_to_live
+                .retain(|mirror, live| !freed.contains(mirror) && !freed.contains(live));
+            if meta.awaiting_script.is_some_and(|node| freed.contains(&node)) {
+                meta.awaiting_script = None;
+            }
+            meta.pending_async_scripts.retain(|node| !freed.contains(node));
+            meta.pending_remote_frames.retain(|node| !freed.contains(node));
+            meta.pending_in_heap_children.retain(|node| !freed.contains(node));
+            meta.settled_mirror_styles.retain(|node| !freed.contains(node));
+            meta.fired_mirror_links.retain(|node, _| !freed.contains(node));
+            if meta
+                .defer_finish_frame
+                .is_some_and(|(node, _)| freed.contains(&node))
+            {
+                meta.defer_finish_frame = None;
+            }
+        }
+        self.by_frame.retain(|node, _| !freed.contains(node));
+        self.by_doc.retain(|node, _| !freed.contains(node));
+        self.pending_nav_seq.retain(|node, _| !freed.contains(node));
+        self.pending_navs.retain(|(node, _, _)| !freed.contains(node));
+    }
+
     pub(crate) fn init_main(
         &mut self,
         global_obj: ObjId,
@@ -1500,7 +1575,7 @@ pub(crate) fn is_connected_in_active_doc(rt: &JsRuntime, nid: NodeId) -> bool {
 /// Returns the active realm ID owning `nid` if `nid` is connected to either the
 /// main document (`Some(0)`) or an active in-heap child document (`Some(r)`).
 pub(crate) fn active_realm_for_node(rt: &JsRuntime, nid: NodeId) -> Option<RealmId> {
-    if nid.0 >= rt.doc.nodes.len() {
+    if !rt.doc.contains(nid) {
         return None;
     }
     let root = rt.doc.composed_root(nid);

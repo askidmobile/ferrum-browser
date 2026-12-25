@@ -72,13 +72,13 @@ impl<'a> Partition<'a> {
         if order.len() < MIN_DIRTY {
             return None;
         }
-        let mut weights = vec![0usize; doc.nodes.len()];
+        let mut weights = vec![0usize; doc.nodes.slot_len()];
         for &node in order.iter().rev() {
             let parent = doc.nodes[node.0].parent?;
-            weights[node.0] += usize::from(cache.and_then(|c| c.get(node)).is_none());
-            weights[parent.0] += weights[node.0];
+            weights[node.slot()] += usize::from(cache.and_then(|c| c.get(node)).is_none());
+            weights[parent.slot()] += weights[node.slot()];
         }
-        let dirty = weights[root.0];
+        let dirty = weights[root.slot()];
         (dirty >= MIN_DIRTY).then(|| Self {
             weights,
             grain: dirty.div_ceil(lanes * 6).max(48),
@@ -99,7 +99,7 @@ impl<'a> Partition<'a> {
         let grain = self.grain;
         // Walk large branches further on the caller to expose more work.
         // Avoid copying a long container chain for a handful of leaves.
-        let weight = |id: &NodeId| self.weights[id.0];
+        let weight = |id: &NodeId| self.weights[id.slot()];
         let small: usize = children.iter().map(weight).filter(|&w| w <= grain).sum();
         if small < grain.div_ceil(2) {
             return;

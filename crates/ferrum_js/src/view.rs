@@ -80,6 +80,43 @@ pub struct View {
     paint_only_prepared: bool,
 }
 impl View {
+    /// Drops derived per-node caches for DOM slots reclaimed by the arena GC.
+    pub(crate) fn forget_nodes(&mut self, freed: &HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.boxes.retain(|node, _| !freed.contains(node));
+        self.offsets_x.retain(|node, _| !freed.contains(node));
+        self.offsets.retain(|node, _| !freed.contains(node));
+        self.pending_elements.retain(|node| !freed.contains(node));
+        self.fallback_styles.retain(|node, _| !freed.contains(node));
+        self.pending_paint_styles.retain(|node, _| !freed.contains(node));
+        self.scroll_extents.retain(|node, _| !freed.contains(node));
+        if self
+            .pending_target
+            .is_some_and(|(node, _)| freed.contains(&node))
+        {
+            self.pending_target = None;
+        }
+        if self
+            .fallback_key
+            .as_ref()
+            .is_some_and(|(_, node)| node.is_some_and(|node| freed.contains(&node)))
+        {
+            self.fallback_key = None;
+        }
+        if let Some(styles) = Rc::get_mut(&mut self.styles) {
+            styles.retain(|node, _| !freed.contains(node));
+        }
+        if freed.len() <= 4096 {
+            let ids: Vec<NodeId> = freed.iter().copied().collect();
+            self.text_layout.remove_entries(&ids);
+        }
+        self.sources.forget_nodes(freed);
+        self.projected.borrow_mut().take();
+        self.child_projected.borrow_mut().clear();
+    }
+
     /// Returns `true` once after the script runtime forked the layout snapshot
     /// to apply animated layers synchronously.
     pub fn take_forked(&mut self) -> bool {
