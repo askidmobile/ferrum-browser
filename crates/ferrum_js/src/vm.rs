@@ -4192,7 +4192,10 @@ impl JsRuntime {
                 return Err(e);
             }
         };
-        self.eval_pre_parsed(PreParsedScript { stmts, origin })
+        self.eval_pre_parsed(PreParsedScript {
+            stmts: std::sync::Arc::new(stmts),
+            origin,
+        })
     }
 
     /// Compile an inline HTML `on*` event handler with WHATWG HTML §8.1.7.1
@@ -4283,7 +4286,11 @@ impl JsRuntime {
         // A classic script runs for as long as any task would: a smaller
         // budget only made the abort irreversible earlier, because the
         // exhausted counter failed inside catch blocks as well.
-        self.eval_parsed_with_origin(&script.stmts, Some(script.origin), self.task_budget())
+        self.eval_parsed_with_origin(
+            script.stmts.as_slice(),
+            Some(script.origin),
+            self.task_budget(),
+        )
             .map_err(|thrown| {
                 let msg = self.format_console_val(&thrown, 0);
                 if !crate::interrupt::requested() {

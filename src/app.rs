@@ -1290,6 +1290,7 @@ impl BrowserApp {
         }
         self.finish_cleanup(true);
         self.flush_all_tabs_storage();
+        crate::resource_cache::clear_scope(self.storage.resource_cache_scope());
         self.should_quit = true;
     }
 

@@ -4,6 +4,7 @@ mod assets;
 pub mod app;
 pub mod i18n;
 pub mod pages;
+pub mod resource_cache;
 pub mod storage;
 pub mod tab;
 pub mod ui;

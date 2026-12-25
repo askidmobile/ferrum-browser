@@ -766,6 +766,7 @@ fn paint(
 ) -> io::Result<()> {
     let http = HttpClient::for_renderer(link.peer());
     let mut store = BrowserStorage::in_memory();
+    store.resource_cache_scope = init.resource_cache_scope;
     store.settings.js_enabled = init.js;
     store.settings.search_template = init.search_template;
     store.settings.default_zoom = init.zoom;

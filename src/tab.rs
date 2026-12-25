@@ -501,7 +501,7 @@ struct PreloadedResource {
     response: Option<HttpResponse>,
     stylesheet: Option<Stylesheet>,
     decoded_image: Option<ImageResource>,
-    decoded_font: Option<ferrum_render::TrueTypeFont>,
+    decoded_font: Option<Arc<ferrum_render::TrueTypeFont>>,
     parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
     ok: bool,
 }
@@ -569,7 +569,7 @@ struct NetWorkerMsg {
     result: Result<HttpResponse, String>,
     decoded: Option<ImageResource>,
     favicon: Option<RgbaImage>,
-    font: Option<ferrum_render::TrueTypeFont>,
+    font: Option<Arc<ferrum_render::TrueTypeFont>>,
     stylesheet: Option<Stylesheet>,
     parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
     from_preload: bool,
@@ -943,6 +943,8 @@ pub struct Tab {
     pub(crate) restore_scroll: Option<(f32,f32)>,
 
     pub http: HttpClient,
+    /// Profile-scoped key for the shared processed-resource cache.
+    resource_cache_scope: u64,
     tx: Sender<NetWorkerMsg>,
     rx: Receiver<NetWorkerMsg>,
     loading: Arc<()>,
@@ -1517,6 +1519,7 @@ impl Tab {
         let language = storage.settings.language;
         let js_enabled = storage.settings.js_enabled;
         let zoom = storage.settings.default_zoom;
+        let resource_cache_scope = storage.resource_cache_scope();
 
         Self {
             id,
@@ -1541,6 +1544,7 @@ impl Tab {
             entries: Vec::new(),
             restore_scroll: None,
             http,
+            resource_cache_scope,
             tx,
             rx,
             loading: Arc::new(()),
@@ -3016,7 +3020,7 @@ impl Tab {
         kind: NetResourceKind,
         result: Result<HttpResponse, String>,
         decoded: Option<ImageResource>,
-        font: Option<ferrum_render::TrueTypeFont>,
+        font: Option<Arc<ferrum_render::TrueTypeFont>>,
         stylesheet: Option<Stylesheet>,
         parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
     ) {
@@ -3436,6 +3440,9 @@ impl Tab {
             let alive = Arc::downgrade(&self.loading);
             let current = alive.clone();
             let js_enabled = self.js_enabled;
+            let js_profiling_allowed = self.js_profiling_allowed;
+            let resource_cache_scope = self.resource_cache_scope;
+            let request_no_store = req.cache_mode == ferrum_net::CacheMode::NoStore;
             let font_origin = matches!(kind,NetResourceKind::WebFont)
                 .then(||(self.url.clone(),self.csp.clone()));
             ferrum_net::dispatch_http(
@@ -3505,16 +3512,20 @@ impl Tab {
                         let mut stylesheet = None;
                         let mut parsed_script = None;
                         if let Ok(resp) = &result {
+                            let cacheable = !request_no_store
+                                && crate::resource_cache::response_cacheable(resp);
                             match &kind {
                                 NetResourceKind::Image { .. } if resp.status < 400 => {
-                                    decoded =
-                                        std::panic::catch_unwind(|| decode_image_resource(&resp.body))
-                                            .ok()
-                                            .and_then(Result::ok)
-                                            .map(|image| {
-                                                image.prewarm_mip_pyramid();
-                                                image.with_origin_taint(resp.origin_tainted)
-                                            });
+                                    decoded = std::panic::catch_unwind(|| {
+                                        crate::resource_cache::decode_image_response(
+                                            resp,
+                                            resource_cache_scope,
+                                            cacheable,
+                                            resp.origin_tainted,
+                                        )
+                                    })
+                                    .ok()
+                                    .flatten();
                                 }
                                 NetResourceKind::Favicon if resp.status < 400 => {
                                     favicon = std::panic::catch_unwind(|| decode_image(&resp.body))
@@ -3522,42 +3533,36 @@ impl Tab {
                                         .and_then(Result::ok);
                                 }
                                 NetResourceKind::WebFont => {
-                                    font = std::panic::catch_unwind(|| fonts::decode(resp))
-                                        .ok()
-                                        .flatten();
+                                    font = std::panic::catch_unwind(|| {
+                                        fonts::decode_cached(
+                                            resp,
+                                            resource_cache_scope,
+                                            cacheable,
+                                        )
+                                    })
+                                    .ok()
+                                    .flatten();
                                 }
                                 NetResourceKind::Stylesheet { .. }
                                     if Self::css_response_allowed(resp) =>
                                 {
                                     stylesheet = std::panic::catch_unwind(|| {
-                                        let css_text = resp.text();
-                                        let mut sheet = parse_stylesheet(&css_text);
-                                        for face in &mut sheet.font_faces {
-                                            face.sources = face
-                                                .sources
-                                                .iter()
-                                                .filter_map(|src| {
-                                                    resp.final_url
-                                                        .join(src)
-                                                        .ok()
-                                                        .map(|url| url.to_string())
-                                                })
-                                                .collect();
-                                        }
-                                        rewrite_stylesheet_urls(&mut sheet, &resp.final_url);
-                                        sheet
+                                        parse_stylesheet_for_response(
+                                            resp,
+                                            resource_cache_scope,
+                                            cacheable,
+                                        )
                                     })
                                     .ok();
                                 }
                                 NetResourceKind::ExternalScript { .. }
                                     if js_enabled && Self::script_response_allowed(resp) =>
                                 {
-                                    let script_url = resp.final_url.to_string();
                                     parsed_script = std::panic::catch_unwind(|| {
-                                        let code = resp.text();
-                                        ferrum_js::pre_parse_script_with_url(
-                                            &code,
-                                            Some(&script_url),
+                                        crate::resource_cache::parse_script_response(
+                                            resp,
+                                            resource_cache_scope,
+                                            cacheable && !js_profiling_allowed,
                                         )
                                     })
                                     .ok();
@@ -3569,53 +3574,48 @@ impl Tab {
                                     match as_kind {
                                         PreloadAs::Style if Self::css_response_allowed(resp) => {
                                             stylesheet = std::panic::catch_unwind(|| {
-                                                let css_text = resp.text();
-                                                let mut sheet = parse_stylesheet(&css_text);
-                                                for face in &mut sheet.font_faces {
-                                                    face.sources = face
-                                                        .sources
-                                                        .iter()
-                                                        .filter_map(|src| {
-                                                            resp.final_url
-                                                                .join(src)
-                                                                .ok()
-                                                                .map(|url| url.to_string())
-                                                        })
-                                                        .collect();
-                                                }
-                                                rewrite_stylesheet_urls(&mut sheet, &resp.final_url);
-                                                sheet
+                                                parse_stylesheet_for_response(
+                                                    resp,
+                                                    resource_cache_scope,
+                                                    cacheable,
+                                                )
                                             })
                                             .ok();
                                         }
                                         PreloadAs::Script
                                             if js_enabled && Self::script_response_allowed(resp) =>
                                         {
-                                            let script_url = resp.final_url.to_string();
                                             parsed_script = std::panic::catch_unwind(|| {
-                                                let code = resp.text();
-                                                ferrum_js::pre_parse_script_with_url(
-                                                    &code,
-                                                    Some(&script_url),
+                                                crate::resource_cache::parse_script_response(
+                                                    resp,
+                                                    resource_cache_scope,
+                                                    cacheable && !js_profiling_allowed,
                                                 )
                                             })
                                             .ok();
                                         }
                                         PreloadAs::Image => {
                                             decoded = std::panic::catch_unwind(|| {
-                                                decode_image_resource(&resp.body)
+                                                crate::resource_cache::decode_image_response(
+                                                    resp,
+                                                    resource_cache_scope,
+                                                    cacheable,
+                                                    resp.origin_tainted,
+                                                )
                                             })
                                             .ok()
-                                            .and_then(Result::ok)
-                                            .map(|image| {
-                                                image.prewarm_mip_pyramid();
-                                                image.with_origin_taint(resp.origin_tainted)
-                                            });
+                                            .flatten();
                                         }
                                         PreloadAs::Font => {
-                                            font = std::panic::catch_unwind(|| fonts::decode(resp))
-                                                .ok()
-                                                .flatten();
+                                            font = std::panic::catch_unwind(|| {
+                                                fonts::decode_cached(
+                                                    resp,
+                                                    resource_cache_scope,
+                                                    cacheable,
+                                                )
+                                            })
+                                            .ok()
+                                            .flatten();
                                         }
                                         _ => {}
                                     }
@@ -4530,8 +4530,18 @@ impl Tab {
                         let src = inline_code.clone();
                         let doc_url = rt.base_url.to_string();
                         let wake = self.net_waker.clone();
+                        let cache_scope = self.resource_cache_scope;
+                        let cache_inline = !self.js_profiling_allowed;
                         pool::TabPool::parser().spawn(move || {
-                            let parsed = ferrum_js::pre_parse_script_with_url(&src, Some(&doc_url));
+                            let parsed = if cache_inline {
+                                crate::resource_cache::parse_inline_script(
+                                    cache_scope,
+                                    &doc_url,
+                                    &src,
+                                )
+                            } else {
+                                ferrum_js::pre_parse_script_with_url(&src, Some(&doc_url))
+                            };
                             if tx.send(parsed).is_ok() && let Some(wake) = wake {
                                 wake();
                             }
@@ -5048,23 +5058,10 @@ impl Tab {
                         Ok(resp) => {
                             self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                             if Self::css_response_allowed(&resp) {
+                                let cache_scope = self.resource_cache_scope;
+                                let cacheable = crate::resource_cache::response_cacheable(&resp);
                                 let mut sheet = pre_sheet.unwrap_or_else(|| {
-                                    let css_text = resp.text();
-                                    let mut s = parse_stylesheet(&css_text);
-                                    for face in &mut s.font_faces {
-                                        face.sources = face
-                                            .sources
-                                            .iter()
-                                            .filter_map(|src| {
-                                                resp.final_url
-                                                    .join(src)
-                                                    .ok()
-                                                    .map(|url| url.to_string())
-                                            })
-                                            .collect();
-                                    }
-                                    rewrite_stylesheet_urls(&mut s, &resp.final_url);
-                                    s
+                                    parse_stylesheet_for_response(&resp, cache_scope, cacheable)
                                 });
                                 sheet.scope = self.js.as_ref().and_then(|js| js.doc.shadow_scope(owner.0));
                                 sheet.owner = Some(owner);
@@ -13484,6 +13481,46 @@ fn merge_dirty_rects(rects: Vec<Rect>) -> Vec<Rect> {
 }
 
 
+
+/// Parses an external stylesheet or reuses a cached parsed template.
+/// The returned sheet never carries document-bound `owner`/`scope`; callers
+/// assign those after taking it out of the shared cache.
+fn parse_stylesheet_for_response(resp: &HttpResponse, scope: u64, cacheable: bool) -> Stylesheet {
+    let css_text = resp.text();
+    let fingerprint = crate::resource_cache::content_fingerprint(css_text.as_bytes());
+    let url = resp.final_url.to_string();
+    if cacheable
+        && let Some(sheet) =
+            crate::resource_cache::lookup_style(scope, &url, fingerprint, css_text.len())
+    {
+        return sheet;
+    }
+    let mut sheet = parse_stylesheet(&css_text);
+    for face in &mut sheet.font_faces {
+        face.sources = face
+            .sources
+            .iter()
+            .filter_map(|src| {
+                resp.final_url
+                    .join(src)
+                    .ok()
+                    .map(|url| url.to_string())
+            })
+            .collect();
+    }
+    rewrite_stylesheet_urls(&mut sheet, &resp.final_url);
+    if cacheable {
+        crate::resource_cache::store_style(
+            scope,
+            &url,
+            fingerprint,
+            css_text.len(),
+            css_text.len(),
+            &sheet,
+        );
+    }
+    sheet
+}
 
 fn rewrite_stylesheet_urls(sheet: &mut ferrum_css::Stylesheet, base: &Url) {
     for rule in &mut sheet.rules {

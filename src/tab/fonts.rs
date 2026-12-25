@@ -32,6 +32,31 @@ pub(super) fn decode(resp: &HttpResponse) -> Option<TrueTypeFont> {
     TrueTypeFont::from_bytes(resp.body.clone()).ok()
 }
 
+/// Decodes a web font response or reuses a decoded `Arc<TrueTypeFont>` from
+/// the shared processed-resource cache (validated by URL + body fingerprint).
+pub(super) fn decode_cached(
+    resp: &HttpResponse,
+    cache_scope: u64,
+    cacheable: bool,
+) -> Option<Arc<TrueTypeFont>> {
+    if !(200..300).contains(&resp.status) || resp.body.len() > 12 * 1024 * 1024 {
+        return None;
+    }
+    let fingerprint = crate::resource_cache::content_fingerprint(&resp.body);
+    let url = resp.final_url.to_string();
+    if cacheable
+        && let Some(font) =
+            crate::resource_cache::lookup_font(cache_scope, &url, fingerprint, resp.body.len())
+    {
+        return Some(font);
+    }
+    let font = Arc::new(decode(resp)?);
+    if cacheable {
+        crate::resource_cache::store_font(cache_scope, &url, fingerprint, resp.body.len(), &font);
+    }
+    Some(font)
+}
+
 impl FontSet {
     /// Drops in-flight `Loading` entries while preserving already-decoded
     /// `Ready` web fonts across visual mirror re-snapshots.
@@ -79,7 +104,7 @@ impl FontSet {
     pub(super) fn finish(
         &mut self,
         key: &str,
-        font: Option<TrueTypeFont>,
+        font: Option<Arc<TrueTypeFont>>,
         js: &mut JsRuntime,
         allow_coalesce: bool,
     ) -> bool {
@@ -92,7 +117,7 @@ impl FontSet {
                 return None;
             }
             self.bytes = used;
-            js.fonts.add_font(font)
+            js.fonts.add_shared_font(font)
         });
         let loaded = slot.is_some();
         *state = slot.map_or(State::Failed, State::Ready);

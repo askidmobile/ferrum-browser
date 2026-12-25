@@ -50,13 +50,15 @@ pub(crate) fn format_compile_error(err: &str) -> std::borrow::Cow<'_, str> {
 /// O(1) handoff via [`crate::JsRuntime::eval_pre_parsed`].
 #[derive(Debug, Clone)]
 pub struct PreParsedScript {
-    pub(crate) stmts: Vec<JsStmt>,
+    /// Shared immutable AST so cache hits clone in O(1) without copying the
+    /// whole program; every evaluation still gets a fresh realm/runtime.
+    pub(crate) stmts: Arc<Vec<JsStmt>>,
     pub(crate) origin: Arc<ScriptOrigin>,
 }
 
 impl PreParsedScript {
     pub fn stmts(&self) -> &[JsStmt] {
-        &self.stmts
+        self.stmts.as_slice()
     }
 }
 
@@ -78,7 +80,10 @@ pub fn pre_parse_script_with_url(
     source_url: Option<&str>,
 ) -> Result<PreParsedScript, String> {
     let (stmts, origin) = parse_script_with_origin(source, source_url)?;
-    Ok(PreParsedScript { stmts, origin })
+    Ok(PreParsedScript {
+        stmts: Arc::new(stmts),
+        origin,
+    })
 }
 
 pub fn parse_script(source: &str) -> Result<Vec<JsStmt>, String> {

@@ -35,6 +35,7 @@ impl BrowserStorage {
             shared: self.shared.clone(),
             persistent: self.persistent,
             replica: true,
+            resource_cache_scope: self.resource_cache_scope,
             ..Self::in_memory()
         }
     }
