@@ -145,6 +145,7 @@ enum Job {
     Thenable { promise: ObjId, then: ObjId, receiver: ObjId },
     Callback(ObjId),
     Mutations,
+    SelectionChange,
 }
 
 
@@ -336,6 +337,9 @@ pub struct JsRuntime {
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
+    pub(crate) selections: Vec<crate::selection::SelectionState>,
+    pub(crate) pending_selectionchange: Vec<NodeId>,
+    pub(crate) selectionchange_queued: bool,
     pub(crate) canvas_contexts: FxHashMap<NodeId, (ObjId, &'static str)>,
     pub(crate) canvas_updates: crate::web_apis::bitmap::CanvasUpdates,
     pub canvas2d_map: HashMap<NodeId, Canvas2dContext>,
@@ -843,6 +847,9 @@ impl JsRuntime {
             node_iterators: Vec::new(),
             tree_walkers: Vec::new(),
             ranges: Vec::new(),
+            selections: Vec::new(),
+            pending_selectionchange: Vec::new(),
+            selectionchange_queued: false,
             canvas_contexts: fx_hash_map(),
             canvas_updates: Default::default(),
             canvas2d_map: HashMap::new(),
@@ -2386,6 +2393,14 @@ impl JsRuntime {
                     visit(range.end_container);
                 }
             }
+            ObjectKind::Selection(index) => {
+                if let Some(state) = self.selections.get(*index)
+                    && let Some(range) = state.range_idx.and_then(|i| self.ranges.get(i))
+                {
+                    visit(range.start_container);
+                    visit(range.end_container);
+                }
+            }
             ObjectKind::TreeWalker(index) => {
                 if let Some(walker) = self.tree_walkers.get(*index) {
                     visit(walker.root);
@@ -2748,7 +2763,7 @@ impl JsRuntime {
                     }
                     continue;
                 },
-                Job::Mutations=>continue,
+                Job::Mutations|Job::SelectionChange=>continue,
             };
             if let Some(h) = mt.handler {
                 mark_obj(h, &mut obj_marked, &mut obj_work);
@@ -3179,6 +3194,7 @@ impl JsRuntime {
         self.custom.sweep_realms(&realm_marked);
         self.modules.sweep_realms(&realm_marked);
         self.realms.sweep(&realm_marked, &mut self.doc, &mut self.open_doc_buffers);
+        crate::selection::sweep(self, &obj_marked);
         self.events.sweep(&obj_marked);
         self.trusted.sweep(&obj_marked);
         self.classes.sweep(&obj_marked);
@@ -3402,6 +3418,11 @@ impl JsRuntime {
         for state in &self.ranges {
             live.insert(state.start_container);
             live.insert(state.end_container);
+        }
+        for state in &self.selections {
+            if let Some(doc_root) = state.doc_root {
+                live.insert(doc_root);
+            }
         }
         self.doc.mutations.trace_nodes(|node| {
             live.insert(node);
@@ -4907,6 +4928,17 @@ impl JsRuntime {
         if self.doc.mutations.schedule() { self.microtasks.push_back(Job::Mutations); }
     }
 
+    pub(crate) fn queue_selectionchange(&mut self, doc_root: NodeId) {
+        if !self.pending_selectionchange.contains(&doc_root) {
+            self.pending_selectionchange.push(doc_root);
+        }
+        if !self.selectionchange_queued {
+            self.selectionchange_queued = true;
+            self.microtasks.push_back(Job::SelectionChange);
+            self.mark_pending_microtasks();
+        }
+    }
+
     fn enqueue_microtask(&mut self, task: Microtask) {
         self.flush_mutations();
         self.microtasks.push_back(Job::Promise(task));
@@ -5169,6 +5201,12 @@ impl JsRuntime {
                     *ran_any = true;
                     self.granted_catch_grace = false;
                     crate::mutations::notify(self);
+                }
+                Some(Job::SelectionChange) => {
+                    *jobs_left -= 1;
+                    *ran_any = true;
+                    self.granted_catch_grace = false;
+                    crate::selection::dispatch_pending(self);
                 }
                 None => {
                     // A slotchange listener can enqueue promises or cause

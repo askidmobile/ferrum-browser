@@ -600,6 +600,7 @@ pub enum ObjectKind {
     Dataset(NodeId),
     TreeWalker(usize),
     DomRange(usize),
+    Selection(usize),
     NodeCollection(Rc<crate::collections::Collection>),
     NamedNodeMap(NodeId),
     ValidityState(NodeId),
