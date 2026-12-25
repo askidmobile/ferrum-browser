@@ -82,7 +82,7 @@ fn item_ids(rt: &JsRuntime, dt: ObjId) -> Vec<ObjId> {
         Some(ObjectKind::Array(items)) => items
             .iter()
             .filter_map(|v| match v {
-                JsVal::Object(id) => Some(*id),
+                JsVal::Object(id) => Some(id),
                 _ => None,
             })
             .collect(),
