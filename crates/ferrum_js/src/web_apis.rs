@@ -8481,6 +8481,7 @@ pub fn get_canvas2d_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> Option<JsVal
         "lineWidth" => Some(JsVal::Number(c2d.state.line_width as f64)),
         "imageSmoothingEnabled" => Some(JsVal::Bool(c2d.state.image_smoothing)),
         "globalAlpha" => Some(JsVal::Number(c2d.state.global_alpha as f64)),
+        "globalCompositeOperation" => Some(JsVal::str(c2d.composite_operation())),
         "textAlign" => Some(JsVal::str(&c2d.state.text_align)),
         "textBaseline" => Some(JsVal::str(c2d.state.text_baseline)),
         "font" => Some(JsVal::str(format!(
@@ -8531,6 +8532,13 @@ pub fn set_canvas2d_prop(rt: &mut JsRuntime, nid: NodeId, key: &str, val: &JsVal
         "imageSmoothingEnabled" => {
             if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
                 c2d.state.image_smoothing = val.to_bool();
+            }
+            true
+        }
+        "globalCompositeOperation" => {
+            let name = rt.val_to_string(val);
+            if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
+                c2d.set_composite_operation(&name);
             }
             true
         }

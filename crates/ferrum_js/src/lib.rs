@@ -1563,7 +1563,9 @@ mod tests {
         )
         .expect("allocate and drop objects + scopes");
 
+        let peak_cap = rt.heap.capacity();
         rt.collect_garbage();
+        let after_cap = rt.heap.capacity();
 
         let dead_objs = rt.heap.iter().filter(|o| !o.alive).count();
         let retained_dead_obj_bufs = rt
@@ -1577,8 +1579,12 @@ mod tests {
             .filter(|e| !e.live && (!e.bindings.is_small() || e.bindings.capacity() > 0))
             .count();
         assert!(
-            dead_objs > 4500,
-            "expected >4500 dead obj slots pinned behind tail, got {dead_objs}"
+            after_cap < peak_cap,
+            "wholly dead arena pages should be released: peak={peak_cap} after={after_cap}"
+        );
+        assert!(
+            dead_objs <= 8192,
+            "dead slots must stay confined to pages hosting live objects, got {dead_objs}"
         );
         assert!(
             retained_dead_obj_bufs <= 4096,

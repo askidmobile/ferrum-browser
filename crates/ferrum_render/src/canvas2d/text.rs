@@ -160,6 +160,7 @@ impl Canvas2dContext {
             return;
         }
         let [clip_l, clip_t, clip_r, clip_b] = self.clip_bounds();
+        self.begin_draw();
         fonts.place(text, run, |store, position| {
             if !position.visible {
                 return;
@@ -228,5 +229,6 @@ impl Canvas2dContext {
                 }
             });
         });
+        self.end_draw();
     }
 }

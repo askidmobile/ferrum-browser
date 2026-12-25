@@ -39,7 +39,7 @@ impl Observers {
     pub(super) fn discard_realm(
         &mut self,
         realm: u16,
-        heap: &[crate::value::JsObject],
+        heap: &crate::value::HeapArena,
         client: Option<&Client>,
     ) {
         let mut cleared = false;
