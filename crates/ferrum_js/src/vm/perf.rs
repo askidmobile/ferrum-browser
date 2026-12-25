@@ -287,9 +287,12 @@ impl JsRuntime {
 
     /// Fast O(buffers + canvases) estimate of live JS object count and backing memory bytes.
     pub fn approx_heap_stats(&self) -> (u32, u64) {
-        let live_objs = self.heap.len().saturating_sub(self.free_objs.len()) as u32;
+        let live_objs = self.heap.live_slots() as u32;
         let live_envs = self.envs.len().saturating_sub(self.free_envs.len());
-        let mut bytes = (live_objs as u64) * (std::mem::size_of::<JsObject>() as u64 + 64)
+        // Charge the physical page slots actually retained by the arena plus
+        // an estimate for out-of-line property/element storage of live cells.
+        let mut bytes = (self.heap.capacity() as u64) * (std::mem::size_of::<JsObject>() as u64)
+            + (live_objs as u64) * 64
             + (live_envs as u64) * (std::mem::size_of::<LexEnv>() as u64 + 32);
         for &id in self.buffer_objects.values() {
             if let Some(obj) = self.heap.get(id.0)

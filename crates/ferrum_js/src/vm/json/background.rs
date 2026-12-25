@@ -186,7 +186,7 @@ impl Queue {
         self.jobs.iter().map(|j| j.realm)
     }
 
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         self.jobs
             .retain(|j| j.realm != realm && heap[j.promise.0].realm != realm);
         if !self.busy() {

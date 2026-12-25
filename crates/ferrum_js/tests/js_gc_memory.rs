@@ -262,3 +262,102 @@ fn object_and_prop_slot_sizes_stay_compact() {
     assert!(size_of::<PropSlot>() <= 40, "PropSlot grew to {}B", size_of::<PropSlot>());
     let _ = JsVal::Undefined;
 }
+
+#[test]
+fn chunked_arena_releases_dead_pages_and_keeps_gc_work_proportional_to_live_chunks() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        var scratch = [];
+        for (let i = 0; i < 80000; i++) scratch.push({ i: i, pair: [i, i + 1] });
+        scratch = null;
+        globalThis.pinned = { marker: 42 };
+        "#,
+    )
+    .expect("allocation burst should succeed");
+    let peak_cap = rt.heap.capacity();
+    assert!(
+        peak_cap >= 80_000,
+        "expected a large arena burst, got capacity={peak_cap}"
+    );
+
+    rt.maybe_collect_garbage();
+    let stats = rt.gc_stats();
+    assert!(stats.collections >= 1, "automatic GC should run after the burst");
+    assert!(
+        stats.last_deferred_chunks > 0,
+        "large burst pages should be queued for incremental release: {stats:?}"
+    );
+    assert!(
+        stats.last_swept_slots < 16_000,
+        "sweep must visit only live pages, visited {} slots (arena span {})",
+        stats.last_swept_slots,
+        rt.heap.len()
+    );
+    assert!(
+        stats.last_pause_us < 100_000,
+        "GC pause too long: {} us",
+        stats.last_pause_us
+    );
+    // Deferred page release drains across bounded ticks without long pauses.
+    for _ in 0..2000 {
+        if rt.heap.capacity() * 2 < peak_cap {
+            break;
+        }
+        rt.tick_timers_and_raf();
+    }
+    let after_cap = rt.heap.capacity();
+    assert!(
+        after_cap < peak_cap / 4,
+        "dead pages should be released: peak={peak_cap} after={after_cap}"
+    );
+    let marker = rt.eval_script("pinned.marker").unwrap();
+    assert_eq!(rt.val_to_string(&marker), "42");
+
+    // The sparse logical span must not make later collections scan holes.
+    rt.eval_script("for (let i = 0; i < 4000; i++) { ({ i }); }")
+        .unwrap();
+    let before = rt.gc_stats().collections;
+    rt.collect_garbage();
+    let after = rt.gc_stats();
+    assert_eq!(after.collections, before + 1);
+    assert!(
+        after.last_swept_slots < 16_000,
+        "explicit GC over sparse arena visited {} slots",
+        after.last_swept_slots
+    );
+}
+
+#[test]
+fn repeated_burst_cycles_do_not_grow_arena_or_sweep_cost() {
+    let mut rt = runtime();
+    rt.eval_script("globalThis.anchor = { keep: 1 };").unwrap();
+    rt.collect_garbage();
+    let base_cap = rt.heap.capacity();
+    for round in 0..3 {
+        rt.eval_script(
+            r#"
+            var junk = [];
+            for (let i = 0; i < 10000; i++) junk.push([i, i + 1, { v: i }]);
+            junk = null;
+            "#,
+        )
+        .expect("burst should succeed");
+        let peak = rt.heap.capacity();
+        assert!(peak > base_cap, "round {round}: burst should allocate pages");
+        rt.collect_garbage();
+        let stats = rt.gc_stats();
+        assert!(
+            stats.last_swept_slots < 16_000,
+            "round {round}: sweep visited {} slots",
+            stats.last_swept_slots
+        );
+        assert!(
+            rt.heap.capacity() <= base_cap + 4096,
+            "round {round}: dead pages must be released, cap={} base={base_cap}",
+            rt.heap.capacity()
+        );
+    }
+    let check = rt.eval_script("anchor.keep").unwrap();
+    assert_eq!(rt.val_to_string(&check), "1");
+}

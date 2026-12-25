@@ -477,7 +477,7 @@ impl State {
         self.sources.retain(|id, _| live[id.0]);
         self.cursors.retain(|id, _| live[id.0]);
     }
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
             return;
         }

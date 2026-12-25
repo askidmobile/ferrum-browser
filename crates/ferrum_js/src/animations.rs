@@ -247,7 +247,7 @@ impl State {
     pub(crate) fn busy(&self) -> bool {
         self.running || self.css.busy() || !self.notices.is_empty()
     }
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
             return;
         }

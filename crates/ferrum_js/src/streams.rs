@@ -168,7 +168,7 @@ impl State {
     pub(crate) fn consumer_realms(&self) -> impl Iterator<Item = u16> + '_ {
         self.consumers.values().filter_map(|j| j.target_realm())
     }
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
             return;
         }

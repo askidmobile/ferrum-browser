@@ -58,10 +58,15 @@ fn automatic_collection_resolves_weak_edges_before_reusing_slots() {
         probe.upgrade().is_none(),
         "host data was retained by deferred release"
     );
-    assert!(rt.free_objs.len() >= MIN_DEAD);
-    let first = *rt.free_objs.last().unwrap();
+    let before_len = rt.heap.len();
+    let before_cap = rt.heap.capacity();
     let reused = rt.alloc_plain_obj();
-    assert_eq!(reused.0, first);
+    assert!(
+        reused.0 < before_len && rt.heap.capacity() == before_cap,
+        "dead slots must be reused before growing the arena: slot={} len={before_len} cap={before_cap} after_cap={}",
+        reused.0,
+        rt.heap.capacity()
+    );
     rt.set_global("reused", JsVal::Object(reused));
     rt.set_prop_raw(reused, "value", JsVal::Number(77.));
     assert_eq!(
@@ -116,8 +121,8 @@ fn presentation_and_soft_yield_leave_retired_data_for_other_turns() {
 #[test]
 fn budget_overflow_and_non_inert_values_are_reclaimed_immediately() {
     let mut q = Queue::default();
-    assert!(!q.prepare(&vec![false; MIN_DEAD - 1], 0));
-    assert!(q.prepare(&vec![false; MIN_DEAD * 2], 0));
+    assert!(!q.prepare(MIN_DEAD - 1));
+    assert!(q.prepare(MIN_DEAD * 2));
     let mut metadata = JsObject::new(None, ObjectKind::Ordinary);
     let mut slot = PropSlot::data(JsVal::Undefined);
     slot.accessor = true;

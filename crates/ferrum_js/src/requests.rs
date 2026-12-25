@@ -402,7 +402,7 @@ impl Requests {
     pub(crate) fn discard_realm(
         &mut self,
         realm: u16,
-        heap: &[crate::value::JsObject],
+        heap: &crate::value::HeapArena,
         transfers: &mut Vec<Transfer>,
     ) {
         if realm == 0 {
