@@ -45,6 +45,17 @@ impl CssColor {
 
 mod colors;
 
+/// Lowercase ASCII only when the value actually contains uppercase letters.
+/// CSS authored values are overwhelmingly lowercase already, so this avoids a
+/// heap allocation on every color/length declaration during the cascade.
+pub(crate) fn ascii_lower(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 pub fn parse_color_themed(
     raw: &str,
     current_color: CssColor,
@@ -54,7 +65,8 @@ pub fn parse_color_themed(
     if s.starts_with('#') {
         return simple_color(s, current_color, dark_mode);
     }
-    colors::parse(&s.to_ascii_lowercase(), current_color, dark_mode)
+    let lower = ascii_lower(s);
+    colors::parse(lower.as_ref(), current_color, dark_mode)
 }
 
 pub fn parse_color(raw: &str, current_color: CssColor) -> Option<CssColor> {
@@ -518,7 +530,8 @@ fn parse_length_inner(raw: &str, ctx: UnitContext) -> Option<LengthVal> {
         return Some(LengthVal::None);
     }
     if s.ends_with(')') && !s.starts_with('('){
-        return math::length(&s.to_ascii_lowercase(),ctx);
+        let lower = ascii_lower(s);
+        return math::length(lower.as_ref(),ctx);
     }
     parse_single_dim(s, ctx)
 }
@@ -535,7 +548,14 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
     if let Some(v) = s.strip_suffix('%') {
         return v.trim().parse::<f32>().ok().filter(|n| n.is_finite()).map(LengthVal::Percent);
     }
-    let lower = s.to_ascii_lowercase();
+    let mut lower_buf = String::new();
+    let lower: &str = if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower_buf.push_str(s);
+        lower_buf.make_ascii_lowercase();
+        &lower_buf
+    } else {
+        s
+    };
     if lower.contains("cq") {
         let (w,h) = ctx.container.unwrap_or((ctx.viewport_w,ctx.viewport_h));
         for (unit,base) in [("cqw",w),("cqi",w),("cqh",h),("cqb",h),("cqmin",w.min(h)),("cqmax",w.max(h))] {
@@ -545,7 +565,10 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
             }
         }
     }
+    // `px` is the dominant unit; keep it first and keep `rem` before `em`
+    // because `rem` ends with `em`.
     for (unit, factor) in [
+        ("px", 1.0),
         ("rem", ctx.root_font_size),
         ("em", ctx.font_size),
         ("dvw", ctx.viewport_w / 100.0),
@@ -558,7 +581,6 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
         ("vh", ctx.viewport_h / 100.0),
         ("vmin", ctx.viewport_w.min(ctx.viewport_h) / 100.0),
         ("vmax", ctx.viewport_w.max(ctx.viewport_h) / 100.0),
-        ("px", 1.0),
         ("pt", 96.0 / 72.0),
         ("pc", 16.0),
         ("in", 96.0),
@@ -1032,4 +1054,37 @@ fn css_string_escapes_and_line_continuations() {
         Some(("\u{a0}\u{2022}\u{a0}\u{fffd}\u{fffd}\"\\!".into()," and")));
     assert_eq!(css_string("'a\\\r\nb'"),Some(("ab".into(),"")));
     assert!(css_string("'unterminated").is_none());
+}
+
+#[test]
+fn single_dim_units_are_case_insensitive_and_keep_prefixes_intact() {
+    let ctx = UnitContext {
+        font_size: 20.0,
+        root_font_size: 16.0,
+        viewport_w: 1000.0,
+        viewport_h: 500.0,
+        container: Some((400.0, 300.0)),
+    };
+    let px = |value: &str| parse_length(value, ctx).and_then(|v| v.resolve(100.0));
+    assert_eq!(px("10px"), Some(10.0));
+    assert_eq!(px("1rem"), Some(16.0));
+    assert_eq!(px("2em"), Some(40.0));
+    assert_eq!(px("1vmin"), Some(5.0));
+    assert_eq!(px("1cqmin"), Some(3.0));
+    assert_eq!(px("1e3px"), Some(1000.0));
+    assert_eq!(px("10PX"), Some(10.0));
+    assert_eq!(px("1REM"), Some(16.0));
+    assert_eq!(px("0"), Some(0.0));
+    assert_eq!(px("50%"), Some(50.0));
+}
+
+#[test]
+fn ascii_lower_borrows_when_already_lower_and_owns_mixed_case() {
+    assert!(matches!(ascii_lower("margin-top"), std::borrow::Cow::Borrowed(_)));
+    match ascii_lower("Margin-Top") {
+        std::borrow::Cow::Owned(s) => assert_eq!(s, "margin-top"),
+        other => panic!("expected owned lowercase, got {other:?}"),
+    }
+    // Non-ASCII bytes must be preserved byte-for-byte.
+    assert_eq!(ascii_lower("ПРИВЕТ").as_ref(), "ПРИВЕТ");
 }
