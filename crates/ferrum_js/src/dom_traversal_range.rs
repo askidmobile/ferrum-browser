@@ -1627,6 +1627,10 @@ fn range_clone_or_extract(
             _ => {
                 let fp_clone = rt.doc.clone_node(fp, false);
                 rt.doc.append_child(frag, fp_clone);
+                // Temporary live range for the recursion. It must not stay in
+                // `rt.ranges`: every DOM mutation walks that table, and a leaked
+                // entry would also keep nodes alive. `truncate` also removes any
+                // nested temporaries if a recursive call bailed out early.
                 let sub_idx = rt.ranges.len();
                 let fp_len = node_length(&rt.doc, fp);
                 rt.ranges.push(RangeState {
@@ -1635,8 +1639,9 @@ fn range_clone_or_extract(
                     end_container: fp,
                     end_offset: fp_len,
                 });
-                let sub_frag = range_clone_or_extract(rt, sub_idx, extract)?;
-                for c in rt.doc.children(sub_frag) {
+                let sub = range_clone_or_extract(rt, sub_idx, extract);
+                rt.ranges.truncate(sub_idx);
+                for c in rt.doc.children(sub?) {
                     rt.doc.append_child(fp_clone, c);
                 }
             }
@@ -1698,8 +1703,9 @@ fn range_clone_or_extract(
                     end_container: original_end,
                     end_offset: original_end_off,
                 });
-                let sub_frag = range_clone_or_extract(rt, sub_idx, extract)?;
-                for c in rt.doc.children(sub_frag) {
+                let sub = range_clone_or_extract(rt, sub_idx, extract);
+                rt.ranges.truncate(sub_idx);
+                for c in rt.doc.children(sub?) {
                     rt.doc.append_child(lp_clone, c);
                 }
             }

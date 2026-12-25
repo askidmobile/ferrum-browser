@@ -644,6 +644,8 @@ fn split_block_tail(
     .is_some_and(|cmp| cmp >= 0);
     let mut tail = Vec::new();
     if !at_end {
+        // Temporary range for clone/delete; removed from `rt.ranges` on every
+        // exit path so it is not left behind for every DOM mutation to walk.
         let temp_idx = rt.ranges.len();
         rt.ranges.push(RangeState {
             start_container: start.start_container,
@@ -653,12 +655,17 @@ fn split_block_tail(
         });
         let fragment = match clone_range_fragment(rt, temp_idx) {
             Ok(fragment) => fragment,
-            Err(_) => return false,
+            Err(_) => {
+                rt.ranges.truncate(temp_idx);
+                return false;
+            }
         };
         tail = rt.doc.children(fragment);
         if delete_range_contents(rt, temp_idx).is_err() {
+            rt.ranges.truncate(temp_idx);
             return false;
         }
+        rt.ranges.truncate(temp_idx);
     }
     let owner = rt
         .doc
@@ -1192,6 +1199,11 @@ pub fn clipboard_default_cut(rt: &mut JsRuntime) -> bool {
                 return false;
             }
             let selected = range_to_string(&rt.doc, &r);
+            // Nothing textual to put on the clipboard (e.g. an `<img>`-only
+            // selection): the cut must not destroy content.
+            if selected.is_empty() {
+                return false;
+            }
             let dt = text_transfer(rt, &selected, None);
             if dispatch_before_input(rt, target.host, "deleteByCut", None, Some(dt)) {
                 return false;
@@ -1311,25 +1323,50 @@ pub fn clipboard_input_transfer(rt: &mut JsRuntime, text: &str) -> ObjId {
     text_transfer(rt, text, None)
 }
 
-fn clipboard_authorized(rt: &JsRuntime, write: bool) -> bool {
-    if rt.realms.current != 0
-        || rt.realms.caller != 0
-        || rt.frames.opaque
-        || rt.http_client.renderer.is_none()
-        || !crate::webcrypto::is_secure_context(rt)
-    {
-        return false;
-    }
-    rt.fullscreen.transient() || crate::web_apis::clipboard::Shortcut::authorizes(rt, write)
+/// Common preconditions for any system clipboard access from script.
+fn clipboard_available(rt: &JsRuntime) -> bool {
+    rt.realms.current == 0
+        && rt.realms.caller == 0
+        && !rt.frames.opaque
+        && rt.http_client.renderer.is_some()
+        && crate::webcrypto::is_secure_context(rt)
 }
 
-fn system_clipboard_write(rt: &JsRuntime, text: &str) -> bool {
-    if !clipboard_authorized(rt, true)
-        || text.len() > MAX_CLIPBOARD_TEXT
-        || text.contains('\0')
-    {
-        return false;
-    }
+/// Reads require a trusted paste grant (`Shortcut::authorizes(rt, false)`).
+/// Ambient transient activation is deliberately not enough: during its 5 s
+/// window any click handler or timer could otherwise exfiltrate the clipboard.
+fn clipboard_read_grant(rt: &JsRuntime) -> bool {
+    clipboard_available(rt)
+        && rt.clipboard_allowed(false)
+        && crate::web_apis::clipboard::Shortcut::authorizes(rt, false)
+}
+
+/// Writes may use a trusted copy/cut shortcut or transient user activation.
+fn clipboard_write_grant(rt: &JsRuntime) -> bool {
+    clipboard_available(rt)
+        && rt.clipboard_allowed(true)
+        && (rt.fullscreen.transient()
+            || crate::web_apis::clipboard::Shortcut::authorizes(rt, true))
+}
+
+/// One trusted gesture authorizes exactly one clipboard operation: the
+/// shortcut grant and any transient activation are both spent.
+fn consume_clipboard_grant(rt: &mut JsRuntime) {
+    crate::web_apis::clipboard::Shortcut::consume(rt);
+    rt.fullscreen.consume_transient();
+}
+
+fn read_clipboard_ipc(rt: &JsRuntime) -> Option<String> {
+    let renderer = rt.http_client.renderer.as_ref()?;
+    renderer
+        .peer
+        .request::<Option<String>>(Service::Clipboard, &(renderer.document, None::<String>))
+        .ok()
+        .flatten()
+        .filter(|s| s.len() <= MAX_CLIPBOARD_TEXT)
+}
+
+fn write_clipboard_ipc(rt: &JsRuntime, text: &str) -> bool {
     let Some(renderer) = rt.http_client.renderer.as_ref() else {
         return false;
     };
@@ -1341,23 +1378,13 @@ fn system_clipboard_write(rt: &JsRuntime, text: &str) -> bool {
         .is_some()
 }
 
-fn system_clipboard_read(rt: &JsRuntime) -> Option<String> {
-    if !clipboard_authorized(rt, false) {
-        return None;
-    }
-    let renderer = rt.http_client.renderer.as_ref()?;
-    renderer
-        .peer
-        .request::<Option<String>>(Service::Clipboard, &(renderer.document, None::<String>))
-        .ok()
-        .flatten()
-        .filter(|s| s.len() <= MAX_CLIPBOARD_TEXT)
-}
-
 fn command_copy(rt: &mut JsRuntime, cut: bool) -> bool {
-    if !clipboard_authorized(rt, true) {
+    if !clipboard_write_grant(rt) {
         return false;
     }
+    // Spend the activation/shortcut before dispatching `copy`/`cut` so a
+    // handler cannot re-enter the command for a second write.
+    consume_clipboard_grant(rt);
     let result = clipboard_copy_event(rt, cut, "");
     if result.prevented && !result.modified {
         return true;
@@ -1365,28 +1392,38 @@ fn command_copy(rt: &mut JsRuntime, cut: bool) -> bool {
     if !result.has_selection && !result.editable && !result.modified {
         return false;
     }
-    if cut && !result.prevented {
-        if !result.editable {
-            return false;
-        }
-        if !clipboard_default_cut(rt) {
-            return false;
-        }
+    if cut && !result.prevented && !result.editable {
+        return false;
     }
     if result.plain.is_empty() && !result.modified {
         return false;
     }
-    system_clipboard_write(rt, &result.plain)
+    // Write first. A cut only removes the selection once the clipboard write
+    // actually succeeded, so a failed write (or a selection with no text,
+    // such as an `<img>`) never destroys content.
+    if result.plain.len() > MAX_CLIPBOARD_TEXT || result.plain.contains('\0') {
+        return false;
+    }
+    if !write_clipboard_ipc(rt, &result.plain) {
+        return false;
+    }
+    if cut && !result.prevented && result.editable {
+        let _ = clipboard_default_cut(rt);
+    }
+    true
 }
 
 fn command_paste(rt: &mut JsRuntime) -> bool {
     if !has_editable_context(rt) {
         return false;
     }
-    if !clipboard_authorized(rt, false) {
+    if !clipboard_read_grant(rt) {
         return false;
     }
-    let Some(text) = system_clipboard_read(rt) else {
+    // Spend the read grant before dispatching `paste` so a handler cannot
+    // issue a second read.
+    consume_clipboard_grant(rt);
+    let Some(text) = read_clipboard_ipc(rt) else {
         return false;
     };
     let result = clipboard_paste_event(rt, &text, None);

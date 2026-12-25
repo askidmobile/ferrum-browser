@@ -768,6 +768,19 @@ impl Tab {
             }
             Source::Blank(_) => {
                 let blank_url = Url::parse("about:blank").expect("about:blank is valid");
+                // An about:blank child inherits the parent's Permissions-Policy
+                // (including container `allow`), so policy denials propagate.
+                let child_policy = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+                    &parent_permissions,
+                    &parent_origin,
+                    container_allow.as_deref(),
+                    container_allow_fullscreen,
+                    src_origin.as_deref(),
+                    &parent_origin,
+                    opaque,
+                );
+                tab.allow_fullscreen = child_policy.allows_self("fullscreen", &parent_origin);
+                tab.permissions_policy = child_policy;
                 tab.with_parent_in_realm(inherit.parent_realm, &mut self.js, |frame| {
                     frame.install_html_document(
                         blank_url,

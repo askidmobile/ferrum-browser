@@ -1208,10 +1208,14 @@ impl Tab {
                     }
                 }
                 if handled {
-                    if let Some(text) = write_text {
-                        set_clipboard(&self.http, &text);
-                    }
+                    // A cut removes the selection only after the clipboard
+                    // write succeeded; a failed write must keep the content.
+                    let wrote = match write_text {
+                        Some(text) => set_clipboard(&self.http, &text),
+                        None => false,
+                    };
                     if should_delete
+                        && wrote
                         && let Some(js) = &mut self.js
                     {
                         ferrum_js::clipboard_default_cut(js);

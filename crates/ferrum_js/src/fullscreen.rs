@@ -361,6 +361,10 @@ impl PermissionsPolicy {
         let mut features: HashSet<String> = HashSet::new();
         features.insert(String::from("fullscreen"));
         features.insert(String::from("cross-origin-isolated"));
+        // Clipboard features are default-allowed only for same-origin
+        // descendants; a parent policy or `allow` attribute may deny them.
+        features.insert(String::from("clipboard-read"));
+        features.insert(String::from("clipboard-write"));
         for k in parent.directives.keys() {
             features.insert(k.clone());
         }
