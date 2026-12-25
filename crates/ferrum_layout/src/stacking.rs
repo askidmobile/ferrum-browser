@@ -910,10 +910,11 @@ impl LayoutTree {
     /// by `&mut self` tree traversals: their writes into the node tree would
     /// invalidate the shared-reference provenance of those pointers even when
     /// geometry is unchanged. The next placement hit re-derives them with
-    /// fresh provenance without rebuilding the items.
+    /// fresh provenance without rebuilding the items. The band index only
+    /// stores step indices and vertical ranges, so callers keep it unless a
+    /// stacking/geometry/classification change invalidates it explicitly.
     pub(crate) fn invalidate_placement_nodes(&self) {
         self.placement_cache.borrow_mut().nodes.clear();
-        self.paint_bands.borrow_mut().take();
     }
 
     /// Returns the sorted step indices that may paint inside `clip` (painter
@@ -2793,6 +2794,73 @@ mod tests {
         let px_x = (pb.dims.content.x + 20.0) as usize;
         let px_y = (pb.dims.content.y + 20.0) as usize;
         assert_eq!(rgb_at(&painter, px_x, px_y), (255, 0, 0));
+    }
+
+    #[test]
+    fn paint_only_style_patch_keeps_band_index_and_stacking_change_drops_it() {
+        let mut html = String::from("<body style=\"margin:0\">");
+        for i in 0..300 {
+            html.push_str(&format!(
+                "<div id='n{i}' style='height:4px;background:rgb(10,20,30)'></div>"
+            ));
+        }
+        html.push_str("</body>");
+        let doc = parse_html(&html);
+        let sheet = parse_stylesheet("body{margin:0}");
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 400.,
+                height: 1600.,
+                ..Default::default()
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let mut tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 1600.,
+        });
+        let clip = Rect {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 1600.,
+        };
+        {
+            let placed = tree.placements(0., 0., None);
+            let _ = tree.paint_candidates(&placed, 0., 0., 1.0, clip, clip);
+        }
+        assert!(
+            tree.paint_bands.borrow().is_some(),
+            "band index must be built for a large simple tree"
+        );
+        let id = doc.get_element_by_id("n0").unwrap();
+        let mut style = styles[&id].clone();
+        style.color = ferrum_css::CssColor::rgb(200, 10, 10);
+        let mut changed = HashMap::new();
+        changed.insert(id, style);
+        tree.update_paint_styles(&changed);
+        assert!(
+            tree.paint_bands.borrow().is_some(),
+            "paint-only color patch must keep the band index"
+        );
+        let id2 = doc.get_element_by_id("n1").unwrap();
+        let mut style2 = styles[&id2].clone();
+        style2.opacity = 0.5;
+        let mut changed2 = HashMap::new();
+        changed2.insert(id2, style2);
+        tree.update_paint_styles(&changed2);
+        assert!(
+            tree.paint_bands.borrow().is_none(),
+            "opacity/stacking change must drop the band index"
+        );
     }
 }
 
