@@ -1,6 +1,7 @@
 use ferrum_html::parse_html;
-use ferrum_js::{JsRuntime, JsVal, wrap_dom_node, value::{JsObject, PropSlot}};
+use ferrum_js::{JsRuntime, JsVal, wrap_dom_node, value::{CHUNK_SIZE, HeapArena, JsObject, PropSlot}};
 use ferrum_net::{HttpClient, Url};
+use std::mem::size_of;
 
 fn runtime() -> JsRuntime {
     JsRuntime::new(
@@ -477,4 +478,348 @@ fn detached_dom_nodes_stay_alive_while_wrappers_or_observers_reference_them() {
     rt.collect_garbage();
     assert!(!rt.doc.contains(observed), "disconnected observer root must be reclaimable");
     assert!(!rt.doc.contains(text));
+}
+
+#[test]
+fn heap_accounting_tracks_props_strings_arrays_envs_and_total() {
+    let mut rt = runtime();
+    rt.eval_script("globalThis.anchor = 1;").unwrap();
+    rt.collect_garbage();
+    let base = rt.heap_memory_stats();
+    assert_eq!(
+        base.object_bytes,
+        base.heap_pages as u64 * HeapArena::page_allocation_bytes() as u64
+    );
+    assert_eq!(base.heap_slots, base.heap_pages * CHUNK_SIZE);
+    assert_eq!(
+        base.total_bytes,
+        base.object_bytes
+            + base.prop_bytes
+            + base.string_bytes
+            + base.array_bytes
+            + base.env_bytes
+            + base.other_bytes
+            + base.deferred_bytes
+            + base.worker_bytes
+    );
+    assert_eq!(base.own_bytes(), base.total_bytes - base.worker_bytes);
+
+    rt.eval_script(
+        r#"
+        globalThis.accountingProbe = { alpha: 1, beta: "accounting string longer than fourteen bytes" };
+        globalThis.accountingArray = [10, 20, 30, 40];
+        (function () { let a = 1; let b = 2; return a + b; })();
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    let after = rt.heap_memory_stats();
+    assert!(
+        after.live_objects >= base.live_objects + 2,
+        "objects: {} -> {}",
+        base.live_objects,
+        after.live_objects
+    );
+    assert!(
+        after.prop_bytes
+            >= base.prop_bytes + 2 * size_of::<(ferrum_js::value::JsString, PropSlot)>() as u64,
+        "prop bytes did not grow with the property table: {} -> {}",
+        base.prop_bytes,
+        after.prop_bytes
+    );
+    assert!(
+        after.array_bytes >= base.array_bytes + 4 * size_of::<JsVal>() as u64,
+        "array bytes did not grow with the element buffer: {} -> {}",
+        base.array_bytes,
+        after.array_bytes
+    );
+    assert!(
+        after.string_bytes > base.string_bytes + 30,
+        "string bytes did not grow with the long string: {} -> {}",
+        base.string_bytes,
+        after.string_bytes
+    );
+    assert!(
+        after.env_bytes > 0 && after.other_bytes > 0,
+        "env/other storage must be accounted: env={} other={}",
+        after.env_bytes,
+        after.other_bytes
+    );
+
+    // High-water marks capture the transient env/objects even after the
+    // temporary IIFE scope was released at the following collection.
+    assert!(after.peak_live_objects >= after.live_objects);
+    assert!(after.peak_heap_pages >= after.heap_pages);
+    let stats = rt.gc_stats();
+    assert_eq!(stats.last_memory.live_objects, stats.last_live_objects);
+    assert_eq!(stats.last_memory.live_envs, stats.last_live_envs);
+    assert_eq!(
+        stats.last_memory, after,
+        "GC snapshot and on-demand accounting must agree after a quiet collection"
+    );
+}
+
+#[test]
+fn shared_string_buffers_are_counted_once_in_heap_accounting() {
+    let mut rt = runtime();
+    rt.eval_script(
+        "globalThis.sharedString = 'a shared long string payload for dedup accounting 1234567890';",
+    )
+    .unwrap();
+    rt.collect_garbage();
+    let one = rt.heap_memory_stats();
+    rt.eval_script("globalThis.s2 = globalThis.sharedString;")
+        .unwrap();
+    rt.collect_garbage();
+    let two = rt.heap_memory_stats();
+    assert_eq!(
+        two.string_bytes, one.string_bytes,
+        "cloning a shared JsString must not double-charge its buffer"
+    );
+    assert!(
+        two.string_bytes > 50,
+        "the long string buffer should be visible in string_bytes: {}",
+        two.string_bytes
+    );
+}
+
+#[test]
+fn heap_accounting_reports_deferred_pages_and_queue_bytes() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        var scratch = [];
+        for (let i = 0; i < 40000; i++) scratch.push({ i: i, pair: [i, i + 1] });
+        scratch = null;
+        globalThis.pinned = { marker: 42 };
+        "#,
+    )
+    .unwrap();
+    let peak = rt.heap_memory_stats();
+    assert!(peak.live_objects >= 40_000);
+    assert!(peak.array_bytes >= 40_000 * 2 * size_of::<JsVal>() as u64);
+    assert!(
+        peak.prop_bytes
+            >= 40_000 * size_of::<(ferrum_js::value::JsString, PropSlot)>() as u64
+    );
+
+    rt.maybe_collect_garbage();
+    let stats = rt.gc_stats();
+    let mem = stats.last_memory;
+    assert!(stats.last_deferred_chunks > 0, "large burst should defer dead pages");
+    assert_eq!(mem.deferred_pages, stats.last_deferred_chunks);
+    assert_eq!(mem.deferred_buffers, stats.last_deferred_buffers);
+    assert!(
+        mem.deferred_bytes >= mem.deferred_pages as u64 * HeapArena::page_allocation_bytes() as u64,
+        "deferred pages must be charged in deferred_bytes: {mem:?}"
+    );
+    assert!(mem.heap_pages < peak.heap_pages);
+
+    let mut drained = false;
+    for _ in 0..4000 {
+        rt.tick_timers_and_raf();
+        let now = rt.heap_memory_stats();
+        if now.deferred_pages == 0 {
+            drained = true;
+            assert_eq!(now.deferred_bytes, 0, "empty queue must report zero bytes");
+            assert_eq!(now.deferred_buffers, 0);
+            break;
+        }
+    }
+    assert!(drained, "deferred pages were not drained by bounded ticks");
+    let marker = rt.eval_script("pinned.marker").unwrap();
+    assert_eq!(rt.val_to_string(&marker), "42");
+}
+
+#[test]
+fn automatic_collection_waits_for_call_depth_zero_and_peak_high_water_remains_visible() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        globalThis.keep = [];
+        function burst(n) {
+            for (let i = 0; i < n; i++) keep.push({ id: i, pair: [i, i + 1] });
+        }
+        burst(60000);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.gc_stats().collections,
+        0,
+        "no automatic collection may run under an active JS call"
+    );
+    let peak = rt.heap_memory_stats();
+    assert!(peak.live_objects >= 120_000, "live={}", peak.live_objects);
+    assert!(peak.peak_live_objects >= peak.live_objects);
+    assert!(peak.peak_heap_pages >= peak.heap_pages);
+    assert!(peak.heap_pages * CHUNK_SIZE >= peak.live_objects);
+
+    rt.maybe_collect_garbage();
+    assert!(rt.gc_stats().collections >= 1, "top-level GC must run after the call returns");
+    assert!(
+        rt.gc_stats().last_memory.peak_live_objects >= peak.live_objects,
+        "peak high-water must survive collection"
+    );
+    let marker = rt.eval_script("keep.length").unwrap();
+    assert_eq!(rt.val_to_string(&marker), "60000");
+}
+
+#[test]
+fn hundred_temporary_allocation_cycles_keep_pause_and_arena_bounded() {
+    let mut rt = runtime();
+    rt.eval_script("globalThis.anchor = { keep: 1 };").unwrap();
+    rt.collect_garbage();
+    let base_cap = rt.heap.capacity();
+    let mut max_pause = 0u64;
+    for round in 0..100 {
+        rt.eval_script(
+            "var junk = []; for (let i = 0; i < 2000; i++) junk.push([i, i + 1]); junk = null;",
+        )
+        .unwrap_or_else(|e| panic!("round {round} failed: {e}"));
+        rt.collect_garbage();
+        let stats = rt.gc_stats();
+        max_pause = max_pause.max(stats.last_pause_us);
+        assert!(
+            stats.last_swept_slots < 20_000,
+            "round {round}: sweep visited {} slots",
+            stats.last_swept_slots
+        );
+        assert_eq!(stats.last_memory.live_objects, stats.last_live_objects);
+    }
+    assert!(
+        max_pause < 16_000,
+        "typical live-set continuation pause exceeded 16 ms: {max_pause} us"
+    );
+    assert!(
+        rt.heap.capacity() <= base_cap + 1024,
+        "arena pages grew across 100 cycles: base={base_cap} after={}",
+        rt.heap.capacity()
+    );
+    let check = rt.eval_script("anchor.keep").unwrap();
+    assert_eq!(rt.val_to_string(&check), "1");
+}
+
+/// Reproducible SmartCaptcha-class synthetic: obfuscated-style hash helpers
+/// (`o1`) create small numeric arrays inside one synchronous call chain
+/// (depth 25). The loop lives one level above the helper; at ~520k iterations
+/// it allocates ~3.12M arrays before any top-level GC can run.
+/// Run with: cargo test -p ferrum_js --test js_gc_memory --locked -- --ignored --nocapture peak_rss
+#[test]
+#[ignore = "manual peak-RSS/GC benchmark, run with --ignored --nocapture"]
+fn peak_rss_single_synchronous_call_benchmark() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+    use std::time::Instant;
+
+    const SCRIPT: &str = r#"
+    function o1(t, e) {
+      t = [t[0] >>> 16, 65535 & t[0], t[1] >>> 16, 65535 & t[1]];
+      e = [e[0] >>> 16, 65535 & e[0], e[1] >>> 16, 65535 & e[1]];
+      var r = [0, 0, 0, 0];
+      r[3] += t[3] + e[3]; r[2] += r[3] >>> 16; r[3] &= 65535;
+      r[2] += t[2] + e[2]; r[1] += r[2] >>> 16; r[2] &= 65535;
+      r[1] += t[1] + e[1]; r[0] += r[1] >>> 16; r[1] &= 65535;
+      r[0] += t[0] + e[0]; r[0] &= 65535;
+      return [r[0] << 16 | r[1], r[2] << 16 | r[3]];
+    }
+    function work(n) {
+      let acc = 0;
+      for (let i = 0; i < n; i++) {
+        let r = o1([acc & 65535, (acc >>> 16) & 65535], [i & 65535, (i * 31) & 65535]);
+        acc = (r[0] ^ r[1]) | 0;
+      }
+      return acc;
+    }
+    function recurse(depth, n) {
+      if (depth === 0) return work(n);
+      return recurse(depth - 1, n) + 1;
+    }
+    recurse(24, 520000)
+    "#;
+
+    let mut rt = runtime();
+    let baseline = ferrum_platform::current_process_memory_bytes().unwrap_or((0, 0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let peak_ws = Arc::new(AtomicU64::new(0));
+    let peak_priv = Arc::new(AtomicU64::new(0));
+    let sampler = {
+        let stop = Arc::clone(&stop);
+        let peak_ws = Arc::clone(&peak_ws);
+        let peak_priv = Arc::clone(&peak_priv);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Some((ws, pr)) = ferrum_platform::current_process_memory_bytes() {
+                    peak_ws.fetch_max(ws, Ordering::Relaxed);
+                    peak_priv.fetch_max(pr, Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })
+    };
+    let begin = Instant::now();
+    let result = rt.eval_script(SCRIPT).expect("synthetic hash burst should succeed");
+    let elapsed = begin.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    sampler.join().unwrap();
+
+    let peak_mem = rt.heap_memory_stats();
+    let cap = rt.heap.capacity();
+    let peak_ws_mib = peak_ws.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    let peak_priv_mib = peak_priv.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    let baseline_mib = baseline.0 as f64 / (1024.0 * 1024.0);
+    println!(
+        "synthetic burst: elapsed={elapsed:?} cap={cap} peak_live={} peak_pages={} object_bytes={} prop_bytes={} string_bytes={} array_bytes={} other={} total_bytes={} baseline_ws={baseline_mib:.1}MiB peak_ws={peak_ws_mib:.1}MiB peak_priv={peak_priv_mib:.1}MiB result={}",
+        peak_mem.live_objects,
+        peak_mem.heap_pages,
+        peak_mem.object_bytes,
+        peak_mem.prop_bytes,
+        peak_mem.string_bytes,
+        peak_mem.array_bytes,
+        peak_mem.other_bytes,
+        peak_mem.total_bytes,
+        rt.val_to_string(&result)
+    );
+    assert!(
+        peak_mem.live_objects > 3_000_000,
+        "expected >3M live arrays before GC, got {}",
+        peak_mem.live_objects
+    );
+    assert_eq!(peak_mem.heap_slots, peak_mem.heap_pages * CHUNK_SIZE);
+    assert!(peak_mem.peak_live_objects >= peak_mem.live_objects);
+
+    // Automatic collection (the same path as between JS turns): wholly dead
+    // pages are queued for incremental release instead of being dropped in
+    // the pause, matching the SmartCaptcha-class burst behaviour.
+    let begin = Instant::now();
+    rt.maybe_collect_garbage();
+    let gc = begin.elapsed();
+    let stats = rt.gc_stats();
+    println!(
+        "after auto GC: elapsed={gc:?} pause_us={} live_objects={} heap_pages={} swept_slots={} dropped_chunks={} deferred_chunks={} deferred_bytes={} total_bytes={} result={}",
+        stats.last_pause_us,
+        stats.last_live_objects,
+        stats.last_memory.heap_pages,
+        stats.last_swept_slots,
+        stats.last_dropped_chunks,
+        stats.last_deferred_chunks,
+        stats.last_memory.deferred_bytes,
+        stats.last_memory.total_bytes,
+        rt.val_to_string(&result)
+    );
+    assert_eq!(stats.last_live_objects, stats.last_memory.live_objects);
+    assert!(
+        stats.last_deferred_chunks > 0,
+        "a large burst should defer dead pages: {stats:?}"
+    );
+    assert_eq!(
+        stats.last_memory.deferred_pages,
+        stats.last_deferred_chunks
+    );
+    assert!(
+        stats.last_memory.heap_pages < peak_mem.peak_heap_pages,
+        "collection must release pages from the burst"
+    );
 }

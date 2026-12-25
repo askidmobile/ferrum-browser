@@ -461,3 +461,63 @@ fn blob_worker_accepts_empty_mime_and_uses_worker_task_budget() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+#[test]
+fn dedicated_worker_heap_is_included_in_owner_accounting() {
+    let mut rt = runtime("https://workers.test");
+    run(
+        &mut rt,
+        r#"
+        var result="";
+        let url=URL.createObjectURL(new Blob([`
+          var keep=[];
+          onmessage=function(){
+            for(var i=0;i<4000;i++) keep.push({id:i, label:"item-"+i, pair:[i,i+1]});
+            postMessage(keep.length);
+          };
+        `]));
+        let w=new Worker(url);
+        w.onmessage=e=>result=String(e.data);
+        URL.revokeObjectURL(url);
+        w.postMessage(1);
+    "#,
+    );
+    let until = Instant::now() + Duration::from_secs(6);
+    loop {
+        rt.tick_timers_and_raf();
+        if run(&mut rt, "result") == "4000" {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "worker did not finish its allocation script: {:?}",
+            rt.console
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Workers publish their heap totals at most twice a second.
+    let publish_until = Instant::now() + Duration::from_secs(3);
+    let memory = loop {
+        let memory = rt.heap_memory_stats();
+        if memory.worker_objects >= 7000 {
+            break memory;
+        }
+        assert!(
+            Instant::now() < publish_until,
+            "worker heap totals were not published: {memory:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        rt.tick_timers_and_raf();
+    };
+    assert!(memory.worker_bytes >= 4000 * 112, "worker bytes: {}", memory.worker_bytes);
+    assert!(memory.worker_bytes < 64 * 1024 * 1024, "worker bytes: {}", memory.worker_bytes);
+    assert!(memory.total_bytes >= memory.worker_bytes);
+    let (objects, bytes) = rt.approx_heap_stats();
+    assert!(
+        objects as usize >= memory.live_objects + memory.worker_objects,
+        "panel objects must include the worker heap: {objects} vs {}+{}",
+        memory.live_objects,
+        memory.worker_objects
+    );
+    assert_eq!(bytes, memory.total_bytes);
+}

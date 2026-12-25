@@ -84,9 +84,9 @@ pub use requests::{
 };
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::{
-    CompileProfile, FallbackReason, FunctionCost, FunctionProfile, JsRuntime, JsTickTelemetry,
-    LONG_TASK_RING_CAP, LONG_TASK_THRESHOLD_US, LongTaskRecord, PerfStage, SLOW_FRAME_THRESHOLD_US,
-    TimerTraceRecord, uses_native_vm,
+    CompileProfile, FallbackReason, FunctionCost, FunctionProfile, GcStats, HeapMemoryStats,
+    JsRuntime, JsTickTelemetry, LONG_TASK_RING_CAP, LONG_TASK_THRESHOLD_US, LongTaskRecord,
+    PerfStage, SLOW_FRAME_THRESHOLD_US, TimerTraceRecord, uses_native_vm,
 };
 pub use web_apis::{
     DomEventInit, ScriptBlockKind, classify_script_element, dispatch_dom_event,

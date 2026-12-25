@@ -422,7 +422,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             fields!(leading, line_height);
         }
         "letter-spacing" => fields!(letter_spacing),
-        "text-align" => fields!(text_align, legacy_center),
+        "text-align" => fields!(text_align),
         "text-decoration" | "text-decoration-line" => fields!(underline, line_through, explicit_decoration_inherit),
         "text-transform" => fields!(text_transform),
         "white-space" => fields!(white_space),

@@ -329,12 +329,20 @@ impl Model {
         if n == 0 {
             return Vec::new();
         }
-        let fixed = style.table_fixed && !style.width.is_auto();
+        let auto_width = style.width.is_auto();
+        let fixed = style.table_fixed && !auto_width;
         let room = (available - gap * (n + 1) as f32).max(0.);
         let mut preferred = vec![0f32; n];
         let mut minimum = vec![0f32; n];
         let mut explicit = vec![false; n];
+        let mut percent = vec![0f32; n];
         for (i, col) in self.columns.iter().enumerate() {
+            if auto_width && !fixed {
+                if let LengthVal::Percent(p) = col {
+                    percent[i] = percent[i].max((*p / 100.0).clamp(0.0, 1.0));
+                    continue;
+                }
+            }
             if let Some(w) = col.resolve(room) {
                 preferred[i] = w.max(0.);
                 explicit[i] = true;
@@ -350,9 +358,25 @@ impl Model {
             .take(if fixed { 1 } else { self.rows.len() })
         {
             for cell in &row.cells {
-                let (specified, small, normal) = match &cell.content {
+                let width_spec = match &cell.content {
+                    CellContent::Element(id) => Some(ctx.styles[id].width.clone()),
+                    CellContent::Inline { .. } => None,
+                };
+                let cell_percent = if auto_width && !fixed {
+                    match &width_spec {
+                        Some(LengthVal::Percent(p)) => Some((*p / 100.0).clamp(0.0, 1.0)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let specified = if cell_percent.is_some() {
+                    None
+                } else {
+                    width_spec.as_ref().and_then(|w| w.resolve(room))
+                };
+                let (small, normal) = match &cell.content {
                     CellContent::Element(id) => (
-                        ctx.styles[id].width.resolve(room),
                         if fixed {
                             0.
                         } else {
@@ -365,17 +389,20 @@ impl Model {
                         },
                     ),
                     CellContent::Inline { owner, nodes } => {
-                        let (small, normal) = if fixed {
+                        if fixed {
                             (0., 0.)
                         } else {
                             inline_widths(ctx, *owner, nodes)
-                        };
-                        (None, small, normal)
+                        }
                     }
                 };
                 let pref = specified.unwrap_or(normal).max(small);
                 if cell.cols.len() == 1 {
                     let i = cell.cols.start;
+                    if let Some(p) = cell_percent {
+                        percent[i] = percent[i].max(p);
+                        explicit[i] = true;
+                    }
                     if !fixed || !explicit[i] {
                         preferred[i] = preferred[i].max(pref);
                         minimum[i] = minimum[i].max(small);
@@ -428,10 +455,28 @@ impl Model {
         for i in 0..n {
             preferred[i] = preferred[i].max(minimum[i]);
         }
-        let sum = preferred.iter().sum::<f32>();
-        let min = minimum.iter().sum::<f32>();
-        let mut target = if style.width.is_auto() {
-            sum.min(room)
+        let mut sum = preferred.iter().sum::<f32>();
+        let mut min = minimum.iter().sum::<f32>();
+        let total_percent: f32 = percent.iter().sum();
+        let has_percent = auto_width && total_percent > 0.0 && total_percent.is_finite();
+        let mut target = if auto_width {
+            if has_percent {
+                // Percentage columns are fractions of the table's own used
+                // width. Solve the shrink-to-fit width from the non-percentage
+                // content, then clamp it to the containing block.
+                let non_pct_pref = (0..n)
+                    .filter(|&i| percent[i] <= 0.0)
+                    .map(|i| preferred[i])
+                    .sum::<f32>();
+                let solved = if total_percent < 1.0 {
+                    non_pct_pref / (1.0 - total_percent)
+                } else {
+                    room
+                };
+                solved.min(room).max(min)
+            } else {
+                sum.min(room)
+            }
         } else {
             room
         };
@@ -439,6 +484,40 @@ impl Model {
             target = target.max((min_content_width(ctx, cap) - gap * (n + 1) as f32).min(room));
         }
         target = target.max(min);
+        if has_percent {
+            if total_percent < 1.0 {
+                for i in 0..n {
+                    if percent[i] > 0.0 {
+                        let w = (percent[i] * target).max(minimum[i]);
+                        preferred[i] = w;
+                        minimum[i] = w;
+                        explicit[i] = true;
+                    }
+                }
+            } else {
+                // Blink keeps non-percentage minimums and gives the remaining
+                // room to the percentage columns in source order.
+                let non_pct_min = (0..n)
+                    .filter(|&i| percent[i] <= 0.0)
+                    .map(|i| minimum[i])
+                    .sum::<f32>();
+                let available_pct = (target - non_pct_min).max(0.0);
+                let mut remaining = available_pct;
+                for i in 0..n {
+                    if percent[i] > 0.0 {
+                        let want = (percent[i] * available_pct).max(minimum[i]);
+                        let w = want.min(remaining).max(minimum[i]);
+                        preferred[i] = w;
+                        minimum[i] = w;
+                        explicit[i] = true;
+                        remaining = (remaining - w).max(0.0);
+                    }
+                }
+            }
+            sum = preferred.iter().sum::<f32>();
+            min = minimum.iter().sum::<f32>();
+            target = target.max(min);
+        }
         if sum > target && sum > min {
             let ratio = (target - min) / (sum - min);
             for i in 0..n {
@@ -653,7 +732,15 @@ pub(super) fn layout_anonymous_table_run(
     };
     let parent_id = parent.dom_node.unwrap_or(NodeId(0));
     let model = Model::collect_from_children(ctx, parent_id, run);
-    let height = layout_table_model(ctx, &mut table, parent_id, model, Rect { height: 0., ..pos_cb });
+    let centered = parent.style.text_align == ferrum_css::TextAlign::WebkitCenter;
+    let height = layout_table_model(
+        ctx,
+        &mut table,
+        model,
+        Rect { height: 0., ..pos_cb },
+        avail_w,
+        centered,
+    );
     table.dims.content.height = height;
     // Rows/sections carry their own flags; the anonymous wrapper must not
     // hide them from incremental reuse checks.
@@ -670,18 +757,21 @@ pub(super) fn layout_table_children(
     ctx: &mut LayoutSession,
     ln: &mut LayoutNode,
     pos_cb: Rect,
+    slot_width: f32,
+    centered: bool,
 ) -> f32 {
     let Some(id) = ln.dom_node else { return 0. };
     let model = Model::collect(ctx, id);
-    layout_table_model(ctx, ln, id, model, pos_cb)
+    layout_table_model(ctx, ln, model, pos_cb, slot_width, centered)
 }
 
 fn layout_table_model(
     ctx: &mut LayoutSession,
     ln: &mut LayoutNode,
-    id: NodeId,
     model: Model,
     pos_cb: Rect,
+    slot_width: f32,
+    centered: bool,
 ) -> f32 {
     let xgap = if ln.style.border_collapse {
         0.
@@ -700,7 +790,12 @@ fn layout_table_model(
     }
     if !widths.is_empty() {
         let width = *xs.last().unwrap();
-        let unused = (ln.dims.content.width - width).max(0.);
+        let content_slot = (slot_width
+            - ln.dims.padding.horizontal()
+            - ln.dims.border.horizontal()
+            - ln.dims.margin.horizontal())
+        .max(0.);
+        let unused = (content_slot - width).max(0.);
         if ln.style.margin_left.is_auto() {
             let dx = if ln.style.margin_right.is_auto() {
                 unused / 2.
@@ -710,6 +805,10 @@ fn layout_table_model(
             ln.dims.content.x += dx;
             ln.dims.margin.left += dx;
             ln.dims.margin.right += unused - dx;
+        } else if centered {
+            // Blink's legacy `-webkit-center` centers block-level tables
+            // without touching their computed margins.
+            ln.dims.content.x += unused / 2.;
         }
         ln.dims.content.width = width;
     }
@@ -720,11 +819,6 @@ fn layout_table_model(
         ..pos_cb
     };
     captions(ctx, ln, pos, &model.captions, false, &mut y);
-    let pad = ctx
-        .doc
-        .get_attribute(id, "cellpadding")
-        .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.);
     let n = model.rows.len();
     let mut rows = Vec::with_capacity(n);
     let mut heights = vec![0f32; n];
@@ -753,19 +847,6 @@ fn layout_table_model(
                 }
             };
             if st.display == Display::TableCell {
-                if let Some(p) = pad {
-                    let st = &mut *st;
-                    for v in [
-                        &mut st.padding_top,
-                        &mut st.padding_right,
-                        &mut st.padding_bottom,
-                        &mut st.padding_left,
-                    ] {
-                        if *v == LengthVal::Px(1.) {
-                            *v = LengthVal::Px(p);
-                        }
-                    }
-                }
                 st.margin_top = LengthVal::Px(0.);
                 st.margin_left = LengthVal::Px(0.);
                 st.margin_right = LengthVal::Px(0.);
@@ -1045,8 +1126,16 @@ mod tests {
             <div style="text-align:center"><table id=css><tr><td>css</td></tr></table></div>"#,
             |b| {
                 let q = b("query");
+                assert_eq!(q.x, 280.);
                 assert_eq!(q.x + q.width * 0.5, 400.);
-                for id in ["override", "left", "css"] {
+                // Percentage columns are fractions of the table's own used
+                // width: 2 * 25% + 240px content = 480px (Chrome 159).
+                assert_eq!(b("search").width, 480.);
+                // Chrome 159 probe: `-webkit-center` centers a block table
+                // regardless of explicit margins, while plain CSS
+                // `text-align:center` and `text-align:left` do not.
+                assert_eq!(b("override").x, 340.);
+                for id in ["left", "css"] {
                     assert_eq!(b(id).x, 0., "{id}");
                 }
             },
