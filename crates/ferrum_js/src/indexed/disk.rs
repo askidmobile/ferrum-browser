@@ -334,14 +334,22 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    // SystemTime resolution on Windows is coarse enough for parallel tests to
+    // observe the same nanosecond; the counter keeps every directory distinct.
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     fn temp_dir() -> Directory {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         Directory::new(
-            std::env::temp_dir().join(format!("ferrum-journal-{}-{now}", std::process::id())),
+            std::env::temp_dir().join(format!(
+                "ferrum-journal-{}-{now}-{seq}",
+                std::process::id()
+            )),
         )
     }
     fn finish(dir: Directory) {
