@@ -31,7 +31,7 @@ impl Observations {
     pub fn pending(&self) -> bool {
         !self.delivery.is_empty() || (self.dirty || self.scroll_dirty) && !self.active.is_empty()
     }
-    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
             return;
         }

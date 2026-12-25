@@ -76,7 +76,7 @@ impl Handles {
     pub(super) fn discard_realm(
         &mut self,
         realm: u16,
-        heap: &[crate::value::JsObject],
+        heap: &crate::value::HeapArena,
         c: Option<&Client>,
     ) {
         self.observers.discard_realm(realm, heap, c);

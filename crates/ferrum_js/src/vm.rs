@@ -221,8 +221,24 @@ pub struct SavedCurrentScript {
     doc_slot: Option<(NodeId, Option<NodeId>)>,
 }
 
+/// Cumulative and last-cycle garbage-collection telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcStats {
+    pub collections: u64,
+    pub last_pause_us: u64,
+    pub max_pause_us: u64,
+    pub last_live_objects: usize,
+    pub last_live_envs: usize,
+    /// Occupied object slots visited slot-by-slot during the last sweep.
+    /// Slots in wholly dead chunks are released as a unit and not counted.
+    pub last_swept_slots: usize,
+    pub last_dropped_chunks: usize,
+    pub last_deferred_chunks: usize,
+    pub last_deferred_buffers: usize,
+}
+
 pub struct JsRuntime {
-    pub heap: Vec<JsObject>,
+    pub heap: HeapArena,
     pub envs: Vec<LexEnv>,
     pub global_obj: ObjId,
     pub global_env: EnvId,
@@ -432,7 +448,6 @@ pub struct JsRuntime {
     template_objects: FxHashMap<usize,(std::sync::Weak<TemplateParts>,ObjId)>,
     converting: Vec<ObjId>,
     joining: Vec<ObjId>,
-    free_objs: Vec<usize>,
     free_envs: Vec<usize>,
     // Empty buffers only. Scripts and closures never retain borrowed arguments.
     pub(crate) free_args: Vec<Vec<JsVal>>,
@@ -460,6 +475,7 @@ pub struct JsRuntime {
     pub(crate) kept_objects: Vec<ObjId>,
     gc_last_time: Option<Instant>,
     gc_last_live: usize,
+    gc_stats: GcStats,
     rng_state: u64,
     ident_cache: IdentCache,
     /// Annex B.3.3 eligibility per block-level FunctionDeclaration AST.
@@ -698,7 +714,7 @@ impl JsRuntime {
         let (frame_tx, frame_rx) = std::sync::mpsc::channel();
         let initial_fullscreen = doc.fullscreen.clone();
         let mut rt = Self {
-            heap: Vec::with_capacity(512),
+            heap: HeapArena::new(),
             envs: Vec::with_capacity(128),
             global_obj: ObjId::new(0),
             global_env: EnvId(0),
@@ -875,7 +891,6 @@ impl JsRuntime {
             template_objects: fx_hash_map(),
             converting: Vec::new(),
             joining: Vec::new(),
-            free_objs: Vec::new(),
             free_envs: Vec::new(),
             free_args: Vec::new(),
             call_scopes: Vec::new(),
@@ -896,6 +911,7 @@ impl JsRuntime {
             kept_objects: Vec::new(),
             gc_last_time: None,
             gc_last_live: 0,
+            gc_stats: GcStats::default(),
             ident_cache: IdentCache::new(),
             annex_b_functions: HashMap::new(),
             dom_version: 0,
@@ -1571,18 +1587,9 @@ impl JsRuntime {
         };
         let dda = matches!(&kind, ObjectKind::NodeCollection(c) if c.is_all());
         self.allocs_since_gc += 1;
-        let id = if let Some(slot) = self.free_objs.pop() {
-            self.heap[slot].reuse(proto, kind);
-            ObjId::allocated(slot, dda)
-        } else {
-            let id = ObjId::allocated(self.heap.len(), dda);
-            // Geometric growth without doubling a multi-megabyte object arena.
-            if self.heap.len()>=65536 && self.heap.len()==self.heap.capacity() {
-                self.heap.reserve_exact(self.heap.len()/4);
-            }
-            self.heap.push(JsObject::new(proto, kind));
-            id
-        };
+        let slot = self.heap.allocate();
+        self.heap[slot].reuse(proto, kind);
+        let id = ObjId::allocated(slot, dda);
         self.heap[id.0].realm = self.realms.current;
         if let Some(key) = backing {
             self.buffer_objects.insert(key, id);
@@ -1781,9 +1788,14 @@ impl JsRuntime {
     /// Returns `(live_objects, live_envs)` currently allocated on the JS VM heap.
     pub fn gc_live_counts(&self) -> (usize, usize) {
         (
-            self.heap.len().saturating_sub(self.free_objs.len()),
+            self.heap.live_slots(),
             self.envs.len().saturating_sub(self.free_envs.len()),
         )
+    }
+
+    /// Snapshot of GC telemetry (pause, live set, swept slots, deferred pages).
+    pub fn gc_stats(&self) -> GcStats {
+        self.gc_stats
     }
 
     /// Marks the popup handle associated with `popup_id` as closed by the host
@@ -2247,16 +2259,14 @@ impl JsRuntime {
         self.with_perf_stage(
             PerfStage::JsGc,
             |rt| {
-                format!(
-                    "GC ({} objs)",
-                    rt.heap.len().saturating_sub(rt.free_objs.len())
-                )
+                format!("GC ({} objs)", rt.heap.live_slots())
             },
             |rt| rt.collect_garbage_inner(automatic),
         );
     }
 
     fn collect_garbage_inner(&mut self, automatic: bool) {
+        let gc_start = Instant::now();
         let sample = ferrum_media::trace_start().map(|_| (Instant::now(), self.gc_live_counts()));
         if !automatic {
             // Explicit collection retains its synchronous release guarantee.
@@ -2688,8 +2698,10 @@ impl JsRuntime {
         }
 
         // 2. Transitive closure over object graph & lexical environments
+        let mut marked_objs = 0usize;
         while !obj_work.is_empty() || !env_work.is_empty() {
             while let Some(oid) = obj_work.pop() {
+                marked_objs += 1;
                 if edges[oid.0] & WEAK != 0 && let Some(values) = weak_values.remove(&oid) {
                     for v in values {
                         mark_obj(v, &mut obj_marked, &mut obj_work);
@@ -2979,47 +2991,92 @@ impl JsRuntime {
         self.gamepads.sweep(&obj_marked);
         self.media_session.sweep(&obj_marked);
         self.queries.sweep(&obj_marked);
-        let defer = automatic && self.gc_reclaim.prepare(&obj_marked, self.free_objs.len());
-        self.free_objs.clear();
         self.cleanups.clear();
-        let new_heap_len = obj_marked
-            .iter()
-            .rposition(|&m| m)
-            .map_or(0, |last| last + 1);
+        let dead_objs = self.heap.live_slots().saturating_sub(marked_objs);
+        let defer_buffers = automatic && self.gc_reclaim.prepare(dead_objs);
+        // Count live cells per chunk and identify wholly dead pages. Large
+        // automatic collections queue those pages for incremental release
+        // instead of running millions of destructors inside the GC pause.
+        let chunk_count = self.heap.chunk_count();
+        let mut chunk_live = vec![0u16; chunk_count];
+        let mut dead_chunks = 0usize;
+        let mut last_live_slot = 0usize;
+        for cid in 0..chunk_count {
+            if self.heap.chunk(cid).is_none() {
+                continue;
+            }
+            let base = cid << CHUNK_SHIFT;
+            let mut live = 0u16;
+            for (offset, &marked) in obj_marked[base..base + CHUNK_SIZE].iter().enumerate() {
+                if marked {
+                    live += 1;
+                    last_live_slot = base + offset;
+                }
+            }
+            chunk_live[cid] = live;
+            if live == 0 {
+                dead_chunks += 1;
+            }
+        }
+        let new_heap_len = if marked_objs == 0 { 0 } else { last_live_slot + 1 };
+        self.heap.begin_sweep();
+        const DEFER_CHUNK_MIN: usize = 64;
+        let defer_chunks = automatic && dead_chunks > DEFER_CHUNK_MIN;
         let mut live_objs = 0usize;
-        for (i, &marked) in obj_marked[..new_heap_len].iter().enumerate() {
-            if !marked {
-                let keep_buf = self.free_objs.len() < RETAINED_FREE_SLOTS;
-                if self.heap[i].alive {
-                    if defer {
-                        self.gc_reclaim.detach(&mut self.heap[i], keep_buf);
+        let mut swept_slots = 0usize;
+        let mut recycled_slots = 0usize;
+        for cid in 0..chunk_count {
+            if chunk_live[cid] == 0 {
+                if let Some(chunk) = self.heap.take_dead_chunk(cid) {
+                    if defer_chunks {
+                        self.gc_reclaim.enqueue_chunk(chunk);
                     }
-                    self.heap[i].recycle(keep_buf);
-                } else {
-                    self.heap[i].props.reset_for_pool(keep_buf, 8);
                 }
-                self.free_objs.push(i);
-            } else {
-                live_objs += 1;
-                if weak::sweep(&mut self.heap[i].kind, &obj_marked) {
-                    self.cleanups.push_back(ObjId::new(i));
+                continue;
+            }
+            let base = cid << CHUNK_SHIFT;
+            let Some(chunk) = self.heap.chunk_mut(cid) else { continue };
+            let old_used = chunk.used_count as usize;
+            swept_slots += old_used;
+            let mut new_used = [0u64; CHUNK_SIZE / 64];
+            let mut live_count = 0u16;
+            for (wi, &word) in chunk.used.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let off = (wi << 6) + bit;
+                    let index = base + off;
+                    if obj_marked[index] {
+                        new_used[wi] |= 1u64 << bit;
+                        live_count += 1;
+                        live_objs += 1;
+                        if weak::sweep(&mut chunk.slots[off].kind, &obj_marked) {
+                            self.cleanups.push_back(ObjId::new(index));
+                        }
+                    } else {
+                        let keep_buf = recycled_slots < RETAINED_FREE_SLOTS;
+                        recycled_slots += 1;
+                        if chunk.slots[off].alive {
+                            if defer_buffers {
+                                self.gc_reclaim.detach(&mut chunk.slots[off], keep_buf);
+                            }
+                            chunk.slots[off].recycle(keep_buf);
+                        } else {
+                            chunk.slots[off].props.reset_for_pool(keep_buf, 8);
+                        }
+                    }
                 }
             }
+            chunk.used = new_used;
+            chunk.used_count = live_count;
+            self.heap.note_swept_chunk(cid, old_used, live_count as usize);
         }
-        self.free_objs.reverse();
-        if new_heap_len < self.heap.len() {
-            if defer {
-                for cell in &mut self.heap[new_heap_len..] {
-                    self.gc_reclaim.detach(cell, false);
-                }
-            }
-            self.heap.truncate(new_heap_len);
-        }
-        if defer {
+        debug_assert_eq!(live_objs, marked_objs, "sweep live count diverged from mark");
+        self.heap.trim_trailing_empty();
+        if defer_buffers || defer_chunks {
             self.gc_reclaim.release_if_empty();
         }
-        Self::shrink_arena(&mut self.heap, 4096);
-        Self::shrink_arena(&mut self.free_objs, 4096);
 
         self.free_envs.clear();
         let new_env_len = env_marked
@@ -3062,6 +3119,18 @@ impl JsRuntime {
         Self::shrink_scratch(&mut obj_work, new_heap_len / 4, 4096);
         Self::shrink_scratch(&mut env_work, new_env_len / 4, 4096);
 
+        let pause_us = gc_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.gc_stats = GcStats {
+            collections: self.gc_stats.collections + 1,
+            last_pause_us: pause_us,
+            max_pause_us: self.gc_stats.max_pause_us.max(pause_us),
+            last_live_objects: live_objs,
+            last_live_envs: live_envs,
+            last_swept_slots: swept_slots,
+            last_dropped_chunks: if defer_chunks { 0 } else { dead_chunks },
+            last_deferred_chunks: if defer_chunks { dead_chunks } else { 0 },
+            last_deferred_buffers: self.gc_reclaim.pending_buffers(),
+        };
         self.allocs_since_gc = 0;
         self.gc_last_live = live_objs + live_envs;
         self.gc_last_time = Some(Instant::now());
@@ -3072,8 +3141,13 @@ impl JsRuntime {
         self.gc_env_work = env_work;
         if let Some((start, (objects, envs))) = sample {
             ferrum_media::trace(format_args!(
-                "event=js_gc js_ms={:.3} duration_us={} before_objects={objects} before_envs={envs} after_objects={live_objs} after_envs={live_envs}",
-                self.now_ms(), start.elapsed().as_micros()
+                "event=js_gc js_ms={:.3} duration_us={} before_objects={objects} before_envs={envs} after_objects={live_objs} after_envs={live_envs} heap_capacity={} swept_slots={} dropped_chunks={} deferred_chunks={}",
+                self.now_ms(),
+                start.elapsed().as_micros(),
+                self.heap.capacity(),
+                self.gc_stats.last_swept_slots,
+                self.gc_stats.last_dropped_chunks,
+                self.gc_stats.last_deferred_chunks
             ));
         }
     }
@@ -4178,8 +4252,9 @@ impl JsRuntime {
                 self.maybe_collect_garbage();
             }
         }
-        // Do not stack another release slice onto the original GC pause.
-        if previous_gc == self.gc_last_time {
+        // Drain retired buffers outside the original GC pause; wholly dead
+        // arena pages are large and must keep draining even across GC ticks.
+        if previous_gc == self.gc_last_time || self.gc_reclaim.has_pending_chunks() {
             self.reclaim_slice(false);
         }
         ran_any
@@ -6880,7 +6955,7 @@ impl JsRuntime {
         self.call_depth += 1;
         let first_scope=self.call_scopes.len();
         let mut next=None;
-        let frame_for = |heap: &[JsObject], id: ObjId, is_ctor: bool| -> CallFrame {
+        let frame_for = |heap: &HeapArena, id: ObjId, is_ctor: bool| -> CallFrame {
             // User frames derive their origin from the function's AST when a
             // trace is captured; avoid an Arc clone on every call.
             let (pos, positioned) = match &heap[id.0].kind {

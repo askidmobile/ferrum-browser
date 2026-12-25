@@ -38,6 +38,9 @@ impl Buffer {
 #[derive(Default)]
 pub(super) struct Queue {
     work: VecDeque<Buffer>,
+    /// Wholly dead object-arena pages awaiting their destructors. They are
+    /// drained outside the GC pause to keep collection latency bounded.
+    chunks: VecDeque<Box<HeapChunk>>,
     bytes: usize,
 }
 
@@ -58,7 +61,15 @@ fn charge(bytes: usize, value: &JsVal) -> Option<usize> {
 
 impl Queue {
     pub(super) fn busy(&self) -> bool {
-        !self.work.is_empty()
+        !self.work.is_empty() || !self.chunks.is_empty()
+    }
+
+    pub(super) fn pending_buffers(&self) -> usize {
+        self.work.len()
+    }
+
+    pub(super) fn has_pending_chunks(&self) -> bool {
+        !self.chunks.is_empty()
     }
 
     // A collection may have reserved space but found only ineligible
@@ -68,22 +79,22 @@ impl Queue {
             debug_assert_eq!(self.bytes, 0);
             self.work = VecDeque::new();
         }
+        if self.chunks.is_empty() {
+            self.chunks = VecDeque::new();
+        }
     }
 
-    pub(super) fn prepare(&mut self, marked: &[bool], free: usize) -> bool {
-        if marked.len().saturating_sub(free) < MIN_DEAD || self.work.len() == MAX_BUFFERS {
+    pub(super) fn prepare(&mut self, dead: usize) -> bool {
+        if dead < MIN_DEAD || self.work.len() == MAX_BUFFERS {
             return false;
         }
-        let dead = marked
-            .iter()
-            .filter(|&&live| !live)
-            .count()
-            .saturating_sub(free);
-        dead >= MIN_DEAD
-            && self
-                .work
-                .try_reserve_exact(dead.min(MAX_BUFFERS - self.work.len()))
-                .is_ok()
+        self.work
+            .try_reserve_exact(dead.min(MAX_BUFFERS - self.work.len()))
+            .is_ok()
+    }
+
+    pub(super) fn enqueue_chunk(&mut self, chunk: Box<HeapChunk>) {
+        self.chunks.push_back(chunk);
     }
 
     // Take only the vector, never the cell, a closure, a host handle, a
@@ -139,6 +150,16 @@ impl Queue {
     }
 
     fn drain(&mut self, deadline: Instant) {
+        while let Some(chunk) = self.chunks.pop_front() {
+            drop(chunk);
+            if Instant::now() >= deadline
+                || crate::interrupt::requested()
+                || crate::interrupt::yield_requested()
+            {
+                self.release_if_empty();
+                return;
+            }
+        }
         while !self.work.is_empty() {
             for _ in 0..GROUP {
                 let Some(buffer) = self.work.pop_front() else {
@@ -168,7 +189,13 @@ impl JsRuntime {
         }
         self.with_perf_stage(
             PerfStage::JsGc,
-            |rt| format!("GC release ({} buffers)", rt.gc_reclaim.work.len()),
+            |rt| {
+                format!(
+                    "GC release ({} buffers, {} pages)",
+                    rt.gc_reclaim.work.len(),
+                    rt.gc_reclaim.chunks.len()
+                )
+            },
             |rt| {
                 rt.gc_reclaim.drain(
                     Instant::now() + Duration::from_micros(if scrolling { 250 } else { 1000 }),
