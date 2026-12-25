@@ -10,7 +10,9 @@ use ferrum_browser::{
     ui::{BrowserCommand, ContextMenuAction, MenuPage},
 };
 use ferrum_layout::Rect;
-use ferrum_platform::{Key, Modifiers, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
+use ferrum_platform::{
+    Key, Modifiers, MouseButton, PlatformWindow, WheelScrollSetting, WindowConfig, WindowEvent,
+};
 use std::time::{Duration, Instant};
 
 struct Harness {
@@ -427,7 +429,10 @@ fn desktop_worker_keeps_raf_and_css_animations_running_during_active_wheel_scrol
             from { transform: translateX(0px); }
             to { transform: translateX(300px); }
         }
-        #reveal { position: absolute; top: 800px; left: 20px; width: 80px; height: 80px; }
+        /* Spans to the page bottom: a fast/coalesced wheel burst cannot skip
+           past the observer target between ticks, but it still starts below
+           the initial viewport and only intersects after scrolling. */
+        #reveal { position: absolute; top: 800px; left: 20px; width: 80px; height: 2000px; }
     </style><div id="mover"></div><div id="reveal"></div><script>
         var frames = 0;
         var transforms = new Set();
@@ -455,6 +460,7 @@ fn desktop_worker_keeps_raf_and_css_animations_running_during_active_wheel_scrol
     let mut app = BrowserApp::new_isolated_desktop(820, 620, Some(&data_url(html)));
     let mut window = window;
     app.set_reduced_motion(ReducedMotionPreference::Off);
+    app.set_wheel_scroll_setting_override(Some(WheelScrollSetting::Lines(3)));
     app.render_and_present(&mut window);
 
     let parse = |title: &str, key: &str| -> i64 {
@@ -481,60 +487,65 @@ fn desktop_worker_keeps_raf_and_css_animations_running_during_active_wheel_scrol
     let t_before = parse(&app.cur_tab().title, "t=");
     assert!(f_before >= 2, "rAF did not start: {}", app.cur_tab().title);
 
-    // Drive a continuous wheel gesture until the renderer reports rAF, CSS
-    // animation, scroll and IntersectionObserver progress, or a bounded deadline
-    // expires. Pace each impulse by a fresh status so a loaded renderer cannot
-    // coalesce impulses into one jump past `#reveal`, and poll instead of
-    // reading a single possibly stale status after a fixed 260 ms burst.
+    // Drive a continuous wheel gesture at a fixed 20 ms impulse step. The
+    // scroll gesture stays active for 120 ms after the last scroll input
+    // (`last_scroll_input` in src/tab/worker.rs and
+    // `Tab::note_active_scroll_gesture` in src/tab.rs), so 20 ms leaves a 6x
+    // margin and cannot let the gesture expire between impulses. Impulses are
+    // not gated on title updates: under load the loop keeps sending them (up
+    // to the deadline) until rAF, CSS, scroll and IntersectionObserver all
+    // progress while the gesture is active; a renderer that freezes rAF for
+    // the gesture never reports progress and fails below. The 5 s `max_gap`
+    // bound is hundreds of 16 ms frames, so slow scheduling cannot trip it,
+    // while a frozen rAF spans the whole 10 s deadline.
+    const IMPULSE_STEP: Duration = Duration::from_millis(20);
+    const MAX_RAF_GAP: Duration = Duration::from_secs(5);
     let vp = app.chrome_layout.webpage_viewport;
     let cx = vp.x + 120.0;
     let cy = vp.y + 120.0;
-    let wheel_start = Instant::now();
+    let gesture_start = Instant::now();
+    let mut next_impulse = gesture_start;
     let mut final_title = app.cur_tab().title.clone();
-    let mut last_y = parse(&final_title, "y=");
-    while wheel_start.elapsed() < Duration::from_secs(10) {
-        app.handle_event(
-            WindowEvent::MouseWheel {
-                delta_x: 0.0,
-                delta_y: -1.5,
-                x: cx,
-                y: cy,
-                modifiers: Modifiers::default(),
-            },
-            &mut window,
-        );
-        let impulse = Instant::now();
-        let mut observed = false;
-        while impulse.elapsed() < Duration::from_secs(2) {
-            app.tick(&mut window);
-            if app.needs_redraw {
-                app.render_and_present(&mut window);
-            }
-            let title = app.cur_tab().title.clone();
-            let f = parse(&title, "f=");
-            let t = parse(&title, "t=");
-            let r = parse(&title, "r=");
-            let y = parse(&title, "y=");
-            if y != last_y || (f >= f_before + 4 && t > t_before && y > 200 && r >= 1) {
-                last_y = y;
-                final_title = title;
-                observed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+    let mut last_f = f_before;
+    let mut last_progress_at = gesture_start;
+    let mut max_gap = Duration::ZERO;
+    while gesture_start.elapsed() < Duration::from_secs(10) {
+        let now = Instant::now();
+        if now >= next_impulse {
+            app.handle_event(
+                WindowEvent::MouseWheel {
+                    delta_x: 0.0,
+                    delta_y: -1.5,
+                    x: cx,
+                    y: cy,
+                    modifiers: Modifiers::default(),
+                },
+                &mut window,
+            );
+            next_impulse = now + IMPULSE_STEP;
         }
-        if !observed {
-            final_title = app.cur_tab().title.clone();
-            std::thread::sleep(Duration::from_millis(5));
+        app.tick(&mut window);
+        if app.needs_redraw {
+            app.render_and_present(&mut window);
         }
-        let f = parse(&final_title, "f=");
+        let sampled_at = Instant::now();
+        let title = app.cur_tab().title.clone();
+        let f = parse(&title, "f=");
+        if f > last_f {
+            max_gap = max_gap.max(sampled_at.saturating_duration_since(last_progress_at));
+            last_f = f;
+            last_progress_at = sampled_at;
+        }
+        final_title = title;
         let t = parse(&final_title, "t=");
         let r = parse(&final_title, "r=");
         let y = parse(&final_title, "y=");
         if f >= f_before + 4 && t > t_before && y > 200 && r >= 1 {
             break;
         }
+        std::thread::sleep(Duration::from_millis(5));
     }
+    let max_gap = max_gap.max(Instant::now().saturating_duration_since(last_progress_at));
     let f_after = parse(&final_title, "f=");
     let t_after = parse(&final_title, "t=");
     let r_after = parse(&final_title, "r=");
@@ -543,7 +554,11 @@ fn desktop_worker_keeps_raf_and_css_animations_running_during_active_wheel_scrol
 
     assert!(
         f_after >= f_before + 4,
-        "rAF stalled during continuous wheel gesture: before={f_before} after={f_after} ({final_title})"
+        "rAF stalled during continuous wheel gesture: before={f_before} after={f_after} max_gap={max_gap:?} ({final_title})"
+    );
+    assert!(
+        max_gap <= MAX_RAF_GAP,
+        "rAF gap during continuous wheel gesture exceeded {MAX_RAF_GAP:?}: max_gap={max_gap:?} ({final_title})"
     );
     assert!(
         t_after > t_before,
