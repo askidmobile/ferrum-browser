@@ -35,7 +35,7 @@ pub struct TextLayoutCache {
 impl TextLayoutCache {
     /// Reuse is document-local and expires after one unreferenced layout.
     pub fn build(&mut self, ctx: LayoutContext<'_>) -> LayoutTree {
-        let tree = self.build_raw_with_roots(ctx, None, HashSet::new(), true);
+        let tree = self.build_raw_with_roots(ctx, None, HashSet::new(), true, true);
         self.finish_retain(false);
         tree
     }
@@ -50,6 +50,7 @@ impl TextLayoutCache {
         update: Option<&mut LayoutTree>,
         style_dirty_roots: HashSet<NodeId>,
         style_dirty_all: bool,
+        resolve_ch: bool,
     ) -> LayoutTree {
         let epoch = ctx.fonts.metrics_epoch();
         if self.font_epoch != epoch {
@@ -58,7 +59,14 @@ impl TextLayoutCache {
             self.font_epoch = epoch;
         }
         self.hits = 0;
-        build_with_cache(ctx, Some(self), update, style_dirty_roots, style_dirty_all)
+        build_with_cache(
+            ctx,
+            Some(self),
+            update,
+            style_dirty_roots,
+            style_dirty_all,
+            resolve_ch,
+        )
     }
 
     /// Removes entries for DOM nodes dropped this pass. Incremental passes

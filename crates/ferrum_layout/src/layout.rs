@@ -140,6 +140,10 @@ struct LayoutSession<'a, 'b> {
     intrinsic_cache: HashMap<NodeId, f32>,
     inline_spaces: HashMap<NodeId, (f32,f32)>,
     inline_insets: bool,
+    /// Counts flattened relative inline ancestors seen by the atom collector.
+    /// `layout_inline_flow_items_ex` compares it around a batch to flag the
+    /// owning block for reuse refusal (`LayoutNode::has_inline_relative`).
+    inline_relative_seen: u64,
     min_cache: HashMap<NodeId, f32>,
     static_positions: HashMap<NodeId, StaticPosition>,
     inline_containers: HashMap<NodeId, Rect>,
@@ -188,8 +192,6 @@ struct LayoutSession<'a, 'b> {
     root_dom: NodeId,
     /// Epoch stamped on boxes laid out from scratch in this pass.
     layout_epoch: u64,
-    /// A reused subtree was translated, so CSSOM bounds need a full copy.
-    bounds_full: bool,
 }
 
 impl LayoutSession<'_, '_> {
@@ -404,7 +406,7 @@ pub fn viewport_overflow_element(doc:&Document,styles:&HashMap<NodeId,ComputedSt
     }else{Some(html)}
 }
 pub fn build_layout_tree(ctx: LayoutContext<'_>) -> LayoutTree {
-    build_with_cache(ctx, None, None, HashSet::new(), true)
+    build_with_cache(ctx, None, None, HashSet::new(), true, true)
 }
 
 /// Inputs that must be identical between two passes for the second one to
@@ -454,6 +456,9 @@ pub fn compute_fingerprint(
 pub struct UpdatePlan {
     style_dirty_roots: HashSet<NodeId>,
     style_dirty_all: bool,
+    /// The fresh cascade map contains `ch` lengths and incremental layout
+    /// must resolve a private copy before comparing/using box styles.
+    resolve_ch: bool,
 }
 
 /// Cheap eligibility check for an incremental update. Returns `Err` when
@@ -468,35 +473,14 @@ pub fn plan_update(
     let Some(prev_fingerprint) = tree.fingerprint.clone() else {
         return Err("no fingerprint recorded on the previous pass");
     };
-    // Relative inline ancestors drive `inline_insets`, which reused inline
-    // batches cannot re-derive; ruby inline containers set the same flag in
-    // the atom collector. Floats interact through physical positions
-    // accumulated across siblings; reused descendant heights keep rounding
-    // from their previous slots, which can flip exact float-boundary
-    // comparisons. Pseudo-element floats are checked on the pseudo styles.
-    let has_ch = fresh.style_checks_cached && fresh.has_ch_dimensions;
-    let has_inline_relative_ruby =
-        fresh.style_checks_cached && fresh.has_inline_relative_ruby;
-    let has_float = fresh.style_checks_cached && fresh.has_float;
-    if prev_fingerprint != *fresh
-        || prev_fingerprint.animations_active
-        || prev_fingerprint.style_feedback
-        || prev_fingerprint.media_generation != ctx.doc.media_generation
+    // Only stable layout-environment inputs gate reuse. Style-derived hints
+    // (animations, container feedback, ch/float/relative-inline summaries)
+    // may flip between passes without making the tree ineligible: changed
+    // styles are detected through `style_dirty_roots`, `ch` lengths are
+    // resolved for the pass, and float / relative-inline interactions are
+    // checked locally per reused subtree in the block child loop.
+    if !prev_fingerprint.same_layout_inputs(fresh)
         || tree.has_typographic_pseudo_runs
-        || has_ch
-        || has_inline_relative_ruby
-        || has_float
-        || (!fresh.style_checks_cached
-            && (ctx.styles.values().any(has_ch_dimensions)
-                || ctx.styles.values().any(|st| {
-                    st.position == Position::Relative
-                        && (st.display == Display::Inline || st.display.is_ruby_container())
-                })
-                || ctx.styles.values().any(|st| {
-                    st.float != FloatMode::None
-                        || st.before_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
-                        || st.after_block.as_deref().is_some_and(|b| b.float != FloatMode::None)
-                })))
     {
         return Err("pass inputs differ from the stored fingerprint");
     }
@@ -513,9 +497,17 @@ pub fn plan_update(
     let style_dirty_roots = prev_styles.map_or(HashSet::new(), |prev| {
         style_changed_subtree_roots(prev, ctx.styles, ctx.doc)
     });
+    // The cached summary only reflects the pure cascade, not sampled
+    // animation values, so re-check the fresh map when it is not trusted.
+    let resolve_ch = if fresh.style_checks_cached {
+        fresh.has_ch_dimensions
+    } else {
+        ctx.styles.values().any(has_ch_dimensions)
+    };
     Ok(UpdatePlan {
         style_dirty_roots,
         style_dirty_all,
+        resolve_ch,
     })
 }
 
@@ -533,6 +525,7 @@ pub fn apply_update(
                 Some(&mut *tree),
                 plan.style_dirty_roots,
                 plan.style_dirty_all,
+                plan.resolve_ch,
             );
             // Unchanged subtrees skipped their inline batches; keep every
             // cached entry so a later relayout of those subtrees stays cheap.
@@ -546,6 +539,7 @@ pub fn apply_update(
                 Some(&mut *tree),
                 plan.style_dirty_roots,
                 plan.style_dirty_all,
+                plan.resolve_ch,
             );
             *tree = updated;
         }
@@ -602,16 +596,17 @@ fn build_with_cache(
     mut update: Option<&mut LayoutTree>,
     style_dirty_roots: HashSet<NodeId>,
     style_dirty_all: bool,
+    resolve_ch: bool,
 ) -> LayoutTree {
     // Intrinsic measurement, flex/grid sizing and final box layout must
     // all see the same font metrics. Keep the original style map available
     // for a later layout after a web font has loaded. ComputedStyle is
     // shared, so only entries with ch lengths need a new style allocation.
+    // Incremental passes resolve the same private copy as full builds so
+    // reused boxes (whose styles were resolved on an earlier pass) compare
+    // equal to the fresh cascade values.
     let mut resolved = None;
-    // Incremental passes refuse documents with `ch` sizing in their gate
-    // (the resolved values change Arc identities every pass), so only full
-    // builds need the re-measure below.
-    if update.is_none() {
+    if resolve_ch {
         for (&id, style) in ctx.styles {
             if has_ch_dimensions(style) {
                 let styles = resolved.get_or_insert_with(|| ctx.styles.clone());
@@ -665,9 +660,22 @@ fn build_with_cache(
     } else {
         1
     };
-    let bounds_full = style_dirty_all
-        || !style_dirty_roots.is_empty()
-        || !is_update;
+    // Chained incremental passes without an intervening CSSOM capture share
+    // one delta base and accumulate the node ids to refresh. Once the owning
+    // snapshot acknowledged the previous tree, the next update starts a new
+    // delta chain from that epoch.
+    let (chain_base, chain_bounds_full, chain_updated, mut chain_pruned) =
+        match update.as_deref() {
+            Some(prev) if prev.capture_acknowledged() => (None, false, Vec::new(), Vec::new()),
+            Some(prev) => (
+                prev.capture_delta_base,
+                prev.capture_bounds_full,
+                prev.capture_updated.clone(),
+                prev.pruned_dom_ids.clone(),
+            ),
+            None => (None, false, Vec::new(), Vec::new()),
+        };
+    let _epoch_guard = LayoutEpochGuard::enter(layout_epoch);
     let mut session = LayoutSession {
         text_cache,
         viewport_overflow,
@@ -675,6 +683,7 @@ fn build_with_cache(
         intrinsic_cache: HashMap::with_capacity(256),
         inline_spaces: HashMap::new(),
         inline_insets: false,
+        inline_relative_seen: 0,
         min_cache: HashMap::new(),
         static_positions: HashMap::new(),
         inline_containers: HashMap::new(),
@@ -695,7 +704,6 @@ fn build_with_cache(
         style_dirty_all,
         root_dom,
         layout_epoch,
-        bounds_full,
     };
 
     let mut root_box = match update.as_deref_mut() {
@@ -769,12 +777,19 @@ fn build_with_cache(
         dom_to_index,
     } = crate::stacking::prepare(&root_box, &modal_dialogs);
 
-    let capture_bounds_full = session.bounds_full;
-    let mut capture_updated = Vec::new();
+    let capture_bounds_full = !is_update || chain_bounds_full;
+    let mut capture_updated = chain_updated;
     if is_update && !capture_bounds_full {
         collect_capture_updated(&root_box, layout_epoch, &mut capture_updated);
-        capture_updated.sort_unstable_by_key(|id| id.0);
-        capture_updated.dedup();
+    }
+    capture_updated.sort_unstable_by_key(|id| id.0);
+    capture_updated.dedup();
+    let mut pruned_dom_ids = std::mem::take(&mut session.prune_ids);
+    if !chain_pruned.is_empty() {
+        chain_pruned.extend(pruned_dom_ids);
+        chain_pruned.sort_unstable_by_key(|id| id.0);
+        chain_pruned.dedup();
+        pruned_dom_ids = chain_pruned;
     }
     LayoutTree {
         root: root_box,
@@ -789,21 +804,42 @@ fn build_with_cache(
         node_bounds,
         has_typographic_pseudo_runs,
         fingerprint: None,
-        pruned_dom_ids: std::mem::take(&mut session.prune_ids),
+        pruned_dom_ids,
         epoch: layout_epoch,
-        capture_delta_base: if is_update { prev_epoch } else { None },
+        capture_delta_base: if is_update {
+            Some(chain_base.unwrap_or_else(|| prev_epoch.unwrap_or(0)))
+        } else {
+            None
+        },
         capture_bounds_full,
         capture_updated,
+        capture_ack_epoch: std::cell::Cell::new(None),
         paint_bands: Default::default(),
     }
 }
 
-/// Collects DOM ids owned by boxes laid out from scratch in `epoch`,
-/// skipping wholesale-reused element subtrees. Anonymous boxes are always
-/// walked because they are rebuilt together with their fresh parent.
+/// Restores the thread-local layout epoch when a layout pass ends.
+struct LayoutEpochGuard(u64);
+
+impl LayoutEpochGuard {
+    fn enter(epoch: u64) -> Self {
+        Self(set_active_layout_epoch(epoch))
+    }
+}
+
+impl Drop for LayoutEpochGuard {
+    fn drop(&mut self) {
+        set_active_layout_epoch(self.0);
+    }
+}
+
+/// Collects DOM ids owned by boxes laid out from scratch in `epoch` and
+/// reused subtrees that were translated during this pass, skipping unchanged
+/// wholesale-reused element subtrees.
 fn collect_capture_updated(node: &LayoutNode, epoch: u64, out: &mut Vec<NodeId>) {
     let fresh = node.fresh_epoch == epoch || node.dom_node.is_none();
-    if !fresh {
+    let moved = node.moved_epoch == epoch;
+    if !fresh && !moved {
         return;
     }
     if let Some(id) = node.dom_node {
@@ -1060,6 +1096,7 @@ impl LayoutTree {
             capture_delta_base: None,
             capture_bounds_full: true,
             capture_updated: Vec::new(),
+            capture_ack_epoch: std::cell::Cell::new(None),
             paint_bands: Default::default(),
         }
     }
@@ -1135,7 +1172,10 @@ fn is_paint_only_change_inner(
         "original_display_inline",
         old.original_display_inline == new.original_display_inline
     );
-    check!("own_text_props", old.own_text_props == new.own_text_props);
+    // `own_text_props` only records explicit text-property provenance for
+    // `::first-line`/`::first-letter` application. Without typographic
+    // pseudo runs it has no geometric effect; callers seeing such runs check
+    // the bits separately (`LayoutTree::has_typographic_pseudo_runs`).
     check!("box_sizing", old.box_sizing == new.box_sizing);
     check!("position", old.position == new.position);
     check!("top", old.top == new.top);
@@ -1396,6 +1436,10 @@ pub struct InnerScrollBlitSpec {
 }
 
 impl LayoutTree {
+    pub fn has_typographic_pseudo_runs(&self) -> bool {
+        self.has_typographic_pseudo_runs
+    }
+
     /// Returns `true` when any changed node styles a text run carrying
     /// `::first-line` or `::first-letter` overrides (requiring relayout so
     /// paint-only updates neither drop nor leave stale typographic pseudo styles).
@@ -1442,6 +1486,11 @@ impl LayoutTree {
                     || node.style.outline_visible != st.outline_visible
                     || (node.style.outline_width - st.outline_width).abs() > 1e-4
                     || (node.style.outline_offset - st.outline_offset).abs() > 1e-4
+                    || node.style.filters != st.filters
+                    // Band simplicity depends on whether a gradient mask or
+                    // text shadow is present; keep the band index consistent.
+                    || node.style.mask_gradients.is_none() != st.mask_gradients.is_none()
+                    || node.style.text_shadow.is_none() != st.text_shadow.is_none()
                     || node.style.stacking_context_flags() != st.stacking_context_flags()
                 {
                     *stacking_changed = true;
@@ -2643,6 +2692,7 @@ impl LayoutTree {
                     self.plan = prepared.steps;
                     self.static_nodes = prepared.static_nodes;
                     self.dom_to_index = prepared.dom_to_index;
+                    self.invalidate_placements();
                 }
             } else {
                 let prepared = crate::stacking::prepare(&self.root, &self.modal_dialogs);
@@ -4614,6 +4664,7 @@ fn layout_box_internal_in_slot(
     }
     ctx.depth += 1;
     ln.fresh_epoch = ctx.layout_epoch;
+    ln.has_inline_relative = false;
     if ln.dom_node==Some(ctx.viewport_overflow) {
         ln.style.overflow_hidden=false;
         ln.style.overflow_y_scrollable=false;
@@ -4657,8 +4708,26 @@ fn layout_box_internal_in_slot(
                 .style
                 .after_block
                 .as_deref()
-                .is_some_and(|b| b.display.is_list_item())
+                .is_some_and(|a| a.display.is_list_item())
             || ln.children.iter().any(|c| c.has_list_item);
+        let inline_relative = |st: &ComputedStyle| {
+            st.position == Position::Relative
+                && (st.display == Display::Inline || st.display.is_ruby_container())
+        };
+        let self_inline_relative = inline_relative(&ln.style)
+            || ln
+                .style
+                .before_block
+                .as_deref()
+                .is_some_and(inline_relative)
+            || ln
+                .style
+                .after_block
+                .as_deref()
+                .is_some_and(inline_relative);
+        ln.has_inline_relative = ln.has_inline_relative
+            || self_inline_relative
+            || ln.children.iter().any(|c| c.has_inline_relative);
     }
     ctx.depth -= 1;
 }
@@ -6053,7 +6122,13 @@ fn layout_block_and_inline_children(
     }
     // Inline descendants without their own boxes rebuild their fragment
     // rectangles on every flow pass; reused subtrees keep them relative to
-    // their content origin.
+    // their content origin. Record the previous fragment ids so delta capture
+    // drops boxes whose inline element disappeared from the new fragments.
+    if ctx.update_pass {
+        for &(id, _) in &ln.inline_boxes {
+            ctx.prune_ids.push(id);
+        }
+    }
     ln.inline_boxes.clear();
     ln.self_collapsing = false;
     let cx = ln.dims.content.x;
@@ -6155,7 +6230,7 @@ fn layout_block_and_inline_children(
     // go now; the leftover boxes the loop never matched are pruned at the end.
     let mut old_children: Vec<LayoutNode> = Vec::new();
     let mut old_index: HashMap<NodeId, usize> = HashMap::new();
-    if ctx.update_pass && !ctx.inline_insets {
+    if ctx.update_pass {
         // The retained block's own runs are discarded here; entries keyed
         // by their text-node ids are evicted NOW — before the inline
         // batches re-cache the same (live) ids during this pass. Post-update
@@ -6824,20 +6899,41 @@ fn layout_block_and_inline_children(
         // context keeps its previous subtree, only translated to its new slot
         // origin. Every condition here is conservative; anything unproven
         // falls through to the full layout below.
+        // Floats interact through physical positions accumulated across
+        // siblings and inherited outer float exclusions. Reuse is safe only
+        // when no enclosing/previous float currently overlaps this child's
+        // slot and none overlapped it when it was laid out (`ReuseCtx`).
+        let child_clear_y = cy + child_start_y;
+        let float_above_slot = |r: Rect| r.y + r.height <= child_clear_y + 0.5;
+        let floats_clear = inherited_floats
+            .iter()
+            .all(|&(_, r)| float_above_slot(r))
+            && propagated_floats
+                .iter()
+                .all(|&(_, r)| float_above_slot(r))
+            && ln.children.iter().all(|c| {
+                if c.style.float == FloatMode::None {
+                    return true;
+                }
+                float_above_slot(c.dims.margin_box())
+            });
         let child_ctx = ReuseCtx {
             slot_w_bits: slot_w.to_bits(),
             containing_w_bits: cw.to_bits(),
             cb_h_bits: pos_cb.height.to_bits(),
             cb_h_definite: cb_height_definite,
             ordinal: ctx.list_ordinal(child_id) as u32,
+            floats_clear,
         };
         let reuse_ok = reused
             && old_style_matches
             && !cbox.has_oof
             && !cbox.has_float
             && !cbox.has_list_item
+            && !cbox.has_inline_relative
             && active_typo.is_empty()
             && !parent_multicol
+            && child_ctx.floats_clear
             && left_float_bottom == 0.0
             && right_float_bottom == 0.0
             && left_float_x == 0.0
@@ -6861,9 +6957,9 @@ fn layout_block_and_inline_children(
             let old_origin_y = cbox.dims.content.y - mar.top - bdr.top - pad.top;
             let translate_x = slot_x - old_origin_x;
             let translate_y = cy + child_start_y - old_origin_y;
-            if translate_x != 0.0 || translate_y != 0.0 {
-                ctx.bounds_full = true;
-            }
+            // `translate_subtree` stamps the active epoch on every moved
+            // node, so delta capture refreshes this reused subtree's bounds
+            // without forcing a full-tree copy.
             cbox.translate_subtree(translate_x, translate_y);
             cbox.applied_offset = (0., 0.);
             cbox.applied_transform = (0., 0.);
@@ -7176,6 +7272,9 @@ fn layout_block_and_inline_children(
 /// side-table pruning: `TextLayoutCache` entries are keyed by text-node id.
 fn collect_prune_ids(box_node: &LayoutNode, id: NodeId, out: &mut Vec<NodeId>) {
     out.push(id);
+    for &(inline_id, _) in &box_node.inline_boxes {
+        out.push(inline_id);
+    }
     for r in &box_node.text_runs {
         out.push(r.text_node);
     }
@@ -7189,6 +7288,9 @@ fn collect_prune_ids(box_node: &LayoutNode, id: NodeId, out: &mut Vec<NodeId>) {
 }
 
 fn collect_anon_prune_ids(box_node: &LayoutNode, out: &mut Vec<NodeId>) {
+    for &(inline_id, _) in &box_node.inline_boxes {
+        out.push(inline_id);
+    }
     for r in &box_node.text_runs {
         out.push(r.text_node);
     }
@@ -7621,7 +7723,10 @@ fn collect_inline_atoms(
                     &mut cst,
                 );
 
-                ctx.inline_insets |= cst.position==Position::Relative;
+                if cst.position == Position::Relative {
+                    ctx.inline_insets = true;
+                    ctx.inline_relative_seen = ctx.inline_relative_seen.wrapping_add(1);
+                }
                 let container = cst.position != Position::Static || cst.establishes_containing_block();
                 let kids: Vec<FlowItem> = ctx
                     .doc
@@ -8291,6 +8396,7 @@ fn layout_inline_flow_items_ex(
             &mut atoms,
         );
     }
+    let relative_seen = ctx.inline_relative_seen;
     collect_inline_atoms(
         ctx,
         items,
@@ -8303,6 +8409,9 @@ fn layout_inline_flow_items_ex(
         0,
         &mut atoms,
     );
+    if ctx.inline_relative_seen != relative_seen {
+        parent.has_inline_relative = true;
+    }
     if after {
         generated::append(
             ctx,
@@ -13349,8 +13458,9 @@ mod overlay_and_scroll_tests {
 
     /// Relative-positioned inline ancestors with atomic inline children:
     /// appending an unrelated sibling must not shift the inline-block
-    /// (Codex inline-insets scenario). Such pages fall back to the full
-    /// rebuild path; the result must still match a cold rebuild.
+    /// (Codex inline-insets scenario). Only blocks containing the flattened
+    /// relative inline relayout; the rest of the update stays incremental
+    /// and must still match a cold rebuild.
     #[test]
     fn incremental_relative_inline_ancestor_matches_rebuild() {
         let css = r#"
@@ -13358,7 +13468,7 @@ mod overlay_and_scroll_tests {
             .rel-span { position: relative; top: 10px; }
             .block { padding: 4px; }
         "#;
-        let html = r#"<body><div class="block" id="holder">            <span class="rel-span"><span id="inner" style="display:inline-block;width:10px;height:10px"></span>text</span>            </div><div id="tail">tail</div></body>"#;
+        let html = r#"<body><div class="block" id="holder">            <span class="rel-span" id="relspan"><span id="inner" style="display:inline-block;width:10px;height:10px"></span>text</span>            </div><div id="tail">tail</div></body>"#;
         let mut h = IncrementalHarness::new(html, css);
         {
             let tail = h.doc.get_element_by_id("tail").unwrap();
@@ -13374,6 +13484,101 @@ mod overlay_and_scroll_tests {
             h.doc.append_child(holder, sib);
         }
         h.step();
+        {
+            let rel = h.doc.get_element_by_id("relspan").unwrap();
+            h.doc.set_attribute(rel, "style", "position:relative;top:14px;left:5px");
+        }
+        h.step();
+        assert_eq!(
+            h.rebuilds, 0,
+            "inline-relative pages must update incrementally instead of rebuilding"
+        );
+    }
+
+    /// A float environment change (height/clearance/removal) must not mask
+    /// stale reused line wrapping or BFC narrowing, and must stay incremental.
+    #[test]
+    fn incremental_float_environment_matches_rebuild_without_full_fallback() {
+        let css = r#"
+            body { margin: 8px; font: 16px/20px monospace; }
+            .fl { float: left; width: 80px; height: 60px; background: #ccf; }
+            .fl.tall { height: 140px; }
+            .fl.off { float: none; width: 100px; height: 12px; }
+            p { margin: 0; }
+        "#;
+        let html = r#"<body><div id="fl" class="fl"></div>\
+            <div id="side"><p id="wrap">word word word word word word word word word word \
+            word word word word word word word word word word word word word word word word</p></div>\
+            <div id="below">below</div><div id="list"></div></body>"#;
+        let mut h = IncrementalHarness::new(html, css);
+        h.step();
+        let fl = h.doc.get_element_by_id("fl").unwrap();
+        let list = h.doc.get_element_by_id("list").unwrap();
+        let card = make_test_card(&mut h.doc, 1);
+        h.doc.append_child(list, card);
+        h.step();
+        assert_eq!(h.rebuilds, 0, "append beside a float stays incremental");
+        {
+            h.doc.set_attribute(fl, "class", "fl tall");
+        }
+        h.step();
+        assert_eq!(h.rebuilds, 0, "float height change stays incremental");
+        {
+            let side = h.doc.get_element_by_id("side").unwrap();
+            let extra = h.doc.create_element("div", ferrum_html::Namespace::Html, vec![]);
+            h.doc.set_text_content(extra, "inserted before side");
+            h.doc.insert_before(h.doc.body().unwrap(), extra, Some(side));
+        }
+        h.step();
+        assert_eq!(h.rebuilds, 0, "insert before a float stays incremental");
+        {
+            h.doc.set_attribute(fl, "class", "fl off");
+        }
+        h.step();
+        assert_eq!(h.rebuilds, 0, "float removal stays incremental");
+        let card = make_test_card(&mut h.doc, 2);
+        h.doc.append_child(list, card);
+        h.step();
+        assert_eq!(h.rebuilds, 0);
+    }
+
+    /// `ch` lengths are resolved for incremental passes from the same private
+    /// styles copy as full builds, so changed fonts/widths stay bit-identical
+    /// to a cold rebuild without a full fallback.
+    #[test]
+    fn incremental_ch_dimensions_match_rebuild_without_full_fallback() {
+        let css = r#"
+            body { margin: 8px; font-family: monospace; font-size: 16px; }
+            .ch { width: 20ch; height: 2ch; background: #eee; }
+            .ch.wide { width: 30ch; }
+            .ch2 { width: 8ch; }
+        "#;
+        let html = r#"<body><div id="box" class="ch">text</div>\
+            <div id="fontmix"><span style="font-size:18px">x</span><div id="ch2" class="ch2">y</div></div>\
+            <div id="list"></div></body>"#;
+        let mut h = IncrementalHarness::new(html, css);
+        h.step();
+        let box_id = h.doc.get_element_by_id("box").unwrap();
+        let list = h.doc.get_element_by_id("list").unwrap();
+        {
+            h.doc.set_attribute(box_id, "class", "ch wide");
+        }
+        h.step();
+        assert_eq!(h.rebuilds, 0, "ch width change stays incremental");
+        let card = make_test_card(&mut h.doc, 1);
+        h.doc.append_child(list, card);
+        h.step();
+        {
+            let body = h.doc.body().unwrap();
+            h.doc.set_attribute(body, "style", "font-size:21px");
+        }
+        h.step();
+        assert_eq!(h.rebuilds, 0, "ch re-resolution for changed fonts stays incremental");
+        {
+            h.doc.set_attribute(box_id, "class", "ch");
+        }
+        h.step();
+        assert_eq!(h.rebuilds, 0);
     }
 
     /// Minimal xorshift-free LCG for reproducible mutation sequences.
