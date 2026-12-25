@@ -90,6 +90,18 @@ impl JsString {
         }
     }
 
+    /// Identity of the out-of-line allocation for deduplicated heap
+    /// accounting. Inline short strings own no heap buffer (`None`); long and
+    /// wide strings share one `Arc` allocation between clones.
+    #[inline]
+    pub(crate) fn allocation_ptr(&self) -> Option<usize> {
+        match &self.0 {
+            Storage::Short(..) => None,
+            Storage::Long(_, text) => Some(std::sync::Arc::as_ptr(text) as usize),
+            Storage::Wide(data) => Some(std::sync::Arc::as_ptr(data) as usize),
+        }
+    }
+
     pub(crate) fn from_units(units: &[u16]) -> Self {
         match String::from_utf16(units) {
             Ok(s) => Self::from(s),

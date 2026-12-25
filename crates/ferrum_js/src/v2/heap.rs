@@ -80,6 +80,28 @@ impl HeapTable {
         self.allocs_since_sweep
     }
 
+    /// Heap bytes owned by the v2 descriptor table (slots, freelist, marks,
+    /// interning maps and the string/symbol payloads they hold).
+    pub fn accounted_bytes(&self) -> usize {
+        let mut bytes = self
+            .slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<HeapEntry>>())
+            .saturating_add(self.free.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(self.marks.capacity())
+            .saturating_add(self.str_map.capacity().saturating_mul(32))
+            .saturating_add(self.sym_map.capacity().saturating_mul(24))
+            .saturating_add(self.big_map.capacity().saturating_mul(48));
+        for entry in self.slots.iter().flatten() {
+            bytes = bytes.saturating_add(match entry {
+                HeapEntry::Str(s) => s.buffer_bytes(),
+                HeapEntry::Symbol(s) => 2 * std::mem::size_of::<usize>() + s.len(),
+                HeapEntry::BigInt(_) => 2 * std::mem::size_of::<usize>(),
+            });
+        }
+        bytes
+    }
+
     /// Allocate (or reuse) a slot holding `entry`.
     fn alloc(&mut self, entry: HeapEntry) -> u32 {
         self.allocs_since_sweep += 1;
