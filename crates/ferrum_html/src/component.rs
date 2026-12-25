@@ -19,6 +19,36 @@ pub(crate) struct Components {
     observed: HashMap<NodeId, std::collections::HashSet<String>>,
     adopted_sheets: HashMap<NodeId, Vec<NodeId>>,
 }
+impl Components {
+    pub(crate) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
+        self.templates
+            .retain(|key, value| !freed.contains(key) && !freed.contains(value));
+        self.shadows
+            .retain(|key, root| !freed.contains(key) && !freed.contains(&root.host));
+        self.attached
+            .retain(|key, value| !freed.contains(key) && !freed.contains(value));
+        self.hosts
+            .retain(|key, value| !freed.contains(key) && !freed.contains(value));
+        self.manual.retain(|key, nodes| {
+            nodes.retain(|node| !freed.contains(node));
+            !freed.contains(key) && !nodes.is_empty()
+        });
+        self.slots.retain(|node| !freed.contains(node));
+        self.inert = self.inert.filter(|node| !freed.contains(node));
+        self.registered_by_doc.retain(|root, _| !freed.contains(root));
+        self.defined_nodes.retain(|node| !freed.contains(node));
+        self.observed.retain(|node, _| !freed.contains(node));
+        self.adopted_sheets.retain(|root, sheets| {
+            sheets.retain(|node| !freed.contains(node));
+            !freed.contains(root) && !sheets.is_empty()
+        });
+        self.changes.retain(|reaction| match reaction {
+            Reaction::Connection(node, _) => !freed.contains(node),
+            Reaction::Attribute(node, ..) => !freed.contains(node),
+            Reaction::Adopted(node, ..) => !freed.contains(node),
+        });
+    }
+}
 impl Document {
     pub fn inert_owner(&self, id: NodeId) -> bool {
         self.components.inert == Some(id)

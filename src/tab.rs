@@ -1098,7 +1098,6 @@ pub struct Tab {
     last_js_tick_at: Option<std::time::Instant>,
     last_js_tick_cost: std::time::Duration,
     layout_deferrable: bool,
-    last_img_scan_len: usize,
     /// Queued passive `wheel` event batches coalesced per contiguous `(mods, target)`
     /// run and delivered in arrival order on frame tick without losing batches when a
     /// microtask checkpoint defers flushing.
@@ -1650,7 +1649,6 @@ impl Tab {
             last_js_tick_at: None,
             last_js_tick_cost: std::time::Duration::ZERO,
             layout_deferrable: false,
-            last_img_scan_len: 0,
             pending_passive_wheel: std::collections::VecDeque::new(),
             smooth_wheel_enabled: false,
             smooth_scroll: SmoothWheelAnimator::default(),
@@ -2124,11 +2122,9 @@ impl Tab {
             let Some(js) = self.js.as_ref() else {
                 return;
             };
-            let len = js.doc.nodes.len();
-            let start = self.last_img_scan_len.min(len);
             let mut imgs = Vec::new();
-            for idx in start..len {
-                let nid = NodeId(idx);
+            for node in &js.doc.nodes {
+                let nid = node.id;
                 let Some(el) = js.doc.as_element(nid) else {
                     continue;
                 };
@@ -2136,7 +2132,6 @@ impl Tab {
                     imgs.push(nid);
                 }
             }
-            self.last_img_scan_len = len;
             (imgs, js.has_changed_images())
         };
         if !new_imgs.is_empty() || has_changed {
@@ -2811,7 +2806,6 @@ impl Tab {
         self.last_js_tick_at = None;
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
-        self.last_img_scan_len = 0;
         self.pending_passive_wheel.clear();
         self.smooth_scroll.cancel();
         self.bump_paint_epoch();
@@ -3715,7 +3709,6 @@ impl Tab {
         self.last_js_tick_at = None;
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
-        self.last_img_scan_len = 0;
         self.pending_passive_wheel.clear();
         self.smooth_scroll.cancel();
         self.bump_paint_epoch();
@@ -4587,7 +4580,6 @@ impl Tab {
             self.spawn_net_task(req, NetResourceKind::SvgSprite);
         }
         self.select_images(image_nodes);
-        self.last_img_scan_len = self.js.as_ref().map_or(0, |js| js.doc.nodes.len());
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
             let mut req = HttpRequest::subresource_get(img_url, &final_url);
@@ -8506,7 +8498,6 @@ impl Tab {
             self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
         self.select_images(image_nodes);
-        self.last_img_scan_len = self.js.as_ref().map_or(0, |js| js.doc.nodes.len());
         self.font_set.clear_coalesced();
         self.nearby_images();
         self.sync_rendered_image_animations(std::time::Instant::now());

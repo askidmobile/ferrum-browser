@@ -2,7 +2,7 @@
 //! with form control states, `<canvas>` RGBA surfaces, and HTML serialization.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,8 +32,224 @@ impl Clone for ArenaEpoch {
 #[cfg(test)]
 mod tests;
 
+/// Stable DOM node handle. The low half stores a slot generation and the high
+/// half the arena slot, so a slot reused after collection never matches an
+/// older handle. Both halves fit in a single `usize` (and in an exact IEEE-754
+/// double through the existing JavaScript/wire numeric round-trips).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
+
+const NODE_ID_HALF_BITS: u32 = if usize::BITS > 52 { 26 } else { usize::BITS / 2 };
+const NODE_ID_MASK: usize = (1usize << NODE_ID_HALF_BITS) - 1;
+
+impl NodeId {
+    /// Slot 0 generation 0: the main document root and the historical
+    /// `NodeId(0)` sentinel used for "document root".
+    pub const ROOT: Self = NodeId(0);
+
+    #[inline]
+    pub fn from_slot(slot: usize, generation: u32) -> Self {
+        NodeId(
+            ((slot & NODE_ID_MASK) << NODE_ID_HALF_BITS)
+                | (generation as usize & NODE_ID_MASK),
+        )
+    }
+
+    #[inline]
+    pub fn slot(self) -> usize {
+        self.0 >> NODE_ID_HALF_BITS
+    }
+
+    #[inline]
+    pub fn generation(self) -> u32 {
+        (self.0 & NODE_ID_MASK) as u32
+    }
+}
+
+/// Slot storage for the DOM arena. Freed slots stay as tombstones until reused;
+/// indexing by a stale [`NodeId`] yields an inert dead node instead of a newer
+/// node that occupies the same slot.
+#[derive(Debug, Clone)]
+pub struct NodeArena {
+    slots: Vec<NodeSlot>,
+    dead: Node,
+    live: usize,
+}
+
+#[derive(Debug, Clone)]
+struct NodeSlot {
+    generation: u32,
+    alive: bool,
+    node: Node,
+}
+
+pub struct NodeArenaIter<'a> {
+    slots: std::slice::Iter<'a, NodeSlot>,
+}
+
+impl<'a> Iterator for NodeArenaIter<'a> {
+    type Item = &'a Node;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for slot in self.slots.by_ref() {
+            if slot.alive {
+                return Some(&slot.node);
+            }
+        }
+        None
+    }
+}
+
+fn dead_node() -> Node {
+    Node {
+        id: NodeId::ROOT,
+        kind: NodeKind::DocumentFragment,
+        owner_doc: NodeId::ROOT,
+        parent: None,
+        first_child: None,
+        last_child: None,
+        prev_sibling: None,
+        next_sibling: None,
+        subtree_mutation: 0,
+    }
+}
+
+impl NodeArena {
+    fn new(root: Node) -> Self {
+        Self {
+            slots: vec![NodeSlot {
+                generation: 0,
+                alive: true,
+                node: root,
+            }],
+            dead: dead_node(),
+            live: 1,
+        }
+    }
+
+    /// Number of live nodes (the historical `Document::nodes.len()`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    /// High-water slot count including tombstoned slots awaiting reuse.
+    #[inline]
+    pub fn slot_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.slots.reserve_exact(additional);
+    }
+
+    pub fn iter(&self) -> NodeArenaIter<'_> {
+        NodeArenaIter {
+            slots: self.slots.iter(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, token: usize) -> Option<&Node> {
+        let id = NodeId(token);
+        let slot = self.slots.get(id.slot())?;
+        (slot.alive && slot.generation == id.generation()).then_some(&slot.node)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, token: usize) -> Option<&mut Node> {
+        let id = NodeId(token);
+        let slot = self.slots.get_mut(id.slot())?;
+        (slot.alive && slot.generation == id.generation()).then_some(&mut slot.node)
+    }
+
+    fn push_new(&mut self, generation: u32, node: Node) -> usize {
+        let index = self.slots.len();
+        self.slots.push(NodeSlot {
+            generation,
+            alive: true,
+            node,
+        });
+        self.live += 1;
+        index
+    }
+
+    fn next_generation(&self, slot: usize) -> u32 {
+        let next = (self
+            .slots
+            .get(slot)
+            .map_or(0, |entry| entry.generation.wrapping_add(1)))
+            & (NODE_ID_MASK as u32);
+        if next == 0 { 1 } else { next }
+    }
+
+    fn reuse(&mut self, slot: usize, generation: u32, node: Node) {
+        if let Some(entry) = self.slots.get_mut(slot)
+            && !entry.alive
+        {
+            entry.generation = generation;
+            entry.alive = true;
+            entry.node = node;
+            self.live += 1;
+        }
+    }
+
+    fn free(&mut self, id: NodeId) -> bool {
+        let Some(entry) = self.slots.get_mut(id.slot()) else {
+            return false;
+        };
+        if !entry.alive || entry.generation != id.generation() {
+            return false;
+        }
+        entry.alive = false;
+        entry.node = dead_node();
+        self.live -= 1;
+        true
+    }
+}
+
+impl std::ops::Index<usize> for NodeArena {
+    type Output = Node;
+
+    #[inline]
+    fn index(&self, token: usize) -> &Node {
+        self.get(token).unwrap_or(&self.dead)
+    }
+}
+
+impl std::ops::IndexMut<usize> for NodeArena {
+    #[inline]
+    fn index_mut(&mut self, token: usize) -> &mut Node {
+        let id = NodeId(token);
+        let valid = self.slots.get(id.slot()).is_some_and(|entry| {
+            entry.alive && entry.generation == id.generation()
+        });
+        if valid {
+            &mut self.slots[id.slot()].node
+        } else {
+            &mut self.dead
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a NodeArena {
+    type Item = &'a Node;
+    type IntoIter = NodeArenaIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Namespace {
@@ -693,7 +909,10 @@ const MAX_ID_INDEX_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Document {
-    pub nodes: Vec<Node>,
+    pub nodes: NodeArena,
+    /// Tombstoned slots ready for reuse. A slot's generation is bumped when it
+    /// is allocated again so stale `NodeId`s never resolve to the new node.
+    free_slots: Vec<usize>,
     parsed_elements: ParsedElements,
     pub(crate) components:crate::component::Components,
     pub canvas_surfaces: HashMap<NodeId, CanvasSurface>,
@@ -764,9 +983,9 @@ impl Default for Document {
 impl Document {
     pub fn new() -> Self {
         let root = Node {
-            id: NodeId(0),
+            id: NodeId::ROOT,
             kind: NodeKind::Document,
-            owner_doc: NodeId(0),
+            owner_doc: NodeId::ROOT,
             parent: None,
             first_child: None,
             last_child: None,
@@ -775,7 +994,8 @@ impl Document {
             subtree_mutation: 0,
         };
         Self {
-            nodes: vec![root],
+            nodes: NodeArena::new(root),
+            free_slots: Vec::new(),
             parsed_elements: ParsedElements::default(),
             components:Default::default(),
             canvas_surfaces: HashMap::new(),
@@ -814,8 +1034,23 @@ impl Document {
         self.epoch = ArenaEpoch(NEXT_DOCUMENT_EPOCH.fetch_add(1, Ordering::Relaxed));
     }
 
+    #[inline]
+    pub fn contains(&self, id: NodeId) -> bool {
+        self.nodes.get(id.0).is_some()
+    }
+
+    #[inline]
+    pub fn is_alive(&self, id: NodeId) -> bool {
+        self.contains(id)
+    }
+
+    #[inline]
+    pub fn free_slot_count(&self) -> usize {
+        self.free_slots.len()
+    }
+
     pub fn root(&self) -> NodeId {
-        NodeId(0)
+        NodeId::ROOT
     }
 
     pub fn set_doc_meta(
@@ -1054,14 +1289,17 @@ impl Document {
         self.modal_dialogs.contains(&id)
     }
 
+    #[inline]
     pub fn get(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(id.0)
     }
 
+    #[inline]
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         self.nodes.get_mut(id.0)
     }
 
+    #[inline]
     pub fn as_element(&self, id: NodeId) -> Option<&ElementData> {
         match &self.nodes.get(id.0)?.kind {
             NodeKind::Element(el) => Some(el),
@@ -1069,6 +1307,7 @@ impl Document {
         }
     }
 
+    #[inline]
     pub fn as_element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
         match &mut self.nodes.get_mut(id.0)?.kind {
             NodeKind::Element(el) => Some(el),
@@ -1077,22 +1316,25 @@ impl Document {
     }
 
     pub fn alloc_node(&mut self, kind: NodeKind) -> NodeId {
-        let id = NodeId(self.nodes.len());
         let template = matches!(&kind, NodeKind::Element(el) if el.tag_name=="template" && el.namespace==Namespace::Html);
-        if matches!(&kind,NodeKind::Element(el) if el.namespace == Namespace::Html && matches!(el.tag_name.as_str(),"audio"|"video")) {
+        let is_media = matches!(&kind, NodeKind::Element(el) if el.namespace == Namespace::Html && matches!(el.tag_name.as_str(),"audio"|"video"));
+        let (slot, generation, fresh) = if let Some(index) = self.free_slots.pop() {
+            (index, self.nodes.next_generation(index), false)
+        } else {
+            let index = self.nodes.slot_len();
+            (index, if index == 0 { 0 } else { 1 }, true)
+        };
+        debug_assert!(slot <= NODE_ID_MASK, "DOM arena slot limit exceeded");
+        let id = NodeId::from_slot(slot, generation);
+        if is_media {
             self.media_elements.push(id);
         }
         let owner_doc = if matches!(kind, NodeKind::Document) {
             id
         } else {
-            NodeId(0)
+            NodeId::ROOT
         };
-        // NodeIds are stable indexes, not pointers. Avoid doubling a large
-        // backing allocation when one more fragment crosses a power of two.
-        if id.0 >= 8192 && id.0 == self.nodes.capacity() {
-            self.nodes.reserve_exact(id.0 / 4);
-        }
-        self.nodes.push(Node {
+        let node = Node {
             id,
             kind,
             owner_doc,
@@ -1102,11 +1344,151 @@ impl Document {
             prev_sibling: None,
             next_sibling: None,
             subtree_mutation: 0,
-        });
+        };
+        if fresh {
+            // NodeIds are stable indexes, not pointers. Avoid doubling a large
+            // backing allocation when one more fragment crosses a power of two.
+            if slot >= 8192 && slot == self.nodes.capacity() {
+                self.nodes.reserve_exact(slot / 4);
+            }
+            self.nodes.push_new(generation, node);
+        } else {
+            self.nodes.reuse(slot, generation, node);
+        }
         if template {self.create_template_contents(id);}
         if self.is_slot(id){self.add_slot(id);}
         self.mark_arena_dirty_only();
         id
+    }
+
+    /// Frees a detached subtree whose nodes are no longer reachable from
+    /// script or runtime tables. The main root and attached nodes are
+    /// rejected; detached child documents may be reclaimed with their tree.
+    /// Per-node tables are cleaned and slots returned to the reuse list;
+    /// stale IDs stay inert because their generation no longer matches.
+    pub fn free_subtree(&mut self, root: NodeId) -> Vec<NodeId> {
+        let Some(node) = self.nodes.get(root.0) else {
+            return Vec::new();
+        };
+        if root == self.root() || node.parent.is_some() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(id.0) else {
+                continue;
+            };
+            ids.push(id);
+            let mut child = node.first_child;
+            while let Some(child_id) = child {
+                if self.contains(child_id) {
+                    stack.push(child_id);
+                }
+                child = self.nodes.get(child_id.0).and_then(|n| n.next_sibling);
+            }
+            if let Some(shadow) = self.shadow_root(id) {
+                stack.push(shadow);
+            }
+            if let Some(content) = self.template_contents(id) {
+                stack.push(content);
+            }
+        }
+        if ids.is_empty() {
+            return ids;
+        }
+        let freed: HashSet<NodeId> = ids.iter().copied().collect();
+        self.canvas_surfaces.retain(|id, _| !freed.contains(id));
+        self.canvas_versions.retain(|id, _| !freed.contains(id));
+        self.canvas_resets.retain(|id| !freed.contains(id));
+        self.canvas_tainted.retain(|id| !freed.contains(id));
+        self.fullscreen.retain(|id| !freed.contains(id));
+        self.modal_dialogs.retain(|id| !freed.contains(id));
+        self.media_elements.retain(|id| !freed.contains(id));
+        self.media_surfaces.retain(|id, _| !freed.contains(id));
+        self.image_sources.retain(|id, _| !freed.contains(id));
+        self.doc_meta.retain(|id, _| !freed.contains(id));
+        self.cdata_nodes.retain(|id| !freed.contains(id));
+        self.pi_targets.retain(|id, _| !freed.contains(id));
+        self.script_positions.retain(|id, _| !freed.contains(id));
+        self.tree_mutations.retain(|id, _| !freed.contains(id));
+        if let Some(table) = &mut self.id_index {
+            table.retain(|_, entry| !freed.contains(&entry.first));
+        }
+        self.components.forget_nodes(&freed);
+        self.mutations.forget_nodes(&freed);
+        let mut returned = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.nodes.free(id) {
+                self.free_slots.push(id.slot());
+                returned.push(id);
+            }
+        }
+        if !returned.is_empty() {
+            self.mark_arena_dirty_only();
+        }
+        returned
+    }
+
+    /// Returns slots of detached subtrees that contain none of `live` and are
+    /// not reachable through the main document, a live owner document, shadow
+    /// roots, template contents or adopted stylesheets.
+    pub fn reclaim_unreachable(&mut self, live: &HashSet<NodeId>) -> Vec<NodeId> {
+        let mut keep = HashSet::new();
+        let mut stack: Vec<NodeId> = Vec::new();
+        stack.push(self.root());
+        stack.extend(self.fullscreen.iter().copied());
+        stack.extend(self.modal_dialogs.iter().copied());
+        for &id in live {
+            if self.contains(id) {
+                stack.push(self.host_including_root(id));
+            }
+        }
+        while let Some(id) = stack.pop() {
+            if !self.contains(id) || !keep.insert(id) {
+                continue;
+            }
+            let node = &self.nodes[id.0];
+            let owner = node.owner_doc;
+            if owner != id && self.contains(owner) {
+                stack.push(owner);
+            }
+            let mut child = node.first_child;
+            while let Some(child_id) = child {
+                if self.contains(child_id) {
+                    stack.push(child_id);
+                }
+                child = self.nodes.get(child_id.0).and_then(|n| n.next_sibling);
+            }
+            if let Some(shadow) = self.shadow_root(id) {
+                stack.push(shadow);
+            }
+            if let Some(content) = self.template_contents(id) {
+                stack.push(content);
+            }
+            for &sheet in self.adopted_stylesheets(id) {
+                if self.contains(sheet) {
+                    stack.push(self.host_including_root(sheet));
+                }
+            }
+        }
+        let candidates: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|node| !keep.contains(&node.id) && node.parent.is_none())
+            .map(|node| node.id)
+            .collect();
+        let mut freed = Vec::new();
+        for root in candidates {
+            if self.contains(root) && !keep.contains(&root) {
+                freed.extend(self.free_subtree(root));
+            }
+        }
+        freed
     }
 
     pub fn set_subtree_owner_doc(&mut self, root: NodeId, owner: NodeId) {

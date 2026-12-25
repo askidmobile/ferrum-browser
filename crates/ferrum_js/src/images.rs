@@ -19,6 +19,22 @@ impl ImageTasks {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.waiting.values().flatten().copied()
     }
+    pub(crate) fn pinned_nodes(&self, out: &mut HashSet<NodeId>) {
+        out.extend(self.changed.iter().copied());
+        out.extend(self.waiting.keys().copied());
+        out.extend(self.ready.iter().copied());
+        out.extend(self.active.iter().copied());
+    }
+    pub(crate) fn forget_nodes(&mut self, freed: &HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.changed.retain(|node| !freed.contains(node));
+        self.done.retain(|node, _| !freed.contains(node));
+        self.waiting.retain(|node, _| !freed.contains(node));
+        self.ready.retain(|node| !freed.contains(node));
+        self.active.retain(|node| !freed.contains(node));
+    }
     pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
             return;

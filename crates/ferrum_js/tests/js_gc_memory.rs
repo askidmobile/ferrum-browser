@@ -1,5 +1,5 @@
 use ferrum_html::parse_html;
-use ferrum_js::{JsRuntime, JsVal, value::{JsObject, PropSlot}};
+use ferrum_js::{JsRuntime, JsVal, wrap_dom_node, value::{JsObject, PropSlot}};
 use ferrum_net::{HttpClient, Url};
 
 fn runtime() -> JsRuntime {
@@ -360,4 +360,121 @@ fn repeated_burst_cycles_do_not_grow_arena_or_sweep_cost() {
     }
     let check = rt.eval_script("anchor.keep").unwrap();
     assert_eq!(rt.val_to_string(&check), "1");
+}
+
+#[test]
+fn dom_arena_reuses_slots_across_text_content_churn() {
+    let mut rt = runtime();
+    rt.eval_script("globalThis.host = document.body;").unwrap();
+    // Let the transient old/new text pair and the high-water slot count settle.
+    for _ in 0..10 {
+        rt.eval_script("host.textContent = 'warm-' + (globalThis.n = (globalThis.n || 0) + 1)")
+            .unwrap();
+        rt.collect_garbage();
+    }
+    let live_before = rt.doc.nodes.len();
+    let slots_before = rt.doc.nodes.slot_len();
+    for i in 0..100 {
+        rt.eval_script(&format!("host.textContent = 'cycle-{i}'"))
+            .unwrap();
+        rt.collect_garbage();
+    }
+    let live_after = rt.doc.nodes.len();
+    let slots_after = rt.doc.nodes.slot_len();
+    assert!(
+        live_after <= live_before + (live_before / 100).max(1),
+        "Document::nodes grew across 100 textContent cycles: {live_before} -> {live_after}"
+    );
+    assert!(
+        slots_after <= slots_before + (slots_before / 100).max(1),
+        "DOM arena slots grew after stabilization: {slots_before} -> {slots_after}"
+    );
+    let text = rt.eval_script("host.textContent").unwrap();
+    assert_eq!(rt.val_to_string(&text), "cycle-99");
+    let stats = rt.gc_stats();
+    assert!(stats.last_pause_us < 100_000, "GC pause too long: {}", stats.last_pause_us);
+}
+
+#[test]
+fn stale_dom_wrapper_does_not_alias_a_reused_slot() {
+    let mut rt = runtime();
+    let body = rt.doc.body().unwrap();
+    let old = rt.doc.create_text("old");
+    let stale = wrap_dom_node(&mut rt, old);
+    assert!(matches!(stale, JsVal::Object(_)));
+    assert_eq!(rt.doc.free_subtree(old), vec![old]);
+    let fresh = rt.doc.create_text("fresh");
+    assert_eq!(fresh.slot(), old.slot());
+    assert_ne!(fresh, old);
+    assert!(rt.doc.contains(fresh));
+    assert!(!rt.doc.contains(old));
+    rt.doc.append_child(body, fresh);
+    rt.set_global("staleNode", stale);
+    let fresh_wrapper = wrap_dom_node(&mut rt, fresh);
+    rt.set_global("freshNode", fresh_wrapper);
+    let result = rt
+        .eval_script(
+            r#"
+            let propertyThrew = false;
+            try { staleNode.nodeValue; } catch (e) { propertyThrew = true; }
+            let methodThrew = false;
+            try { staleNode.getAttribute("data-x"); } catch (e) { methodThrew = true; }
+            let removeThrew = false;
+            try { staleNode.remove(); } catch (e) { removeThrew = true; }
+            [
+                staleNode === freshNode,
+                propertyThrew,
+                methodThrew,
+                removeThrew,
+                freshNode.nodeValue,
+                freshNode.parentNode === document.body
+            ].join('|')
+            "#,
+        )
+        .expect("stale wrapper probe should run");
+    assert_eq!(
+        rt.val_to_string(&result),
+        "false|true|true|true|fresh|true"
+    );
+}
+
+#[test]
+fn detached_dom_nodes_stay_alive_while_wrappers_or_observers_reference_them() {
+    let mut rt = runtime();
+    let detached = rt
+        .doc
+        .create_element("div", ferrum_html::Namespace::Html, vec![]);
+    let text = rt.doc.create_text("alive");
+    rt.doc.append_child(detached, text);
+    let detached_wrapper = wrap_dom_node(&mut rt, detached);
+    let text_wrapper = wrap_dom_node(&mut rt, text);
+    rt.set_global("keptDetached", detached_wrapper);
+    rt.set_global("keptText", text_wrapper);
+    rt.collect_garbage();
+    assert!(rt.doc.contains(detached));
+    assert!(rt.doc.contains(text));
+    let check = rt
+        .eval_script("keptDetached.textContent + '|' + keptText.nodeValue + '|' + keptDetached.isConnected")
+        .unwrap();
+    assert_eq!(rt.val_to_string(&check), "alive|alive|false");
+    rt.eval_script("keptDetached = null; keptText = null;")
+        .unwrap();
+
+    // A live MutationObserver subscription keeps its detached root alive too.
+    let observed = rt
+        .doc
+        .create_element("span", ferrum_html::Namespace::Html, vec![]);
+    let observed_wrapper = wrap_dom_node(&mut rt, observed);
+    rt.set_global("observedTarget", observed_wrapper);
+    rt.eval_script(
+        "globalThis.observer = new MutationObserver(() => {}); observer.observe(observedTarget, { childList: true }); observedTarget = null;",
+    )
+    .unwrap();
+    rt.collect_garbage();
+    assert!(rt.doc.contains(observed), "active MutationObserver must keep its root");
+    assert!(!rt.doc.contains(detached), "unreferenced detached subtree must be reclaimed");
+    rt.eval_script("observer.disconnect(); observer = null;").unwrap();
+    rt.collect_garbage();
+    assert!(!rt.doc.contains(observed), "disconnected observer root must be reclaimable");
+    assert!(!rt.doc.contains(text));
 }

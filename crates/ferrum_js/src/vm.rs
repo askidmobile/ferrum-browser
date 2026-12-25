@@ -688,6 +688,39 @@ pub(crate) fn push_console_vec(console: &mut Vec<ConsoleEntry>, entry: ConsoleEn
     console.push(entry);
 }
 
+/// Marks wrappers and records every node of a detached tree reachable from a
+/// live JS reference. Connected trees are kept wholesale by the arena sweep.
+fn trace_dom_tree(
+    doc: &Document,
+    wrappers: &FxHashMap<NodeId, ObjId>,
+    detached: &mut std::collections::HashSet<NodeId>,
+    reachable: &mut std::collections::HashSet<NodeId>,
+    id: NodeId,
+    mut mark_obj: impl FnMut(ObjId),
+) {
+    let Some(start) = doc.get(id) else { return };
+    for root in [doc.host_including_root(id), start.owner_doc] {
+        if root == doc.root() || !detached.insert(root) {
+            continue;
+        }
+        let mut nodes = doc.including_shadow(root);
+        let mut i = 0;
+        while i < nodes.len() {
+            let node = nodes[i];
+            if doc.contains(node) {
+                reachable.insert(node);
+            }
+            if let Some(&wrapper) = wrappers.get(&node) {
+                mark_obj(wrapper);
+            }
+            if let Some(content) = doc.template_contents(node) {
+                nodes.extend(doc.including_shadow(content));
+            }
+            i += 1;
+        }
+    }
+}
+
 impl JsRuntime {
     /// Appends a console entry while keeping `self.console` bounded at `MAX_CONSOLE_ENTRIES`.
     pub fn push_console_entry(&mut self, entry: ConsoleEntry) {
@@ -2236,6 +2269,15 @@ impl JsRuntime {
                     visit(walker.current_node);
                 }
             }
+            ObjectKind::Effect(effect) => {
+                if let Some(target) = effect.target() {
+                    visit(target);
+                }
+            }
+            ObjectKind::CssRuleList(node)
+            | ObjectKind::CssStyleSheet(node)
+            | ObjectKind::Canvas2D(node)
+            | ObjectKind::WebGL(node) => visit(*node),
             _ => {}
         }
     }
@@ -2311,27 +2353,11 @@ impl JsRuntime {
         // A reference to any part of a detached tree makes the other
         // wrappers observable through navigation, ranges and static lists.
         // Visit each such tree only once, without rooting unrelated removals.
+        // Every visited node is also recorded so the DOM arena can reclaim
+        // detached subtrees that are not reachable from script or runtime
+        // tables after the sweep.
         let mut detached = std::collections::HashSet::new();
-        let mut mark_tree = |id: NodeId, marked: &mut [bool], work: &mut Vec<ObjId>| {
-            let Some(start) = self.doc.get(id) else { return };
-            for root in [self.doc.host_including_root(id), start.owner_doc] {
-                if root == self.doc.root() || !detached.insert(root) {
-                    continue;
-                }
-                let mut nodes = self.doc.including_shadow(root);
-                let mut i = 0;
-                while i < nodes.len() {
-                    let node = nodes[i];
-                    if let Some(&wrapper) = self.dom_wrappers.get(&node) {
-                        mark_obj(wrapper, marked, work);
-                    }
-                    if let Some(content) = self.doc.template_contents(node) {
-                        nodes.extend(self.doc.including_shadow(content));
-                    }
-                    i += 1;
-                }
-            }
-        };
+        let mut dom_live: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
 
         // 1. Mark all GC roots
         for root_o in [
@@ -2481,7 +2507,14 @@ impl JsRuntime {
         }
         if has_detached {
             crate::frames::live::trace_parent_nodes(self, |node| {
-                mark_tree(node, &mut obj_marked, &mut obj_work);
+                trace_dom_tree(
+                    &self.doc,
+                    &self.dom_wrappers,
+                    &mut detached,
+                    &mut dom_live,
+                    node,
+                    |wrapper| mark_obj(wrapper, &mut obj_marked, &mut obj_work),
+                );
             });
         }
         for &w in self.frames.proxies.values() {
@@ -2560,7 +2593,14 @@ impl JsRuntime {
             mark_obj(ObjId::new(index), &mut obj_marked, &mut obj_work);
         }
         self.doc.mutations.trace_nodes(|node| {
-            mark_tree(node, &mut obj_marked, &mut obj_work);
+            trace_dom_tree(
+                &self.doc,
+                &self.dom_wrappers,
+                &mut detached,
+                &mut dom_live,
+                node,
+                |wrapper| mark_obj(wrapper, &mut obj_marked, &mut obj_work),
+            );
         });
         for &proto in &self.error_prototypes {
             mark_obj(proto,&mut obj_marked,&mut obj_work);
@@ -2789,7 +2829,14 @@ impl JsRuntime {
                     mark_obj(sab, &mut obj_marked, &mut obj_work);
                 }
                 self.trace_dom_nodes(&obj.kind, |node| {
-                    mark_tree(node, &mut obj_marked, &mut obj_work);
+                    trace_dom_tree(
+                        &self.doc,
+                        &self.dom_wrappers,
+                        &mut detached,
+                        &mut dom_live,
+                        node,
+                        |wrapper| mark_obj(wrapper, &mut obj_marked, &mut obj_work),
+                    );
                 });
                 match &obj.kind {
                     ObjectKind::DerivedThis(d)=>{
@@ -2975,10 +3022,13 @@ impl JsRuntime {
         self.attributes.retain(|_, id| obj_marked[id.0]);
         self.attribute_maps.retain(|_, id| obj_marked[id.0]);
         self.dom_collections.retain(|_, id| obj_marked[id.0]);
-        self.node_listeners.retain(|(nid, _), _| {
+        self.node_listeners.retain(|(nid, _), listeners| {
             crate::web_apis::is_connected_to_main_doc(&self.doc, *nid)
                 || self.realms.is_connected_node(&self.doc, *nid)
                 || self.dom_wrappers.get(nid).is_some_and(|id| obj_marked[id.0])
+                || listeners
+                    .iter()
+                    .any(|listener| obj_marked.get(listener.callback.0) == Some(&true))
         });
         self.events.rebuild_listened_nodes(&self.node_listeners);
         self.custom.sweep_realms(&realm_marked);
@@ -2999,6 +3049,11 @@ impl JsRuntime {
         self.media_session.sweep(&obj_marked);
         self.queries.sweep(&obj_marked);
         self.cleanups.clear();
+        self.collect_live_dom_nodes(&mut dom_live);
+        let freed_dom = self.doc.reclaim_unreachable(&dom_live);
+        if !freed_dom.is_empty() {
+            self.forget_freed_dom_nodes(&freed_dom);
+        }
         let dead_objs = self.heap.live_slots().saturating_sub(marked_objs);
         let defer_buffers = automatic && self.gc_reclaim.prepare(dead_objs);
         // Count live cells per chunk and identify wholly dead pages. Large
@@ -3157,6 +3212,164 @@ impl JsRuntime {
                 self.gc_stats.last_deferred_chunks
             ));
         }
+    }
+
+    /// Collects DOM node references held by runtime tables after the JS heap
+    /// sweep. Detached subtrees containing any of these nodes stay alive.
+    fn collect_live_dom_nodes(&self, live: &mut std::collections::HashSet<NodeId>) {
+        live.extend(self.dom_wrappers.keys().copied());
+        live.extend(self.node_listeners.keys().map(|(node, _)| *node));
+        live.extend(self.attribute_maps.keys().copied());
+        live.extend(self.attributes.keys().map(|(node, _, _)| *node));
+        live.extend(self.dom_collections.keys().map(|(node, _)| *node));
+        live.extend(self.canvas_contexts.keys().copied());
+        live.extend(self.style_sheets.keys().copied());
+        live.extend(self.canvas2d_map.keys().copied());
+        live.extend(self.webgl_map.keys().copied());
+        for state in &self.node_iterators {
+            live.insert(state.root);
+            live.insert(state.reference_node);
+        }
+        for state in &self.tree_walkers {
+            live.insert(state.root);
+            live.insert(state.current_node);
+        }
+        for state in &self.ranges {
+            live.insert(state.start_container);
+            live.insert(state.end_container);
+        }
+        self.doc.mutations.trace_nodes(|node| {
+            live.insert(node);
+        });
+        self.animations.pinned_nodes(live);
+        self.media.pinned_nodes(live);
+        self.image_tasks.pinned_nodes(live);
+        self.fullscreen.pinned_nodes(live);
+        self.trusted.pinned_nodes(live);
+        self.frames.pinned_nodes(live);
+        self.realms.pinned_nodes(live);
+        live.extend(self.events.pointer_capture.capture.values().copied());
+        live.extend(self.events.pointer_capture.pending.values().copied());
+        live.extend(self.events.pending_scroll.iter().filter_map(|(_, node)| *node));
+        live.extend(self.events.listened_nodes.iter().copied());
+        live.extend(self.events.attr_handlers.keys().map(|key| key.node));
+        if let Some(node) = self.focused_node {
+            live.insert(node);
+        }
+        if let Some(node) = self.current_script {
+            live.insert(node);
+        }
+        live.extend(self.submitting.iter().copied());
+        live.extend(self.form_data_stack.iter().copied());
+        live.extend(self.created_scripts.iter().copied());
+        live.extend(self.force_async_scripts.iter().copied());
+        for (&node, &doc) in &self.script_parser_docs {
+            live.insert(node);
+            live.insert(doc);
+        }
+        for (&node, &doc) in &self.script_prep_docs {
+            live.insert(node);
+            live.insert(doc);
+        }
+        for (&node, &doc) in &self.doc_current_scripts {
+            live.insert(node);
+            live.insert(doc);
+        }
+        live.extend(self.design_mode_docs.keys().copied());
+        for (&frame, &doc) in &self.iframe_docs {
+            live.insert(frame);
+            live.insert(doc);
+        }
+        live.extend(self.loaded_frame_urls.keys().copied());
+        for (&node, &cursor) in &self.write_cursors {
+            live.insert(node);
+            live.insert(cursor);
+        }
+        live.extend(self.open_doc_buffers.keys().copied());
+        live.extend(self.pending_scripts.iter().map(|script| script.node));
+        for script in &self.written_scripts {
+            match script {
+                PendingWrittenScript::External { node, .. }
+                | PendingWrittenScript::Inline { node, .. } => live.insert(*node),
+            };
+        }
+        self.modules.pinned_nodes(live);
+        // Keep every Element (and its subtree) alive while any layout observer
+        // is registered. Text/comment detached roots can still be reclaimed.
+        if !self.view.observers.active.is_empty() {
+            live.extend(
+                self.doc
+                    .nodes
+                    .iter()
+                    .filter(|node| matches!(node.kind, ferrum_html::NodeKind::Element(_)))
+                    .map(|node| node.id),
+            );
+        }
+    }
+
+    /// Clears per-node caches and runtime tables for slots freed by the DOM
+    /// arena collection.
+    fn forget_freed_dom_nodes(&mut self, freed: &[NodeId]) {
+        let set: std::collections::HashSet<NodeId> = freed.iter().copied().collect();
+        self.dom_wrappers.retain(|node, _| !set.contains(node));
+        self.node_listeners.retain(|(node, _), _| !set.contains(node));
+        self.events.rebuild_listened_nodes(&self.node_listeners);
+        self.attribute_maps.retain(|node, _| !set.contains(node));
+        self.attributes.retain(|(node, _, _), _| !set.contains(node));
+        self.dom_collections.retain(|(node, _), _| !set.contains(node));
+        self.canvas_contexts.retain(|node, _| !set.contains(node));
+        self.style_sheets.retain(|node, _| !set.contains(node));
+        self.canvas2d_map.retain(|node, _| !set.contains(node));
+        self.webgl_map.retain(|node, _| !set.contains(node));
+        self.node_bounds.retain(|node, _| !set.contains(node));
+        self.dom_queries.clear();
+        self.view.forget_nodes(&set);
+        self.animations.forget_nodes(&set);
+        self.media.forget_nodes(&set);
+        self.image_tasks.forget_nodes(&set);
+        self.fullscreen.forget_nodes(&set);
+        self.trusted.forget_nodes(&set);
+        self.frames.forget_nodes(&set);
+        self.realms.forget_nodes(&set);
+        self.custom.forget_nodes(&set);
+        self.events.pointer_capture.capture.retain(|_, node| !set.contains(node));
+        self.events.pointer_capture.pending.retain(|_, node| !set.contains(node));
+        self.events
+            .pending_scroll
+            .retain(|(_, node)| node.is_none_or(|node| !set.contains(&node)));
+        self.events.listened_nodes.retain(|node| !set.contains(node));
+        self.events
+            .attr_handlers
+            .retain(|key, _| !set.contains(&key.node));
+        if self.focused_node.is_some_and(|node| set.contains(&node)) {
+            self.focused_node = None;
+        }
+        if self.current_script.is_some_and(|node| set.contains(&node)) {
+            self.current_script = None;
+        }
+        self.submitting.retain(|node| !set.contains(node));
+        self.form_data_stack.retain(|node| !set.contains(node));
+        self.created_scripts.retain(|node| !set.contains(node));
+        self.force_async_scripts.retain(|node| !set.contains(node));
+        self.script_parser_docs
+            .retain(|node, doc| !set.contains(node) && !set.contains(doc));
+        self.script_prep_docs
+            .retain(|node, doc| !set.contains(node) && !set.contains(doc));
+        self.doc_current_scripts
+            .retain(|node, doc| !set.contains(node) && !set.contains(doc));
+        self.design_mode_docs.retain(|node, _| !set.contains(node));
+        self.iframe_docs
+            .retain(|frame, doc| !set.contains(frame) && !set.contains(doc));
+        self.loaded_frame_urls.retain(|node, _| !set.contains(node));
+        self.write_cursors
+            .retain(|node, cursor| !set.contains(node) && !set.contains(cursor));
+        self.open_doc_buffers.retain(|node, _| !set.contains(node));
+        self.pending_scripts.retain(|script| !set.contains(&script.node));
+        self.written_scripts.retain(|script| match script {
+            PendingWrittenScript::External { node, .. }
+            | PendingWrittenScript::Inline { node, .. } => !set.contains(node),
+        });
+        self.modules.forget_nodes(&set);
     }
 
     fn shrink_arena<T>(buf: &mut Vec<T>, min_cap: usize) {
