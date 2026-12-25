@@ -17,6 +17,19 @@ impl Shortcut {
     pub(crate) fn promise(&self) -> Option<ObjId> {
         self.request.as_ref().map(|r| r.0)
     }
+
+    /// Whether the active trusted shortcut authorizes a clipboard
+    /// direction right now, without consuming or altering the grant.
+    pub(crate) fn authorizes(rt: &JsRuntime, write: bool) -> bool {
+        rt.realms.current == 0
+            && rt.realms.caller == 0
+            && !rt.frames.opaque
+            && rt.http_client.renderer.is_some()
+            && crate::webcrypto::is_secure_context(rt)
+            && rt.events.clipboard.as_ref().is_some_and(|s| {
+                s.write == write && s.request.is_none() && rt.events.sole_dispatch(s.event)
+            })
+    }
 }
 
 pub(super) fn begin(rt: &mut JsRuntime, event: ObjId, key: &str) {

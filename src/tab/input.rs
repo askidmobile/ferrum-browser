@@ -317,6 +317,22 @@ impl Tab {
         } else {
             Some(text.clone())
         };
+        let data_transfer = if matches!(kind, "insertFromPaste" | "deleteByCut") {
+            let value = if kind == "deleteByCut" {
+                js.doc
+                    .as_element(id)
+                    .map(|el| {
+                        let r = el.selection_range();
+                        el.input_value[r].to_owned()
+                    })
+                    .unwrap_or_default()
+            } else {
+                text.clone()
+            };
+            Some(ferrum_js::clipboard_input_transfer(js, &value))
+        } else {
+            None
+        };
         let cancelled = self.frames.with_children(js, |js| {
             dispatch_dom_event(
                 js,
@@ -327,6 +343,7 @@ impl Tab {
                     data: data.clone(),
                     bubbles: true,
                     cancelable: true,
+                    data_transfer,
                     ..Default::default()
                 },
             )
@@ -369,6 +386,7 @@ impl Tab {
                     input_type: kind.into(),
                     data,
                     bubbles: true,
+                    data_transfer,
                     ..Default::default()
                 },
             );
@@ -775,6 +793,23 @@ impl Tab {
             return true;
         }
         if mods.ctrl && !mods.alt && key == Key::Char('c') && !self.selected_text_str().is_empty() {
+            let fallback = self.selected_text_str().to_owned();
+            if let Some(js) = &mut self.js {
+                let result = ferrum_js::clipboard_copy_event(js, false, &fallback);
+                if !result.prevented || result.modified {
+                    let text = if result.modified || !result.plain.is_empty() {
+                        result.plain
+                    } else {
+                        fallback
+                    };
+                    if !text.is_empty() {
+                        set_clipboard(&self.http, &text);
+                    }
+                }
+                self.sync_input();
+                self.needs_repaint = true;
+                return true;
+            }
             self.copy_selected_text();
             return true;
         }
@@ -829,17 +864,34 @@ impl Tab {
                             {
                                 return true;
                             }
-                            if set_clipboard(&self.http,&el.input_value[range]) && key == Key::Char('x')
-                            {
-                                self.edit(id, "deleteByCut", "", false);
+                            let cut = key == Key::Char('x');
+                            let selected = el.input_value[range].to_owned();
+                            let result = ferrum_js::clipboard_copy_event(js, cut, &selected);
+                            if !result.prevented || result.modified {
+                                let text = if result.modified || !result.plain.is_empty() {
+                                    result.plain
+                                } else {
+                                    selected
+                                };
+                                if !text.is_empty()
+                                    && set_clipboard(&self.http, &text)
+                                    && cut
+                                    && !result.prevented
+                                {
+                                    self.edit(id, "deleteByCut", "", false);
+                                }
                             }
                             return true;
                         }
                         Key::Char('v') => {
-                            if el.can_edit()
+                            let can_edit = el.can_edit();
+                            if can_edit
                                 && let Some(text) = get_clipboard(&self.http)
                             {
-                                self.edit(id, "insertFromPaste", &text, false);
+                                let result = ferrum_js::clipboard_paste_event(js, &text, None);
+                                if !result.prevented {
+                                    self.edit(id, "insertFromPaste", &text, false);
+                                }
                             }
                             return true;
                         }
@@ -1021,6 +1073,66 @@ impl Tab {
             }
             }
         }
+        if mods.ctrl && !mods.alt && matches!(key, Key::Char('c' | 'x' | 'v')) {
+            let fallback = self.selected_text_str().to_owned();
+            let mut handled = false;
+            let mut repaint = false;
+            if key == Key::Char('v') {
+                if let Some(text) = get_clipboard(&self.http)
+                    && let Some(js) = &mut self.js
+                {
+                    let result = ferrum_js::clipboard_paste_action(js, &text, None);
+                    handled = result.handled;
+                    repaint = result.inserted || result.prevented;
+                }
+            } else {
+                let cut = key == Key::Char('x');
+                let mut write_text = None;
+                let mut should_delete = false;
+                if let Some(js) = &mut self.js {
+                    let result = ferrum_js::clipboard_copy_event(js, cut, &fallback);
+                    handled = if cut {
+                        result.editable || result.prevented || result.modified
+                    } else {
+                        result.has_selection
+                            || result.editable
+                            || result.prevented
+                            || result.modified
+                    };
+                    if handled {
+                        if !result.prevented || result.modified {
+                            let text = if result.modified || !result.plain.is_empty() {
+                                result.plain
+                            } else {
+                                fallback
+                            };
+                            if !text.is_empty() {
+                                write_text = Some(text);
+                            }
+                        }
+                        should_delete = cut && result.editable && !result.prevented;
+                    }
+                }
+                if handled {
+                    if let Some(text) = write_text {
+                        set_clipboard(&self.http, &text);
+                    }
+                    if should_delete
+                        && let Some(js) = &mut self.js
+                    {
+                        ferrum_js::clipboard_default_cut(js);
+                    }
+                    repaint = true;
+                }
+            }
+            if handled {
+                self.sync_input();
+                if repaint {
+                    self.needs_repaint = true;
+                }
+                return true;
+            }
+        }
         if mods.ctrl || mods.alt {
             return false;
         }
@@ -1145,6 +1257,22 @@ impl Tab {
             } else {
                 Some(text.clone())
             };
+            let data_transfer = if matches!(kind, "insertFromPaste" | "deleteByCut") {
+                let value = if kind == "deleteByCut" {
+                    js.doc
+                        .as_element(id)
+                        .map(|el| {
+                            let r = el.selection_range();
+                            el.input_value[r].to_owned()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    text.clone()
+                };
+                Some(ferrum_js::clipboard_input_transfer(js, &value))
+            } else {
+                None
+            };
             let cancelled = dispatch_dom_event(
                 js,
                 Some(id),
@@ -1154,6 +1282,7 @@ impl Tab {
                     data: data.clone(),
                     bubbles: true,
                     cancelable: true,
+                    data_transfer,
                     ..Default::default()
                 },
             );
@@ -1193,6 +1322,7 @@ impl Tab {
                     input_type: kind.into(),
                     data,
                     bubbles: true,
+                    data_transfer,
                     ..Default::default()
                 },
             );
