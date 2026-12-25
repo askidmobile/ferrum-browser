@@ -2926,6 +2926,99 @@ mod tests {
     }
 
     #[test]
+    fn pruned_paint_style_patch_updates_only_target_and_ancestor_boxes() {
+        let mut html = String::from("<body style=\"margin:0\">");
+        for i in 0..40 {
+            html.push_str(&format!(
+                "<div id='card{i}' style='padding:1px 0;border-bottom:1px solid #ddd'>\
+                 a<span class='name' style='font-weight:600'>n{i}</span>\
+                 b<span class='meta'>m{i}</span>c<a class='link' href='#l{i}'>l{i}</a></div>"
+            ));
+        }
+        html.push_str("</body>");
+        let doc = parse_html(&html);
+        let sheet = parse_stylesheet("body{margin:0}.meta{color:#111}");
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 400.,
+                height: 800.,
+                ..Default::default()
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let mut tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 800.,
+        });
+        // A leaf `.meta` recolor must reach its own box and the block box that
+        // holds its text run (the card), while untouched cards keep old styles.
+        let target = doc.get_element_by_id("card3").unwrap();
+        let target_meta = doc
+            .element_children(target)
+            .into_iter()
+            .find(|&id| {
+                doc.as_element(id)
+                    .and_then(|el| el.get_attr("class"))
+                    .is_some_and(|c| c == "meta")
+            })
+            .expect("meta span");
+        let untouched = doc.get_element_by_id("card30").unwrap();
+        let mut new_meta = styles[&target_meta].clone();
+        new_meta.color = ferrum_css::CssColor::rgb(200, 10, 10);
+        let mut changed = HashMap::new();
+        changed.insert(target_meta, new_meta);
+        tree.update_paint_styles_pruned(&doc, &changed);
+        fn run_color(
+            node: &crate::box_model::LayoutNode,
+            style_node: ferrum_html::NodeId,
+        ) -> Option<ferrum_css::CssColor> {
+            if let Some(run) = node
+                .text_runs
+                .iter()
+                .find(|run| run.style_node == style_node)
+            {
+                return Some(run.style.color);
+            }
+            node.children
+                .iter()
+                .find_map(|c| run_color(c, style_node))
+        }
+        fn box_color(
+            node: &crate::box_model::LayoutNode,
+            id: ferrum_html::NodeId,
+        ) -> Option<ferrum_css::CssColor> {
+            if node.dom_node == Some(id) {
+                return Some(node.style.color);
+            }
+            node.children.iter().find_map(|c| box_color(c, id))
+        }
+        // Inline spans carry no box of their own: their text run lives on the
+        // card block and must get the new color from the changed map.
+        assert_eq!(
+            run_color(&tree.root, target_meta),
+            Some(ferrum_css::CssColor::rgb(200, 10, 10))
+        );
+        // The card block's own declared color did not change.
+        assert_eq!(
+            box_color(&tree.root, target),
+            Some(styles[&target].color)
+        );
+        // An unrelated card keeps its old style.
+        assert_eq!(
+            box_color(&tree.root, untouched),
+            Some(styles[&untouched].color)
+        );
+    }
+
+    #[test]
     fn paint_band_cache_filters_candidates_and_is_reused_across_scroll_frames() {
         let mut html = String::from("<body style=\"margin:0;background:#fff\">");
         for i in 0..300 {

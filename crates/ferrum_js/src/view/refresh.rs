@@ -14,12 +14,32 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Identifies the DOM/viewport state that produced the cached stylesheet list.
+/// Class/style attribute toggles bump only the dirty/visual generations, so
+/// repeated passes on such mutations still reuse the collected list.
+#[derive(Clone, PartialEq, Eq)]
+struct SheetCacheKey {
+    epoch: u64,
+    layout_generation: u64,
+    viewport: (u32, u32, bool, bool),
+    scripting: bool,
+    shadow: bool,
+    csp: Option<String>,
+    external: Vec<(usize, usize)>,
+}
+
+struct SheetCache {
+    key: SheetCacheKey,
+    sheets: Vec<Rc<Stylesheet>>,
+}
+
 #[derive(Default)]
 pub struct StyleSources {
     pub inline: HashMap<NodeId, (String, Rc<Stylesheet>)>,
     pub external: Vec<(usize, Rc<Stylesheet>)>,
     pub interaction: InteractionState,
     adopted: HashMap<(NodeId, Option<NodeId>), (String, Rc<Stylesheet>)>,
+    cache: Option<SheetCache>,
 }
 
 // A large stylesheet is usually a single text node. Borrow it while validating
@@ -45,6 +65,7 @@ impl StyleSources {
         self.adopted.retain(|(node, scope), _| {
             !freed.contains(node) && scope.is_none_or(|scope| !freed.contains(&scope))
         });
+        self.cache = None;
     }
     pub fn active(el: &ferrum_html::ElementData, viewport: MediaViewport) -> bool {
         el.get_attr("disabled").is_none()
@@ -70,6 +91,29 @@ impl StyleSources {
         csp: Option<&ferrum_net::CspPolicy>,
         viewport: MediaViewport,
     ) -> Vec<Rc<Stylesheet>> {
+        let key = SheetCacheKey {
+            epoch: doc.epoch.get(),
+            layout_generation: doc.layout_generation,
+            viewport: (
+                viewport.width.to_bits(),
+                viewport.height.to_bits(),
+                viewport.dark_mode,
+                viewport.reduced_motion,
+            ),
+            scripting,
+            shadow: doc.has_shadow_trees(),
+            csp: csp.map(|p| p.raw.clone()),
+            external: self
+                .external
+                .iter()
+                .map(|(order, sheet)| (*order, Rc::as_ptr(sheet) as usize))
+                .collect(),
+        };
+        if let Some(cache) = &self.cache
+            && cache.key == key
+        {
+            return cache.sheets.clone();
+        }
         let mut fetched: HashMap<(NodeId, &str), &Rc<Stylesheet>> = HashMap::new();
         for (_, sheet) in &self.external {
             if let Some((node, key)) = &sheet.owner {
@@ -158,6 +202,10 @@ impl StyleSources {
             self.adopted.insert(key, (source, Rc::clone(&sheet)));
             combined_sheets.push(sheet);
         }
+        self.cache = Some(SheetCache {
+            key,
+            sheets: combined_sheets.clone(),
+        });
         combined_sheets
     }
 }
@@ -672,7 +720,7 @@ impl JsRuntime {
             let mut tree = layout.take().unwrap();
             self.view.layout = None;
             self.view.styles = Rc::default();
-            Rc::make_mut(&mut tree).update_paint_styles(&changed);
+            Rc::make_mut(&mut tree).update_paint_styles_pruned(&self.doc, &changed);
             update_elapsed = update_started.elapsed();
             if let Some(t) = Rc::get_mut(&mut tree) {
                 t.fingerprint = Some(fp);
@@ -706,12 +754,6 @@ impl JsRuntime {
         true
     }
 
-    /// Both synchronous CSSOM reads and paints settle the same container
-    /// queries. Every pass starts with the unanimated cascade; layout uses
-    /// the previous pass's content-box sizes, never its painted bounds.
-    /// Resolve `line-height: normal` and CSP/JS animation samples for a fresh
-    /// cascade map. Line-height resolution is incremental across passes when
-    /// font metrics are unchanged and no active animation touches fonts.
     /// Whether paint-only style patches are waiting for the host to adopt the
     /// prepared layout snapshot.
     pub fn has_pending_paint_styles(&self) -> bool {
@@ -728,7 +770,7 @@ impl JsRuntime {
         }
         self.view.layout = None;
         if let Some(tree) = layout.as_mut() {
-            Rc::make_mut(tree).update_paint_styles(&pending);
+            Rc::make_mut(tree).update_paint_styles_pruned(&self.doc, &pending);
             self.view.layout = Some(Rc::clone(tree));
         }
     }
@@ -740,6 +782,9 @@ impl JsRuntime {
         self.view.paint_only_prepared = false;
     }
 
+    /// Resolve `line-height: normal` and CSP/JS animation samples for a fresh
+    /// cascade map. Line-height resolution is incremental across passes when
+    /// font metrics are unchanged and no active animation touches fonts.
     pub fn settle_styles(
         &mut self,
         styles: &mut HashMap<NodeId, ComputedStyle>,
@@ -1667,7 +1712,7 @@ impl JsRuntime {
                 let mut incremental: Option<Rc<LayoutTree>> = None;
                 if let Some(mut rc) = rt.view.layout.take() {
                     if !pending_paint.is_empty() {
-                        Rc::make_mut(&mut rc).update_paint_styles(&pending_paint);
+                        Rc::make_mut(&mut rc).update_paint_styles_pruned(&rt.doc, &pending_paint);
                     }
                     let mut prev_layout_styles = rt.view.layout_styles.upgrade();
                     let mut applied = 0u32;

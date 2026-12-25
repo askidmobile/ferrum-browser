@@ -582,6 +582,16 @@ fn effect_animates_display(e: &Effect) -> bool {
         .any(|f| f.values.iter().any(|(k, _)| k == "display"))
 }
 
+/// A running transition on a paint-only, non-transform property (the common
+/// colour/background retarget) can never affect layout. Callers use this to
+/// skip per-animation target/geometry checks on large transition sets.
+fn paint_only_transition(e: &Effect) -> bool {
+    e.transition.as_ref().is_some_and(|(key, _, _)| {
+        let name = key.strip_prefix("-webkit-").unwrap_or(key);
+        !is_transform_property(name) && is_paint_only_property(name)
+    })
+}
+
 fn display_subtree_context_changed(
     old: ferrum_css::Display,
     new: ferrum_css::Display,
@@ -1633,6 +1643,9 @@ impl JsRuntime {
             animation(self, id)
                 .and_then(|a| effect(self, a.effect))
                 .is_some_and(|e| {
+                    if paint_only_transition(e) {
+                        return false;
+                    }
                     e.target.is_some_and(|t| nodes.contains_key(&t))
                         && self.effect_layout_affecting(e, e.target.unwrap())
                 })
@@ -1652,6 +1665,9 @@ impl JsRuntime {
             animation(self, id)
                 .and_then(|a| effect(self, a.effect))
                 .is_some_and(|e| {
+                    if paint_only_transition(e) {
+                        return false;
+                    }
                     e.target.is_some_and(|t| nodes.contains_key(&t))
                         && self.effect_requires_full_layout_animation(e, e.target.unwrap())
                 })
@@ -1708,6 +1724,14 @@ impl JsRuntime {
         if effect_animates_display(e) {
             return true;
         }
+        if let Some((key, _, _)) = &e.transition {
+            let name = key.strip_prefix("-webkit-").unwrap_or(key);
+            return if is_transform_property(name) {
+                self.target_has_flat_children(target)
+            } else {
+                !is_paint_only_property(name)
+            };
+        }
         let has_children = self.target_has_flat_children(target);
         let affects = |name: &str| -> bool {
             let name = name.strip_prefix("-webkit-").unwrap_or(name);
@@ -1717,9 +1741,6 @@ impl JsRuntime {
                 !is_paint_only_property(name)
             }
         };
-        if let Some((key, _, _)) = &e.transition {
-            return affects(key);
-        }
         e.frames
             .iter()
             .any(|f| f.values.iter().any(|(key, _)| affects(key)))
@@ -1729,8 +1750,7 @@ impl JsRuntime {
         if effect_animates_display(e) {
             return true;
         }
-        let has_children = self.target_has_flat_children(target);
-        let full = |name: &str| -> bool {
+        let full_with_children = |name: &str, has_children: bool| -> bool {
             let name = name.strip_prefix("-webkit-").unwrap_or(name);
             (is_transform_property(name) && has_children)
                 || matches!(
@@ -1751,11 +1771,18 @@ impl JsRuntime {
                 )
         };
         if let Some((key, _, _)) = &e.transition {
-            return full(key);
+            let name = key.strip_prefix("-webkit-").unwrap_or(key);
+            if !is_transform_property(name) {
+                return full_with_children(name, false);
+            }
+            return full_with_children(name, self.target_has_flat_children(target));
         }
-        e.frames
-            .iter()
-            .any(|f| f.values.iter().any(|(key, _)| full(key)))
+        let has_children = self.target_has_flat_children(target);
+        e.frames.iter().any(|f| {
+            f.values
+                .iter()
+                .any(|(key, _)| full_with_children(key, has_children))
+        })
     }
 
     /// Reconciles and samples CSS animations/transitions ONLY for `delta` nodes in

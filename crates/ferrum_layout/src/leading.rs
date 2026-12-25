@@ -8,19 +8,56 @@ use ferrum_render::FontSystem;
 use std::collections::HashMap;
 
 type Faces = HashMap<(u32, u16, bool), f32>;
-fn resolve_style(st: &mut ComputedStyle, fonts: &mut FontSystem, families: &mut HashMap<String, Faces>) {
+
+/// Single-entry memo for the common case where a whole run of elements shares
+/// one font family/size/weight/italic tuple (e.g. a list of uniform items).
+struct LastFace {
+    family: String,
+    size_bits: u32,
+    weight: u16,
+    italic: bool,
+    height: f32,
+}
+
+fn resolve_style(
+    st: &mut ComputedStyle,
+    fonts: &mut FontSystem,
+    families: &mut HashMap<String, Faces>,
+    last: &mut Option<LastFace>,
+) {
     if st.has_normal_line_height() {
-        let family = &st.font_family;
-        let faces = if let Some(faces) = families.get_mut(family) {
-            faces
-        } else {
-            families.entry(family.clone()).or_default()
+        let size_bits = st.font_size.to_bits();
+        let cached = last.as_ref().and_then(|l| {
+            (l.size_bits == size_bits
+                && l.weight == st.font_weight
+                && l.italic == st.italic
+                && l.family == st.font_family)
+                .then_some(l.height)
+        });
+        let height = match cached {
+            Some(height) => height,
+            None => {
+                let family = &st.font_family;
+                let faces = if let Some(faces) = families.get_mut(family) {
+                    faces
+                } else {
+                    families.entry(family.clone()).or_default()
+                };
+                let height = *faces
+                    .entry((size_bits, st.font_weight, st.italic))
+                    .or_insert_with(|| {
+                        fonts.normal_line_height(family, st.font_size, st.font_weight, st.italic)
+                    });
+                *last = Some(LastFace {
+                    family: st.font_family.clone(),
+                    size_bits,
+                    weight: st.font_weight,
+                    italic: st.italic,
+                    height,
+                });
+                height
+            }
         };
-        let height = *faces
-            .entry((st.font_size.to_bits(), st.font_weight, st.italic))
-            .or_insert_with(|| {
-                fonts.normal_line_height(family, st.font_size, st.font_weight, st.italic)
-            });
         if height != st.line_height {
             st.line_height = height;
         }
@@ -56,8 +93,9 @@ fn resolve_style(st: &mut ComputedStyle, fonts: &mut FontSystem, families: &mut 
 
 pub fn resolve_line_heights(styles: &mut HashMap<NodeId, ComputedStyle>, fonts: &mut FontSystem) {
     let mut families = HashMap::<String, Faces>::new();
+    let mut last = None;
     for st in styles.values_mut() {
-        resolve_style(st, fonts, &mut families);
+        resolve_style(st, fonts, &mut families, &mut last);
     }
 }
 
@@ -69,9 +107,10 @@ pub fn resolve_line_heights_for(
     ids: &[NodeId],
 ) {
     let mut families = HashMap::<String, Faces>::new();
+    let mut last = None;
     for id in ids {
         if let Some(st) = styles.get_mut(id) {
-            resolve_style(st, fonts, &mut families);
+            resolve_style(st, fonts, &mut families, &mut last);
         }
     }
 }
@@ -89,9 +128,8 @@ pub fn resolve_line_heights_cached(
         resolve_line_heights(styles, fonts);
         cache.adopt_resolved_line_heights(styles, epoch, true);
     } else {
-        let fresh = cache.fresh_nodes().to_vec();
-        if !fresh.is_empty() {
-            resolve_line_heights_for(styles, fonts, &fresh);
+        if !cache.fresh_nodes().is_empty() {
+            resolve_line_heights_for(styles, fonts, cache.fresh_nodes());
             cache.adopt_resolved_line_heights(styles, epoch, false);
         }
     }

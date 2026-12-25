@@ -994,6 +994,10 @@ pub struct Tab {
     preload_links: HashMap<NodeId, PreloadKey>,
     pending_link_events: VecDeque<(NodeId, &'static str, Option<PreloadKey>)>,
     last_link_scan_gen: u64,
+    /// DOM/viewport fingerprint of the last image-source scan; class/style-only
+    /// mutations bump the generations without adding or changing `<img>` nodes,
+    /// but `srcset`/`sizes` selection still follows viewport and zoom.
+    last_eager_image_scan: (u64, u32, u32, u32),
     image_queue: images::ImageQueue,
     image_animations: images::ImageAnimations,
     window_load_fired: bool,
@@ -1585,6 +1589,7 @@ impl Tab {
             preload_links: HashMap::new(),
             pending_link_events: VecDeque::new(),
             last_link_scan_gen: u64::MAX,
+            last_eager_image_scan: (u64::MAX, 0, 0, 0),
             image_queue: Default::default(),
             image_animations: Default::default(),
             window_load_fired: false,
@@ -2123,10 +2128,23 @@ impl Tab {
     }
 
     fn scan_eager_images(&mut self) {
-        let (new_imgs, has_changed) = {
+        let key = (self.viewport_w.to_bits(), self.viewport_h.to_bits(), self.zoom.to_bits());
+        let last = self.last_eager_image_scan;
+        let (new_imgs, has_changed, generation) = {
             let Some(js) = self.js.as_ref() else {
                 return;
             };
+            // Re-running the whole-arena `<img>` walk on every class/style
+            // toggle costs O(nodes) per frame on large pages. The layout
+            // generation only advances for structural/text/other-attribute
+            // mutations, so a repeat scan under the same layout generation and
+            // viewport cannot discover a new `<img>`; `changed_images()` is
+            // still checked every pass.
+            let generation = js.doc.layout_generation;
+            let changed = js.has_changed_images();
+            if !changed && last == (generation, key.0, key.1, key.2) {
+                return;
+            }
             let mut imgs = Vec::new();
             for node in &js.doc.nodes {
                 let nid = node.id;
@@ -2137,8 +2155,9 @@ impl Tab {
                     imgs.push(nid);
                 }
             }
-            (imgs, js.has_changed_images())
+            (imgs, changed, generation)
         };
+        self.last_eager_image_scan = (generation, key.0, key.1, key.2);
         if !new_imgs.is_empty() || has_changed {
             self.select_images(new_imgs);
         }
@@ -2798,6 +2817,7 @@ impl Tab {
         self.preload_links.clear();
         self.pending_link_events.clear();
         self.last_link_scan_gen = u64::MAX;
+        self.last_eager_image_scan = (u64::MAX, 0, 0, 0);
         self.has_hover_rules = false;
         self.has_fixed_bg = false;
         self.hover_style_dirty = false;
@@ -3252,10 +3272,13 @@ impl Tab {
         let Some(js) = &self.js else {
             return;
         };
-        if js.doc.dirty_generation == self.last_link_scan_gen {
+        // `<link>` discovery depends only on tree/attribute mutations, which
+        // bump `layout_generation`; class/style-only updates (hover/theme
+        // toggles, paint-only animations) must not force a whole-DOM rescan.
+        if js.doc.layout_generation == self.last_link_scan_gen {
             return;
         }
-        self.last_link_scan_gen = js.doc.dirty_generation;
+        self.last_link_scan_gen = js.doc.layout_generation;
 
         let mut pending_css: Vec<(usize, Url, NodeId, String, HttpRequest)> = Vec::new();
         let mut pending_preloads: Vec<(NodeId, Url, PreloadAs, HttpRequest)> = Vec::new();
@@ -3701,6 +3724,7 @@ impl Tab {
         self.preload_links.clear();
         self.pending_link_events.clear();
         self.last_link_scan_gen = u64::MAX;
+        self.last_eager_image_scan = (u64::MAX, 0, 0, 0);
         self.has_hover_rules = false;
         self.has_fixed_bg = false;
         self.hover_style_dirty = false;
@@ -6998,6 +7022,7 @@ impl Tab {
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
             self.last_link_scan_gen = u64::MAX;
+        self.last_eager_image_scan = (u64::MAX, 0, 0, 0);
             self.bump_paint_epoch();
             self.needs_repaint = true;
             if dark_changed {
@@ -7034,6 +7059,7 @@ impl Tab {
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
             self.last_link_scan_gen = u64::MAX;
+        self.last_eager_image_scan = (u64::MAX, 0, 0, 0);
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
@@ -7835,10 +7861,10 @@ impl Tab {
         js.view.styles = Rc::default();
         let bounds_changed = if any_transform_changed {
             let moved = Rc::make_mut(tree).update_layers(&changed);
-            Rc::make_mut(tree).update_paint_styles(&changed);
+            Rc::make_mut(tree).update_paint_styles_pruned(&js.doc, &changed);
             moved
         } else {
-            Rc::make_mut(tree).update_paint_styles(&changed);
+            Rc::make_mut(tree).update_paint_styles_pruned(&js.doc, &changed);
             false
         };
         let styles_mut = Rc::make_mut(&mut self.styles);

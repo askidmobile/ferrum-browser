@@ -2764,6 +2764,10 @@ impl Tab {
         if changed || js_changed {
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
+            // Media-query driven `<link media>` / `<source media>` discovery
+            // must re-run when the motion preference flips.
+            self.last_link_scan_gen = u64::MAX;
+            self.last_eager_image_scan = (u64::MAX, 0, 0, 0);
             self.video_only_nodes.clear();
             self.bump_paint_epoch();
             self.needs_repaint = true;

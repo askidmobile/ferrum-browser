@@ -1467,17 +1467,74 @@ impl LayoutTree {
     /// Apply paint-only style updates (e.g. `:hover` color/background/underline/opacity)
     /// directly onto the existing `LayoutTree` without running layout.
     pub fn update_paint_styles(&mut self, changed: &HashMap<NodeId, ComputedStyle>) {
-        // The traversal writes into the node tree, which would invalidate the
-        // shared-reference provenance of the cached placement node pointers.
-        self.invalidate_placement_nodes();
+        self.update_paint_styles_inner(changed, None);
+    }
+
+    /// Like [`Self::update_paint_styles`], but skips subtrees that cannot own a
+    /// changed box when the changed set is small: every box touched by a
+    /// changed style is either the changed DOM node itself or one of its DOM
+    /// ancestors (a text run lives on the nearest block box, which is such an
+    /// ancestor). Shadow trees keep the flat-parent chain ambiguous and always
+    /// take the full walk.
+    pub fn update_paint_styles_pruned(
+        &mut self,
+        doc: &Document,
+        changed: &HashMap<NodeId, ComputedStyle>,
+    ) {
         if changed.is_empty() {
             return;
         }
+        let prune = (changed.len().saturating_mul(8) < self.dom_to_index.len()
+            && !doc.has_shadow_trees())
+        .then(|| {
+            let mut set: HashSet<NodeId> =
+                HashSet::with_capacity(changed.len().saturating_mul(4).max(8));
+            for &id in changed.keys() {
+                let mut cur = Some(id);
+                let mut depth = 0usize;
+                while let Some(node) = cur {
+                    if !set.insert(node) {
+                        break;
+                    }
+                    depth += 1;
+                    if depth > 512 {
+                        break;
+                    }
+                    cur = doc.nodes.get(node.0).and_then(|n| n.parent);
+                }
+            }
+            set
+        });
+        self.update_paint_styles_inner(changed, prune.as_ref());
+    }
+
+    fn update_paint_styles_inner(
+        &mut self,
+        changed: &HashMap<NodeId, ComputedStyle>,
+        prune: Option<&HashSet<NodeId>>,
+    ) {
+        if changed.is_empty() {
+            return;
+        }
+        // The traversal writes into the node tree, which would invalidate the
+        // shared-reference provenance of the cached placement node pointers.
+        self.invalidate_placement_nodes();
         fn visit(
             node: &mut LayoutNode,
             changed: &HashMap<NodeId, ComputedStyle>,
+            prune: Option<&HashSet<NodeId>>,
             stacking_changed: &mut bool,
         ) {
+            if let Some(set) = prune {
+                let anchor = node
+                    .dom_node
+                    .or_else(|| node.pseudo_origin.map(PseudoOrigin::owner));
+                if let Some(id) = anchor
+                    && !set.contains(&id)
+                {
+                    return;
+                }
+            }
             let node_dom = node.dom_node;
             let node_style = node_dom.and_then(|id| changed.get(&id));
             if let Some(st) = node_style {
@@ -1520,11 +1577,18 @@ impl LayoutTree {
                     changed.get(&run.style_node)
                 };
                 if let Some(st) = st {
+                    if run.style.same_data(st) {
+                        continue;
+                    }
                     let bg_changed = run.style.background_color != st.background_color;
                     // Preserve the line-resolved bidi direction assigned during layout.
+                    // Writing through `ComputedStyle` clones its `Arc` payload, so only
+                    // touch the field when it actually differs.
                     let keep_rtl = run.style.direction_rtl;
                     run.style = st.clone();
-                    run.style.direction_rtl = keep_rtl;
+                    if run.style.direction_rtl != keep_rtl {
+                        run.style.direction_rtl = keep_rtl;
+                    }
                     if bg_changed && Some(run.style_node) != node_dom {
                         run.inline_bg = if st.background_color.a > 0 {
                             Some(st.background_color.to_rgba_array())
@@ -1535,11 +1599,11 @@ impl LayoutTree {
                 }
             }
             for c in &mut node.children {
-                visit(c, changed, stacking_changed);
+                visit(c, changed, prune, stacking_changed);
             }
         }
         let mut stacking_changed = false;
-        visit(&mut self.root, changed, &mut stacking_changed);
+        visit(&mut self.root, changed, prune, &mut stacking_changed);
         if stacking_changed {
             let prepared = crate::stacking::prepare(&self.root, &self.modal_dialogs);
             self.plan = prepared.steps;
