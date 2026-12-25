@@ -45,6 +45,17 @@ impl CssColor {
 
 mod colors;
 
+/// Lowercase ASCII only when the value actually contains uppercase letters.
+/// CSS authored values are overwhelmingly lowercase already, so this avoids a
+/// heap allocation on every color/length declaration during the cascade.
+fn ascii_lower(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 pub fn parse_color_themed(
     raw: &str,
     current_color: CssColor,
@@ -54,7 +65,8 @@ pub fn parse_color_themed(
     if s.starts_with('#') {
         return simple_color(s, current_color, dark_mode);
     }
-    colors::parse(&s.to_ascii_lowercase(), current_color, dark_mode)
+    let lower = ascii_lower(s);
+    colors::parse(lower.as_ref(), current_color, dark_mode)
 }
 
 pub fn parse_color(raw: &str, current_color: CssColor) -> Option<CssColor> {
@@ -518,7 +530,8 @@ fn parse_length_inner(raw: &str, ctx: UnitContext) -> Option<LengthVal> {
         return Some(LengthVal::None);
     }
     if s.ends_with(')') && !s.starts_with('('){
-        return math::length(&s.to_ascii_lowercase(),ctx);
+        let lower = ascii_lower(s);
+        return math::length(lower.as_ref(),ctx);
     }
     parse_single_dim(s, ctx)
 }
@@ -535,7 +548,14 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
     if let Some(v) = s.strip_suffix('%') {
         return v.trim().parse::<f32>().ok().filter(|n| n.is_finite()).map(LengthVal::Percent);
     }
-    let lower = s.to_ascii_lowercase();
+    let mut lower_buf = String::new();
+    let lower: &str = if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower_buf.push_str(s);
+        lower_buf.make_ascii_lowercase();
+        &lower_buf
+    } else {
+        s
+    };
     if lower.contains("cq") {
         let (w,h) = ctx.container.unwrap_or((ctx.viewport_w,ctx.viewport_h));
         for (unit,base) in [("cqw",w),("cqi",w),("cqh",h),("cqb",h),("cqmin",w.min(h)),("cqmax",w.max(h))] {
@@ -545,7 +565,10 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
             }
         }
     }
+    // `px` is the dominant unit; keep it first and keep `rem` before `em`
+    // because `rem` ends with `em`.
     for (unit, factor) in [
+        ("px", 1.0),
         ("rem", ctx.root_font_size),
         ("em", ctx.font_size),
         ("dvw", ctx.viewport_w / 100.0),
@@ -558,7 +581,6 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
         ("vh", ctx.viewport_h / 100.0),
         ("vmin", ctx.viewport_w.min(ctx.viewport_h) / 100.0),
         ("vmax", ctx.viewport_w.max(ctx.viewport_h) / 100.0),
-        ("px", 1.0),
         ("pt", 96.0 / 72.0),
         ("pc", 16.0),
         ("in", 96.0),

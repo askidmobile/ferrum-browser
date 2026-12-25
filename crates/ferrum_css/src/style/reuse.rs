@@ -6,7 +6,7 @@ use super::{
     ua_stylesheet,
 };
 use crate::variables::{CustomProperties, name_hash};
-use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass, Specificity};
+use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass};
 use crate::{
     ComputedStyle, Display, FloatMode, InteractionState, LengthVal, MediaViewport, Stylesheet,
 };
@@ -16,6 +16,13 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+
+/// Case-insensitive ASCII substring check without allocating a lowercased copy.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
 
 impl Stylesheet {
     /// Limited scopes bind :scope at match time. Their roots and limits live
@@ -86,13 +93,7 @@ impl HoverIndex {
     }
 
     fn compound_filter(part: &CompoundSelector) -> Filter {
-        let single = ComplexSelector {
-            parts: vec![part.clone()],
-            combinators: Vec::new(),
-            pseudo_element: None,
-            specificity: Specificity::default(),
-        };
-        Filter::selector(&single)
+        Filter::from_compound(part)
     }
 
     fn compound_has_hover(part: &CompoundSelector) -> bool {
@@ -372,8 +373,10 @@ impl SiblingIndex {
         if self.decl_positional {
             return;
         }
-        let lower = value.to_ascii_lowercase();
-        let positional = lower.contains("sibling-index") || lower.contains("sibling-count");
+        // Case-insensitive substring test without allocating a lowercased copy
+        // of every declaration value in the stylesheet.
+        let positional = contains_ascii_ci(value, "sibling-index")
+            || contains_ascii_ci(value, "sibling-count");
         if !positional {
             return;
         }

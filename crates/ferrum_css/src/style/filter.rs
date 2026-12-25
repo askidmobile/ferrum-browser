@@ -134,6 +134,15 @@ impl Relation {
 }
 
 impl Filter {
+    /// Filter for a single compound selector (no ancestor requirements),
+    /// without cloning the compound into a temporary `ComplexSelector`.
+    pub(super) fn from_compound(part: &CompoundSelector) -> Self {
+        Self {
+            subject: compound(part),
+            ancestors: 0,
+        }
+    }
+
     pub(super) fn selector(selector: &ComplexSelector) -> Self {
         let Some((last, left)) = selector.parts.split_last() else {
             return Self::default();
