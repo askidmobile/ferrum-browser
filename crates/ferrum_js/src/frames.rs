@@ -371,8 +371,8 @@ fn copy_data(
             let out = match &obj.kind {
                 ObjectKind::Array(a) => {
                     let mut vals = Vec::new();
-                    for item in a {
-                        vals.push(copy_data(rt, item, depth + 1, remaining, seen)?);
+                    for item in a.iter() {
+                        vals.push(copy_data(rt, &item, depth + 1, remaining, seen)?);
                     }
                     Data::Array(vals)
                 }

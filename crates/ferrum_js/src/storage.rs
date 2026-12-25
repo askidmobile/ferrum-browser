@@ -655,7 +655,7 @@ impl JsRuntime {
         if key.starts_with("@@") {
             return false;
         }
-        let mut current = self.heap[id.0].proto;
+        let mut current = self.heap[id.0].proto();
         for _ in 0..256 {
             let Some(parent) = current else { return true };
             let obj = &self.heap[parent.0];
@@ -665,7 +665,7 @@ impl JsRuntime {
             {
                 return false;
             }
-            current = obj.proto;
+            current = obj.proto();
         }
         false
     }

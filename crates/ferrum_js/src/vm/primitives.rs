@@ -341,7 +341,7 @@ impl JsRuntime {
             ) || name.ends_with("Array")
                 || name.ends_with("Error"))
         {
-            self.heap[id.0].proto = Some(proto);
+            self.heap[id.0].set_proto(Some(proto));
         }
         Ok(if matches!(ret, JsVal::Object(_)) {
             ret

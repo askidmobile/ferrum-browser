@@ -88,7 +88,7 @@ pub(in crate::vm) fn install(rt: &mut JsRuntime, ordinary: ObjId) {
         let proto = rt.alloc_obj(Some(rt.function_proto), ObjectKind::Ordinary);
         rt.dom_interfaces.insert(key.into(), proto);
         let ctor = rt.alloc_native_fn(name, ctor_fn);
-        rt.heap[ctor.0].proto = Some(ordinary);
+        rt.heap[ctor.0].set_proto(Some(ordinary));
         rt.heap[ctor.0].constructible = true;
         rt.heap[ctor.0].native_length = 1;
         rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
@@ -208,7 +208,7 @@ pub(in crate::vm) fn dynamic_with_target(
     let function = rt.instantiate_user_fn(Arc::new(ast), rt.global_env, None, None);
     if let JsVal::Object(id) = function {
         if let Some(p) = proto {
-            rt.heap[id.0].proto = Some(p);
+            rt.heap[id.0].set_proto(Some(p));
         }
         rt.name_function(id, "anonymous", MethodKind::Method);
     }

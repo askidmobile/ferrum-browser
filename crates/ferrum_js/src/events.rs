@@ -1185,7 +1185,7 @@ struct RelayEvent {
 
 impl RelayEvent {
     fn capture(rt: &JsRuntime, event: ObjId) -> Self {
-        let proto = rt.heap[event.0].proto;
+        let proto = rt.heap[event.0].proto();
         let interface = rt
             .events
             .brands
@@ -1566,7 +1566,7 @@ fn init(rt: &mut JsRuntime, ev: ObjId, name: &str, bubbles: bool, cancelable: bo
 /// Resolve the event interface name through the prototype chain so subclasses
 /// inherit the native base interface defaults and initialization behavior.
 fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
-    let mut proto = rt.heap[ev.0].proto;
+    let mut proto = rt.heap[ev.0].proto();
     for _ in 0..32 {
         let Some(p) = proto else { break; };
         for name in [
@@ -1580,7 +1580,7 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
                 return name;
             }
         }
-        proto = rt.heap[p.0].proto;
+        proto = rt.heap[p.0].proto();
     }
     "Event"
 }

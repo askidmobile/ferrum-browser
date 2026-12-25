@@ -336,7 +336,8 @@ pub fn refresh_child(parent: &mut JsRuntime, frame: NodeId, child: &JsRuntime) {
             crate::realms::update_mirror_realm_url(parent, r, &child.base_url);
             if let Some(&doc_obj) = parent.dom_wrappers.get(&sub) {
                 parent.with_realm(r, |rt| {
-                    rt.heap[doc_obj.0].proto = Some(crate::interfaces::prototype_for(rt, sub));
+                    let proto = Some(crate::interfaces::prototype_for(rt, sub));
+                    rt.heap[doc_obj.0].set_proto(proto);
                 });
             }
         }

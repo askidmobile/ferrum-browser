@@ -137,8 +137,12 @@ pub(in crate::vm) fn set_index(
             o.array_holes_mut().extend(cur_len..i);
         }
         if let ObjectKind::Array(items) = &mut o.kind {
-            items.resize(i + 1, JsVal::Undefined);
-            items[i] = value.clone();
+            if i == cur_len {
+                items.push_value(value.clone());
+            } else {
+                items.resize(i + 1, JsVal::Undefined);
+                items.set_value(i, value.clone());
+            }
         }
         if i + 1 >= o.sparse_len() as usize {
             o.set_sparse_len(0);
@@ -154,7 +158,7 @@ pub(in crate::vm) fn set_index(
         }
     }
     if let ObjectKind::Array(items) = &mut o.kind {
-        items[i] = value.clone();
+        items.set_value(i, value.clone());
     }
     Ok(true)
 }

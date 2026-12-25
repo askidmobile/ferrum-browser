@@ -2672,7 +2672,7 @@ fn subtle_unwrap_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result
                 return Err(dom_err(rt, "DataError", "Unwrapped JWK must be a JSON object"));
             }
             // Isolate from page-controlled `Object.prototype` / `Array.prototype` hooks.
-            rt.heap[oid.0].proto = None;
+            rt.heap[oid.0].set_proto(None);
             import_jwk_obj(rt, &parsed, &args[4], extractable, usages, true)
         }
         _ => unreachable!(),

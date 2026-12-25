@@ -422,7 +422,7 @@ pub(super) fn install(rt: &mut JsRuntime, p: ObjId) {
         "result"
     );
     let (_, o) = interface(rt, "IDBOpenDBRequest", true);
-    rt.heap[o.0].proto = Some(r);
+    rt.heap[o.0].set_proto(Some(r));
     let (_, db) = interface(rt, "IDBDatabase", true);
     getters!(rt, db, db_get, "name", "version", "objectStoreNames");
     rt.set_native_method(db, "close", close);

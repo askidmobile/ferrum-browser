@@ -500,16 +500,18 @@ impl Snapshot {
                     let mut next = 0;
                     for (key, value) in fields {
                         let value = value.decode(&ids);
-                        let obj = &mut rt.heap[id.0];
-                        if let ObjectKind::Array(items) = &mut obj.kind
-                            && let Some(i) =
+                        let hole_index = match &rt.heap[id.0].kind {
+                            ObjectKind::Array(items) => {
                                 crate::vm::array::index(key).filter(|&i| i < items.len())
-                        {
-                            if next < i {
-                                obj.array_holes_mut().extend(next..i);
                             }
-                            if let ObjectKind::Array(items) = &mut obj.kind {
-                                items[i] = value;
+                            _ => None,
+                        };
+                        if let Some(i) = hole_index {
+                            if next < i {
+                                rt.heap[id.0].array_holes_mut().extend(next..i);
+                            }
+                            if let ObjectKind::Array(items) = &mut rt.heap[id.0].kind {
+                                items.set_value(i, value);
                             }
                             next = i + 1;
                         } else {
