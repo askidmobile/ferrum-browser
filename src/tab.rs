@@ -901,44 +901,22 @@ pub(crate) struct TabPaintDamage {
     pub dirty_spans: Vec<(u32, u32)>,
 }
 
+fn damage_rect_of(r: Rect) -> ferrum_render::DamageRect {
+    ferrum_render::DamageRect::new(r.x, r.y, r.width, r.height)
+}
+
+fn rect_of_damage(d: ferrum_render::DamageRect) -> Rect {
+    Rect {
+        x: d.x,
+        y: d.y,
+        width: d.width,
+        height: d.height,
+    }
+}
+
 fn rects_to_viewport_row_spans(rects: &[Rect], vp_y: i32, vp_h: i32) -> Vec<(u32, u32)> {
-    let h = vp_h.max(0) as u32;
-    let mut spans: Vec<(u32, u32)> = rects
-        .iter()
-        .filter_map(|r| {
-            let y0 = ((r.y.floor() as i32) - vp_y).clamp(0, vp_h) as u32;
-            let y1 = ((r.bottom().ceil() as i32) - vp_y).clamp(0, vp_h) as u32;
-            (y1 > y0 && y1 <= h).then_some((y0, y1))
-        })
-        .collect();
-    if spans.is_empty() {
-        return spans;
-    }
-    spans.sort_unstable_by_key(|s| s.0);
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
-    for (y0, y1) in spans {
-        if let Some(last) = merged.last_mut()
-            && y0 <= last.1.saturating_add(4)
-        {
-            last.1 = last.1.max(y1);
-        } else {
-            merged.push((y0, y1));
-        }
-    }
-    while merged.len() > 4 {
-        let mut best_idx = 0;
-        let mut best_gap = u32::MAX;
-        for i in 0..merged.len() - 1 {
-            let gap = merged[i + 1].0.saturating_sub(merged[i].1);
-            if gap < best_gap {
-                best_gap = gap;
-                best_idx = i;
-            }
-        }
-        merged[best_idx].1 = merged[best_idx + 1].1;
-        merged.remove(best_idx + 1);
-    }
-    merged
+    let damage: Vec<ferrum_render::DamageRect> = rects.iter().copied().map(damage_rect_of).collect();
+    ferrum_render::damage_row_spans(&damage, vp_y, vp_h)
 }
 
 pub struct Tab {
@@ -13450,47 +13428,12 @@ fn record_svg_fingerprints(
 /// Merges overlapping or adjacent dirty rectangles to minimize clipped paint passes
 /// during retained scroll-blit, refusing to merge L-shaped pairs (such as a top
 /// navbar + left sidebar) whose bounding box would inflate wasted area by more
-/// than `16_384` square pixels.
-fn merge_dirty_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
-    const MERGE_AREA_SLACK: f64 = 16_384.0;
-    let mut merged: Vec<Rect> = Vec::with_capacity(rects.len());
-    while let Some(mut cur) = rects.pop() {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let mut i = 0;
-            while i < merged.len() {
-                let r = merged[i];
-                let overlaps = cur.x <= r.right() + 2.0
-                    && cur.right() >= r.x - 2.0
-                    && cur.y <= r.bottom() + 2.0
-                    && cur.bottom() >= r.y - 2.0;
-                if overlaps {
-                    let nx0 = cur.x.min(r.x);
-                    let ny0 = cur.y.min(r.y);
-                    let nx1 = cur.right().max(r.right());
-                    let ny1 = cur.bottom().max(r.bottom());
-                    let area_cur = (cur.width.max(0.0) as f64) * (cur.height.max(0.0) as f64);
-                    let area_r = (r.width.max(0.0) as f64) * (r.height.max(0.0) as f64);
-                    let union_area = ((nx1 - nx0).max(0.0) as f64) * ((ny1 - ny0).max(0.0) as f64);
-                    if union_area <= area_cur + area_r + MERGE_AREA_SLACK {
-                        cur = Rect {
-                            x: nx0,
-                            y: ny0,
-                            width: nx1 - nx0,
-                            height: ny1 - ny0,
-                        };
-                        merged.swap_remove(i);
-                        changed = true;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-        }
-        merged.push(cur);
-    }
-    merged
+/// than `DAMAGE_MERGE_AREA_SLACK` square pixels.
+fn merge_dirty_rects(rects: Vec<Rect>) -> Vec<Rect> {
+    ferrum_render::merge_damage_rects(rects.into_iter().map(damage_rect_of).collect())
+        .into_iter()
+        .map(rect_of_damage)
+        .collect()
 }
 
 
@@ -16505,4 +16448,71 @@ mod scroll_blit_tests {
         assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&i0].width, 120.0);
     }
 
+    #[test]
+    fn partial_paint_damage_rect_matches_full_paint_and_preserves_untouched_pixels() {
+        let mut html = String::from(
+            "<!doctype html><html><body style='margin:0;background:#eef2f7;font:14px/16px sans-serif'>",
+        );
+        for i in 0..120 {
+            let bg = if i % 2 == 0 { "#ffffff" } else { "#dbeafe" };
+            html.push_str(&format!(
+                "<div style='height:16px;background:{bg};color:#0f172a'>row {i} paint-damage</div>"
+            ));
+        }
+        html.push_str("</body></html>");
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/partial-damage").unwrap();
+        let vp = Rect { x: 0.0, y: 0.0, width: 240.0, height: 200.0 };
+        let mut tab = Tab::empty(72, url.clone(), HttpClient::new(), &storage, vp.width, vp.height);
+        tab.install_html_document(url, html, None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        let mut full = Painter::new(240, 200);
+        tab.paint(&mut full, &mut fonts, vp, false);
+        let expected = full.pixels.clone();
+
+        let damage = Rect { x: 20.0, y: 40.0, width: 120.0, height: 50.0 };
+        let sentinel = 0xFF01_0203u32;
+        let mut partial = Painter::new(240, 200);
+        partial.pixels.fill(sentinel);
+        let did_partial = tab.paint_ex(&mut partial, &mut fonts, vp, false, Some(damage));
+        assert!(did_partial, "paint_ex must take the partial damage path");
+        for y in 0..200u32 {
+            for x in 0..240u32 {
+                let px = partial.pixels[(y * 240 + x) as usize];
+                let inside = (x as f32) >= damage.x
+                    && (x as f32) < damage.right()
+                    && (y as f32) >= damage.y
+                    && (y as f32) < damage.bottom();
+                if inside {
+                    assert_eq!(
+                        px,
+                        expected[(y * 240 + x) as usize],
+                        "partial paint mismatch at ({x},{y})"
+                    );
+                } else {
+                    assert_eq!(px, sentinel, "partial paint touched pixel outside damage ({x},{y})");
+                }
+            }
+        }
+        assert!(tab.last_paint_damage.incremental, "partial damage must be reported as incremental");
+        assert!(tab.last_paint_damage.scroll_shift.is_none());
+        assert_eq!(tab.last_paint_damage.dirty_spans, vec![(40, 90)]);
+    }
+
+    #[test]
+    fn damage_rect_merge_keeps_l_shapes_and_row_spans_are_bounded() {
+        let top = Rect { x: 0.0, y: 0.0, width: 300.0, height: 30.0 };
+        let side = Rect { x: 0.0, y: 28.0, width: 30.0, height: 202.0 };
+        let merged = merge_dirty_rects(vec![top, side]);
+        assert_eq!(merged.len(), 2, "navbar + sidebar must not inflate into a viewport box");
+        let rows: Vec<Rect> = (0..6)
+            .map(|i| Rect { x: 0.0, y: 10.0 + i as f32 * 20.0, width: 20.0, height: 4.0 })
+            .collect();
+        let spans = rects_to_viewport_row_spans(&rows, 0, 200);
+        assert!(spans.len() <= 4);
+        for r in &rows {
+            let row = r.y as u32;
+            assert!(spans.iter().any(|&(a, b)| a <= row && row < b), "row {row} dropped");
+        }
+    }
 }
