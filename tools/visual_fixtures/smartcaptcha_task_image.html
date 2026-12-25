@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>SmartCaptcha TaskImage</title><style>
+:root{--color-typo-primary:#dfdfe0}
+body{margin:0;background:#313036;color:#bada55;font:14px sans-serif;padding:24px}
+.row{display:flex;align-items:center;gap:6px}
+.TaskImage{width:120px;height:20px;color:var(--color-typo-primary,#ff0000);-webkit-user-select:none;user-select:none;pointer-events:none;flex-shrink:0;display:block;position:relative}
+.TaskImage-Img{width:100%;height:100%;display:block}
+.TaskImage-Canvas{width:100%;height:100%;color:inherit;display:none;position:absolute;top:0;left:0}
+.TaskImage_painted .TaskImage-Img{visibility:hidden}
+.TaskImage_painted .TaskImage-Canvas{display:block}
+</style></head><body>
+<div class="row"><span>Нажмите в таком порядке:</span><span class="TaskImage" id="wrap"><img class="TaskImage-Img" id="ti" alt="" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAAAUCAYAAABGUvnzAAAA2ElEQVR4nO3ZQQrCMBCF4Z6kp+tler7cppvXKYkboWEG8iZR3gfZqJAfR2PVbRMRkX8FYLd12iq2rrZKu22f3bcye34wu6HL+o420DfPfQe5YQhmY687e1+3Nlwv2pB/ccAz93ZBPZZ779xvz2Mpx7UGTID6+Rp1klqGYLRFerP2d0G9iIoqpJYhGG2R3qz9XRA7nj8uUssQjLZoa0aDCzRgSmtGgwt0RNM62R0u0EUWrZPd4QJ9TaI2MlvcoB86qH2snhDop0paH6snDPqz4dWqLzoREVnCDTVtw05aYxHyAAAAAElFTkSuQmCC"><canvas class="TaskImage-Canvas" id="tc" aria-hidden="true"></canvas></span></div>
+<pre id="log"></pre>
+<script>
+var img=document.getElementById('ti'),cv=document.getElementById('tc'),wrap=document.getElementById('wrap');
+function f(){
+  if(!(img.complete&&img.naturalWidth))return;
+  var r=cv.getContext('2d');
+  if(!r)return;
+  cv.width=img.naturalWidth;cv.height=img.naturalHeight;
+  r.drawImage(img,0,0);
+  r.globalCompositeOperation='source-in';
+  r.fillStyle=getComputedStyle(cv).color;
+  r.fillRect(0,0,cv.width,cv.height);
+  wrap.classList.add('TaskImage_painted');
+  var d=r.getImageData(0,0,cv.width,cv.height).data;
+  function at(x,y){var i=(y*cv.width+x)*4;return [d[i],d[i+1],d[i+2],d[i+3]].join(',');}
+  document.getElementById('log').textContent='gco='+r.globalCompositeOperation+' icon='+at(20,10)+' empty='+at(35,10)+' corner='+at(1,1)+' rect='+at(56,10)+' size='+cv.width+'x'+cv.height;
+}
+img.addEventListener('load',f);
+if(img.complete&&img.naturalWidth)f();
+</script></body></html>
