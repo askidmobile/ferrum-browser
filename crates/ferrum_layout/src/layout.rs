@@ -1081,6 +1081,26 @@ pub fn is_paint_or_layer_only_change(old: &ComputedStyle, new: &ComputedStyle) -
     is_paint_only_change_inner(old, new, true)
 }
 
+fn paint_debug_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var_os("FERRUM_PAINT_DEBUG").is_some())
+}
+
+fn report_paint_mismatch(field: &'static str, old: &ComputedStyle, new: &ComputedStyle) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if SEEN.fetch_add(1, Ordering::Relaxed) < 6 {
+        eprintln!(
+            "[paint-debug] not paint-only: {field} old.display={:?} new.display={:?} old.color={:?} new.color={:?} old.custom_changed={}",
+            old.display,
+            new.display,
+            old.color,
+            new.color,
+            old.custom_props != new.custom_props
+        );
+    }
+}
+
 fn is_paint_only_change_inner(
     old: &ComputedStyle,
     new: &ComputedStyle,
@@ -1089,132 +1109,253 @@ fn is_paint_only_change_inner(
     if std::ptr::eq(&**old, &**new) {
         return true;
     }
-    let transform_ok = if allow_motion_and_layer_transform {
-        old.transforms.active() == new.transforms.active()
+    macro_rules! check {
+        ($label:literal, $cond:expr) => {
+            if !$cond {
+                if paint_debug_enabled() {
+                    report_paint_mismatch($label, old, new);
+                }
+                return false;
+            }
+        };
+    }
+    if allow_motion_and_layer_transform {
+        check!(
+            "transforms.active",
+            old.transforms.active() == new.transforms.active()
+        );
     } else {
-        old.transforms == new.transforms
-    };
-    let motion_ok = allow_motion_and_layer_transform || old.motion == new.motion;
-    old.display == new.display
-        && old.original_display_inline == new.original_display_inline
-        && old.own_text_props == new.own_text_props
-        && old.box_sizing == new.box_sizing
-        && old.position == new.position
-        && old.top == new.top
-        && old.right == new.right
-        && old.bottom == new.bottom
-        && old.left == new.left
-        && old.z_index == new.z_index
-        && old.has_z_index == new.has_z_index
-        && transform_ok
-        && motion_ok
-        && old.isolate == new.isolate
-        && old.stacking_context_flags() == new.stacking_context_flags()
-        && old.float == new.float
-        && old.clear == new.clear
-        && old.width == new.width
-        && old.min_width == new.min_width
-        && old.max_width == new.max_width
-        && old.height == new.height
-        && old.min_height == new.min_height
-        && old.max_height == new.max_height
-        && old.margin_top == new.margin_top
-        && old.margin_right == new.margin_right
-        && old.margin_bottom == new.margin_bottom
-        && old.margin_left == new.margin_left
-        && old.padding_top == new.padding_top
-        && old.padding_right == new.padding_right
-        && old.padding_bottom == new.padding_bottom
-        && old.padding_left == new.padding_left
-        && old.border_top_width == new.border_top_width
-        && old.border_right_width == new.border_right_width
-        && old.border_bottom_width == new.border_bottom_width
-        && old.border_left_width == new.border_left_width
-        && old.vertical_align == new.vertical_align
-        && old.overflow_x == new.overflow_x
-        && old.overflow_y == new.overflow_y
-        && old.overflow_hidden == new.overflow_hidden
-        && old.overflow_y_scrollable == new.overflow_y_scrollable
-        && old.line_clamp == new.line_clamp
-        && old.text_overflow_ellipsis == new.text_overflow_ellipsis
-        && old.font_family == new.font_family
-        && old.font_size == new.font_size
-        && old.font_weight == new.font_weight
-        && old.font_features == new.font_features
-        && old.italic == new.italic
-        && old.line_height == new.line_height
-        && old.letter_spacing == new.letter_spacing
-        && old.text_align == new.text_align
-        && old.direction_rtl == new.direction_rtl
-        && old.unicode_bidi == new.unicode_bidi
-        && old.text_transform == new.text_transform
-        && old.white_space == new.white_space
-        && old.text_wrap_balance == new.text_wrap_balance
-        && old.container_type == new.container_type
-        && old.container_name == new.container_name
-        && old.flex_direction == new.flex_direction
-        && old.flex_wrap == new.flex_wrap
-        && old.justify_content == new.justify_content
-        && old.align_content == new.align_content
-        && old.align_items == new.align_items
-        && old.justify_items == new.justify_items
-        && old.justify_self == new.justify_self
-        && old.align_self == new.align_self
-        && old.flex_grow == new.flex_grow
-        && old.flex_shrink == new.flex_shrink
-        && old.flex_basis == new.flex_basis
-        && old.order == new.order
-        && old.row_gap == new.row_gap
-        && old.column_gap == new.column_gap
-        && old.multicol == new.multicol
-        && old.grid_template_columns == new.grid_template_columns
-        && old.grid_template_rows == new.grid_template_rows
-        && old.grid_col_line_names == new.grid_col_line_names
-        && old.grid_row_line_names == new.grid_row_line_names
-        && old.grid_auto_fit_min == new.grid_auto_fit_min
-        && old.grid_auto_flow_column == new.grid_auto_flow_column
-        && old.grid_auto_flow_dense == new.grid_auto_flow_dense
-        && old.grid_auto_columns == new.grid_auto_columns
-        && old.grid_auto_rows == new.grid_auto_rows
-        && old.grid_template_areas == new.grid_template_areas
-        && old.grid_column == new.grid_column
-        && old.grid_row == new.grid_row
-        && old.list_style_type == new.list_style_type
-        && old.border_collapse == new.border_collapse
-        && old.border_spacing == new.border_spacing
-        && old.border_spacing_y == new.border_spacing_y
-        && old.table_fixed == new.table_fixed
-        && old.caption_bottom == new.caption_bottom
-        && old.cell_align == new.cell_align
-        && old.before_content == new.before_content
-        && old.after_content == new.after_content
-        && old.before_out_of_flow == new.before_out_of_flow
-        && old.after_out_of_flow == new.after_out_of_flow
-        && old.before_block == new.before_block
-        && old.after_block == new.after_block
-        && old.after_positioned == new.after_positioned
-        && old.aspect_ratio == new.aspect_ratio
-        && old.width_intrinsic == new.width_intrinsic
-        && old.min_width_intrinsic == new.min_width_intrinsic
-        && old.max_width_intrinsic == new.max_width_intrinsic
-        && old.height_intrinsic == new.height_intrinsic
-        && old.min_height_intrinsic == new.min_height_intrinsic
-        && old.max_height_intrinsic == new.max_height_intrinsic
-        && old.flex_basis_intrinsic == new.flex_basis_intrinsic
-        && old.sizing_fns == new.sizing_fns
-        && old.clip_rect == new.clip_rect
-        && old.clip_inset == new.clip_inset
-        && old.clip_path == new.clip_path
-        && old.has_mask_image == new.has_mask_image
-        && old.mask_image_url == new.mask_image_url
-        && old.background_image_url == new.background_image_url
-        && old.background_layers.len() == new.background_layers.len()
-        && old.background_image_urls() == new.background_image_urls()
-        && old.content_url == new.content_url
-        && old.filters == new.filters
-        && old.first_letter == new.first_letter
-        && old.first_line == new.first_line
-        && ((old.first_letter.is_none() && old.first_line.is_none()) || old == new)
+        check!("transforms", old.transforms == new.transforms);
+    }
+    if !allow_motion_and_layer_transform {
+        check!("motion", old.motion == new.motion);
+    }
+    check!("display", old.display == new.display);
+    check!(
+        "original_display_inline",
+        old.original_display_inline == new.original_display_inline
+    );
+    check!("own_text_props", old.own_text_props == new.own_text_props);
+    check!("box_sizing", old.box_sizing == new.box_sizing);
+    check!("position", old.position == new.position);
+    check!("top", old.top == new.top);
+    check!("right", old.right == new.right);
+    check!("bottom", old.bottom == new.bottom);
+    check!("left", old.left == new.left);
+    check!("z_index", old.z_index == new.z_index);
+    check!("has_z_index", old.has_z_index == new.has_z_index);
+    check!("isolate", old.isolate == new.isolate);
+    check!(
+        "stacking_context_flags",
+        old.stacking_context_flags() == new.stacking_context_flags()
+    );
+    check!("float", old.float == new.float);
+    check!("clear", old.clear == new.clear);
+    check!("width", old.width == new.width);
+    check!("min_width", old.min_width == new.min_width);
+    check!("max_width", old.max_width == new.max_width);
+    check!("height", old.height == new.height);
+    check!("min_height", old.min_height == new.min_height);
+    check!("max_height", old.max_height == new.max_height);
+    check!("margin_top", old.margin_top == new.margin_top);
+    check!("margin_right", old.margin_right == new.margin_right);
+    check!("margin_bottom", old.margin_bottom == new.margin_bottom);
+    check!("margin_left", old.margin_left == new.margin_left);
+    check!("padding_top", old.padding_top == new.padding_top);
+    check!("padding_right", old.padding_right == new.padding_right);
+    check!("padding_bottom", old.padding_bottom == new.padding_bottom);
+    check!("padding_left", old.padding_left == new.padding_left);
+    check!(
+        "border_top_width",
+        old.border_top_width == new.border_top_width
+    );
+    check!(
+        "border_right_width",
+        old.border_right_width == new.border_right_width
+    );
+    check!(
+        "border_bottom_width",
+        old.border_bottom_width == new.border_bottom_width
+    );
+    check!(
+        "border_left_width",
+        old.border_left_width == new.border_left_width
+    );
+    check!("vertical_align", old.vertical_align == new.vertical_align);
+    check!("overflow_x", old.overflow_x == new.overflow_x);
+    check!("overflow_y", old.overflow_y == new.overflow_y);
+    check!("overflow_hidden", old.overflow_hidden == new.overflow_hidden);
+    check!(
+        "overflow_y_scrollable",
+        old.overflow_y_scrollable == new.overflow_y_scrollable
+    );
+    check!("line_clamp", old.line_clamp == new.line_clamp);
+    check!(
+        "text_overflow_ellipsis",
+        old.text_overflow_ellipsis == new.text_overflow_ellipsis
+    );
+    check!("font_family", old.font_family == new.font_family);
+    check!("font_size", old.font_size == new.font_size);
+    check!("font_weight", old.font_weight == new.font_weight);
+    check!("font_features", old.font_features == new.font_features);
+    check!("italic", old.italic == new.italic);
+    check!("line_height", old.line_height == new.line_height);
+    check!("letter_spacing", old.letter_spacing == new.letter_spacing);
+    check!("text_align", old.text_align == new.text_align);
+    check!("direction_rtl", old.direction_rtl == new.direction_rtl);
+    check!("unicode_bidi", old.unicode_bidi == new.unicode_bidi);
+    check!("text_transform", old.text_transform == new.text_transform);
+    check!("white_space", old.white_space == new.white_space);
+    check!(
+        "text_wrap_balance",
+        old.text_wrap_balance == new.text_wrap_balance
+    );
+    check!("container_type", old.container_type == new.container_type);
+    check!("container_name", old.container_name == new.container_name);
+    check!("flex_direction", old.flex_direction == new.flex_direction);
+    check!("flex_wrap", old.flex_wrap == new.flex_wrap);
+    check!(
+        "justify_content",
+        old.justify_content == new.justify_content
+    );
+    check!("align_content", old.align_content == new.align_content);
+    check!("align_items", old.align_items == new.align_items);
+    check!("justify_items", old.justify_items == new.justify_items);
+    check!("justify_self", old.justify_self == new.justify_self);
+    check!("align_self", old.align_self == new.align_self);
+    check!("flex_grow", old.flex_grow == new.flex_grow);
+    check!("flex_shrink", old.flex_shrink == new.flex_shrink);
+    check!("flex_basis", old.flex_basis == new.flex_basis);
+    check!("order", old.order == new.order);
+    check!("row_gap", old.row_gap == new.row_gap);
+    check!("column_gap", old.column_gap == new.column_gap);
+    check!("multicol", old.multicol == new.multicol);
+    check!(
+        "grid_template_columns",
+        old.grid_template_columns == new.grid_template_columns
+    );
+    check!(
+        "grid_template_rows",
+        old.grid_template_rows == new.grid_template_rows
+    );
+    check!(
+        "grid_col_line_names",
+        old.grid_col_line_names == new.grid_col_line_names
+    );
+    check!(
+        "grid_row_line_names",
+        old.grid_row_line_names == new.grid_row_line_names
+    );
+    check!(
+        "grid_auto_fit_min",
+        old.grid_auto_fit_min == new.grid_auto_fit_min
+    );
+    check!(
+        "grid_auto_flow_column",
+        old.grid_auto_flow_column == new.grid_auto_flow_column
+    );
+    check!(
+        "grid_auto_flow_dense",
+        old.grid_auto_flow_dense == new.grid_auto_flow_dense
+    );
+    check!(
+        "grid_auto_columns",
+        old.grid_auto_columns == new.grid_auto_columns
+    );
+    check!("grid_auto_rows", old.grid_auto_rows == new.grid_auto_rows);
+    check!(
+        "grid_template_areas",
+        old.grid_template_areas == new.grid_template_areas
+    );
+    check!("grid_column", old.grid_column == new.grid_column);
+    check!("grid_row", old.grid_row == new.grid_row);
+    check!(
+        "list_style_type",
+        old.list_style_type == new.list_style_type
+    );
+    check!(
+        "border_collapse",
+        old.border_collapse == new.border_collapse
+    );
+    check!("border_spacing", old.border_spacing == new.border_spacing);
+    check!(
+        "border_spacing_y",
+        old.border_spacing_y == new.border_spacing_y
+    );
+    check!("table_fixed", old.table_fixed == new.table_fixed);
+    check!("caption_bottom", old.caption_bottom == new.caption_bottom);
+    check!("cell_align", old.cell_align == new.cell_align);
+    check!("before_content", old.before_content == new.before_content);
+    check!("after_content", old.after_content == new.after_content);
+    check!(
+        "before_out_of_flow",
+        old.before_out_of_flow == new.before_out_of_flow
+    );
+    check!(
+        "after_out_of_flow",
+        old.after_out_of_flow == new.after_out_of_flow
+    );
+    check!("before_block", old.before_block == new.before_block);
+    check!("after_block", old.after_block == new.after_block);
+    check!(
+        "after_positioned",
+        old.after_positioned == new.after_positioned
+    );
+    check!("aspect_ratio", old.aspect_ratio == new.aspect_ratio);
+    check!("width_intrinsic", old.width_intrinsic == new.width_intrinsic);
+    check!(
+        "min_width_intrinsic",
+        old.min_width_intrinsic == new.min_width_intrinsic
+    );
+    check!(
+        "max_width_intrinsic",
+        old.max_width_intrinsic == new.max_width_intrinsic
+    );
+    check!(
+        "height_intrinsic",
+        old.height_intrinsic == new.height_intrinsic
+    );
+    check!(
+        "min_height_intrinsic",
+        old.min_height_intrinsic == new.min_height_intrinsic
+    );
+    check!(
+        "max_height_intrinsic",
+        old.max_height_intrinsic == new.max_height_intrinsic
+    );
+    check!(
+        "flex_basis_intrinsic",
+        old.flex_basis_intrinsic == new.flex_basis_intrinsic
+    );
+    check!("sizing_fns", old.sizing_fns == new.sizing_fns);
+    check!("clip_rect", old.clip_rect == new.clip_rect);
+    check!("clip_inset", old.clip_inset == new.clip_inset);
+    check!("clip_path", old.clip_path == new.clip_path);
+    check!("has_mask_image", old.has_mask_image == new.has_mask_image);
+    check!("mask_image_url", old.mask_image_url == new.mask_image_url);
+    check!(
+        "background_image_url",
+        old.background_image_url == new.background_image_url
+    );
+    check!(
+        "background_layers.len",
+        old.background_layers.len() == new.background_layers.len()
+    );
+    check!(
+        "background_image_urls",
+        old.background_image_urls() == new.background_image_urls()
+    );
+    check!("content_url", old.content_url == new.content_url);
+    check!("filters", old.filters == new.filters);
+    check!("first_letter", old.first_letter == new.first_letter);
+    check!("first_line", old.first_line == new.first_line);
+    if (old.first_letter.is_some() || old.first_line.is_some()) && old != new {
+        if paint_debug_enabled() {
+            report_paint_mismatch("typographic_pseudo_diff", old, new);
+        }
+        return false;
+    }
+    true
 }
 
 /// Area slack (in squared CSS or device pixels) permitted when coalescing
@@ -1289,7 +1430,9 @@ impl LayoutTree {
             changed: &HashMap<NodeId, ComputedStyle>,
             stacking_changed: &mut bool,
         ) {
-            if let Some(st) = node.dom_node.and_then(|id| changed.get(&id)) {
+            let node_dom = node.dom_node;
+            let node_style = node_dom.and_then(|id| changed.get(&id));
+            if let Some(st) = node_style {
                 if (node.style.opacity - st.opacity).abs() > 1e-4
                     || node.style.border_radius != st.border_radius
                     || node.style.border_radius_len != st.border_radius_len
@@ -1318,13 +1461,18 @@ impl LayoutTree {
                 if run.has_typographic_pseudo {
                     continue;
                 }
-                if let Some(st) = changed.get(&run.style_node) {
+                let st = if Some(run.style_node) == node_dom {
+                    node_style
+                } else {
+                    changed.get(&run.style_node)
+                };
+                if let Some(st) = st {
                     let bg_changed = run.style.background_color != st.background_color;
                     // Preserve the line-resolved bidi direction assigned during layout.
                     let keep_rtl = run.style.direction_rtl;
                     run.style = st.clone();
                     run.style.direction_rtl = keep_rtl;
-                    if bg_changed && Some(run.style_node) != node.dom_node {
+                    if bg_changed && Some(run.style_node) != node_dom {
                         run.inline_bg = if st.background_color.a > 0 {
                             Some(st.background_color.to_rgba_array())
                         } else {
@@ -11390,6 +11538,97 @@ mod overlay_and_scroll_tests {
             !is_paint_only_change(&before_hover[&abs], &after_hover[&abs]),
             "pre-blockification display change on abspos element must trigger relayout"
         );
+    }
+
+    #[test]
+    fn paint_only_classification_separates_paint_from_layout_properties() {
+        let doc = parse_html(
+            "<body><div id='parent'><span id='inherited'>i</span><span id='childw'>w</span></div>\
+             <div id='color'>c</div><div id='bg'>b</div><div id='shadow'>s</div>\
+             <div id='opacity'>o</div><div id='vars'>v</div><div id='gradient'>g</div>\
+             <div id='width'>w</div><div id='height'>h</div><div id='font'>f</div>\
+             <div id='display'>d</div><div id='margin'>m</div><div id='padding'>p</div>\
+             <div id='border'>b</div><div id='weight'>t</div></body>",
+        );
+        let sheet = parse_stylesheet(
+            r#"
+            div, span { color: rgb(10, 10, 10); }
+            #parent { --ink: rgb(10, 10, 10); --w: 10px; }
+            #parent:hover { --ink: rgb(200, 10, 10); --w: 30px; }
+            #inherited { color: inherit; }
+            #childw { width: var(--w); }
+            #color:hover { color: rgb(200, 10, 10); }
+            #bg { background-color: rgb(10, 10, 10); }
+            #bg:hover { background-color: rgb(200, 10, 10); }
+            #shadow { box-shadow: 0 1px 2px black; }
+            #shadow:hover { box-shadow: 0 2px 4px black; }
+            #opacity { opacity: 0.5; }
+            #opacity:hover { opacity: 0.8; }
+            #vars { --ink: rgb(10, 10, 10); color: var(--ink); }
+            #vars:hover { --ink: rgb(200, 10, 10); }
+            #gradient { background-image: linear-gradient(red, blue); }
+            #gradient:hover { background-image: linear-gradient(blue, red); }
+            #width { width: 10px; } #width:hover { width: 20px; }
+            #height { height: 10px; } #height:hover { height: 20px; }
+            #font { font-size: 12px; } #font:hover { font-size: 14px; }
+            #display { display: block; } #display:hover { display: inline-block; }
+            #margin { margin-left: 1px; } #margin:hover { margin-left: 3px; }
+            #padding { padding-left: 1px; } #padding:hover { padding-left: 3px; }
+            #border { border-left: 1px solid black; } #border:hover { border-left: 2px solid black; }
+            #weight { font-weight: 400; } #weight:hover { font-weight: 700; }
+            "#,
+        );
+        let vp = MediaViewport {
+            width: 600.0,
+            height: 400.0,
+            dark_mode: false,
+            reduced_motion: false,
+        };
+        let base = compute_styles(
+            &doc,
+            std::slice::from_ref(&sheet),
+            vp,
+            &InteractionState::default(),
+        );
+        for id in ["color", "bg", "shadow", "opacity", "vars", "gradient"] {
+            let node = doc.get_element_by_id(id).unwrap();
+            let mut state = InteractionState::default();
+            state.hovered.insert(node);
+            let after = compute_styles(&doc, std::slice::from_ref(&sheet), vp, &state);
+            assert!(
+                is_paint_only_change(&base[&node], &after[&node]),
+                "{id} change must stay paint-only"
+            );
+        }
+        // A parent custom-property flip: inherited color stays paint-only,
+        // while a descendant whose width resolves var(--w) must relayout.
+        let parent = doc.get_element_by_id("parent").unwrap();
+        let inherited = doc.get_element_by_id("inherited").unwrap();
+        let childw = doc.get_element_by_id("childw").unwrap();
+        let mut hovered_parent = InteractionState::default();
+        hovered_parent.hovered.insert(parent);
+        let after_parent =
+            compute_styles(&doc, std::slice::from_ref(&sheet), vp, &hovered_parent);
+        assert!(is_paint_only_change(
+            &base[&inherited],
+            &after_parent[&inherited]
+        ));
+        assert!(!is_paint_only_change(
+            &base[&childw],
+            &after_parent[&childw]
+        ));
+        for id in [
+            "width", "height", "font", "display", "margin", "padding", "border", "weight",
+        ] {
+            let node = doc.get_element_by_id(id).unwrap();
+            let mut state = InteractionState::default();
+            state.hovered.insert(node);
+            let after = compute_styles(&doc, std::slice::from_ref(&sheet), vp, &state);
+            assert!(
+                !is_paint_only_change(&base[&node], &after[&node]),
+                "{id} change must trigger layout"
+            );
+        }
     }
 
     #[test]
