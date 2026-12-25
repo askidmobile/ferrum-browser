@@ -68,6 +68,18 @@ impl Queue {
         self.work.len()
     }
 
+    pub(super) fn pending_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Bytes still held by the deferred-release queue: retired property and
+    /// array buffers plus whole object-arena pages waiting for destruction.
+    pub(super) fn pending_bytes(&self) -> u64 {
+        let pages = (self.chunks.len() as u64)
+            .saturating_mul(HeapArena::page_allocation_bytes() as u64);
+        (self.bytes as u64).saturating_add(pages)
+    }
+
     pub(super) fn has_pending_chunks(&self) -> bool {
         !self.chunks.is_empty()
     }

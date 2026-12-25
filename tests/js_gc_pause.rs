@@ -91,3 +91,42 @@ fn gc_graph_latency() {
         );
     }
 }
+
+#[test]
+fn typical_live_set_pause_is_bounded_and_accounting_matches() {
+    let mut rt = page();
+    rt.eval_script(
+        "globalThis.keep = []; for (let i = 0; i < 12000; i++) keep.push({ id: i, label: 'card-' + i, values: [i, i + 1, i + 2] });",
+    )
+    .expect("typical page script should run");
+
+    let begin = Instant::now();
+    rt.collect_garbage();
+    let elapsed_us = begin.elapsed().as_micros() as u64;
+    let stats = rt.gc_stats();
+    assert!(
+        stats.last_live_objects >= 12_000,
+        "expected at least 12k live objects, got {}",
+        stats.last_live_objects
+    );
+    assert!(
+        stats.last_pause_us < 16_000,
+        "GC pause on a typical 12k live set exceeded 16 ms: {} us ({elapsed_us} us wall)",
+        stats.last_pause_us
+    );
+    assert_eq!(stats.last_memory.live_objects, stats.last_live_objects);
+    assert_eq!(stats.last_memory.live_envs, stats.last_live_envs);
+    assert!(stats.last_memory.prop_bytes > 0);
+    assert!(stats.last_memory.array_bytes > 0);
+    assert!(stats.last_memory.heap_pages >= 1);
+    assert!(
+        stats.last_memory.total_bytes > stats.last_memory.object_bytes,
+        "accounting must include out-of-line storage: {:?}",
+        stats.last_memory
+    );
+    let on_demand = rt.heap_memory_stats();
+    assert_eq!(
+        on_demand, stats.last_memory,
+        "GC snapshot and on-demand accounting must agree after a quiet collection"
+    );
+}
