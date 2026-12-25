@@ -439,6 +439,84 @@ impl Tab {
         true
     }
 
+    /// Starts a trusted IME composition session on the focused editing host.
+    pub fn composition_start(&mut self, data: &str) -> bool {
+        self.composition_op(data, 0)
+    }
+
+    /// Updates the active composition text on the focused editing host.
+    pub fn composition_update(&mut self, data: &str) -> bool {
+        self.composition_op(data, 1)
+    }
+
+    /// Commits the active composition on the focused editing host.
+    pub fn composition_end(&mut self, data: &str) -> bool {
+        self.composition_op(data, 2)
+    }
+
+    /// Cancels the active composition on the focused editing host.
+    pub fn composition_cancel(&mut self) -> bool {
+        self.composition_op("", 3)
+    }
+
+    fn composition_op(&mut self, data: &str, op: u8) -> bool {
+        let _ = self.sync_focus_from_js();
+        if let Some(realm) = self.frames.mirror_keyboard_realm(self.js.as_ref()) {
+            let Some(js) = &mut self.js else {
+                return false;
+            };
+            let Some(id) = Self::mirror_focused_node(js, realm) else {
+                return false;
+            };
+            let Some(host) = ferrum_js::content_editable::editing_host(js, id) else {
+                return false;
+            };
+            let Some(prev) = js.enter_active_realm(realm) else {
+                return false;
+            };
+            let ok = match op {
+                0 => ferrum_js::content_editable::composition_start(js, host, data),
+                1 => ferrum_js::content_editable::composition_update(js, host, data),
+                2 => ferrum_js::content_editable::composition_end(js, host, data),
+                _ => ferrum_js::content_editable::composition_cancel(js, host),
+            };
+            js.doc.mark_dirty();
+            js.leave_realm(prev);
+            self.sync_input();
+            if ok {
+                self.needs_repaint = true;
+            }
+            return ok;
+        }
+        if let Some(child) = self.frames.keyboard_target() {
+            let ok = child.composition_op(data, op);
+            if ok {
+                self.needs_repaint = true;
+            }
+            return ok;
+        }
+        let Some(id) = self.interaction.focused else {
+            return false;
+        };
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let Some(host) = ferrum_js::content_editable::editing_host(js, id) else {
+            return false;
+        };
+        let ok = match op {
+            0 => ferrum_js::content_editable::composition_start(js, host, data),
+            1 => ferrum_js::content_editable::composition_update(js, host, data),
+            2 => ferrum_js::content_editable::composition_end(js, host, data),
+            _ => ferrum_js::content_editable::composition_cancel(js, host),
+        };
+        self.sync_input();
+        if ok {
+            self.needs_repaint = true;
+        }
+        ok
+    }
+
     fn has_hidden_or_inert_ancestor(doc: &Document, id: NodeId) -> bool {
         let mut cur = doc
             .nodes
@@ -823,6 +901,14 @@ impl Tab {
             self.suppress_char = key == Key::Space;
             return true;
         }
+        if matches!(key, Key::Up | Key::Down)
+            && self.interaction.focused.is_some()
+            && self.needs_style_and_layout
+        {
+            // Caret line navigation needs geometry that includes edits from
+            // the previous key in this frame.
+            self.ensure_layout_inner();
+        }
         if let Some(id) = self.interaction.focused
             && let Some(js) = &mut self.js
             && !ferrum_js::forms::disabled(&js.doc, id)
@@ -831,7 +917,15 @@ impl Tab {
                 && let Some(host) = ferrum_js::content_editable::editing_host(js, id)
                 && ferrum_js::content_editable::is_editing_host(js, host)
                 && self.frames.with_children(js, |js| {
-                    ferrum_js::content_editable::handle_key(js, host, key, mods, repeat)
+                    ferrum_js::content_editable::handle_key_with_layout(
+                        js,
+                        host,
+                        key,
+                        mods,
+                        repeat,
+                        self.layout.as_deref(),
+                        self.zoom,
+                    )
                 })
             {
                 self.sync_input();

@@ -3677,9 +3677,9 @@ impl Tab {
         if live_node == target_live {
             return true;
         }
-        self.js.as_ref().is_some_and(|js| {
-            resolve_live_focus_target(&js.doc, live_node) == Some(target_live)
-        })
+        self.js
+            .as_ref()
+            .is_some_and(|js| resolve_live_focus_target(js, live_node) == Some(target_live))
     }
 
     pub(super) fn mirror_keyboard_scroll(
@@ -3822,6 +3822,26 @@ impl Tab {
                 let mut start_range_node: Option<(u16, NodeId, String)> = None;
                 let mut active_target = None;
                 let mut start_text_selection = false;
+                let live_editable_caret = if button == MouseButton::Left {
+                    layout.as_ref().and_then(|layout| {
+                        let child = find_mirror_child_mut(&mut self.frames.children, realm)?;
+                        let mirror_js = child.tab.js.as_mut()?;
+                        let mirror_host =
+                            ferrum_js::content_editable::editing_host(mirror_js, mirror_node)?;
+                        let (mnode, off) = ferrum_layout::content_editable_offset(
+                            layout,
+                            &mut mirror_js.fonts,
+                            &mirror_js.doc,
+                            mirror_host,
+                            page_pt,
+                            zoom,
+                        )?;
+                        let live_text = child.mirror_to_live.get(&mnode).copied()?;
+                        Some((live_text, off))
+                    })
+                } else {
+                    None
+                };
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
@@ -3882,7 +3902,7 @@ impl Tab {
                         );
                     let prevented = pointer_cancelled || mouse_cancelled;
                     if button == MouseButton::Left && !prevented {
-                        let focus_target = resolve_live_focus_target(&js.doc, live_node);
+                        let focus_target = resolve_live_focus_target(js, live_node);
                         let effective_focus = focus_target.or_else(|| js.realm_frame_node(realm));
                         let prev_focused = js.focused_node;
                         let was_focused = prev_focused == focus_target;
@@ -3894,6 +3914,19 @@ impl Tab {
                             if let Some(fid) = js.focused_node {
                                 js.doc.mark_tree_mutated(fid);
                             }
+                        }
+                        if let Some(fid) = focus_target
+                            && ferrum_js::content_editable::is_editing_host(js, fid)
+                        {
+                            if let Some((live_text, off)) = live_editable_caret {
+                                ferrum_js::content_editable::place_caret(
+                                    js,
+                                    fid,
+                                    Some((live_text, off)),
+                                    mods.shift && was_focused,
+                                );
+                            }
+                            js.doc.mark_tree_mutated(fid);
                         }
                         if let Some(fid) = focus_target
                             && let Some(el) = js.doc.as_element(fid)
@@ -5347,13 +5380,23 @@ fn resolve_mirror_hit(
         .as_ref()
         .and_then(|h| child.tab.js.as_ref()?.doc.as_element(h.node))
         .is_some_and(|e| e.tag_name == "canvas");
+    let is_editable = hit.as_ref().is_some_and(|h| {
+        child
+            .tab
+            .js
+            .as_ref()
+            .is_some_and(|js| ferrum_js::content_editable::editing_host(js, h.node).is_some())
+    });
     let media_action = hit.as_ref().and_then(|h| h.media_action);
     let is_interactive = hit.as_ref().is_some_and(|h| {
         h.form_input.is_some()
             || h.link_href.is_some()
             || is_canvas
             || h.media_action.is_some()
-    });
+    }) || is_editable;
+    if is_editable && cursor == CursorIcon::Default {
+        cursor = CursorIcon::Text;
+    }
     Some(MirrorHit::Live {
         realm: child.mirror_realm,
         live_node,
@@ -5381,6 +5424,24 @@ fn find_mirror_child<'a>(children: &'a HashMap<NodeId, Child>, realm: u16) -> Op
             return Some(child);
         }
         if let Some(found) = find_mirror_child(&child.tab.frames.children, realm) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_mirror_child_mut(
+    children: &mut HashMap<NodeId, Child>,
+    realm: u16,
+) -> Option<&mut Child> {
+    for child in children.values_mut() {
+        if !child.is_visual_mirror() {
+            continue;
+        }
+        if child.mirror_realm == realm {
+            return Some(child);
+        }
+        if let Some(found) = find_mirror_child_mut(&mut child.tab.frames.children, realm) {
             return Some(found);
         }
     }
@@ -5903,7 +5964,8 @@ fn scroll_mirror_chain(
     ) == ScrollOutcome::Moved
 }
 
-fn resolve_live_focus_target(doc: &Document, start: NodeId) -> Option<NodeId> {
+fn resolve_live_focus_target(js: &JsRuntime, start: NodeId) -> Option<NodeId> {
+    let doc = &js.doc;
     let mut cur = Some(start);
     while let Some(id) = cur {
         if let Some(el) = doc.as_element(id) {
@@ -5939,7 +6001,7 @@ fn resolve_live_focus_target(doc: &Document, start: NodeId) -> Option<NodeId> {
         }
         cur = doc.nodes.get(id.0).and_then(|n| n.parent);
     }
-    None
+    ferrum_js::content_editable::editing_host(js, start)
 }
 
 #[cfg(test)]

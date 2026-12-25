@@ -8313,6 +8313,7 @@ pub struct DomEventInit {
     pub repeat: bool,
     pub input_type: String,
     pub data: Option<String>,
+    pub is_composing: bool,
     /// Optional `InputEvent.dataTransfer` (clipboard paste/cut payload).
     pub data_transfer: Option<ObjId>,
     pub submitter: Option<NodeId>,
@@ -8411,10 +8412,16 @@ pub fn dispatch_dom_event(
     }
     rt.set_prop_raw(ev_obj, "key", JsVal::str(&init.key));
     rt.set_prop_raw(ev_obj, "repeat", JsVal::Bool(init.repeat));
-    rt.set_prop_raw(ev_obj, "isComposing", JsVal::Bool(false));
+    rt.set_prop_raw(ev_obj, "isComposing", JsVal::Bool(init.is_composing));
     if !init.input_type.is_empty() {
-        rt.set_prop_raw(ev_obj, "inputType", JsVal::str(init.input_type));
+        rt.set_prop_raw(ev_obj, "inputType", JsVal::str(&init.input_type));
         rt.set_prop_raw(ev_obj, "data", init.data.map(JsVal::str).unwrap_or(JsVal::Null));
+    } else if kind.starts_with("composition") {
+        rt.set_prop_raw(
+            ev_obj,
+            "data",
+            init.data.map(JsVal::str).unwrap_or_else(|| JsVal::str("")),
+        );
     }
     if let Some(dt) = init.data_transfer {
         rt.set_prop_raw(ev_obj, "dataTransfer", JsVal::Object(dt));

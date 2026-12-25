@@ -22,6 +22,33 @@ impl Page {
         page.load();
         page
     }
+    fn new_url(url: &str) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(url));
+        let mut page = Self { app, window };
+        page.load();
+        for _ in 0..5 {
+            page.tick();
+        }
+        page
+    }
+    fn tick(&mut self) {
+        self.app.tick(&mut self.window);
+        if self.app.needs_redraw {
+            self.app.render_and_present(&mut self.window);
+        }
+    }
+    fn frame_point(&self, id: &str, dx: f32, dy: f32) -> (f32, f32) {
+        let tab = self.app.cur_tab();
+        let nid = tab.doc().unwrap().get_element_by_id(id).unwrap();
+        let rect = tab.layout.as_ref().unwrap().node_bounds[&nid];
+        let vp = self.app.chrome_layout.webpage_viewport;
+        (vp.x + rect.x + dx, vp.y + rect.y + dy)
+    }
     fn load(&mut self) {
         let start = Instant::now();
         loop {
@@ -474,7 +501,7 @@ fn contenteditable_live_range_and_mutation_observer_follow_native_edits() {
 fn contenteditable_caret_is_painted_and_moves() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0;background:#fff">
-        <div id="ed" contenteditable="true" style="width:300px;height:60px;font-size:24px;color:#fff;background:#fff">ab</div>
+        <div id="ed" contenteditable="true" style="width:300px;height:60px;font-size:24px;color:#112233;background:#fff">ab</div>
         <script></script></body>"#,
     );
     p.key(Key::Tab, 9, Modifiers::default(), None);
@@ -496,7 +523,7 @@ fn contenteditable_caret_is_painted_and_moves() {
         let mut found = None;
         for y in top..bottom.min(h) {
             for x in left..right.min(w) {
-                if p.app.painter.pixels[y * w + x] & 0x00ff_ffff == 0x001e_1e1e {
+                if p.app.painter.pixels[y * w + x] & 0x00ff_ffff == 0x0011_2233 {
                     found = Some(x);
                 }
             }
@@ -512,4 +539,387 @@ fn contenteditable_caret_is_painted_and_moves() {
         x_end > x_start,
         "caret should move right after End: {x_start} -> {x_end}"
     );
+}
+
+#[test]
+fn contenteditable_up_down_preserves_goal_x_and_shift_selection() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:320px;height:140px;font:20px monospace;line-height:24px;margin:0">aa<br>aaaaaaaaaa<br>aa</div>
+        </body>"#,
+    );
+    p.eval(
+        "var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.childNodes[2], 5)",
+    );
+    assert_eq!(
+        p.eval("var s = window.getSelection(); (s.anchorNode === ed.childNodes[2]) + ':' + s.anchorOffset"),
+        "true:5"
+    );
+    // Up clamps on the short first line, Down returns to the remembered X goal.
+    p.key(Key::Up, 38, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); (s.anchorNode === ed.childNodes[0]) + ':' + s.anchorOffset"),
+        "true:2"
+    );
+    p.key(Key::Down, 40, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); (s.anchorNode === ed.childNodes[2]) + ':' + s.anchorOffset"),
+        "true:5"
+    );
+    p.key(Key::Down, 40, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); (s.anchorNode === ed.childNodes[4]) + ':' + s.anchorOffset"),
+        "true:2"
+    );
+    p.key(Key::Up, 38, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); (s.anchorNode === ed.childNodes[2]) + ':' + s.anchorOffset"),
+        "true:5"
+    );
+
+    // Shift+Up extends the selection while anchor stays put.
+    p.eval("window.getSelection().collapse(ed.childNodes[2], 5)");
+    p.key(
+        Key::Up,
+        38,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(
+        p.eval(
+            "var s = window.getSelection(); [s.anchorNode === ed.childNodes[2], s.anchorOffset, s.focusNode === ed.childNodes[0], s.focusOffset, s.isCollapsed].join(':')"
+        ),
+        "true:5:true:2:false"
+    );
+
+    // Home/End and Shift+End keep working along with vertical navigation.
+    p.eval("window.getSelection().collapse(ed.childNodes[2], 2)");
+    p.key(
+        Key::End,
+        35,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(
+        p.eval(
+            "var s = window.getSelection(); [s.anchorNode === ed.childNodes[2], s.anchorOffset, s.focusOffset, s.isCollapsed].join(':')"
+        ),
+        "true:2:10:false"
+    );
+    p.key(Key::Home, 36, Modifiers::default(), None);
+    assert_eq!(p.eval("var s = window.getSelection(); (s.anchorNode === ed.childNodes[2]) + ':' + s.anchorOffset"), "true:0");
+}
+
+#[test]
+fn contenteditable_enter_splits_blocks_and_shift_enter_inserts_break() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:360px;height:140px;font-size:16px"><div id="b1">abcd</div></div>
+        <script>
+            window.ev = [];
+            var ed = document.getElementById('ed');
+            ed.addEventListener('beforeinput', e => ev.push('b:' + e.inputType + ':' + e.data));
+            ed.addEventListener('input', e => ev.push('i:' + e.inputType + ':' + e.data));
+        </script></body>"#,
+    );
+    p.eval(
+        "ed.focus(); window.getSelection().collapse(document.getElementById('b1').firstChild, 2)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.innerHTML"), "<div id=\"b1\">ab</div><div>cd</div>");
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode.data, s.anchorOffset, s.anchorNode.parentNode === ed.childNodes[1]].join(':')"),
+        "cd:0:true"
+    );
+    assert_eq!(p.eval("ev.join('|')"), "b:insertParagraph:null|i:insertParagraph:null");
+
+    // Up/Down also navigate between block children and keep the X goal.
+    p.eval("window.getSelection().collapse(ed.childNodes[1].firstChild, 2)");
+    p.key(Key::Up, 38, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode === ed.childNodes[0].firstChild, s.anchorOffset].join(':')"),
+        "true:2"
+    );
+    p.key(Key::Down, 40, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode === ed.childNodes[1].firstChild, s.anchorOffset].join(':')"),
+        "true:2"
+    );
+
+    // Shift+Enter stays an inline line break inside the current block.
+    p.eval("ev.length = 0; window.getSelection().collapse(ed.childNodes[1].firstChild, 1)");
+    p.key(
+        Key::Enter,
+        13,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(p.eval("ed.innerHTML"), "<div id=\"b1\">ab</div><div>c<br>d</div>");
+    assert_eq!(p.eval("ev.join('|')"), "b:insertLineBreak:null|i:insertLineBreak:null");
+
+    // Enter at the end of a block appends a new empty block with a placeholder break.
+    p.key(Key::End, 35, Modifiers::default(), None);
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.childNodes.length"), "3");
+    assert_eq!(
+        p.eval("var n = ed.childNodes[2]; n.tagName + ':' + n.innerHTML"),
+        "DIV:<br>"
+    );
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode === ed.childNodes[2], s.anchorOffset].join(':')"),
+        "true:0"
+    );
+    p.type_text("Z");
+    assert_eq!(p.eval("ed.childNodes[2].innerHTML"), "Z<br>");
+}
+
+#[test]
+fn contenteditable_delete_merges_adjacent_text_and_keeps_live_ranges() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:320px;height:60px;font-size:16px"></div>
+        <script>
+            window.ed = document.getElementById('ed');
+            ed.focus();
+            var a = document.createTextNode('ab');
+            var b = document.createTextNode('cd');
+            ed.append(a, b);
+            window.a = a;
+            window.b = b;
+            window.r = document.createRange();
+            r.setStart(b, 1);
+            r.setEnd(b, 2);
+            window.recs = [];
+            window.mo = new MutationObserver(rs => rs.forEach(x => recs.push(x.type)));
+            mo.observe(ed, {subtree: true, childList: true, characterData: true});
+            window.getSelection().collapse(b, 0);
+        </script></body>"#,
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    p.eval("1");
+    assert_eq!(p.eval("ed.textContent"), "acd");
+    assert_eq!(p.eval("ed.childNodes.length"), "1");
+    assert_eq!(p.eval("ed.firstChild === a"), "true");
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode === ed.firstChild, s.anchorOffset].join(':')"),
+        "true:1"
+    );
+    // Live range that was inside the merged-away node follows its text data.
+    assert_eq!(
+        p.eval("var rr = r; [rr.startContainer === ed.firstChild, rr.startOffset, rr.endContainer === ed.firstChild, rr.endOffset, rr.toString()].join(':')"),
+        "true:2:true:3:d"
+    );
+    let recs = p.eval("recs.join('|')");
+    assert!(recs.contains("characterData"), "mutation records: {recs}");
+    assert!(recs.contains("childList"), "mutation records: {recs}");
+
+    // Forward Delete at the end of the first text node also normalizes siblings.
+    p.eval(
+        "ed.textContent = ''; var x = document.createTextNode('xy'); var y2 = document.createTextNode('z'); ed.append(x, y2); window.getSelection().collapse(x, 2)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.textContent"), "xy");
+    assert_eq!(p.eval("ed.childNodes.length"), "1");
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode === ed.firstChild, s.anchorOffset].join(':')"),
+        "true:2"
+    );
+}
+
+#[test]
+fn contenteditable_composition_events_and_commit_text() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:360px;height:80px;font-size:18px">X</div>
+        <script>
+            window.log = [];
+            var ed = document.getElementById('ed');
+            ed.addEventListener('compositionstart', e => log.push(['cs', e.data, e.isTrusted, e instanceof CompositionEvent, e.bubbles].join(':')));
+            ed.addEventListener('compositionupdate', e => log.push(['cu', e.data, e.isTrusted, e instanceof CompositionEvent].join(':')));
+            ed.addEventListener('compositionend', e => log.push(['ce', e.data, e.isTrusted, e instanceof CompositionEvent].join(':')));
+            ed.addEventListener('beforeinput', e => log.push(['b', e.inputType, e.data === null ? 'null' : e.data, e.isComposing, e.isTrusted, e instanceof InputEvent].join(':')));
+            ed.addEventListener('input', e => log.push(['i', e.inputType, e.data === null ? 'null' : e.data, e.isComposing, e.isTrusted].join(':')));
+        </script></body>"#,
+    );
+    // The CompositionEvent constructor and UIEvent inheritance are exposed.
+    assert_eq!(
+        p.eval("var ce = new CompositionEvent('compositionstart', {data: 'x', bubbles: true}); [ce.data, ce instanceof CompositionEvent, ce instanceof UIEvent, ce.bubbles, window.CompositionEvent === CompositionEvent].join(':')"),
+        "x:true:true:true:true"
+    );
+    p.eval("ed.focus(); window.getSelection().collapse(ed.firstChild, 1)");
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_update("に"));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "Xに");
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode.data, s.anchorOffset].join(':')"),
+        "Xに:2"
+    );
+    assert!(p.app.cur_tab_mut().composition_update("日本"));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "X日本");
+    assert_eq!(p.eval("window.getSelection().anchorOffset"), "3");
+    assert!(p.app.cur_tab_mut().composition_end("日本!"));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "X日本!");
+    assert_eq!(p.eval("window.getSelection().anchorOffset"), "4");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        [
+            "cs::true:true:true",
+            "cu:に:true:true",
+            "b:insertCompositionText:に:true:true:true",
+            "i:insertCompositionText:に:true:true",
+            "cu:日本:true:true",
+            "b:replaceCompositionText:日本:true:true:true",
+            "i:replaceCompositionText:日本:true:true",
+            "b:commitCompositionText:日本!:false:true:true",
+            "i:commitCompositionText:日本!:false:true",
+            "ce:日本!:true:true",
+        ]
+        .join("|")
+    );
+}
+
+#[test]
+fn contenteditable_caret_paints_in_empty_line_and_moves_after_enter() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <div id="ed" contenteditable="true" style="width:300px;height:100px;font-size:24px;line-height:32px;color:#224466;background:#fff;padding:4px;margin:0"></div>
+        </body>"#,
+    );
+    p.key(Key::Tab, 9, Modifiers::default(), None);
+    assert_eq!(p.eval("document.activeElement.id"), "ed");
+    p.app.render_and_present(&mut p.window);
+    let rect = {
+        let tab = p.app.cur_tab();
+        let id = tab.doc().unwrap().get_element_by_id("ed").unwrap();
+        tab.layout.as_ref().unwrap().node_bounds[&id]
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let scan = |p: &Page| -> Option<usize> {
+        let w = p.app.painter.width as usize;
+        let h = p.app.painter.height as usize;
+        let left = (vp.x + rect.x).floor().max(0.0) as usize;
+        let right = (vp.x + rect.x + rect.width).ceil().max(0.0) as usize;
+        let top = (vp.y + rect.y).floor().max(0.0) as usize;
+        let bottom = (vp.y + rect.y + rect.height).ceil().max(0.0) as usize;
+        let mut rows = Vec::new();
+        for y in top..bottom.min(h) {
+            for x in left..right.min(w) {
+                if p.app.painter.pixels[y * w + x] & 0x00ff_ffff == 0x0022_4466 {
+                    rows.push(y);
+                    break;
+                }
+            }
+        }
+        rows.first().copied()
+    };
+    let y0 = scan(&p).expect("caret must paint in an empty editing host");
+    // Enter creates a fresh empty line; the caret is still painted and moves down.
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    p.app.render_and_present(&mut p.window);
+    let y1 = scan(&p).expect("caret must paint on the empty line after Enter");
+    assert!(y1 > y0, "caret should move to the new empty line: {y0} -> {y1}");
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode.nodeType, s.anchorOffset].join(':')"),
+        "3:0"
+    );
+    p.type_text("A");
+    assert_eq!(p.eval("document.getElementById('ed').textContent"), "A");
+    p.app.render_and_present(&mut p.window);
+    assert!(
+        scan(&p).is_some(),
+        "caret must stay painted after typing on the new line"
+    );
+}
+
+#[test]
+fn contenteditable_in_mirrored_iframe_focuses_and_edits_live_realm() {
+    use common::{response, server};
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:320px;height:140px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = '<!doctype html><body style="margin:0">' +
+                '<div id="ed" contenteditable="true" style="width:300px;height:90px;font-size:20px;margin:0;padding:0">hello world</div>' +
+                '<script>' +
+                'window.log=[]; window.ed=document.getElementById("ed");' +
+                'ed.addEventListener("focusin", () => log.push("focus"));' +
+                'ed.addEventListener("beforeinput", e => log.push("b:" + e.inputType + ":" + e.data + ":" + e.isTrusted));' +
+                'ed.addEventListener("input", e => log.push("i:" + e.inputType + ":" + e.data + ":" + e.isTrusted));' +
+                'document.addEventListener("selectionchange", () => log.push("sel:" + window.getSelection().anchorOffset));' +
+                '<\/script></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut p = Page::new_url(&base);
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(8), "iframe srcdoc did not load");
+        if p.eval("!!(document.getElementById('f').contentDocument && document.getElementById('f').contentDocument.getElementById('ed'))") == "true" {
+            break;
+        }
+        p.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    p.tick();
+
+    let (x, y) = p.frame_point("f", 290.0, 20.0);
+    p.click(x, y);
+    p.tick();
+    assert_eq!(
+        p.eval(
+            "(() => { const f=document.getElementById('f'), d=f.contentDocument, s=f.contentWindow.getSelection(); return [d.activeElement.id, s.anchorNode === d.getElementById('ed').firstChild, s.anchorOffset].join(':'); })()"
+        ),
+        "ed:true:11",
+        "clicking inside mirrored contenteditable must focus it and place the live selection"
+    );
+    p.type_text("!");
+    p.tick();
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('ed').textContent"),
+        "hello world!"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.getSelection().anchorOffset"),
+        "12"
+    );
+    let log = p.eval("document.getElementById('f').contentWindow.log.join('|')");
+    assert!(log.contains("focus"), "focusin missing: {log}");
+    assert!(log.contains("b:insertText:!:true"), "beforeinput missing: {log}");
+    assert!(log.contains("i:insertText:!:true"), "input missing: {log}");
+    assert!(log.contains("sel:12"), "selectionchange missing: {log}");
+
+    // Clicking near the start repositions the live caret inside the mirror.
+    let (x0, y0) = p.frame_point("f", 2.0, 20.0);
+    p.click(x0, y0);
+    p.tick();
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.getSelection().anchorOffset"),
+        "0"
+    );
+    p.type_text(">");
+    p.tick();
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('ed').textContent"),
+        ">hello world!"
+    );
+    drop(root_srv);
 }

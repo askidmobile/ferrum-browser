@@ -438,6 +438,10 @@ pub struct JsRuntime {
     pub(crate) module_preparse_pool: Option<crate::vm::modules::ModuleParsePool>,
     pub focused_node: Option<NodeId>,
     pub focus_changed: bool,
+    /// Last visual X-goal for Up/Down caret movement inside an editing host.
+    pub(crate) contenteditable_goal_x: Option<(NodeId, f32)>,
+    /// Active IME composition session anchored in an editing host.
+    pub(crate) composition: Option<crate::content_editable::CompositionState>,
     pub dark_mode: bool,
     pub reduced_motion: bool,
     /// When `true`, the embedder (`Tab` / `View` IPC) owns `reduced_motion` and
@@ -933,6 +937,8 @@ impl JsRuntime {
             canvas_dirty: false,
             focused_node: None,
             focus_changed: false,
+            contenteditable_goal_x: None,
+            composition: None,
             dark_mode: false,
             reduced_motion: false,
             reduced_motion_managed: false,
