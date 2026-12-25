@@ -12,7 +12,9 @@
 //! color → `fillRect` → painted page pixel flow.
 //!
 //! Fixtures are local/synthetic snapshots; no live network or user profile is
-//! used.
+//! used. Every Google legacy fixture `src`/CSS `url()` is a relative local path
+//! (missing local sprite included); `al_icon.png` is the local stand-in for
+//! Google's former gstatic launcher icon.
 
 use ferrum_browser::app::BrowserApp;
 use ferrum_net::Url;
