@@ -5474,7 +5474,7 @@ fn apply_declaration(
             );
             if valid {
                 st.cursor_pointer = low == "pointer";
-                st.cursor = low;
+                st.cursor = low.into_owned();
             }
         }
         _ => {}
