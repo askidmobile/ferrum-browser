@@ -199,6 +199,81 @@ pub struct FrameState {
 }
 
 impl FrameState {
+    fn pin_path(path: FramePath, out: &mut std::collections::HashSet<NodeId>) {
+        for &node in path.nodes.iter().take(path.len as usize) {
+            if node != NodeId::ROOT {
+                out.insert(node);
+            }
+        }
+    }
+
+    fn pin_endpoint(endpoint: &Endpoint, out: &mut std::collections::HashSet<NodeId>) {
+        match endpoint {
+            Endpoint::Child(node) | Endpoint::Sibling(node) | Endpoint::TopChild(node) => {
+                out.insert(*node);
+            }
+            Endpoint::RemotePath(path) => Self::pin_path(*path, out),
+            Endpoint::Local | Endpoint::Parent | Endpoint::Top => {}
+        }
+    }
+
+    pub(crate) fn pinned_nodes(
+        &self,
+        out: &mut std::collections::HashSet<NodeId>,
+    ) {
+        out.extend(self.restricted.iter().copied());
+        Self::pin_path(self.self_path, out);
+        Self::pin_path(self.parent_path, out);
+        Self::pin_path(self.grandparent_path, out);
+        out.extend(self.child_frame_entries.keys().copied());
+        out.extend(self.child_frame_names.keys().copied());
+        out.extend(self.name_updates.keys().copied());
+        if let Some(node) = self.parent_frame_node {
+            out.insert(node);
+        }
+        out.extend(self.written_docs.keys().copied());
+        out.extend(self.nav_overrides.keys().copied());
+        out.extend(self.pending_child_ops.iter().map(|(node, _)| *node));
+        if let Some((frame, sub)) = self.embedding {
+            out.insert(frame);
+            out.insert(sub);
+        }
+        for endpoint in self.proxies.keys().chain(self.location_proxies.keys()) {
+            Self::pin_endpoint(endpoint, out);
+        }
+        for message in &self.outbox {
+            Self::pin_endpoint(&message.to, out);
+            Self::pin_path(message.source_path, out);
+        }
+        for nav in &self.nav_outbox {
+            Self::pin_endpoint(&nav.to, out);
+        }
+        out.extend(self.mirrors.keys().copied());
+        for mirror in self.mirrors.values() {
+            mirror.pinned_nodes(out);
+        }
+    }
+
+    pub(crate) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.restricted.retain(|node| !freed.contains(node));
+        self.child_frame_entries.retain(|node, _| !freed.contains(node));
+        self.child_frame_names.retain(|node, _| !freed.contains(node));
+        self.name_updates.retain(|node, _| !freed.contains(node));
+        if self.parent_frame_node.is_some_and(|node| freed.contains(&node)) {
+            self.parent_frame_node = None;
+        }
+        self.written_docs.retain(|node, _| !freed.contains(node));
+        self.nav_overrides.retain(|node, _| !freed.contains(node));
+        self.pending_child_ops.retain(|(node, _)| !freed.contains(node));
+        self.mirrors.retain(|sub, mirror| {
+            mirror.forget_nodes(freed);
+            !freed.contains(sub)
+        });
+    }
+
     pub(crate) fn has_mirror(&self, sub: NodeId) -> bool {
         self.mirrors.contains_key(&sub)
     }

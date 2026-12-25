@@ -243,7 +243,7 @@ impl Inspector {
                     .inspected_node
                     .or_else(|| tab.interaction.hovered.iter().copied().max_by_key(|n| n.0))
                     .or_else(|| doc.body());
-                if let Some(id) = target.filter(|n| n.0 < doc.nodes.len()) {
+                if let Some(id) = target.filter(|&n| doc.contains(n)) {
                     info.node = Some(if let Some(el) = doc.as_element(id) {
                         let tag: String = el.tag_name.chars().take(128).collect();
                         match &el.id {

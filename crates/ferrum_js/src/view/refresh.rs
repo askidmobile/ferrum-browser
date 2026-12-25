@@ -37,6 +37,15 @@ fn style_text(doc: &Document, id: NodeId) -> Cow<'_, str> {
 }
 
 impl StyleSources {
+    pub(crate) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
+        if freed.is_empty() {
+            return;
+        }
+        self.inline.retain(|node, _| !freed.contains(node));
+        self.adopted.retain(|(node, scope), _| {
+            !freed.contains(node) && scope.is_none_or(|scope| !freed.contains(&scope))
+        });
+    }
     pub fn active(el: &ferrum_html::ElementData, viewport: MediaViewport) -> bool {
         el.get_attr("disabled").is_none()
             && el.get_attr("type").is_none_or(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("text/css"))
@@ -878,7 +887,8 @@ impl JsRuntime {
             svg_sprites,
         );
         if prev_ver != version && !self.view.observers.active.is_empty() {
-            }
+            self.view.observers.dirty = true;
+        }
         if !prev_nodes.is_empty() {
             let live_styles = Rc::make_mut(&mut self.view.styles);
             for old in prev_nodes {
