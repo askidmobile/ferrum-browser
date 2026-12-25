@@ -878,7 +878,8 @@ impl JsRuntime {
             svg_sprites,
         );
         if prev_ver != version && !self.view.observers.active.is_empty() {
-            }
+            self.view.observers.dirty = true;
+        }
         if !prev_nodes.is_empty() {
             let live_styles = Rc::make_mut(&mut self.view.styles);
             for old in prev_nodes {

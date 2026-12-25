@@ -4,6 +4,9 @@ use super::*;
 use std::collections::BTreeMap;
 
 const CAPACITY: usize = 16_384;
+/// Slice length for an interactive visible frame shared by timers, rAF,
+/// microtask checkpoints, observers and idle work.
+const INTERACTIVE_FRAME_BUDGET_MS: f64 = 8.;
 /// Slice length for a visible page that is still loading. The host tick
 /// repeats every 12 ms while loading, so drains of the same length hand
 /// the frame and input back between portions instead of monopolizing the
@@ -159,27 +162,38 @@ impl JsRuntime {
                 // A frame callback can be bracketed by the preceding
                 // turn's post-frame drain and the next turn's pre-frame
                 // dispatch.
-                8.
+                INTERACTIVE_FRAME_BUDGET_MS
             };
             start + slice
         } else {
             f64::INFINITY
         };
-        self.scroll_deadline.map_or(base, |d| base.min(d))
+        let deadline = self.scroll_deadline.map_or(base, |d| base.min(d));
+        self.turn_deadline.map_or(deadline, |d| deadline.min(d))
     }
 
+    /// Remaining budget of the current host frame turn. During a tick the
+    /// turn deadline is shared by timers, rAF, microtask checkpoints,
+    /// observers and idle callbacks so no drain grants itself a fresh slice.
     pub(crate) fn frame_budget_ms(&self) -> f64 {
+        let now = self.now_ms();
         let base = if self.page_visible {
             if self.page_loading && self.raf_queue.is_empty() {
                 LOADING_FRAME_BUDGET_MS
             } else {
-                8.0
+                INTERACTIVE_FRAME_BUDGET_MS
             }
         } else {
             f64::INFINITY
         };
-        self.scroll_deadline
-            .map_or(base, |d| base.min((d - self.now_ms()).max(0.0)))
+        let mut remaining = base;
+        if let Some(d) = self.scroll_deadline {
+            remaining = remaining.min((d - now).max(0.0));
+        }
+        if let Some(d) = self.turn_deadline {
+            remaining = remaining.min((d - now).max(0.0));
+        }
+        remaining
     }
 
     pub(super) fn run_timers(&mut self, now: f64, frame_deadline: f64) -> bool {
@@ -309,12 +323,21 @@ impl JsRuntime {
         }
         let start = self.now_ms();
         let batch: Vec<_> = self.raf_queue.keys().copied().collect();
+        let due_count = batch.len() as u32;
+        let trace = self.perf.timer_trace;
         let mut ran = false;
         for id in batch {
             if crate::interrupt::requested() || crate::interrupt::yield_requested() {
                 break;
             }
-            if ran && budget_ms.is_some_and(|limit| self.now_ms() - start >= limit) {
+            // Check the shared frame budget before starting the next
+            // callback. The first callback may run to avoid starving rAF
+            // when an earlier task spent the turn; an already started JS
+            // callback is never interrupted.
+            if ran
+                && (budget_ms.is_some_and(|limit| self.now_ms() - start >= limit)
+                    || self.frame_budget_ms() <= 0.0)
+            {
                 break;
             }
             if let Some(cb) = self.raf_queue.remove(&id) {
@@ -322,15 +345,53 @@ impl JsRuntime {
                 if !self.is_live_context_realm(realm) {
                     continue;
                 }
-                self.with_perf_stage(
+                let pending = self.raf_queue.len() as u32;
+                let trace_label = trace.then(|| self.fn_trace_label(cb, "requestAnimationFrame"));
+                let trace_start_ms = trace.then(|| self.now_ms());
+                let trace_tick_before = trace.then_some(self.perf.tick);
+                let trace_t0 = trace.then(Instant::now);
+                let timing = self.with_perf_stage(
                     PerfStage::JsRaf,
                     move |rt| rt.fn_perf_detail(cb, "requestAnimationFrame"),
                     |rt| {
                         rt.with_realm(realm, |rt| {
                             rt.run_scheduled(cb, &[JsVal::Number(now)], "rAF")
-                        });
+                        })
                     },
                 );
+                if let (Some(label), Some(start_ms), Some(before), Some(t0)) =
+                    (trace_label, trace_start_ms, trace_tick_before, trace_t0)
+                {
+                    let after = self.perf.tick;
+                    let us =
+                        |d: std::time::Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
+                    self.perf.push_timer_record(TimerTraceRecord {
+                        kind: "requestAnimationFrame",
+                        label,
+                        due_ms: now,
+                        start_ms,
+                        due_latency_ms: (start_ms - now).max(0.),
+                        wall_us: us(t0.elapsed()),
+                        callback_us: timing.callback_us,
+                        settle_us: timing.settle_us,
+                        microtasks_us: after
+                            .microtasks_obs_us
+                            .saturating_sub(before.microtasks_obs_us),
+                        gc_us: after.gc_us.saturating_sub(before.gc_us),
+                        style_us: after
+                            .forced_style_us
+                            .saturating_sub(before.forced_style_us),
+                        layout_us: after
+                            .forced_layout_us
+                            .saturating_sub(before.forced_layout_us),
+                        events_us: after.events_us.saturating_sub(before.events_us),
+                        eval_us: after.eval_us.saturating_sub(before.eval_us),
+                        pending,
+                        due_count,
+                        idle_timeout: false,
+                        idle_remaining_ms: f64::NAN,
+                    });
+                }
                 ran = true;
                 if self.agent_checkpoint_pending() || crate::interrupt::requested() {
                     break;
@@ -339,22 +400,25 @@ impl JsRuntime {
         }
         ran
     }
-    pub(super) fn run_idle(&mut self, _now: f64) -> bool {
+    pub(super) fn run_idle(&mut self, _now: f64, frame_deadline: f64) -> bool {
         if self.scheduling.idle.is_empty() || self.suppress_idle {
             return false;
         }
         // Snapshot this period. A callback may cancel another one (including
         // from a microtask), but requests it posts wait until the next turn.
         let start = self.now_ms();
-        let end_of_turn = start + 12.;
+        // Idle work shares the turn's frame deadline instead of granting a
+        // fresh 12 ms slice after the frame budget is already spent.
+        let end_of_turn = frame_deadline.min(start + 12.);
         let deferred = std::mem::take(&mut self.scheduling.idle_deferred);
         // Expiry can fall *during* a previous callback or one of its
-        // microtasks. Recheck the earliest timeout between independent
-        // tasks rather than marking every handle at the start of the turn.
+        // microtasks. Snapshot all finite timeouts sorted, then recheck the
+        // earliest one between independent tasks so an expired handle gets
+        // didTimeout=true even when it expires after the snapshot.
         let mut due = Vec::new();
         let mut ordinary = Vec::new();
         for (&id, &(_, timeout, _)) in &self.scheduling.idle {
-            if timeout <= end_of_turn {
+            if timeout.is_finite() {
                 due.push((timeout, id));
             }
             if timeout > start && ordinary.len() < 128 {
@@ -368,7 +432,7 @@ impl JsRuntime {
         while count < 128 {
             let time = self.now_ms();
             if self.agent_checkpoint_pending()
-                || (count > 0 && time - start >= 12.)
+                || (count > 0 && time >= end_of_turn)
                 || crate::interrupt::requested()
                 || crate::interrupt::yield_requested()
             {
@@ -377,13 +441,24 @@ impl JsRuntime {
             let (id, late, end) = if let Some((_, id)) = due.next_if(|&(t, _)| t <= time) {
                 (id, true, 0.)
             } else if let Some(id) = ordinary.next() {
-                let deadline = self.timers.values().map(|t| t.fire_at_ms)
+                let timer_due = self.timers.values().any(|t| t.fire_at_ms <= time);
+                let deadline = self
+                    .timers
+                    .values()
+                    .map(|t| t.fire_at_ms)
                     .fold(end_of_turn, f64::min);
-                if deadline <= time || self.channels.busy() {
+                if timer_due || self.channels.busy() {
+                    // A runnable timer/message precedes ordinary idle work.
+                    // Defer once, then allow one zero-budget callback so a
+                    // continuous task stream cannot starve idle work forever.
                     if deferred != Some(id) {
                         self.scheduling.idle_deferred = Some(id);
                         break;
                     }
+                    (id, false, time)
+                } else if deadline <= time {
+                    // Frame budget spent: allow at most one starved idle
+                    // callback with a zero deadline, then stop this turn.
                     (id, false, time)
                 } else {
                     (id, false, deadline)
@@ -399,8 +474,19 @@ impl JsRuntime {
             if !self.is_live_context_realm(realm) {
                 continue;
             }
-            let idle_deadline = if late { 0. } else { end.max(time) };
-            let idle_remaining = (idle_deadline - time).clamp(0., 50.);
+            // `IdleDeadline(end)` uses zero to mean didTimeout; ordinary
+            // zero-budget callbacks use a tiny positive value so they keep
+            // didTimeout=false while timeRemaining() reports zero.
+            let idle_deadline = if late {
+                0.
+            } else {
+                end.max(time).max(f64::MIN_POSITIVE)
+            };
+            let idle_remaining = if late {
+                0.
+            } else {
+                (idle_deadline - time).clamp(0., 50.)
+            };
             let trace_label = self
                 .perf
                 .timer_trace
@@ -775,5 +861,25 @@ mod loading_budget_tests {
         rt.page_visible = false;
         assert!(rt.frame_budget_ms().is_infinite());
         assert_eq!(rt.frame_deadline(100.), f64::INFINITY);
+    }
+
+    #[test]
+    fn active_turn_deadline_caps_the_shared_frame_budget() {
+        let mut rt = runtime();
+        rt.page_visible = true;
+        let now = rt.now_ms();
+        rt.turn_deadline = Some(now + 3.0);
+        let remaining = rt.frame_budget_ms();
+        assert!(
+            remaining > 2.0 && remaining <= 3.0,
+            "turn deadline must bound the remaining budget, got {remaining}"
+        );
+        assert!(rt.frame_deadline(now) <= now + 3.0);
+        // A spent turn deadline yields a zero budget instead of a fresh slice.
+        rt.turn_deadline = Some(now - 1.0);
+        assert_eq!(rt.frame_budget_ms(), 0.0);
+        // Outside a host tick the interactive slice is used again.
+        rt.turn_deadline = None;
+        assert_eq!(rt.frame_budget_ms(), 8.0);
     }
 }

@@ -125,8 +125,9 @@ pub(crate) struct ScheduledTiming {
     pub settle_us: u32,
 }
 
-/// Detailed diagnostic record for one executed timer or idle callback.
-/// Only collected when `FERRUM_TIMER_TRACE=1` or `set_timer_trace(true)`.
+/// Detailed diagnostic record for one executed scheduled callback
+/// (timer, rAF or idle). Only collected when `FERRUM_TIMER_TRACE=1` or
+/// `set_timer_trace(true)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimerTraceRecord {
     pub kind: &'static str,
