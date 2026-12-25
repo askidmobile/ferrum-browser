@@ -10,9 +10,24 @@ use crate::selector::{
 use crate::gradient::{Gradient, parse_layers};
 use crate::ua::USER_AGENT_CSS;
 use crate::values::{
+    ascii_lower,
     parse_box_shadows, parse_color_themed, parse_length, parse_px,
     split_top_level_spaces, BoxShadow, CssColor, LengthVal, UnitContext,
 };
+
+/// Case-insensitive ASCII substring check without allocating a lowercased copy.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    !n.is_empty() && n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// `sibling-index()` / `sibling-count()` need the live sibling position even
+/// when the element's own attributes did not change.
+fn contains_sibling_fn(value: &str) -> bool {
+    contains_ascii_ci(value, "sibling-index") || contains_ascii_ci(value, "sibling-count")
+}
+
 use ferrum_html::{Document, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -81,17 +96,6 @@ fn contains_ascii_ci_var(s: &str) -> bool {
                 && (w[2] | 0x20) == b'r'
                 && w[3] == b'('
         })
-}
-
-/// Lowercase ASCII only when the value actually contains uppercase letters.
-/// Values in parsed stylesheets are usually already lowercase, so this avoids
-/// an allocation per declaration while evaluating the cascade.
-fn ascii_lower(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.bytes().any(|b| b.is_ascii_uppercase()) {
-        std::borrow::Cow::Owned(s.to_ascii_lowercase())
-    } else {
-        std::borrow::Cow::Borrowed(s)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2875,7 +2879,7 @@ fn compute_node<'a, 'b>(
                             | "grid-row-end"
                             | "grid-column-start"
                             | "grid-column-end"
-                    ) && iv.to_ascii_lowercase().contains("sibling-index")
+                    ) && contains_sibling_fn(iv)
                     {
                         let sib_idx = *cached_sibling_index.get_or_insert_with(|| {
                             doc.nodes[node.0]
@@ -2909,7 +2913,7 @@ fn compute_node<'a, 'b>(
                 | "grid-row-end"
                 | "grid-column-start"
                 | "grid-column-end"
-        ) && trimmed_val.to_ascii_lowercase().contains("sibling-index")
+        ) && contains_sibling_fn(trimmed_val)
         {
             let sib_idx = *cached_sibling_index.get_or_insert_with(|| {
                 doc.nodes[node.0]

@@ -21,7 +21,7 @@ use std::{
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
-    n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    !n.is_empty() && n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 impl Stylesheet {
@@ -2354,8 +2354,7 @@ fn has_styled_child(doc: &Document, node: NodeId, styles: &HashMap<NodeId, Compu
 /// elements must recompute on every reuse pass.
 fn positional_inline_style(el: &ElementData) -> bool {
     let positional = |s: &str| {
-        let lower = s.to_ascii_lowercase();
-        lower.contains("sibling-index") || lower.contains("sibling-count")
+        contains_ascii_ci(s, "sibling-index") || contains_ascii_ci(s, "sibling-count")
     };
     if el
         .cssom_style
