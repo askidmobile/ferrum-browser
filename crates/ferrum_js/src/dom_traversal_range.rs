@@ -28,7 +28,7 @@ pub struct TreeWalkerState {
     pub current_node: NodeId,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeState {
     pub start_container: NodeId,
     pub start_offset: usize,
@@ -63,7 +63,7 @@ fn node_type_bit(doc: &Document, nid: NodeId) -> u32 {
     }
 }
 
-fn node_length(doc: &Document, nid: NodeId) -> usize {
+pub(crate) fn node_length(doc: &Document, nid: NodeId) -> usize {
     match &doc.nodes[nid.0].kind {
         NodeKind::Text(t) | NodeKind::Comment(t) => JsString::utf16_len_str(t),
         NodeKind::Doctype(_) => 0,
@@ -232,31 +232,119 @@ pub fn notify_dom_pre_remove(rt: &mut JsRuntime, node: NodeId) {
     }
 
     // 2. WHATWG DOM §5.5 Live Range pre-removing steps
-    for r in &mut rt.ranges {
+    let mut changed = Vec::new();
+    for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
+        let mut moved = false;
         if is_inclusive_ancestor(&rt.doc, node, r.start_container) {
+            if r.start_container != parent || r.start_offset != idx {
+                moved = true;
+            }
             r.start_container = parent;
             r.start_offset = idx;
         } else if r.start_container == parent && r.start_offset > idx {
             r.start_offset -= 1;
+            moved = true;
         }
         if is_inclusive_ancestor(&rt.doc, node, r.end_container) {
+            if r.end_container != parent || r.end_offset != idx {
+                moved = true;
+            }
             r.end_container = parent;
             r.end_offset = idx;
         } else if r.end_container == parent && r.end_offset > idx {
             r.end_offset -= 1;
+            moved = true;
         }
+        if moved {
+            changed.push(range_idx);
+        }
+    }
+    for range_idx in changed {
+        crate::selection::notify_range_changed(rt, range_idx);
     }
 }
 
 /// Live DOM pre-insert hook: adjusts range offsets when inserting a node at `idx` in `parent`.
 pub fn notify_dom_post_insert(rt: &mut JsRuntime, parent: NodeId, idx: usize) {
-    for r in &mut rt.ranges {
+    let mut changed = Vec::new();
+    for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
+        let mut moved = false;
         if r.start_container == parent && r.start_offset > idx {
             r.start_offset += 1;
+            moved = true;
         }
         if r.end_container == parent && r.end_offset > idx {
             r.end_offset += 1;
+            moved = true;
         }
+        if moved {
+            changed.push(range_idx);
+        }
+    }
+    for range_idx in changed {
+        crate::selection::notify_range_changed(rt, range_idx);
+    }
+}
+
+/// Live DOM "replace data" hook: adjusts Text/Comment range endpoints after
+/// replacing `count` UTF-16 code units at `offset` with `new_len - old_len + count`.
+pub fn notify_character_data_replace(
+    rt: &mut JsRuntime,
+    node: NodeId,
+    offset: usize,
+    count: usize,
+    old_len: usize,
+    new_len: usize,
+) {
+    if rt.ranges.is_empty() {
+        return;
+    }
+    let end = offset.saturating_add(count);
+    let mut changed = Vec::new();
+    for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
+        let mut moved = false;
+        if r.start_container == node {
+            if r.start_offset > offset && r.start_offset <= end {
+                if r.start_offset != offset {
+                    r.start_offset = offset;
+                    moved = true;
+                }
+            } else if r.start_offset > end {
+                let adjusted = if new_len >= old_len {
+                    r.start_offset.saturating_add(new_len - old_len)
+                } else {
+                    r.start_offset.saturating_sub(old_len - new_len)
+                };
+                if adjusted != r.start_offset {
+                    r.start_offset = adjusted;
+                    moved = true;
+                }
+            }
+        }
+        if r.end_container == node {
+            if r.end_offset > offset && r.end_offset <= end {
+                if r.end_offset != offset {
+                    r.end_offset = offset;
+                    moved = true;
+                }
+            } else if r.end_offset > end {
+                let adjusted = if new_len >= old_len {
+                    r.end_offset.saturating_add(new_len - old_len)
+                } else {
+                    r.end_offset.saturating_sub(old_len - new_len)
+                };
+                if adjusted != r.end_offset {
+                    r.end_offset = adjusted;
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            changed.push(range_idx);
+        }
+    }
+    for range_idx in changed {
+        crate::selection::notify_range_changed(rt, range_idx);
     }
 }
 
@@ -637,6 +725,10 @@ fn wrap_range(rt: &mut JsRuntime, idx: usize) -> JsVal {
     JsVal::Object(rt.alloc_obj(Some(proto), ObjectKind::DomRange(idx)))
 }
 
+pub(crate) fn wrap_range_index(rt: &mut JsRuntime, idx: usize) -> JsVal {
+    wrap_range(rt, idx)
+}
+
 pub(crate) fn install_range(rt: &mut JsRuntime) {
     let obj = rt.alloc_plain_obj();
     let ctor = rt.alloc_native_fn("Range", |rt, this, _| {
@@ -722,6 +814,7 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
     rt.set_native_method(obj, "collapse", |rt, this, args| {
         let idx = get_range_idx(rt, &this)?;
         let to_start = args.first().map(JsVal::to_bool).unwrap_or(false);
+        let before = rt.ranges[idx].clone();
         let r = &mut rt.ranges[idx];
         if to_start {
             r.end_container = r.start_container;
@@ -729,6 +822,9 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         } else {
             r.start_container = r.end_container;
             r.start_offset = r.end_offset;
+        }
+        if rt.ranges[idx] != before {
+            crate::selection::notify_range_changed(rt, idx);
         }
         Ok(JsVal::Undefined)
     });
@@ -740,12 +836,16 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         let Some((p, ci)) = child_index_in_parent(&rt.doc, node) else {
             return Err(throw_dom_exception(rt, 24, "INVALID_NODE_TYPE_ERR"));
         };
+        let before = rt.ranges[idx].clone();
         rt.ranges[idx] = RangeState {
             start_container: p,
             start_offset: ci,
             end_container: p,
             end_offset: ci + 1,
         };
+        if rt.ranges[idx] != before {
+            crate::selection::notify_range_changed(rt, idx);
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(obj, "selectNodeContents", |rt, this, args| {
@@ -757,12 +857,16 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
             return Err(throw_dom_exception(rt, 24, "INVALID_NODE_TYPE_ERR"));
         }
         let len = node_length(&rt.doc, node);
+        let before = rt.ranges[idx].clone();
         rt.ranges[idx] = RangeState {
             start_container: node,
             start_offset: 0,
             end_container: node,
             end_offset: len,
         };
+        if rt.ranges[idx] != before {
+            crate::selection::notify_range_changed(rt, idx);
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(obj, "compareBoundaryPoints", |rt, this, args| {
@@ -791,6 +895,72 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         let new_idx = rt.ranges.len();
         rt.ranges.push(cloned);
         Ok(wrap_range(rt, new_idx))
+    });
+    rt.set_native_method(obj, "comparePoint", |rt, this, args| {
+        let idx = get_range_idx(rt, &this)?;
+        let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+            return Err(rt.throw_str("TypeError: expected Node"));
+        };
+        if matches!(rt.doc.nodes[node.0].kind, NodeKind::Doctype(_)) {
+            return Err(throw_dom_exception(rt, 24, "InvalidNodeTypeError"));
+        }
+        let offset = args.get(1).map(JsVal::to_u32).unwrap_or(0) as usize;
+        if offset > node_length(&rt.doc, node) {
+            return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+        }
+        let r = rt.ranges[idx].clone();
+        if rt.doc.tree_root(node) != rt.doc.tree_root(r.start_container) {
+            return Err(throw_dom_exception(rt, 4, "WrongDocumentError"));
+        }
+        let to_start = compare_points(&rt.doc, node, offset, r.start_container, r.start_offset)
+            .ok_or_else(|| throw_dom_exception(rt, 4, "WrongDocumentError"))?;
+        if to_start < 0 {
+            return Ok(JsVal::Number(-1.0));
+        }
+        let to_end = compare_points(&rt.doc, node, offset, r.end_container, r.end_offset)
+            .ok_or_else(|| throw_dom_exception(rt, 4, "WrongDocumentError"))?;
+        Ok(JsVal::Number(if to_end > 0 { 1.0 } else { 0.0 }))
+    });
+    rt.set_native_method(obj, "isPointInRange", |rt, this, args| {
+        let idx = get_range_idx(rt, &this)?;
+        let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+            return Err(rt.throw_str("TypeError: expected Node"));
+        };
+        let r = rt.ranges[idx].clone();
+        if rt.doc.tree_root(node) != rt.doc.tree_root(r.start_container) {
+            return Ok(JsVal::Bool(false));
+        }
+        let offset = args.get(1).map(JsVal::to_u32).unwrap_or(0) as usize;
+        if offset > node_length(&rt.doc, node) {
+            return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+        }
+        let to_start = compare_points(&rt.doc, node, offset, r.start_container, r.start_offset);
+        let to_end = compare_points(&rt.doc, node, offset, r.end_container, r.end_offset);
+        Ok(JsVal::Bool(
+            to_start.is_some_and(|c| c >= 0) && to_end.is_some_and(|c| c <= 0),
+        ))
+    });
+    rt.set_native_method(obj, "intersectsNode", |rt, this, args| {
+        let idx = get_range_idx(rt, &this)?;
+        let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+            return Err(rt.throw_str("TypeError: expected Node"));
+        };
+        let r = rt.ranges[idx].clone();
+        if rt.doc.tree_root(node) != rt.doc.tree_root(r.start_container) {
+            return Ok(JsVal::Bool(false));
+        }
+        let Some(parent) = rt.doc.nodes[node.0].parent else {
+            return Ok(JsVal::Bool(true));
+        };
+        let Some(offset) = child_index_in_parent(&rt.doc, node).map(|(_, i)| i) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let before_end = compare_points(&rt.doc, parent, offset, r.end_container, r.end_offset);
+        let after_start =
+            compare_points(&rt.doc, parent, offset + 1, r.start_container, r.start_offset);
+        Ok(JsVal::Bool(
+            before_end.is_some_and(|c| c < 0) && after_start.is_some_and(|c| c > 0),
+        ))
     });
     rt.set_native_method(obj, "toString", |rt, this, _| {
         let idx = get_range_idx(rt, &this)?;
@@ -835,12 +1005,20 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
     });
     rt.set_native_method(obj, "extractContents", |rt, this, _| {
         let idx = get_range_idx(rt, &this)?;
+        let before = rt.ranges[idx].clone();
         let frag = range_clone_or_extract(rt, idx, true)?;
+        if rt.ranges[idx] != before {
+            crate::selection::notify_range_changed(rt, idx);
+        }
         Ok(wrap_dom_node(rt, frag))
     });
     rt.set_native_method(obj, "deleteContents", |rt, this, _| {
         let idx = get_range_idx(rt, &this)?;
+        let before = rt.ranges[idx].clone();
         let _ = range_clone_or_extract(rt, idx, true)?;
+        if rt.ranges[idx] != before {
+            crate::selection::notify_range_changed(rt, idx);
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(obj, "insertNode", |rt, this, args| {
@@ -848,7 +1026,11 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
             return Err(throw_dom_exception(rt, 3, "HIERARCHY_REQUEST_ERR"));
         };
+        let before = rt.ranges[idx].clone();
         range_insert_node(rt, idx, node)?;
+        if rt.ranges[idx] != before {
+            crate::selection::notify_range_changed(rt, idx);
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(obj, "surroundContents", |rt, this, args| {
@@ -856,7 +1038,11 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         let Some(new_parent) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
             return Err(throw_dom_exception(rt, 3, "HIERARCHY_REQUEST_ERR"));
         };
+        let before = rt.ranges[idx].clone();
         range_surround_contents(rt, idx, new_parent)?;
+        if rt.ranges[idx] != before {
+            crate::selection::notify_range_changed(rt, idx);
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(obj, "detach", |_, _, _| Ok(JsVal::Undefined));
@@ -938,11 +1124,15 @@ fn range_set_start(
         Some(c) => c > 0,
         None => true,
     };
+    let before = rt.ranges[idx].clone();
     rt.ranges[idx].start_container = node;
     rt.ranges[idx].start_offset = offset;
     if collapse {
         rt.ranges[idx].end_container = node;
         rt.ranges[idx].end_offset = offset;
+    }
+    if rt.ranges[idx] != before {
+        crate::selection::notify_range_changed(rt, idx);
     }
     Ok(())
 }
@@ -966,16 +1156,20 @@ fn range_set_end(
         Some(c) => c < 0,
         None => true,
     };
+    let before = rt.ranges[idx].clone();
     rt.ranges[idx].end_container = node;
     rt.ranges[idx].end_offset = offset;
     if collapse {
         rt.ranges[idx].start_container = node;
         rt.ranges[idx].start_offset = offset;
     }
+    if rt.ranges[idx] != before {
+        crate::selection::notify_range_changed(rt, idx);
+    }
     Ok(())
 }
 
-fn utf16_slice(s: &str, start_u16: usize, end_u16: usize) -> String {
+pub(crate) fn utf16_slice(s: &str, start_u16: usize, end_u16: usize) -> String {
     if s.is_ascii() {
         let a = start_u16.min(s.len());
         let b = end_u16.min(s.len()).max(a);
@@ -987,7 +1181,7 @@ fn utf16_slice(s: &str, start_u16: usize, end_u16: usize) -> String {
     String::from_utf16_lossy(&units[a..b])
 }
 
-fn range_to_string(doc: &Document, r: &RangeState) -> String {
+pub(crate) fn range_to_string(doc: &Document, r: &RangeState) -> String {
     if r.start_container == r.end_container {
         if let NodeKind::Text(t) = &doc.nodes[r.start_container.0].kind {
             return utf16_slice(t, r.start_offset, r.end_offset);
