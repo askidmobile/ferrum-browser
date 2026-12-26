@@ -732,6 +732,7 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "column-width" => s.multicol.width.map(px).unwrap_or_else(|| "auto".into()),
         "column-fill" => if s.multicol.fill_auto { "auto" } else { "balance" }.into(),
         "color" => color(s.color),
+        "outline-color" => color(s.outline_color.unwrap_or(s.color)),
         "background-color" => color(s.background_color),
         "background-image" => s
             .background_image_url
