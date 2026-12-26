@@ -1003,10 +1003,6 @@ pub struct Tab {
     /// (inserted, replaced or cleared entries). Incremental layout compares
     /// it against the fingerprint of the previous pass.
     pub(super) images_layout_revision: u64,
-    /// Media viewport and zoom used by the last responsive image selection.
-    /// A changed value must re-run selection for every active `<img>` before
-    /// style/layout.
-    pub(super) images_selected_viewport: Option<(MediaViewport, u32)>,
     fetched_bg_urls: HashSet<String>,
     fetched_css_urls: HashSet<(NodeId,String)>,
     fetched_img_urls: HashSet<String>,
@@ -1602,7 +1598,6 @@ impl Tab {
             styles: Rc::default(),
             images: HashMap::new(),
             images_layout_revision: 0,
-            images_selected_viewport: None,
             fetched_bg_urls: HashSet::new(),
             fetched_css_urls: HashSet::new(),
             fetched_img_urls: HashSet::new(),
@@ -2237,51 +2232,6 @@ impl Tab {
         new_imgs.sort_unstable();
         new_imgs.dedup();
         self.select_images(new_imgs);
-    }
-
-    fn current_image_selection_viewport(&self) -> Option<(MediaViewport, u32)> {
-        let js = self.js.as_ref()?;
-        Some((
-            MediaViewport {
-                width: self.viewport_w / self.zoom,
-                height: self.viewport_h / self.zoom,
-                dark_mode: self.dark_mode,
-                reduced_motion: js.reduced_motion,
-            },
-            self.zoom.to_bits(),
-        ))
-    }
-
-    /// Runs responsive source selection for every connected `<img>` before
-    /// style/layout when the media viewport (resize, zoom, dark mode, or
-    /// reduced motion) changed or the document was just installed. A cached
-    /// resource produces no decode event, so selecting after layout alone
-    /// would leave layout sized from the stale `image_sources` entry.
-    fn select_responsive_images_for_viewport(&mut self) {
-        let Some(selection_vp) = self.current_image_selection_viewport() else {
-            return;
-        };
-        if self.images_selected_viewport == Some(selection_vp) {
-            return;
-        }
-        let Some(js) = self.js.as_ref() else {
-            return;
-        };
-        let root = js.doc.root();
-        let all_imgs: Vec<NodeId> = js
-            .doc
-            .active_elements(self.js_enabled)
-            .into_iter()
-            .filter_map(|(nid, _)| {
-                let el = js.doc.as_element(nid)?;
-                (el.tag_name == "img" && js.doc.composed_root(nid) == root).then_some(nid)
-            })
-            .collect();
-        self.images_selected_viewport = Some(selection_vp);
-        if all_imgs.is_empty() {
-            return;
-        }
-        self.select_images(all_imgs);
     }
 
     pub fn doc(&self) -> Option<&Document> {
@@ -3871,7 +3821,6 @@ impl Tab {
         self.fetched_img_urls.clear();
         self.svg_sprites = Default::default();
         self.image_queue = Default::default();
-        self.images_selected_viewport = None;
         // Only a visible top-level renderer guarantees a presentation loop.
         // Offscreen documents and child realms may never paint on their own.
         self.queue.begin(self.page_visible);
@@ -4759,8 +4708,6 @@ impl Tab {
         image_nodes.sort_unstable();
         image_nodes.dedup();
         self.select_images(image_nodes);
-        let selected_vp = self.current_image_selection_viewport();
-        self.images_selected_viewport = selected_vp;
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
             let mut req = HttpRequest::subresource_get(img_url, &final_url);
@@ -8115,8 +8062,10 @@ impl Tab {
             }
         }
         // Select sources now. The initial media queue opens after painting.
+        // `scan_eager_images` also re-scans every `<img>` when the media
+        // viewport (resize/zoom/theme/motion) or document epoch changed, so
+        // responsive `<picture><source media>` picks happen before layout.
         self.scan_eager_images();
-        self.select_responsive_images_for_viewport();
         let Some(js) = &mut self.js else {
             return;
         };
@@ -8747,9 +8696,10 @@ impl Tab {
             ));
             self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
-        // `scan_eager_images` and `select_responsive_images_for_viewport`
-        // already selected every affected `<img>` before style/layout; no
-        // post-layout full pass is needed.
+        // `scan_eager_images` already selected every affected `<img>`
+        // (including responsive `<picture><source media>` picks when the media
+        // viewport changed) before style/layout; no post-layout full pass is
+        // needed.
         self.font_set.clear_coalesced();
         self.nearby_images();
         self.sync_rendered_image_animations(std::time::Instant::now());
