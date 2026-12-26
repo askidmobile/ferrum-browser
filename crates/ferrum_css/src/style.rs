@@ -1674,7 +1674,7 @@ impl Buckets {
 #[derive(Clone)]
 struct MatchedDecl<'a> {
     /// `(origin_rank, important_flag, inline_flag, layer, specificity, source_order, decl_idx)`
-    key: (u8, u8, u8, u32, Specificity, u32, u16),
+    key: (u8, u8, u8, u32, Specificity, u32, u32),
     /// Position before reversing encapsulation and layer order for !important.
     normal_layer: (u8, u32),
     decl: &'a Declaration,
@@ -2368,7 +2368,7 @@ fn compute_node<'a, 'b>(
                 let layer = if d.important { u32::MAX - ir.layer } else { ir.layer };
                 matched.push(MatchedDecl {
                     key: (origin, u8::from(d.important), 0, layer, selector.specificity,
-                          ir.source_order, di as u16),
+                          ir.source_order, di as u32),
                     normal_layer: (if ir.sheet == 0 { 0 } else { normal }, ir.layer),
                     decl: d,
                     pseudo_el: selector.pseudo_element,
@@ -2432,7 +2432,7 @@ fn compute_node<'a, 'b>(
     }
     for (di, d) in pres_decls.iter().enumerate() {
         matched.push(MatchedDecl {
-            key: (1, 0, 0, 0, Specificity(0, 0, 0), 0, di as u16),
+            key: (1, 0, 0, 0, Specificity(0, 0, 0), 0, di as u32),
             normal_layer: (1, 0),
             decl: d,
             pseudo_el: None,
@@ -2460,7 +2460,7 @@ fn compute_node<'a, 'b>(
                 0,
                 Specificity(1000, 0, 0),
                 0,
-                di as u16,
+                di as u32,
             ),
             normal_layer: (4, 0),
             decl: d,

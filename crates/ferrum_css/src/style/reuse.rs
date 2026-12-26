@@ -468,6 +468,12 @@ impl SiblingIndex {
                 PseudoClass::LastChild | PseudoClass::OnlyChild => direct_boundary = true,
                 PseudoClass::Has(rel) => {
                     for r in rel.iter() {
+                        if matches!(
+                            r.leading,
+                            Combinator::NextSibling | Combinator::SubsequentSibling
+                        ) {
+                            self.has_sibling_inside = true;
+                        }
                         if Self::complex_has_positional(&r.selector) {
                             // The positional test runs inside `:has()`; no
                             // subject filter describes every affected anchor.
@@ -717,6 +723,12 @@ impl SiblingIndex {
             for ps in &part.pseudos {
                 if let PseudoClass::Has(rel) = ps {
                     for r in rel.iter() {
+                        if matches!(
+                            r.leading,
+                            Combinator::NextSibling | Combinator::SubsequentSibling
+                        ) {
+                            self.has_sibling_inside = true;
+                        }
                         self.note_has_sibling_inside(&r.selector);
                     }
                 }
@@ -729,6 +741,11 @@ impl SiblingIndex {
                     | PseudoClass::Slotted(list) => {
                         for sub in list {
                             self.visit_complex(sub, nested_outer_sibling);
+                        }
+                    }
+                    PseudoClass::Has(rel) => {
+                        for r in rel.iter() {
+                            self.visit_complex(&r.selector, false);
                         }
                     }
                     _ => {}
@@ -959,7 +976,7 @@ impl StyleCache {
         sheets: &[&Stylesheet],
         viewport: MediaViewport,
         interaction: &InteractionState,
-    ) {
+    ) -> bool {
         let viewport_key = Some((
             viewport.width,
             viewport.height,
@@ -981,6 +998,7 @@ impl StyleCache {
             && sheets
                 .iter()
                 .all(|sheet| sheet.scope.is_none() && sheet.scope_limits.is_empty() && sheet.layers.is_empty());
+        let old_relational_len = self.index.relational.len();
         self.index = RuleIndex::build(sheets, viewport);
         self.hover = HoverIndex::build(sheets, viewport);
         self.siblings = SiblingIndex::build(sheets, viewport);
@@ -990,12 +1008,14 @@ impl StyleCache {
         self.summary_valid = false;
         self.line_height_epoch = None;
         self.last_fresh.clear();
+        let mut full_invalidation = true;
         if self.doc_epoch != doc.epoch.get() {
             // A different arena must never reuse cached entries.
             self.nodes = Elements::default();
             self.doc_epoch = doc.epoch.get();
         } else if !self.nodes.entries.is_empty() {
             if incremental {
+                full_invalidation = false;
                 self.nodes.reclassify_siblings(&self.siblings);
                 let first_new_sheet = old_sheets + 1; // sheets[0] is the UA sheet
                 let mut added = Buckets::default();
@@ -1026,10 +1046,21 @@ impl StyleCache {
                     }
                 }
                 self.mark_added_sheet_matches(doc, sheets, &added, interaction);
+                if !self.index.relational.is_empty()
+                    && self.index.relational.len() != old_relational_len
+                {
+                    for (&id, entry) in self.nodes.entries.iter_mut() {
+                        if doc.as_element(id).is_some() {
+                            entry.relations =
+                                Relation::evaluate(&self.index.relational, doc, id, interaction);
+                        }
+                    }
+                }
             } else {
                 self.nodes.invalidate_all(&self.siblings);
             }
         }
+        full_invalidation
     }
 
     /// Marks cached entries matched by any selector of the appended sheets so
@@ -1368,7 +1399,10 @@ impl StyleCache {
             self.doc_epoch = doc.epoch.get();
         }
         if !self.covers(author, viewport) {
-            self.reindex(doc, author, &sheets, viewport, interaction);
+            let full_invalidation = self.reindex(doc, author, &sheets, viewport, interaction);
+            if full_invalidation {
+                self.dirty_containers.clear();
+            }
         }
         compute_element_style_with_index(
             doc,
@@ -1463,8 +1497,10 @@ impl StyleCache {
             self.last_fresh.clear();
         }
         if !self.covers(author, viewport) {
-            self.reindex(doc, author, &sheets, viewport, interaction);
-            self.dirty_containers.clear();
+            let full_invalidation = self.reindex(doc, author, &sheets, viewport, interaction);
+            if full_invalidation {
+                self.dirty_containers.clear();
+            }
         }
         if self.index.relational.len() > MAX_RELATIONAL {
             let pass = parallel::Pass {
@@ -1620,10 +1656,20 @@ impl StyleCache {
                         }
                     },
                 );
+                let old_hidden = self
+                    .nodes
+                    .entries
+                    .get(&id)
+                    .and_then(|e| e.style.as_ref())
+                    .is_some_and(|s| s.display == Display::None);
                 match style {
-                    Some(style) if style.display == Display::None => {
-                        // Hiding a subtree drops descendants from the cascade;
-                        // let the full walk prune them.
+                    Some(style)
+                        if style.display == Display::None
+                            || (old_hidden && style.display != Display::None) =>
+                    {
+                        // Revealing or hiding a subtree changes which
+                        // descendants belong to the cascade; let the full
+                        // walk materialize/prune their Entries.
                         ok = false;
                         break;
                     }
@@ -1713,6 +1759,28 @@ impl StyleCache {
         let t_pass = dbg.then(std::time::Instant::now);
         let styles = pass.run(doc.root(), Some(&mut self.nodes), lanes);
         let fresh = self.nodes.take_fresh_nodes();
+        // A sheet change can reveal a previously pruned `display: none`
+        // subtree (or hide a visible one) after `prepare` already ran. The
+        // full pass styled the exact live set; rebuild entries when their set
+        // diverged so `entries.len() == summary.count` holds on the next pass.
+        if !doc.has_shadow_trees()
+            && (styles.len() != self.nodes.entries.len()
+                || styles.keys().any(|id| !self.nodes.entries.contains_key(id)))
+        {
+            let mut rebuilt = Elements::default();
+            if rebuilt.populate(
+                doc,
+                interaction,
+                &self.index.relational,
+                &self.siblings,
+                &styles,
+            ) {
+                self.nodes = rebuilt;
+            } else {
+                self.nodes = Elements::default();
+            }
+            self.doc_epoch = doc.epoch.get();
+        }
         if let (Some(t), Some(start)) = (t_pass, dbg_start) {
             eprintln!(
                 "[style-debug] full-pass: {:.2}ms fresh={} total={:.2}ms",
@@ -1743,7 +1811,7 @@ impl StyleCache {
         index: &RuleIndex,
         sizes: &crate::container::Sizes,
         lanes: usize,
-        _siblings: &SiblingIndex,
+        siblings: &SiblingIndex,
         nodes: &mut Elements,
         summary: &mut StyleSummary,
         summary_valid: bool,
@@ -1757,6 +1825,7 @@ impl StyleCache {
             || nodes.changed_roots.len() > 8192
             || nodes.structural_changed
             || nodes.other_own_changes
+            || nodes.relations_changed
             || doc.has_shadow_trees()
         {
             return None;
@@ -1780,10 +1849,54 @@ impl StyleCache {
             }
         }
         let changed_ids: Vec<NodeId> = changed.iter().map(|(id, _)| *id).collect();
-        if !relational_matches_unchanged(doc, interaction, &index.relational, nodes, &changed_ids) {
+        // `prepare` already refreshed cached relation bits, so the live-vs-
+        // cached comparison cannot detect a flip here. Only when no relation
+        // state can change at all (no relational selectors) or the delta can
+        // prove that no relation-relevant structure is affected (simple
+        // relations, non-sibling argument; see below) may it continue.
+        if !index.relational.is_empty()
+            && !relational_matches_unchanged(doc, interaction, &index.relational, nodes, &changed_ids)
+        {
             return None;
         }
-        let forced = HashSet::new();
+        // Following siblings invalidated by `+` / `~` triggers of a changed
+        // root must become explicit roots: the changed root's subtree walk
+        // does not reach them.
+        let mut forced: HashSet<NodeId> = HashSet::new();
+        for (id, old) in &changed {
+            let Some(new_el) = doc.as_element(*id) else {
+                return None;
+            };
+            let trigger = siblings.classify(old) | siblings.classify(new_el);
+            if trigger == 0 {
+                continue;
+            }
+            let mut all = trigger & SIBLING_SUBSEQUENT != 0;
+            let mut next = trigger & SIBLING_NEXT != 0;
+            let mut cur = doc.nodes[id.0].next_sibling;
+            while let Some(sib) = cur {
+                if doc.as_element(sib).is_some() {
+                    if !all && !next {
+                        break;
+                    }
+                    if forced.len() >= 512 {
+                        return None;
+                    }
+                    forced.insert(sib);
+                    if !all {
+                        let sib_entry = nodes.entries.get(&sib)?;
+                        let sib_trigger = sib_entry.sibling_trigger | sib_entry.sibling_mask;
+                        if sib_trigger & SIBLING_SUBSEQUENT != 0 {
+                            all = true;
+                        } else if sib_trigger & SIBLING_NEXT == 0 {
+                            next = false;
+                        }
+                    }
+                }
+                cur = doc.nodes[sib.0].next_sibling;
+            }
+        }
+        let must_resolve = std::mem::take(&mut nodes.must_resolve);
         Self::run_attribute_delta(
             doc,
             sheets,
@@ -1796,6 +1909,7 @@ impl StyleCache {
             changed,
             &forced,
             Some(invalid),
+            Some(&must_resolve),
             summary,
             last_recomputed,
             last_fresh,
@@ -1819,6 +1933,7 @@ impl StyleCache {
         changed: Vec<(NodeId, ElementData)>,
         forced: &HashSet<NodeId>,
         expected_invalid: Option<&[NodeId]>,
+        must_resolve: Option<&[NodeId]>,
         summary: &mut StyleSummary,
         last_recomputed: &mut usize,
         last_fresh: &mut Vec<NodeId>,
@@ -1883,6 +1998,7 @@ impl StyleCache {
             .min(nodes.entries.len().max(16));
         let mut overlay: HashMap<NodeId, ComputedStyle> = HashMap::with_capacity(overlay_cap);
         let mut recomputed: Vec<NodeId> = Vec::new();
+        let mut patched: Vec<NodeId> = Vec::new();
         // Allow the delta while it still skips a meaningful share of the
         // document; recomputing nearly everything is cheaper as a full pass.
         let mut budget = DeltaBudget::new(summary.count.max(1));
@@ -1973,6 +2089,7 @@ impl StyleCache {
                 &mut containers,
                 &mut cand_buf,
                 &mut recomputed,
+                &mut patched,
                 &mut budget,
                 split_depth,
                 lanes,
@@ -1987,6 +2104,21 @@ impl StyleCache {
             && expected.iter().any(|id| !overlay.contains_key(id))
         {
             return None;
+        }
+        // Directly invalidated nodes (changed roots, sibling/order targets,
+        // relation flips) must have been actually recomputed or explicitly
+        // patched. A cloned old style in `overlay` is not proof of freshness.
+        let resolved_set: HashSet<NodeId> = recomputed
+            .iter()
+            .chain(patched.iter())
+            .copied()
+            .collect();
+        if let Some(required) = must_resolve {
+            for &id in required {
+                if !overlay.contains_key(&id) || !resolved_set.contains(&id) {
+                    return None;
+                }
+            }
         }
         let traverse_ms = t_traverse.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let t_map = dbg.then(std::time::Instant::now);
@@ -2004,12 +2136,7 @@ impl StyleCache {
         // Only nodes that ran the full cascade can change the aggregate
         // summary flags; inherited color/custom-property patches keep motion,
         // container, ch, float, line-height and image-asset fields intact.
-        let all_recomputed = recomputed.len() == overlay.len();
-        let recomputed_set: HashSet<NodeId> = if all_recomputed {
-            HashSet::new()
-        } else {
-            recomputed.iter().copied().collect()
-        };
+        let recomputed_set: HashSet<NodeId> = recomputed.iter().copied().collect();
         for (&id, style) in &overlay {
             let Some(entry) = nodes.entries.get_mut(&id) else {
                 continue;
@@ -2017,7 +2144,7 @@ impl StyleCache {
             let changed = match entry.style.as_ref() {
                 Some(old) if old.same_data(style) => false,
                 Some(old) => {
-                    if all_recomputed || recomputed_set.contains(&id) {
+                    if recomputed_set.contains(&id) {
                         summary.remove(old);
                         summary.add(style);
                     }
@@ -2169,6 +2296,7 @@ impl StyleCache {
                     &mut self.nodes,
                     changed,
                     &forced,
+                    None,
                     None,
                     &mut summary,
                     &mut last_recomputed,
@@ -2693,6 +2821,7 @@ struct Entry {
     own_changed: bool,
     subtree_changed: bool,
     later_changed: bool,
+    earlier_changed: bool,
     relations: RelationBits,
     order_changed: bool,
     order_shape: OrderShape,
@@ -2727,6 +2856,7 @@ impl Entry {
             own_changed: true,
             subtree_changed: true,
             later_changed: false,
+            earlier_changed: false,
             relations: RelationBits::default(),
             order_changed: true,
             order_shape: OrderShape::Other { diverged: 0 },
@@ -2759,6 +2889,13 @@ pub(super) struct Elements {
     /// Some own change was not a plain attribute swap (state, sheet, text
     /// pseudo-positional), so the variable delta path must not run.
     other_own_changes: bool,
+    /// A cached relation bit changed during the latest `prepare`; the
+    /// variable delta cannot trust its cloned styles and must fall back.
+    relations_changed: bool,
+    /// Invalidated nodes whose invalidation is not merely inherited from an
+    /// invalid parent (own change, sibling trigger, relation flip, order or
+    /// container). The variable delta must actually recompute or patch them.
+    must_resolve: Vec<NodeId>,
 }
 
 fn is_empty_element(doc: &Document, node: NodeId) -> bool {
@@ -2885,6 +3022,8 @@ impl Elements {
         self.changed_roots.clear();
         self.structural_changed = false;
         self.other_own_changes = false;
+        self.relations_changed = false;
+        self.must_resolve.clear();
         let Some(root) = doc.document_element() else {
             return false;
         };
@@ -3011,6 +3150,8 @@ impl Elements {
         self.changed_roots.clear();
         self.structural_changed = false;
         self.other_own_changes = false;
+        self.relations_changed = false;
+        self.must_resolve.clear();
         let mut changed_roots: Vec<(NodeId, ElementData)> = Vec::new();
         let mut structural_changed = false;
         let mut other_own_changes = false;
@@ -3108,10 +3249,17 @@ impl Elements {
             if changed {
                 e.state = state;
             }
+            let hidden_before = e
+                .style
+                .as_ref()
+                .is_some_and(|s| s.display == Display::None);
+            if !hidden_before && e.svg_descendants == Some(false) {
+                e.svg_descendants = None;
+            }
             let skip_children = !changed
                 && !dirty_containers.contains(&node)
-                && e.svg_descendants == Some(false)
-                && e.style.as_ref().is_some_and(|s| s.display == Display::None);
+                && hidden_before
+                && e.svg_descendants == Some(false);
             if skip_children {
                 e.children.clear();
                 e.children_populated = false;
@@ -3122,10 +3270,24 @@ impl Elements {
                 e.order_shape = OrderShape::Same;
             } else {
                 scratch.clear();
-                scratch.extend(
-                    doc.child_ids(node)
-                        .filter(|&id| doc.as_element(id).is_some()),
-                );
+                if hidden_before && e.svg_descendants == Some(true) {
+                    // A hidden subtree keeps only SVG-resource paths styled;
+                    // mirror the full pass so ordinary siblings never create
+                    // style-less Entries that miss `summary.count`.
+                    let mut svg_paths = HashSet::new();
+                    let found = super::mark_svg_paths(doc, node, &mut svg_paths);
+                    e.svg_descendants = Some(found);
+                    if found {
+                        scratch.extend(doc.child_ids(node).filter(|&id| {
+                            doc.as_element(id).is_some() && svg_paths.contains(&id)
+                        }));
+                    }
+                } else {
+                    scratch.extend(
+                        doc.child_ids(node)
+                            .filter(|&id| doc.as_element(id).is_some()),
+                    );
+                }
                 // Compare against the cached list positionally: a pure append
                 // or truncate keeps every surviving sibling's index, preceding
                 // set, and neighbours unchanged.
@@ -3167,8 +3329,9 @@ impl Elements {
                 changed || e.sheet_changed || (!shadow_affected && e.style.is_none());
             e.subtree_changed = e.own_changed
                 || e.order_changed
-                || (skip_children && subtree_mutated && !relational.is_empty());
+                || (subtree_mutated && !relational.is_empty() && (skip_children || hidden_before));
             e.later_changed = false;
+            e.earlier_changed = false;
             e.container_changed = false;
             e.sheet_changed = false;
             e.never_reuse = shadow_affected;
@@ -3213,9 +3376,10 @@ impl Elements {
                 }
             }
         }
+        let relational_siblings =
+            siblings.has_sibling_inside || relational.iter().any(Relation::crosses_siblings);
         if !relational.is_empty() {
-            let check_siblings =
-                relational.iter().any(Relation::crosses_siblings) || siblings.has_sibling_inside;
+            let check_siblings = relational_siblings;
             for &id in order.iter().rev() {
                 if !self.entries[&id].subtree_changed {
                     continue;
@@ -3240,12 +3404,26 @@ impl Elements {
 
         // Top-down propagation handles inheritance, ancestor selectors and
         // subsequent siblings. Evaluate :has() again only at possible anchors
-        // affected by a descendant or (for + / ~) a following sibling.
+        // affected by a descendant, a following sibling (`later_changed`), or
+        // an earlier sibling (`earlier_changed` for sibling combinators nested
+        // in `:has()`).
         let mut invalid_count = 0;
-        let mut update = |item: &mut Entry, id: NodeId, inherited: bool| {
+        let mut must_resolve: Vec<NodeId> = Vec::new();
+        let mut relations_changed = false;
+        let mut update = |item: &mut Entry, id: NodeId, inherited: bool| -> (bool, bool) {
             let mut propagated = inherited || item.own_changed;
-            if !relational.is_empty() && (propagated || item.subtree_changed || item.later_changed) {
+            let mut direct = item.own_changed || item.container_changed;
+            if !relational.is_empty()
+                && (propagated
+                    || item.subtree_changed
+                    || item.later_changed
+                    || item.earlier_changed)
+            {
                 let next = Relation::evaluate(relational, doc, id, interaction);
+                if item.relations != next {
+                    relations_changed = true;
+                    direct = true;
+                }
                 propagated |= item.relations != next;
                 item.relations = next;
             }
@@ -3253,9 +3431,12 @@ impl Elements {
             // unnecessarily invalidating following light-DOM siblings.
             item.invalid = propagated || item.never_reuse;
             invalid_count += usize::from(item.invalid);
-            propagated
+            (propagated, direct && item.invalid)
         };
-        update(self.entries.get_mut(&root).unwrap(), root, false);
+        let (_, root_direct) = update(self.entries.get_mut(&root).unwrap(), root, false);
+        if root_direct {
+            must_resolve.push(root);
+        }
         // A child-list change only reaches surviving siblings when some active
         // selector or declaration observes sibling identity (`+` / `~`), index
         // among preceding siblings (`:nth-child`...), the sibling total
@@ -3323,15 +3504,21 @@ impl Elements {
             let n = e.children.len();
             let mut next_invalid = false;
             let mut subsequent_invalid = false;
+            let mut earlier_changed = false;
             for i in 0..n {
                 let child = self.entries[&id].children[i];
                 let Some(k) = self.entries.get_mut(&child) else {
                     return false;
                 };
+                if relational_siblings && earlier_changed {
+                    k.earlier_changed = true;
+                }
+                let prior_changed = k.subtree_changed || k.own_changed;
                 let mut incoming = parent_invalid || next_invalid || subsequent_invalid || i >= from;
+                let mut direct = next_invalid || subsequent_invalid || i >= from;
                 if !incoming && extra_kind != ShiftKind::None {
                     if let Some(el) = doc.as_element(child) {
-                        incoming = match extra_kind {
+                        let hit = match extra_kind {
                             ShiftKind::None => false,
                             ShiftKind::Tail => siblings.tail_permits(el),
                             ShiftKind::Any => {
@@ -3342,11 +3529,19 @@ impl Elements {
                                 tail_hit || head_hit || boundary_hit
                             }
                         };
+                        incoming = hit;
+                        direct |= hit;
                     }
                 }
-                let propagated = update(k, child, incoming);
+                let (propagated, direct_self) = update(k, child, incoming);
+                if direct_self || (direct && k.invalid) {
+                    must_resolve.push(child);
+                }
+                if relational_siblings {
+                    earlier_changed |= prior_changed || propagated;
+                }
                 next_invalid = false;
-                if propagated && !parent_invalid && !subsequent_invalid {
+                if propagated && !subsequent_invalid {
                     let trigger = k.sibling_trigger;
                     if trigger & SIBLING_SUBSEQUENT != 0 {
                         subsequent_invalid = true;
@@ -3356,6 +3551,7 @@ impl Elements {
                 }
             }
         }
+        drop(update);
         // Also recompute each resized container itself so `@container` rules or
         // container-query units on `cid::before` / `cid::after` refresh without
         // invalidating `cid`'s following siblings.
@@ -3363,6 +3559,7 @@ impl Elements {
             if let Some(entry) = self.entries.get_mut(&cid) {
                 invalid_count += usize::from(!entry.invalid);
                 entry.invalid = true;
+                must_resolve.push(cid);
             }
         }
         if !dirty_containers.is_empty() {
@@ -3375,6 +3572,8 @@ impl Elements {
             }
         }
         self.invalid_count = invalid_count;
+        self.relations_changed = relations_changed;
+        self.must_resolve = must_resolve;
         true
     }
 }
@@ -3673,9 +3872,13 @@ fn detect_attribute_changes(
 /// bit unchanged. The only nodes whose relational outcome can depend on the
 /// edited attributes are the changed roots, their ancestors (descendant
 /// arguments), and preceding element siblings (leading `+` / `~` arguments).
-/// If any of those anchors flips its relation bits — or the candidate set is
-/// too large to verify cheaply — the caller falls back to the full prepare
-/// path so nested `:has()` selectors refresh exactly.
+/// Nested sibling combinators or descendant chains inside the argument can
+/// depend on anchors that this chain does not enumerate (a sibling's child
+/// via `:is(.marker + .card > .child)`, or a descendant of an ancestor via
+/// `:is(.theme .target)`), so those relations conservatively fall back to the
+/// full prepare path. If any enumerated anchor flips its relation bits — or
+/// the candidate set is too large to verify cheaply — the caller also falls
+/// back so nested `:has()` selectors refresh exactly.
 fn relational_matches_unchanged(
     doc: &Document,
     interaction: &InteractionState,
@@ -3686,7 +3889,12 @@ fn relational_matches_unchanged(
     if relational.is_empty() {
         return true;
     }
-    let sibling_related = relational.iter().any(Relation::crosses_siblings);
+    if relational
+        .iter()
+        .any(|r| r.has_descendant_anchors() || r.crosses_siblings())
+    {
+        return false;
+    }
     let mut anchors: Vec<NodeId> = Vec::new();
     let mut seen: HashSet<NodeId> = HashSet::new();
     for &id in changed {
@@ -3701,18 +3909,6 @@ fn relational_matches_unchanged(
                 anchors.push(node);
                 if anchors.len() > 2048 {
                     return false;
-                }
-            }
-            if sibling_related {
-                let mut sib = doc.nodes[node.0].prev_sibling;
-                while let Some(s) = sib {
-                    sib = doc.nodes[s.0].prev_sibling;
-                    if doc.as_element(s).is_some() && seen.insert(s) {
-                        anchors.push(s);
-                        if anchors.len() > 2048 {
-                            return false;
-                        }
-                    }
                 }
             }
             cur = flat_parent(doc, node);
@@ -3750,8 +3946,8 @@ fn build_subjects(
     changed: &[(NodeId, ElementData)],
     changed_index: &HashMap<NodeId, usize>,
     changes: &ChangedParts,
-) -> Option<Vec<(CompoundSelector, usize)>> {
-    let mut subjects: Vec<(CompoundSelector, usize)> = Vec::new();
+) -> Option<Vec<(CompoundSelector, usize, bool)>> {
+    let mut subjects: Vec<(CompoundSelector, usize, bool)> = Vec::new();
     let mut media = HashMap::new();
     for sheet in sheets {
         for rule in &sheet.rules {
@@ -3767,22 +3963,36 @@ fn build_subjects(
                     continue;
                 }
                 let last = sel.parts.last()?;
-                let mut changed_depth: Option<usize> = None;
-                for part in &sel.parts[..sel.parts.len() - 1] {
+                let last_comb = sel.combinators.get(sel.parts.len() - 2);
+                let sibling_chain = last_comb.is_some_and(|c| {
+                    matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling)
+                });
+                let mut changed_depth: Option<(usize, bool)> = None;
+                for (i, part) in sel.parts[..sel.parts.len() - 1].iter().enumerate() {
                     if let Some(part_depth) =
                         part_match_can_change(part, doc, changed, changed_index, changes)
                     {
-                        changed_depth =
-                            Some(changed_depth.map_or(part_depth, |d| d.min(part_depth)));
+                        let sibling = sibling_chain
+                            || sel.combinators[i..sel.parts.len() - 1].iter().any(|c| {
+                                matches!(
+                                    c,
+                                    Combinator::NextSibling | Combinator::SubsequentSibling
+                                )
+                            });
+                        changed_depth = Some(match changed_depth {
+                            Some((d, s)) => (d.min(part_depth), s || sibling),
+                            None => (part_depth, sibling),
+                        });
                     }
                 }
-                if let Some(part_depth) = changed_depth {
-                    if let Some((_, depth)) =
-                        subjects.iter_mut().find(|(s, _)| same_compound(s, last))
+                if let Some((part_depth, sibling)) = changed_depth {
+                    if let Some((_, depth, existing_sibling)) =
+                        subjects.iter_mut().find(|(s, _, _)| same_compound(s, last))
                     {
                         *depth = (*depth).min(part_depth);
+                        *existing_sibling |= sibling;
                     } else {
-                        subjects.push((last.clone(), part_depth));
+                        subjects.push((last.clone(), part_depth, sibling));
                         if subjects.len() > 128 {
                             return None;
                         }
@@ -4130,11 +4340,12 @@ fn variable_delta_visit<'b>(
     entries: &Elements,
     changed_index: &HashMap<NodeId, usize>,
     forced: &HashSet<NodeId>,
-    subjects: &[(CompoundSelector, usize)],
+    subjects: &[(CompoundSelector, usize, bool)],
     overlay: &mut HashMap<NodeId, ComputedStyle>,
     containers: &mut crate::container::Context<'_>,
     cand_buf: &mut Vec<&'b IndexedRule>,
     recomputed: &mut Vec<NodeId>,
+    patched: &mut Vec<NodeId>,
     budget: &mut DeltaBudget,
     split_depth: u8,
     lanes: usize,
@@ -4149,9 +4360,14 @@ fn variable_delta_visit<'b>(
     let is_changed_root = changed_index.contains_key(&node) || forced.contains(&node);
     let local_custom = old_style.custom_props != *parent_old_custom;
     let deps_hit = incoming.hits(old_style.var_deps.as_deref());
-    let subject_hit = subjects
-        .iter()
-        .any(|(part, ancestor_depth)| depth > *ancestor_depth && compound_may_match(part, el));
+    let subject_hit = subjects.iter().any(|(part, ancestor_depth, sibling)| {
+        let depth_ok = if *sibling {
+            depth >= *ancestor_depth
+        } else {
+            depth > *ancestor_depth
+        };
+        depth_ok && compound_may_match(part, el)
+    });
     if old_style.display == Display::None {
         // Hidden leaf (`<script>`, `<style>`, ...): keep its hidden status and
         // only patch inherited paint/custom properties. Any selector, variable
@@ -4170,14 +4386,20 @@ fn variable_delta_visit<'b>(
             return None;
         }
         let mut s = old_style.clone();
+        let mut changed_patch = false;
         if parent_inherited_changed {
             s.color = parent_style.color;
             super::finalize_box_paint(&mut s);
+            changed_patch = true;
         }
         if !incoming.names.is_empty() && !local_custom {
             s.custom_props = parent_style.custom_props.clone();
+            changed_patch = true;
         }
         overlay.insert(node, s);
+        if changed_patch {
+            patched.push(node);
+        }
         return Some(());
     }
     if !entry.children_populated {
@@ -4250,12 +4472,18 @@ fn variable_delta_visit<'b>(
         || (!incoming.names.is_empty() && !local_custom)
     {
         let mut s = old_style.clone();
+        let mut changed_patch = false;
         if fast_color_inherit {
             s.color = parent_style.color;
             super::finalize_box_paint(&mut s);
+            changed_patch = true;
         }
         if !incoming.names.is_empty() && !local_custom {
             s.custom_props = parent_style.custom_props.clone();
+            changed_patch = true;
+        }
+        if changed_patch {
+            patched.push(node);
         }
         s
     } else {
@@ -4317,10 +4545,11 @@ fn variable_delta_visit<'b>(
                 recomputed.reserve(total_weight);
                 let run_bin = |bin: &[NodeId],
                                bin_weight: usize|
-                 -> Option<(HashMap<NodeId, ComputedStyle>, Vec<NodeId>)> {
+                 -> Option<(HashMap<NodeId, ComputedStyle>, Vec<NodeId>, Vec<NodeId>)> {
                         let mut b_overlay =
                             HashMap::with_capacity(bin.len().saturating_mul(8).max(16));
                         let mut b_recomputed = Vec::new();
+                        let mut b_patched = Vec::new();
                         let mut b_containers = base_containers.clone();
                         let mut b_cand_buf: Vec<&IndexedRule> = Vec::with_capacity(64);
                         let mut b_budget = DeltaBudget::new(bin_weight);
@@ -4356,14 +4585,15 @@ fn variable_delta_visit<'b>(
                                 &mut b_containers,
                                 &mut b_cand_buf,
                                 &mut b_recomputed,
+                                &mut b_patched,
                                 &mut b_budget,
                                 child_split_depth,
                                 child_lanes,
                             )?;
                         }
-                        Some((b_overlay, b_recomputed))
+                        Some((b_overlay, b_recomputed, b_patched))
                     };
-                let results: Vec<Option<(HashMap<NodeId, ComputedStyle>, Vec<NodeId>)>> =
+                let results: Vec<Option<(HashMap<NodeId, ComputedStyle>, Vec<NodeId>, Vec<NodeId>)>> =
                     std::thread::scope(|scope| {
                         let mut handles = Vec::new();
                         let mut iter = bins.iter();
@@ -4391,10 +4621,11 @@ fn variable_delta_visit<'b>(
                 if results.is_empty() {
                     for (bin, weight) in &bins {
                         match run_bin(bin, *weight) {
-                            Some((b_overlay, b_recomputed)) => {
+                            Some((b_overlay, b_recomputed, b_patched)) => {
                                 budget.remaining =
                                     budget.remaining.saturating_sub(b_recomputed.len());
                                 recomputed.extend(b_recomputed);
+                                patched.extend(b_patched);
                                 overlay.extend(b_overlay);
                             }
                             None => {
@@ -4406,10 +4637,11 @@ fn variable_delta_visit<'b>(
                 } else {
                     for result in results {
                         match result {
-                            Some((b_overlay, b_recomputed)) => {
+                            Some((b_overlay, b_recomputed, b_patched)) => {
                                 budget.remaining =
                                     budget.remaining.saturating_sub(b_recomputed.len());
                                 recomputed.extend(b_recomputed);
+                                patched.extend(b_patched);
                                 overlay.extend(b_overlay);
                             }
                             None => failed = true,
@@ -4457,6 +4689,7 @@ fn variable_delta_visit<'b>(
             containers,
             cand_buf,
             recomputed,
+            patched,
             budget,
             split_depth,
             lanes,
@@ -6568,7 +6801,9 @@ mod tests {
 
     #[test]
     fn variable_delta_handles_root_media_dark_mode_and_falls_back_safely() {
-        let mut html = String::from("<html><body><span class='used' id='u'>u</span>");
+        let mut html = String::from(
+            "<html><body><div class='box' id='box'>             <span class='flag' id='flag'>f</span><span class='used' id='u'>u</span></div>",
+        );
         for i in 0..620 {
             html.push_str(&format!("<div class='item' id='i{i}'><i>p{i}</i></div>"));
         }
@@ -6592,30 +6827,22 @@ mod tests {
         let mut cache = StyleCache::default();
         cache.compute(&doc, &sheets, vp, &state);
         let html_id = doc.document_element().unwrap();
+        let u = doc.get_element_by_id("u").unwrap();
         doc.set_attribute(html_id, "class", "theme");
         let after = cache.compute(&doc, &sheets, vp, &state);
-        assert_matches_full(&doc, &sheets, vp, &state, &after, "html class toggle");
-        // `:has()` no longer disables the delta path on its own: the anchor
-        // relations were proven stable, so only variable-dependent nodes
-        // recompute while the result still matches a cold cascade.
-        assert!(
-            cache.last_recomputed() < after.len() / 2,
-            "relational stylesheet must still take the variable delta, got {}",
-            cache.last_recomputed()
-        );
+        assert_exact(&doc, &sheets, vp, &state, &after, "html class toggle");
+        assert_eq!(after[&u].color, crate::CssColor::rgb(7, 8, 9));
         assert_eq!(
-            after[&doc.get_element_by_id("u").unwrap()].color,
-            crate::CssColor::rgb(7, 8, 9)
+            after[&u].font_weight, 700,
+            ":has(.flag) must style .used from the real DOM"
         );
 
         // Changing the media environment must rebuild and respect dark mode.
         vp.dark_mode = true;
         let dark = cache.compute(&doc, &sheets, vp, &state);
-        assert_matches_full(&doc, &sheets, vp, &state, &dark, "dark mode media flip");
-        assert_eq!(
-            dark[&doc.get_element_by_id("u").unwrap()].color,
-            crate::CssColor::rgb(70, 80, 90)
-        );
+        assert_exact(&doc, &sheets, vp, &state, &dark, "dark mode media flip");
+        assert_eq!(dark[&u].color, crate::CssColor::rgb(70, 80, 90));
+        assert_eq!(dark[&u].font_weight, 700);
     }
 
     fn assert_exact(
@@ -7666,5 +7893,335 @@ mod tests {
         doc.detach(r1);
         let s4 = cache.compute(&doc, &sheets, vp, &state);
         assert_exact(&doc, &sheets, vp, &state, &s4, "rel remove sibling");
+    }
+
+    /// Nested sibling combinators and nested complex selectors inside `:has()`
+    /// depend on anchors outside the changed node's ancestor chain; attribute
+    /// edits must still recompute the anchor exactly.
+    #[test]
+    fn nested_relational_arguments_match_full_cascade() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='wrap'><span id='marker' class='x'></span>\
+               <div id='card' class='card'><i id='child' class='child'></i></div></div>\
+             <div id='theme_wrap' class='theme'>\
+               <div id='theme_box' class='box'><span id='theme_target' class='target'></span></div>\
+             </div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".card:has(> :is(.marker + .card > .child)) { color: rgb(200, 5, 5); }\
+             .box:has(> :is(.theme .target)) { width: 41px; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let marker = doc.get_element_by_id("marker").unwrap();
+        let card = doc.get_element_by_id("card").unwrap();
+        let theme_wrap = doc.get_element_by_id("theme_wrap").unwrap();
+        let theme_box = doc.get_element_by_id("theme_box").unwrap();
+
+        let s0 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s0, "nested relation init");
+        assert_ne!(s0[&card].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(s0[&theme_box].width, LengthVal::Px(41.0));
+
+        doc.set_attribute(marker, "class", "marker");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s1, "nested sibling marker toggle");
+        assert_eq!(s1[&card].color, crate::CssColor::rgb(200, 5, 5));
+
+        doc.set_attribute(theme_wrap, "class", "plain");
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s2, "nested ancestor theme toggle");
+        assert_ne!(s2[&theme_box].width, LengthVal::Px(41.0));
+
+        doc.set_attribute(marker, "class", "x");
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s3, "nested sibling marker restore");
+        assert_ne!(s3[&card].color, crate::CssColor::rgb(200, 5, 5));
+    }
+
+    /// A relation flip during a large variable-delta candidate must not be
+    /// hidden by the already-refreshed cached relation bits in `prepare`.
+    #[test]
+    fn variable_delta_refuses_when_relation_flips_with_many_items() {
+        let mut html = String::from(
+            "<!doctype html><html><body class='page'>\
+             <div id='box' class='box'><span id='flag' class='flag'></span>\
+             <span id='used' class='used'>u</span></div>",
+        );
+        for i in 0..620 {
+            html.push_str(&format!("<div class='item' id='i{i}'><i>p{i}</i></div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --ink: rgb(1, 2, 3); }\
+             body.theme { --ink: rgb(7, 8, 9); }\
+             .item { color: var(--ink); }\
+             .box:has(.flag.on) { color: rgb(200, 5, 5); }\
+             .box:has(.flag.on) .used { font-weight: 700; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let body = doc.body().unwrap();
+        let box_id = doc.get_element_by_id("box").unwrap();
+        let used = doc.get_element_by_id("used").unwrap();
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &cache.compute(&doc, &sheets, vp, &state),
+            "relation flip init",
+        );
+        assert_ne!(
+            cache.nodes.get(box_id).unwrap().color,
+            crate::CssColor::rgb(200, 5, 5)
+        );
+
+        doc.set_attribute(body, "class", "page theme");
+        let flag = doc.get_element_by_id("flag").unwrap();
+        doc.set_attribute(flag, "class", "flag on");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "relation flip with many items");
+        assert_eq!(after[&box_id].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(after[&used].font_weight, 700);
+    }
+
+    /// `.a + .b` (and descendant subjects of a following sibling) must
+    /// recompute on the large variable-delta path instead of cloning stale
+    /// sibling styles.
+    #[test]
+    fn variable_delta_recomputes_sibling_subjects_with_many_items() {
+        let mut html = String::from(
+            "<!doctype html><html><body class='page'>\
+             <div id='pair'><span id='a' class='x'>a</span>\
+             <span id='b' class='b'><i id='c' class='child'></i>b</span></div>\
+             <div id='trap' style='display:none'><span id='trap_leaf'>x</span></div>",
+        );
+        for i in 0..620 {
+            html.push_str(&format!("<div class='item' id='i{i}'><i>p{i}</i></div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ":root { --ink: rgb(1, 2, 3); }\
+             body.theme { --ink: rgb(7, 8, 9); }\
+             .item { color: rgb(20, 20, 20); }\
+             .a + .b { color: rgb(200, 5, 5); }\
+             .a + .b .child { background-color: rgb(9, 120, 9); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let body = doc.body().unwrap();
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let c = doc.get_element_by_id("c").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "sibling delta init");
+        assert_ne!(initial[&b].color, crate::CssColor::rgb(200, 5, 5));
+
+        doc.set_attribute(body, "class", "page theme");
+        doc.set_attribute(a, "class", "a");
+        // The mutation inside the pruned hidden subtree makes the
+        // attribute-only fast path refuse; the large variable-delta path must
+        // still resolve the sibling subjects exactly.
+        let trap_leaf = doc.get_element_by_id("trap_leaf").unwrap();
+        doc.set_attribute(trap_leaf, "title", "t");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "sibling delta with many items");
+        assert_eq!(after[&b].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(after[&c].background_color, crate::CssColor::rgb(9, 120, 9));
+        assert!(
+            cache.last_recomputed() < after.len() / 2,
+            "sibling subjects must stay on the variable-delta path, got {}",
+            cache.last_recomputed()
+        );
+    }
+
+    /// A hidden SVG subtree styles only its SVG resource paths; a regular
+    /// sibling must not create a style-less Entry and break `entries.len()`.
+    #[test]
+    fn hidden_svg_sibling_stays_out_of_entries() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='hide' style='display:none'>\
+               <svg id='sp'><defs><path id='p' d='M0 0'/></defs></svg>\
+               <span id='ordinary'>o</span>\
+             </div>\
+             <div id='vis' class='card'>v</div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "#p { fill: rgb(1, 2, 3); }\
+             .card { color: rgb(10, 20, 30); }\
+             .card.hot { color: rgb(80, 90, 100); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let hide = doc.get_element_by_id("hide").unwrap();
+        let vis = doc.get_element_by_id("vis").unwrap();
+        let ordinary = doc.get_element_by_id("ordinary").unwrap();
+        let first = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &first, "hidden svg init");
+        assert_eq!(cache.nodes.entries.len(), first.len());
+        assert!(!first.contains_key(&ordinary));
+        assert_eq!(cache.nodes.entries[&hide].svg_descendants, Some(true));
+
+        doc.set_attribute(vis, "class", "card hot");
+        let second = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &second, "hidden svg after mutation");
+        assert_eq!(cache.nodes.entries.len(), second.len());
+        assert!(!cache.nodes.entries.contains_key(&ordinary));
+        assert_eq!(second[&vis].color, crate::CssColor::rgb(80, 90, 100));
+    }
+
+    /// Appending a stylesheet while container sizes changed in the same
+    /// compute must keep the container invalidation instead of clearing it.
+    #[test]
+    fn appended_sheet_keeps_pending_container_size_invalidation() {
+        let doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='c1'><span id='k1' class='inner'>A</span></div></body></html>",
+        );
+        let c1 = doc.get_element_by_id("c1").unwrap();
+        let k1 = doc.get_element_by_id("k1").unwrap();
+        let s1 = Rc::new(parse_stylesheet(
+            "#c1 { container-type: inline-size; }\
+             .inner { color: rgb(10, 20, 30); }\
+             @container (min-width: 300px) { .inner { color: rgb(220, 30, 40); } }",
+        ));
+        let mut sheets = vec![Rc::clone(&s1)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let mut sizes = crate::container::Sizes::new();
+        sizes.insert(c1, (200.0, 100.0));
+        assert!(cache.update_sizes(sizes.clone()));
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact_with_sizes(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &sizes,
+            &initial,
+            "container init",
+        );
+        assert_eq!(initial[&k1].color, crate::CssColor::rgb(10, 20, 30));
+
+        sizes.insert(c1, (420.0, 100.0));
+        assert!(cache.update_sizes(sizes.clone()));
+        sheets.push(Rc::new(parse_stylesheet(
+            ".absent-rule-xyz { color: rgb(1, 2, 3); }",
+        )));
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact_with_sizes(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &sizes,
+            &after,
+            "container resize + appended sheet",
+        );
+        assert_eq!(after[&k1].color, crate::CssColor::rgb(220, 30, 40));
+    }
+
+    /// A sheet that reveals a previously pruned `display: none` subtree must
+    /// materialize descendant entries; hiding it again must drop them.
+    #[test]
+    fn appended_sheet_reveals_display_none_subtree_materializing_entries() {
+        let doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='panel' class='panel'><span id='inside' class='inside'>i</span></div>\
+             <div id='vis' class='card'>v</div></body></html>",
+        );
+        let inside = doc.get_element_by_id("inside").unwrap();
+        let s1 = Rc::new(parse_stylesheet(
+            ".panel { display: none; }\
+             .panel .inside { color: rgb(1, 2, 3); }\
+             .card { color: rgb(10, 10, 10); }",
+        ));
+        let mut sheets = vec![Rc::clone(&s1)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let before = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &before, "reveal init");
+        assert!(!before.contains_key(&inside));
+        assert_eq!(cache.nodes.entries.len(), before.len());
+
+        sheets.push(Rc::new(parse_stylesheet(".panel { display: block; }")));
+        let revealed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &revealed, "reveal by appended sheet");
+        assert_eq!(revealed[&inside].color, crate::CssColor::rgb(1, 2, 3));
+        assert_eq!(cache.nodes.entries.len(), revealed.len());
+        let again = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &again, "reveal stable second pass");
+        assert_eq!(cache.nodes.entries.len(), again.len());
+
+        sheets.push(Rc::new(parse_stylesheet(".panel { display: none; }")));
+        let hidden = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &hidden, "re-hide by appended sheet");
+        assert!(!hidden.contains_key(&inside));
+        assert_eq!(cache.nodes.entries.len(), hidden.len());
+    }
+
+    /// Appended sheets with universal/html/body/pseudo-element/media/import
+    /// rules, followed by reorder and removal, stay exact.
+    #[test]
+    fn appended_sheet_edge_selectors_and_sheet_reordering_match_full_cascade() {
+        let doc = parse_html(
+            "<!doctype html><html><body class='page'><main id='r'>\
+             <div class='card' id='c0'>a</div><div class='card' id='c1'>b</div>\
+             </main></body></html>",
+        );
+        let s1 = Rc::new(parse_stylesheet(".card { color: rgb(10, 10, 10); }"));
+        let mut sheets = vec![Rc::clone(&s1)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &cache.compute(&doc, &sheets, vp, &state),
+            "edge init",
+        );
+
+        let s2 = Rc::new(parse_stylesheet(
+            r#"@import url("theme.css");
+            * { letter-spacing: 1px; }
+            html { font-size: 17px; }
+            body { color: rgb(20, 30, 40); }
+            .card::before { content: "x"; color: rgb(1, 2, 3); }
+            @media (min-width: 1px) { .card { font-weight: 600; } }
+            @container (min-width: 1px) { .card { height: 44px; } }"#,
+        ));
+        sheets.push(Rc::clone(&s2));
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "edge append");
+
+        let s3 = Rc::new(parse_stylesheet(".card { width: 31px; }"));
+        sheets.push(Rc::clone(&s3));
+        let multi = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &multi, "multiple appended sheets");
+
+        sheets.swap(0, 1);
+        let reordered = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &reordered, "reordered sheets");
+
+        sheets.remove(1);
+        let removed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &removed, "removed sheet");
     }
 }

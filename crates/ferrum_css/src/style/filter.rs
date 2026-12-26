@@ -111,6 +111,16 @@ pub(super) const MAX_RELATIONAL: usize = 512;
 pub(super) struct Relation {
     anchor: Filter,
     selectors: Arc<[RelativeSelector]>,
+    /// Any sibling combinator in the argument, including ones nested inside
+    /// `:is()`/`:where()`/`:not()` or a longer chain. A sibling test below the
+    /// anchor can depend on children or following siblings that the leading
+    /// combinator alone does not describe.
+    sibling_inside: bool,
+    /// The argument is not a single simple compound: it walks descendants or
+    /// carries nested selector lists. Such a relation can depend on anchors
+    /// below a changed ancestor, which the changed node's ancestor chain does
+    /// not enumerate.
+    descendant_anchors: bool,
 }
 impl Relation {
     pub(super) fn anchor_filter(&self) -> Filter {
@@ -118,12 +128,61 @@ impl Relation {
     }
 
     pub(super) fn crosses_siblings(&self) -> bool {
-        self.selectors.iter().any(|s| {
-            matches!(
-                s.leading,
-                Combinator::NextSibling | Combinator::SubsequentSibling
-            )
-        })
+        self.sibling_inside
+    }
+
+    /// True when a change to an ancestor can alter this relation for anchors
+    /// in its subtree (`:has(> :is(.theme .target))`).
+    pub(super) fn has_descendant_anchors(&self) -> bool {
+        self.descendant_anchors
+    }
+
+    fn complex_has_sibling(selector: &ComplexSelector) -> bool {
+        selector
+            .combinators
+            .iter()
+            .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling))
+            || selector
+                .parts
+                .iter()
+                .any(|part| part.pseudos.iter().any(Self::pseudo_has_sibling))
+    }
+
+    fn pseudo_has_sibling(pseudo: &crate::selector::PseudoClass) -> bool {
+        use crate::selector::PseudoClass::*;
+        match pseudo {
+            Is(list) | Where(list) | Not(list) | Host(list) | HostContext(list) | Slotted(list) => {
+                list.iter().any(Self::complex_has_sibling)
+            }
+            Has(rel) => rel.iter().any(|r| {
+                matches!(
+                    r.leading,
+                    Combinator::NextSibling | Combinator::SubsequentSibling
+                ) || Self::complex_has_sibling(&r.selector)
+            }),
+            _ => false,
+        }
+    }
+
+    fn complex_is_nested(selector: &ComplexSelector) -> bool {
+        use crate::selector::PseudoClass::*;
+        selector.parts.len() > 1
+            || selector.parts.iter().any(|part| {
+                part.pseudos.iter().any(|pseudo| {
+                    matches!(
+                        pseudo,
+                        Is(_)
+                            | Where(_)
+                            | Not(_)
+                            | Has(_)
+                            | Host(_)
+                            | HostContext(_)
+                            | Slotted(_)
+                            | Part(_)
+                            | Unknown(_)
+                    )
+                })
+            })
     }
 
     pub(super) fn collect(selector: &ComplexSelector, out: &mut Vec<Self>) {
@@ -143,13 +202,26 @@ impl Relation {
                     return;
                 }
                 match pseudo {
-                    Has(selectors) => out.push(Self {
-                        anchor: Filter {
-                            subject: local,
-                            ancestors: Mask::default(),
-                        },
-                        selectors: Arc::clone(selectors),
-                    }),
+                    Has(selectors) => {
+                        let sibling_inside = selectors.iter().any(|s| {
+                            matches!(
+                                s.leading,
+                                Combinator::NextSibling | Combinator::SubsequentSibling
+                            ) || Self::complex_has_sibling(&s.selector)
+                        });
+                        let descendant_anchors = selectors
+                            .iter()
+                            .any(|s| Self::complex_is_nested(&s.selector));
+                        out.push(Self {
+                            anchor: Filter {
+                                subject: local,
+                                ancestors: Mask::default(),
+                            },
+                            selectors: Arc::clone(selectors),
+                            sibling_inside,
+                            descendant_anchors,
+                        });
+                    }
                     Where(list) | Is(list) | Not(list) => {
                         for sub in list {
                             Self::visit(sub, local, out);
