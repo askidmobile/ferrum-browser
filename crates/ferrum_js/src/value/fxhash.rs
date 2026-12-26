@@ -190,12 +190,12 @@ mod tests {
         );
         for (counts, mask) in counts.iter().zip([1024usize, 16usize]) {
             let occupied = counts.iter().filter(|&&count| count > 0).count();
-            let max = counts.iter().copied().max().unwrap_or(0);
+            let max = u64::from(counts.iter().copied().max().unwrap_or(0));
             assert!(
                 occupied * 4 >= mask * 3,
                 "NodeId hashes only reach {occupied}/{mask} low-bit buckets"
             );
-            let mean = N / mask;
+            let mean = (N / mask) as u64;
             assert!(
                 max <= mean * 8,
                 "NodeId hash bucket overloaded: max {max} vs mean {mean} ({mask} buckets)"
