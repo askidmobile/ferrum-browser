@@ -215,6 +215,32 @@ fn align_run_window(
     (pairs, start_byte, end_byte)
 }
 
+/// Ancestors of `node` up to the document root in composed-tree order. At a
+/// shadow root fragment (`parent == None`) the chain continues through the
+/// shadow host, matching `Document::composed_root`.
+fn composed_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if let Some(parent) = doc.nodes.get(node.0).and_then(|n| n.parent) {
+        return Some(parent);
+    }
+    if !doc.has_shadow_trees() {
+        return None;
+    }
+    doc.shadow(node).map(|shadow| shadow.host)
+}
+
+fn composed_ancestors(doc: &Document, node: NodeId) -> HashSet<NodeId> {
+    let mut ancestors = HashSet::new();
+    let mut cur = Some(node);
+    for _ in 0..4096 {
+        let Some(id) = cur else { break };
+        if !ancestors.insert(id) {
+            break;
+        }
+        cur = composed_parent(doc, id);
+    }
+    ancestors
+}
+
 fn run_in_host(doc: &Document, node: NodeId, host: NodeId) -> bool {
     let mut cur = Some(node);
     for _ in 0..4096 {
@@ -222,7 +248,7 @@ fn run_in_host(doc: &Document, node: NodeId, host: NodeId) -> bool {
         if id == host {
             return true;
         }
-        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+        cur = composed_parent(doc, id);
     }
     false
 }
@@ -647,12 +673,7 @@ impl<'a> HostTextRuns<'a> {
     fn build(tree: &'a LayoutTree, doc: &Document, host: NodeId) -> Self {
         #[cfg(test)]
         stats::bump_run_index();
-        let mut ancestors: HashSet<NodeId> = HashSet::new();
-        let mut cur = Some(host);
-        while let Some(id) = cur {
-            ancestors.insert(id);
-            cur = doc.nodes.get(id.0).and_then(|n| n.parent);
-        }
+        let ancestors = composed_ancestors(doc, host);
         let mut host_layout: Option<&'a LayoutNode> = None;
         let mut by_text: HashMap<NodeId, Vec<&'a TextRun>> = HashMap::new();
         let mut all_runs: Vec<(&'a TextRun, NodeId)> = Vec::new();
@@ -664,7 +685,10 @@ impl<'a> HostTextRuns<'a> {
             }
             let next_inside = match ln.dom_node {
                 Some(d) => {
-                    if inside || d == host || !ancestors.contains(&d) && run_in_host(doc, d, host) {
+                    if inside
+                        || d == host
+                        || (!ancestors.contains(&d) && run_in_host(doc, d, host))
+                    {
                         true
                     } else if ancestors.contains(&d) {
                         false
@@ -1624,15 +1648,18 @@ fn caret_host(doc: &Document, from: NodeId) -> Option<NodeId> {
     host
 }
 
-/// Editing host implied by design mode: `<body>`, or the document element when
-/// the document has no body.
+/// Design-mode fallback when the focused node itself is `<body>`, or the
+/// document element when the document has no body. Layout has no
+/// `Document.designMode` flag, so a focused descendant is never treated as a
+/// design-mode host (mirrors JS `is_editing_host`).
 fn design_mode_host(doc: &Document, from: NodeId) -> Option<NodeId> {
-    if let Some(body) = doc.body()
-        && run_in_host(doc, from, body)
-    {
-        return Some(body);
+    if doc.body() == Some(from) {
+        return Some(from);
     }
-    doc.document_element().filter(|&root| run_in_host(doc, from, root))
+    if doc.body().is_none() && doc.document_element() == Some(from) {
+        return Some(from);
+    }
+    None
 }
 
 fn is_form_control_node(doc: &Document, node: NodeId) -> bool {
@@ -1746,14 +1773,9 @@ fn sample_caret_colors(
             walk(child, doc, host, ancestors, inside || node_inside, caret, depth + 1, acc);
         }
     }
-    let mut ancestors: HashSet<NodeId> = HashSet::new();
-    if let Some(h) = host {
-        let mut cur = Some(h);
-        while let Some(id) = cur {
-            ancestors.insert(id);
-            cur = doc.nodes.get(id.0).and_then(|n| n.parent);
-        }
-    }
+    let ancestors = host
+        .map(|h| composed_ancestors(doc, h))
+        .unwrap_or_default();
     let mut acc = Acc {
         run: None,
         boxed: None,
@@ -1783,19 +1805,31 @@ pub fn content_editable_caret_color(
     focused: Option<NodeId>,
     caret: Rect,
 ) -> [u8; 4] {
+    // A focused form control is not part of any editing host: use its own
+    // computed color instead of sampling an unrestricted whole-page run/box.
+    if let Some(f) = focused
+        && is_form_control_node(doc, f)
+    {
+        return styles
+            .get(&f)
+            .map(|style| style.color.to_rgba_array())
+            .unwrap_or([30, 30, 30, 255]);
+    }
+    // Only an editing host (or an explicit design-mode `<body>`) scopes the
+    // color sample. A focused non-host node falls back to its own computed
+    // color below instead of sampling an unrestricted whole-page run/box.
     let host = focused.and_then(|f| {
         if let Some(h) = caret_host(doc, f) {
             return Some(h);
         }
         // Design mode makes `<body>` the editing host even though it carries
-        // no `contenteditable` attribute. A focused form control is not part
-        // of any editing host.
-        if is_form_control_node(doc, f) {
-            return None;
-        }
+        // no `contenteditable` attribute. Only the `body`/document element
+        // itself is accepted here: layout has no `Document.designMode` flag.
         design_mode_host(doc, f)
     });
-    let (best_run, best_box) = sample_caret_colors(doc, &tree.root, host, caret);
+    let (best_run, best_box) = host
+        .map(|_| sample_caret_colors(doc, &tree.root, host, caret))
+        .unwrap_or((None, None));
     if let Some(color) = best_run.or(best_box) {
         return color;
     }
@@ -2034,15 +2068,15 @@ mod tests {
 
         let mut fonts = FontSystem::new();
         let cases = [
-            ("uppercase", "привет мир", 9usize),
-            ("lowercase", "ПРИВЕТ МИР", 9),
-            ("capitalize", "привет мир", 9),
-            ("capitalize", "ßeta ǰem", 6),
-            ("lowercase", "ΟΔΟΣ, ΑΒΓ", 4),
-            ("none", "😀 мир", 5),
-            ("uppercase", "мир мир", 7),
+            ("uppercase", "привет мир", 9usize, Some(7usize)),
+            ("lowercase", "ПРИВЕТ МИР", 9, Some(7)),
+            ("capitalize", "привет мир", 9, Some(7)),
+            ("capitalize", "ßeta ǰem", 6, Some(5)),
+            ("lowercase", "ΟΔΟΣ, ΑΒΓ", 4, None),
+            ("none", "😀 мир", 5, Some(3)),
+            ("uppercase", "мир мир", 7, Some(4)),
         ];
-        for (transform, text, offset) in cases {
+        for (transform, text, offset, second_start) in cases {
             let html = format!(
                 r#"<!doctype html><body style="margin:0"><div id="ed" contenteditable="true" style="width:420px;height:60px;font-size:20px;font-family:monospace;line-height:28px;text-transform:{transform}">{text}</div></body>"#
             );
@@ -2069,15 +2103,49 @@ mod tests {
             });
             let host = doc.get_element_by_id("ed").unwrap();
             let text_node = doc.children(host).into_iter().next().unwrap();
-            let caret =
-                content_editable_caret_rect_at(&tree, &mut fonts, &doc, host, text_node, offset, 1.0)
-                    .unwrap_or_else(|| panic!("caret rect for {transform} {text:?}"));
+            let caret_at = |offset: usize| {
+                content_editable_caret_rect_at(
+                    &tree,
+                    &mut fonts,
+                    &doc,
+                    host,
+                    text_node,
+                    offset,
+                    1.0,
+                )
+                .unwrap_or_else(|| panic!("caret rect for {transform} {text:?} at {offset}"))
+            };
+            let caret = caret_at(offset);
             assert!(caret.x.is_finite() && caret.y.is_finite(), "{transform}");
             let bounds = tree.node_bounds[&host];
             assert!(
                 caret.x >= bounds.x - 1.0 && caret.x <= bounds.x + bounds.width + 1.0,
                 "{transform}: caret {caret:?} outside host {bounds:?}"
             );
+            if let Some(start) = second_start {
+                // The caret must land inside the second word, not snap back
+                // into a repeated first word (the old window-less mapping
+                // resolved it to the first occurrence).
+                let start_caret = caret_at(start);
+                assert!(
+                    caret.x > start_caret.x + 1.0,
+                    "{transform} {text:?}: offset {offset} must sit right of the second word start {start}: {} vs {}",
+                    caret.x,
+                    start_caret.x
+                );
+                if start > 0 {
+                    // The second word start sits after the boundary before it
+                    // (space or preceding word end).
+                    let before = caret_at(start - 1);
+                    assert!(
+                        start_caret.x > before.x + 0.01,
+                        "{transform} {text:?}: second word start {start} must sit after offset {}: {} vs {}",
+                        start - 1,
+                        start_caret.x,
+                        before.x
+                    );
+                }
+            }
         }
     }
 
@@ -2103,14 +2171,25 @@ mod tests {
         assert_eq!(caret_host(&doc, input), None);
         assert_eq!(caret_host(&doc, textarea), None);
 
-        // Design mode falls back to <body> (or the document element) for
-        // focused descendants without a contenteditable attribute.
+        // Design-mode fallback only applies to <body> itself (or the document
+        // element when there is no body): layout has no `Document.designMode`
+        // flag, so a focused descendant must not become a host.
         let doc = ferrum_html::parse_html("<body><p id=\"p\">x</p></body>");
         let body = doc.body().unwrap();
         let p = doc.get_element_by_id("p").unwrap();
-        assert_eq!(design_mode_host(&doc, p), Some(body));
+        assert_eq!(design_mode_host(&doc, p), None);
+        assert_eq!(design_mode_host(&doc, body), Some(body));
+        // A parsed HTML document always has a body; the document element is
+        // not a design-mode fallback while the body exists.
         let root = doc.document_element().unwrap();
-        assert_eq!(design_mode_host(&doc, root), Some(root));
+        assert_eq!(design_mode_host(&doc, root), None);
+        // Without a body, the document element stands in for it.
+        let mut doc = ferrum_html::Document::new();
+        let root = doc.root();
+        let html = doc.create_element("html", Namespace::Html, Vec::new());
+        doc.append_child(root, html);
+        assert!(doc.body().is_none());
+        assert_eq!(design_mode_host(&doc, html), Some(html));
 
         // `contenteditable` only applies to HTML elements, never SVG.
         let doc = ferrum_html::parse_html(
@@ -2179,6 +2258,297 @@ mod tests {
         // The green run of the absolute descendant wins over the host's blue
         // fallback and the red run outside the host.
         assert_eq!(color, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn caret_rect_in_runs_keeps_the_nearest_window_for_collapsed_whitespace() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles};
+        use ferrum_html::parse_html;
+
+        let doc = parse_html(
+            r#"<!doctype html><body style="margin:0"><div id="ed" contenteditable="true" style="width:420px;height:60px;font-size:20px;font-family:monospace;line-height:28px">   aa   bb   </div></body>"#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 440.0,
+                height: 100.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let images = HashMap::new();
+        let mut fonts = FontSystem::new();
+        let tree = crate::build_layout_tree(crate::LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 440.0,
+            viewport_h: 100.0,
+        });
+        let host = doc.get_element_by_id("ed").unwrap();
+        let text = doc.children(host).into_iter().next().unwrap();
+        let caret_at = |offset: usize| {
+            content_editable_caret_rect_at(&tree, &mut fonts, &doc, host, text, offset, 1.0)
+                .unwrap_or_else(|| panic!("caret at {offset}"))
+        };
+        // DOM "   aa   bb   ": runs are "aa" (3..5) and "bb" (8..10); the
+        // collapsed whitespace around them belongs to no run window. Each
+        // outside offset must snap to the nearest window, not to the last run
+        // as the old overwrite fallback did.
+        let aa_start = caret_at(3);
+        let aa_end = caret_at(5);
+        let bb_start = caret_at(8);
+        let bb_end = caret_at(10);
+        assert!(aa_end.x > aa_start.x + 1.0, "aa run must have width");
+        assert!(bb_start.x > aa_end.x + 1.0, "bb run must sit right of aa");
+        assert!(bb_end.x > bb_start.x + 1.0, "bb run must have width");
+        for lead in [0usize, 1, 2] {
+            assert!(
+                (caret_at(lead).x - aa_start.x).abs() < 0.01,
+                "leading whitespace offset {lead} must snap to the first run start"
+            );
+        }
+        assert!(
+            (caret_at(6).x - aa_end.x).abs() < 0.01,
+            "offset 6 must snap to the first run end"
+        );
+        assert!(
+            (caret_at(7).x - bb_start.x).abs() < 0.01,
+            "offset 7 must snap to the second run start"
+        );
+        for trail in [11usize, 12] {
+            assert!(
+                (caret_at(trail).x - bb_end.x).abs() < 0.01,
+                "trailing whitespace offset {trail} must snap to the last run end"
+            );
+        }
+    }
+
+    #[test]
+    fn caret_host_color_handles_form_controls_and_non_host_focus() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles};
+        use ferrum_html::parse_html;
+
+        let caret = Rect {
+            x: 2.0,
+            y: 2.0,
+            width: 1.6,
+            height: 18.0,
+        };
+        let build = |doc: &Document, styles: &HashMap<NodeId, ComputedStyle>, fonts: &mut FontSystem| {
+            let images = HashMap::new();
+            crate::build_layout_tree(crate::LayoutContext {
+                doc,
+                styles,
+                fonts,
+                images: &images,
+                viewport_w: 200.0,
+                viewport_h: 100.0,
+            })
+        };
+        // A focused form control returns its own color instead of sampling an
+        // unrestricted page-level run with the same caret position.
+        let doc = parse_html(
+            r#"<!doctype html><body style="margin:0">
+            <div id="overlap" style="position:absolute;top:0;left:0;color:#00ff00">gg</div>
+            <input id="in" style="position:absolute;top:0;left:0;width:80px;height:20px;color:#0000ff;border:0;padding:0">
+            </body>"#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 200.0,
+                height: 100.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let tree = build(&doc, &styles, &mut fonts);
+        let input = doc.get_element_by_id("in").unwrap();
+        let form_color = content_editable_caret_color(&tree, &doc, &styles, Some(input), caret);
+        assert_eq!(
+            form_color,
+            styles[&input].color.to_rgba_array(),
+            "focused form control must use its own color, not a page run"
+        );
+
+        // A focused descendant of <body> that is not an editing host (no
+        // contenteditable) must not treat <body> as a design-mode host and
+        // must not sample page runs.
+        let doc = parse_html(
+            r#"<!doctype html><body style="margin:0;color:#0000ff">
+            <p id="p" style="position:absolute;top:0;left:0;color:#ff0000;margin:0">pp</p>
+            <div id="overlap2" style="position:absolute;top:0;left:0;color:#00ff00">gg</div>
+            </body>"#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 200.0,
+                height: 100.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let tree = build(&doc, &styles, &mut fonts);
+        let p = doc.get_element_by_id("p").unwrap();
+        let color = content_editable_caret_color(&tree, &doc, &styles, Some(p), caret);
+        assert_eq!(
+            color,
+            styles[&p].color.to_rgba_array(),
+            "non-host focused descendant must fall back to its own color"
+        );
+    }
+
+    #[test]
+    fn contenteditable_inside_shadow_root_is_indexed_and_sampled() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles};
+        use ferrum_html::{Namespace, ShadowRoot, parse_html};
+
+        let mut doc = parse_html(
+            r#"<!doctype html><body style="margin:0"><div id="host" style="width:300px;color:#123456"></div></body>"#,
+        );
+        let shadow_host = doc.get_element_by_id("host").unwrap();
+        let shadow = doc
+            .attach_shadow(ShadowRoot {
+                host: shadow_host,
+                closed: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+                declarative: false,
+            })
+            .expect("shadow root");
+        let ed = doc.create_element(
+            "div",
+            Namespace::Html,
+            vec![
+                ("id".into(), "ed".into()),
+                ("contenteditable".into(), "true".into()),
+                (
+                    "style".into(),
+                    "width:200px;height:40px;font-size:16px;font-family:monospace;color:#0000ff".into(),
+                ),
+            ],
+        );
+        doc.append_child(shadow, ed);
+        // The inner span is green while the host itself is blue, so the color
+        // proves the shadow run was sampled instead of the host fallback.
+        let span = doc.create_element(
+            "span",
+            Namespace::Html,
+            vec![("style".into(), "color:#00ff00".into())],
+        );
+        doc.append_child(ed, span);
+        let text = doc.create_text("hello");
+        doc.append_child(span, text);
+
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 300.0,
+                height: 100.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let images = HashMap::new();
+        let mut fonts = FontSystem::new();
+        let tree = crate::build_layout_tree(crate::LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 300.0,
+            viewport_h: 100.0,
+        });
+        // The editor inside the shadow tree must be an editing host.
+        assert_eq!(caret_host(&doc, ed), Some(ed));
+        let runs = HostTextRuns::build(&tree, &doc, ed);
+        assert!(
+            !runs.runs(text).is_empty(),
+            "shadow-tree run must be indexed for its editing host"
+        );
+        // Caret geometry lands inside the shadow subtree.
+        let caret = content_editable_caret_rect_at(&tree, &mut fonts, &doc, ed, text, 0, 1.0)
+            .expect("caret in shadow editing host");
+        // Hit-testing maps the caret point back to the shadow text node.
+        let offset = content_editable_offset(
+            &tree,
+            &mut fonts,
+            &doc,
+            ed,
+            (caret.x, caret.y + caret.height * 0.5),
+            1.0,
+        )
+        .expect("hit-test inside shadow editing host");
+        assert_eq!(offset, (text, 0), "shadow hit test must map back to text start");
+        // Color sampling kept the shadow subtree: the green inner run wins
+        // over the blue host fallback.
+        let color = content_editable_caret_color(&tree, &doc, &styles, Some(ed), caret);
+        assert_eq!(color, [0, 255, 0, 255], "shadow run color must win");
+    }
+
+    #[test]
+    fn bidi_override_caret_round_trips_through_hit_testing() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles};
+        use ferrum_html::parse_html;
+
+        let doc = parse_html(
+            r#"<!doctype html><body style="margin:0"><div id="ed" contenteditable="true" style="width:300px;height:40px;font-size:20px;font-family:monospace;unicode-bidi:bidi-override;direction:rtl">abc</div></body>"#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 320.0,
+                height: 100.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let images = HashMap::new();
+        let mut fonts = FontSystem::new();
+        let tree = crate::build_layout_tree(crate::LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 320.0,
+            viewport_h: 100.0,
+        });
+        let host = doc.get_element_by_id("ed").unwrap();
+        let text = doc.children(host).into_iter().next().unwrap();
+        let mut xs = Vec::new();
+        for offset in 0..=3 {
+            let caret = content_editable_caret_rect_at(&tree, &mut fonts, &doc, host, text, offset, 1.0)
+                .unwrap_or_else(|| panic!("override caret at {offset}"));
+            let point = (caret.x, caret.y + caret.height * 0.5);
+            let (node, got) = content_editable_offset(&tree, &mut fonts, &doc, host, point, 1.0)
+                .unwrap_or_else(|| panic!("hit test at override offset {offset}"));
+            assert_eq!(node, text);
+            assert_eq!(got, offset, "override hit test round-trip at offset {offset}");
+            xs.push(caret.x);
+        }
+        // Visual order is reversed: logical offset 0 sits to the right of 3.
+        assert!(
+            xs[0] > xs[1] && xs[1] > xs[2] && xs[2] > xs[3],
+            "override caret X must decrease with logical offset: {xs:?}"
+        );
     }
 
     #[test]

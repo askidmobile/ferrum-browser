@@ -119,10 +119,12 @@ fn is_form_control_tag(tag: &str) -> bool {
     matches!(tag, "input" | "textarea" | "select" | "button")
 }
 
+/// HTML form controls are never editable hosts or caret stops. Mirrors the
+/// namespace check in `ferrum_layout::content_editable`.
 fn is_form_control(rt: &JsRuntime, node: NodeId) -> bool {
     rt.doc
         .as_element(node)
-        .is_some_and(|el| is_form_control_tag(&el.tag_name))
+        .is_some_and(|el| el.namespace == Namespace::Html && is_form_control_tag(&el.tag_name))
 }
 
 fn is_skipped_subtree(rt: &JsRuntime, node: NodeId) -> bool {
