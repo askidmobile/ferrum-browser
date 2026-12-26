@@ -394,8 +394,6 @@ impl Tab {
         }
         if self.is_loading()
             || !self.window_load_fired
-            || self.needs_style_and_layout
-            || self.hover_style_dirty
             || self.deferred_tick_work
             || self.pending_requests != 0
             || self.pending_css_requests != 0
@@ -675,6 +673,14 @@ impl Tab {
     /// Parks the current document if it is safe and eligible. Returns true
     /// when the snapshot was admitted to the per-tab cache.
     pub(super) fn park_current_page(&mut self) -> bool {
+        // A queued coalesced `scroll` event is a pending notification, not
+        // background work: dispatch it before parking so the page does not
+        // get parked with an undelivered scroll listener notification.
+        if let Some(js) = &mut self.js
+            && js.has_pending_scroll_events()
+        {
+            js.flush_scroll_events();
+        }
         if !self.bfcache_eligible() {
             return false;
         }
