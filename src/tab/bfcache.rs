@@ -160,6 +160,9 @@ struct PageState {
     navigation_started: Instant,
     navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
     document_method: String,
+    /// True when the parked document's response carried `Cache-Control: no-store`.
+    /// Such a document is never re-admitted to the cache after a restore.
+    document_no_store: bool,
     http_referrer_policy: ferrum_net::ReferrerPolicy,
     http_embedder_policy: ferrum_net::EmbedderPolicy,
     frames: frames::Host,
@@ -376,6 +379,7 @@ impl Tab {
             return false;
         }
         if !self.document_method.eq_ignore_ascii_case("GET")
+            || self.document_no_store
             || self
                 .entries
                 .get(self.history_idx)
@@ -477,6 +481,7 @@ impl Tab {
             navigation_started: self.navigation_started,
             navigation_network: self.navigation_network,
             document_method: self.document_method.clone(),
+            document_no_store: self.document_no_store,
             http_referrer_policy: self.http.referrer_policy,
             http_embedder_policy: self.http.embedder_policy,
             frames: std::mem::take(&mut self.frames),
@@ -568,6 +573,7 @@ impl Tab {
         self.navigation_started = state.navigation_started;
         self.navigation_network = state.navigation_network;
         self.document_method = state.document_method;
+        self.document_no_store = state.document_no_store;
         // Eligible documents are never about:blank popups, so creator
         // metadata cannot belong to a cached page.
         self.creator_base_url = None;

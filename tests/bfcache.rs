@@ -298,55 +298,69 @@ fn serve_connection(mut stream: TcpStream, hits: Arc<Mutex<Vec<String>>>) {
     hits.lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(path.clone());
-    let (status, content_type, body): (&str, &str, String) = match path.as_str() {
-        "/favicon.ico" => ("204 No Content", "text/plain", String::new()),
-        "/a" => ("200 OK", "text/html; charset=utf-8", PAGE_A.to_owned()),
-        "/ashow" => ("200 OK", "text/html; charset=utf-8", PAGE_ASHOW.to_owned()),
-        "/b" => ("200 OK", "text/html; charset=utf-8", PAGE_B.to_owned()),
+    let (status, content_type, body, cache_control): (&str, &str, String, &str) = match path.as_str() {
+        "/favicon.ico" => ("204 No Content", "text/plain", String::new(), "no-cache"),
+        "/a" => ("200 OK", "text/html; charset=utf-8", PAGE_A.to_owned(), "no-cache"),
+        "/ashow" => ("200 OK", "text/html; charset=utf-8", PAGE_ASHOW.to_owned(), "no-cache"),
+        "/b" => ("200 OK", "text/html; charset=utf-8", PAGE_B.to_owned(), "no-cache"),
         "/c" => (
             "200 OK",
             "text/html; charset=utf-8",
             simple_page("page-c", "c"),
+            "no-cache",
         ),
         "/d" => (
             "200 OK",
             "text/html; charset=utf-8",
             simple_page("page-d", "d"),
+            "no-cache",
         ),
-        "/timer" => ("200 OK", "text/html; charset=utf-8", PAGE_TIMER.to_owned()),
-        "/leak" => ("200 OK", "text/plain; charset=utf-8", "leak".to_owned()),
+        "/timer" => ("200 OK", "text/html; charset=utf-8", PAGE_TIMER.to_owned(), "no-cache"),
+        "/leak" => ("200 OK", "text/plain; charset=utf-8", "leak".to_owned(), "no-cache"),
         "/slow" => {
             thread::sleep(Duration::from_millis(1200));
-            ("200 OK", "text/plain; charset=utf-8", "slow".to_owned())
+            ("200 OK", "text/plain; charset=utf-8", "slow".to_owned(), "no-cache")
         }
-        "/post" => ("200 OK", "text/html; charset=utf-8", PAGE_POST.to_owned()),
+        "/post" => ("200 OK", "text/html; charset=utf-8", PAGE_POST.to_owned(), "no-cache"),
+        "/nostore" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            simple_page("page-nostore", "nostore"),
+            "no-store",
+        ),
         "/full" => (
             "200 OK",
             "text/html; charset=utf-8",
             PAGE_FULLSCREEN.to_owned(),
+            "no-cache",
         ),
         "/iframe" => (
             "200 OK",
             "text/html; charset=utf-8",
             PAGE_IFRAME_LIFE.to_owned(),
+            "no-cache",
         ),
-        "/refuse" => ("200 OK", "text/html; charset=utf-8", PAGE_REFUSE.to_owned()),
+        "/refuse" => ("200 OK", "text/html; charset=utf-8", PAGE_REFUSE.to_owned(), "no-cache"),
         "/fetchbusy" => (
             "200 OK",
             "text/html; charset=utf-8",
             PAGE_FETCH_BUSY.to_owned(),
+            "no-cache",
         ),
-        "/name-a" | "/name-b" => ("200 OK", "text/html; charset=utf-8", PAGE_NAME.to_owned()),
-        "/push" => ("200 OK", "text/html; charset=utf-8", PAGE_PUSH.to_owned()),
-        "/clock" => ("200 OK", "text/html; charset=utf-8", PAGE_CLOCK.to_owned()),
+        "/name-a" | "/name-b" => ("200 OK", "text/html; charset=utf-8", PAGE_NAME.to_owned(), "no-cache"),
+        "/push" => ("200 OK", "text/html; charset=utf-8", PAGE_PUSH.to_owned(), "no-cache"),
+        "/clock" => ("200 OK", "text/html; charset=utf-8", PAGE_CLOCK.to_owned(), "no-cache"),
         _ => (
             "404 Not Found",
             "text/plain; charset=utf-8",
             "not found".to_owned(),
+            "no-store",
         ),
     };
+    // Pages are intentionally cacheable: bfcache must not apply to
+    // `Cache-Control: no-store` responses (covered by a dedicated test).
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nCache-Control: {cache_control}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
@@ -1065,6 +1079,29 @@ fn post_document_is_not_cached_on_back() {
     );
     assert_eq!(h.eval("String(window.sessionMark)"), "post-fresh");
     assert_eq!(fixture.hits("/post"), 2);
+}
+
+#[test]
+fn no_store_document_is_not_cached_on_back() {
+    let fixture = Fixture::start();
+    let url_nostore = format!("{}/nostore", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_nostore);
+    h.wait_title("page-nostore");
+    h.settle();
+    assert_eq!(fixture.hits("/nostore"), 1);
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    assert_eq!(fixture.hits("/nostore"), 1);
+    h.back();
+    h.wait_title("page-nostore");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/nostore"),
+        2,
+        "a Cache-Control: no-store document must not be page-cached; Back reloads it"
+    );
+    assert_eq!(fixture.hits("/nostore"), 2);
 }
 
 #[test]

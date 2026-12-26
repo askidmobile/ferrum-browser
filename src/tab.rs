@@ -960,8 +960,15 @@ pub struct Tab {
     pub(super) next_document_generation: u64,
     /// HTTP method of the request that loaded the committed document.
     pub(super) document_method: String,
+    /// True when the committed document's response carried
+    /// `Cache-Control: no-store`; such a document must not enter the page cache.
+    pub(super) document_no_store: bool,
     /// HTTP method of the navigation request being installed right now.
     navigation_method: String,
+    /// True when the response for the navigation request being installed
+    /// carried `Cache-Control: no-store`; applied to `document_no_store` once
+    /// the new document commits.
+    navigation_no_store: bool,
     /// Document generation for which pagehide was already dispatched.
     pub(super) pagehide_emitted_gen: Option<u64>,
     /// True when the current document was restored from the in-process page
@@ -1568,6 +1575,8 @@ impl Tab {
             nav_generation: 0,
             next_document_generation: 0,
             document_method: String::from("GET"),
+            document_no_store: false,
+            navigation_no_store: false,
             navigation_method: String::from("GET"),
             pagehide_emitted_gen: None,
             restored_from_bfcache: false,
@@ -2780,6 +2789,7 @@ impl Tab {
         }
 
         self.navigation_method = req.method.clone();
+        self.navigation_no_store = false;
         if !from_history { self.save_history_scroll(); }
 
         if !from_history {
@@ -3763,6 +3773,7 @@ impl Tab {
         self.font_set = fonts::FontSet::default();
         self.redirect_entry(&final_url);
         self.document_method = self.navigation_method.clone();
+        self.document_no_store = self.navigation_no_store;
         let document_method = self.document_method.clone();
         if let Some(entry) = self.entries.get_mut(self.history_idx) {
             entry.method = document_method;
@@ -4939,6 +4950,14 @@ impl Tab {
                     self.http_version = resp.version;
                     self.navigation_network = Some((resp.timing, resp.status));
                     self.loaded_from_cache = resp.from_cache;
+                    // `Cache-Control: no-store` forbids retaining the document
+                    // for the back/forward page cache, like Chrome. Store it on
+                    // the pending navigation; `install_document` commits it.
+                    self.navigation_no_store = resp.header("cache-control").is_some_and(|value| {
+                        value.split(',').any(|part| {
+                            part.split('=').next().unwrap_or("").trim().eq_ignore_ascii_case("no-store")
+                        })
+                    });
                     let final_url = resp.final_url.clone();
                     let doc_origin = final_url.web_origin();
                     let mut policy = if let Some(ctx) = &self.frames.context {
