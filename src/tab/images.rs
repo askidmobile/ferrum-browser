@@ -1340,7 +1340,42 @@ mod stop_loading_tests {
         // Simulate 384 MiB - 1024 bytes already accounted for in retained images.
         tab.image_queue.bytes = 384 * 1024 * 1024 - 1024;
 
+        // Queue incremental image work (one connected <img> connect/attr hook
+        // and one script-visible source change) that Stop must discard.
+        let body = tab.doc().unwrap().body().unwrap();
+        let queued = tab
+            .js
+            .as_mut()
+            .unwrap()
+            .doc
+            .create_element("img", ferrum_html::Namespace::Html, vec![]);
+        tab.js
+            .as_mut()
+            .unwrap()
+            .doc
+            .set_attribute(queued, "src", "https://example.test/canceled.png");
+        tab.js
+            .as_mut()
+            .unwrap()
+            .doc
+            .append_child(body, queued);
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('p').setAttribute('sizes', '50vw')")
+            .unwrap();
+        assert!(tab.js.as_ref().unwrap().has_changed_images());
+
         tab.stop_loading();
+        {
+            let js = tab.js.as_mut().unwrap();
+            let (pending, overflow) = js.doc.take_pending_images();
+            assert!(pending.is_empty() && !overflow, "Stop must drain queued images");
+            assert!(
+                !js.has_changed_images(),
+                "Stop must drain pending image attr changes"
+            );
+        }
 
         assert!(tab.image_queue.lazy.is_empty());
         assert!(tab.image_queue.aliases.is_empty());
@@ -2172,6 +2207,83 @@ mod stop_loading_tests {
         assert!(
             wakes.load(Ordering::SeqCst) > 0,
             "net_waker must be invoked when a network task finishes"
+        );
+    }
+
+    #[test]
+    fn responsive_picture_reselects_before_layout_for_cached_breakpoint_source() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/picture.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 500., 400.);
+        tab.install_html_document(
+            url,
+            r#"<!doctype html><body style="margin:0"><picture><source media="(min-width: 750px)" srcset="https://example.test/large.png 2x"><img id="photo" src="https://example.test/small.png"></picture></body>"#.into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab.stop_loading();
+        // Both resources are already decoded, so switching to the large one
+        // produces no decode event that could trigger a relayout.
+        tab.decoded_image(
+            "https://example.test/small.png".into(),
+            Some(ImageResource::from(RgbaImage::new(20, 12))),
+        );
+        tab.decoded_image(
+            "https://example.test/large.png".into(),
+            Some(ImageResource::from(RgbaImage::new(80, 48))),
+        );
+        let _ = tab.js.as_mut().unwrap().changed_images();
+        tab.js.as_mut().unwrap().flush_image_events();
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+        let img = tab.doc().unwrap().get_element_by_id("photo").unwrap();
+        let selected_key = |tab: &Tab| {
+            tab.doc()
+                .unwrap()
+                .image_sources
+                .get(&img)
+                .map(|s| s.key().to_owned())
+        };
+        assert!(
+            selected_key(&tab).is_some_and(|k| k.ends_with("small.png")),
+            "500px viewport selects the fallback source"
+        );
+        let small_width = tab.layout.as_ref().unwrap().node_bounds[&img].width;
+        assert!(
+            (small_width - 20.).abs() < 0.1,
+            "layout must use the small intrinsic width, got {small_width}"
+        );
+
+        // Resize across the breakpoint. Selection must happen before layout
+        // so the box is sized from the large resource in the same pass.
+        tab.set_viewport(800., 400., false);
+        tab.ensure_layout(&mut fonts);
+        assert!(
+            selected_key(&tab).is_some_and(|k| k.ends_with("large.png")),
+            "800px viewport selects the matching <source>"
+        );
+        let large_width = tab.layout.as_ref().unwrap().node_bounds[&img].width;
+        assert!(
+            (large_width - 40.).abs() < 0.1,
+            "2x large intrinsic width must be used by this layout pass, got {large_width}"
+        );
+        assert!(
+            tab.js.as_ref().unwrap().has_pending_image_events(),
+            "switching to an already-decoded candidate still queues its load event"
+        );
+
+        // Zoom shrinks the CSS viewport (800 / 2 = 400 < 750) and switches back.
+        tab.set_zoom(2.0);
+        tab.ensure_layout(&mut fonts);
+        assert!(
+            selected_key(&tab).is_some_and(|k| k.ends_with("small.png")),
+            "zoomed viewport falls back below the breakpoint"
+        );
+        let zoomed_width = tab.layout.as_ref().unwrap().node_bounds[&img].width;
+        assert!(
+            (zoomed_width - 20.).abs() < 0.1,
+            "layout must reflect the small source after zoom, got {zoomed_width}"
         );
     }
 }

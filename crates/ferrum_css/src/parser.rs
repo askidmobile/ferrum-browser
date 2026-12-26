@@ -634,7 +634,7 @@ impl Stylesheet {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MediaViewport {
     pub width: f32,
     pub height: f32,

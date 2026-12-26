@@ -2209,36 +2209,71 @@ impl Tab {
     }
 
     fn scan_eager_images(&mut self) {
-        let (new_imgs, has_changed, key) = {
-            let Some(js) = self.js.as_ref() else {
+        let Some(key) = self.js.as_ref().map(|js| self.scan_key(js)) else {
+            return;
+        };
+        let media_changed = self.last_eager_image_scan.is_none_or(|prev| {
+            prev.epoch != key.epoch
+                || prev.viewport_w != key.viewport_w
+                || prev.viewport_h != key.viewport_h
+                || prev.zoom != key.zoom
+                || prev.dark_mode != key.dark_mode
+                || prev.reduced_motion != key.reduced_motion
+                || prev.js_enabled != key.js_enabled
+        });
+        let mut new_imgs = {
+            let Some(js) = self.js.as_mut() else {
                 return;
             };
-            // Re-running the whole-arena `<img>` walk on every class/style
-            // toggle costs O(nodes) per frame on large pages. The scan key
-            // advances for structural/text/other-attribute mutations and for
-            // the media inputs that select `<picture><source media>` sources;
-            // `changed_images()` is still checked every pass.
-            let key = self.scan_key(js);
-            let changed = js.has_changed_images();
-            if !changed && self.last_eager_image_scan == Some(key) {
-                return;
-            }
-            let mut imgs = Vec::new();
-            for node in &js.doc.nodes {
-                let nid = node.id;
-                let Some(el) = js.doc.as_element(nid) else {
-                    continue;
-                };
-                if el.tag_name == "img" && js.doc.composed_root(nid) == js.doc.root() {
-                    imgs.push(nid);
+            // The arena hands over only `<img>` elements that were created,
+            // connected, or had source-affecting attributes changed since the
+            // last drain (full `NodeId`s, so a reused slot arrives with its new
+            // generation). A whole-arena pass is only the safety net for a
+            // bounded-queue overflow and for media-input changes below.
+            let (pending, overflow) = js.doc.take_pending_images();
+            let root = js.doc.root();
+            let mut imgs: Vec<NodeId> = pending
+                .into_iter()
+                .filter(|&nid| js.doc.composed_root(nid) == root)
+                .collect();
+            if overflow {
+                for node in &js.doc.nodes {
+                    let nid = node.id;
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img")
+                        && js.doc.composed_root(nid) == root
+                    {
+                        imgs.push(nid);
+                    }
                 }
             }
-            (imgs, changed, key)
+            // Attribute-driven changes from script (`image_attr_changed`) are
+            // merged here, before deduplication, so the same node is selected
+            // once per drain instead of twice through `select_images`.
+            imgs.extend(js.changed_images());
+            // Theme, reduced-motion, viewport, scripting mode and document
+            // epoch changes select `<picture><source media>` / `srcset`
+            // sources without touching the DOM. Re-run discovery for every
+            // connected image when they change; pure DOM mutations are already
+            // covered by the incremental queue above.
+            if media_changed {
+                for node in &js.doc.nodes {
+                    let nid = node.id;
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img")
+                        && js.doc.composed_root(nid) == root
+                    {
+                        imgs.push(nid);
+                    }
+                }
+            }
+            imgs
         };
         self.last_eager_image_scan = Some(key);
-        if !new_imgs.is_empty() || has_changed {
-            self.select_images(new_imgs);
+        if new_imgs.is_empty() {
+            return;
         }
+        new_imgs.sort_unstable();
+        new_imgs.dedup();
+        self.select_images(new_imgs);
     }
 
     pub fn doc(&self) -> Option<&Document> {
@@ -2574,6 +2609,10 @@ impl Tab {
             js.stop_modules();
             js.cancel_all_requests_for_stop();
             js.frames.waiting = 0;
+            // Drop incremental image work queued before Stop; the document is
+            // settled and must not select stale nodes on a later layout pass.
+            let _ = js.doc.take_pending_images();
+            let _ = js.changed_images();
             if !was_complete {
                 js.set_ready_state("complete");
             }
@@ -3900,7 +3939,6 @@ impl Tab {
         let mut blocked_script_warnings: Vec<String> = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
-        let mut image_nodes = Vec::new();
         let mut favicon_url: Option<Url> = None;
         let mut autofocus_node: Option<NodeId> = None;
 
@@ -4059,7 +4097,7 @@ impl Tab {
                         }
                     }
                 }
-                "img" => image_nodes.push(nid),
+                "img" => {}
                 "input" | "textarea" => {
                     if autofocus_node.is_none()
                         && el.get_attr("autofocus").is_some()
@@ -4727,6 +4765,31 @@ impl Tab {
         for req in sprite_requests {
             self.spawn_net_task(req, NetResourceKind::SvgSprite);
         }
+        // The parser's connect hook queued every `<img>` already; sync scripts
+        // executed above may have queued more. Drain once instead of scanning
+        // `active_elements` a second time and selecting each image twice.
+        let mut image_nodes = Vec::new();
+        if let Some(js) = self.js.as_mut() {
+            let root = js.doc.root();
+            let (pending, overflow) = js.doc.take_pending_images();
+            image_nodes.extend(
+                pending
+                    .into_iter()
+                    .filter(|&nid| js.doc.composed_root(nid) == root),
+            );
+            if overflow {
+                for (nid, _) in js.doc.active_elements(self.js_enabled) {
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img") {
+                        image_nodes.push(nid);
+                    }
+                }
+            }
+            // Script attribute changes (`new Image().src`, `img.setAttribute`)
+            // are merged before deduplication and selected once.
+            image_nodes.extend(js.changed_images());
+        }
+        image_nodes.sort_unstable();
+        image_nodes.dedup();
         self.select_images(image_nodes);
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
@@ -8086,6 +8149,9 @@ impl Tab {
             }
         }
         // Select sources now. The initial media queue opens after painting.
+        // `scan_eager_images` also re-scans every `<img>` when the media
+        // viewport (resize/zoom/theme/motion) or document epoch changed, so
+        // responsive `<picture><source media>` picks happen before layout.
         self.scan_eager_images();
         let Some(js) = &mut self.js else {
             return;
@@ -8398,13 +8464,12 @@ impl Tab {
         // Scan DOM for dynamically inserted `<img>`, `<object>`, and `<script src>` elements
         let mut pending_img_fetches: Vec<(String, Url)> = Vec::new();
         let mut pending_sprites = Vec::new();
-        let mut image_nodes = Vec::new();
         for (nid,_) in js.doc.active_elements(self.js_enabled) {
             let Some(el) = js.doc.as_element(nid) else {
                 continue;
             };
             match el.tag_name.as_str() {
-                "img" => image_nodes.push(nid),
+                "img" => {}
                 "input"
                     if el
                         .get_attr("type")
@@ -8718,7 +8783,10 @@ impl Tab {
             ));
             self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
-        self.select_images(image_nodes);
+        // `scan_eager_images` already selected every affected `<img>`
+        // (including responsive `<picture><source media>` picks when the media
+        // viewport changed) before style/layout; no post-layout full pass is
+        // needed.
         self.font_set.clear_coalesced();
         self.nearby_images();
         self.sync_rendered_image_animations(std::time::Instant::now());

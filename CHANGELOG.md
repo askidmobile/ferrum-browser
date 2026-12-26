@@ -20,6 +20,14 @@
 - `docs/NETWORKING_AND_SECURITY.md`: раздел «Кэш обработанных ресурсов» с лимитами, ключами, изоляцией и ограничениями.
 - Тесты: `tests/resource_cache_reuse.rs` (повторное использование между вкладками одного профиля и разными runtime, изоляция сессий/popup/iframe, SHA-256 и Vary/304/credentials/`no-store`, `clear_origin`/`clear_scope`, inline-скрипты, байтовый бюджет, `@import`, отклонение слишком большого изображения); документально зафиксировано ограничение Windows AppContainer (каждый документ — новый процесс, кэш между процессами не переносится).
 
+### CharacterData: `normalize`/`splitText` по DOM Standard, Range/Selection lifecycle и `selectionchange` (T-020, #143)
+
+- `crates/ferrum_js/src/character_data.rs`: `Text.splitText()` и `normalize()` следуют DOM Standard — создание/вставка нового Text, перенос границ live `Range` правой половины до замены `data`, сохранение первого Text-узла, `normalize()` не трогает сам `this` и `CDATASection`, корректный порядок mutation records и `oldValue`.
+- `crates/ferrum_js/src/dom_traversal_range.rs`, `selection.rs`, `editing.rs`: слоты `rt.ranges` освобождаются, переиспользуются и уплотняются при GC; временные диапазоны `editing`/clone/extract освобождаются явно; `DomTarget` разрешает `range_idx` при каждом обращении.
+- `crates/ferrum_js/src/frames/live.rs`, `frames.rs`, `realms.rs`: mirror-iframe переносит live `Range` дочернего runtime в одном `invoke` до detach, а при detach/GC/teardown освобождаются `SelectionState` и range-слоты удалённого документа.
+- `crates/ferrum_js/src/vm.rs`, `vm/timers.rs`, `selection.rs`: `selectionchange` доставляется после microtask checkpoint, не более одного документа за тик, повторные изменения коалесцируются.
+- Тесты: `tests/js_selection_and_character_data.rs` (нормализация с CDATA/doctype/пустыми и несколькими Text, порядок mutation records, mirrored normalize с Range, coalescing A→B, порядок Promise/MutationObserver/timer/`selectionchange`); зелёные `cargo check --workspace --locked`, `ferrum_js --lib` (354 passed), `js_selection_and_character_data` (20), `content_editable`, `iframe_realms`.
+
 ### Ускорение горячих путей страничного JS: RegExp, `Array.prototype.push` и `Function.prototype.call` (T-015)
 
 - `crates/ferrum_js/src/vm/patterns.rs`: встроенный RegExp читает `flags`, `exec`, `lastIndex` и `@@match` без полного Get/Set, когда прототип не переопределён (`builtin_flags`, `is_regex`, `uses_builtin_exec`, `read_index`/`write_index`); переопределения через `RegExp.prototype` и пользовательские объекты идут общим путём.
