@@ -1,5 +1,19 @@
 //! Text clipboard operations are delegated to the browser. Only a trusted
 //! copy, cut or paste shortcut may substitute the native editing action.
+//!
+//! Scope: the page-visible clipboard API (`navigator.clipboard`,
+//! `execCommand('copy'|'cut'|'paste')`) is granted only to the top-level
+//! document of a renderer. Iframes — both host-managed child `Tab`s and
+//! in-heap child realms — never receive a trusted shortcut grant here
+//! (`allow_clipboard` is false outside the top document, host-managed child
+//! runtimes carry `frames.parent_frame_node` and `begin`/`authorizes`/`request`
+//! refuse embedded runtimes and `realms.current != 0`), so their calls fail
+//! closed with `NotAllowedError`.
+//! Permissions-Policy `clipboard-read` / `clipboard-write` therefore only
+//! narrow what the top document may do; inheritance through `<iframe allow>`
+//! exists as defense in depth (a denial propagates, it is never a promise of
+//! delegation to the child). Native browser Ctrl+C/X/V editing is a
+//! browser-level action and is deliberately not gated by this policy.
 use super::{idl, throw_dom_exception};
 use crate::value::{JsVal, ObjId, ObjectKind, PromiseState};
 use crate::vm::JsRuntime;
@@ -27,21 +41,36 @@ impl Shortcut {
         rt.realms.current == 0
             && rt.realms.caller == 0
             && !rt.frames.opaque
+            && rt.frames.parent_frame_node.is_none()
             && rt.http_client.renderer.is_some()
             && crate::webcrypto::is_secure_context(rt)
             && rt.clipboard_allowed(write)
             && rt.events.clipboard.as_ref().is_some_and(|s| {
                 !s.used
                     && s.write == write
-                    && s.request.is_none()
                     && rt.events.sole_dispatch(s.event)
             })
     }
 
     /// Marks the grant as spent after a synchronous `execCommand` operation.
-    pub(crate) fn consume(rt: &mut JsRuntime) {
-        if let Some(shortcut) = rt.events.clipboard.as_mut() {
+    /// Only a shortcut for the same direction is spent: a `copy` command must
+    /// not steal the grant of an in-flight Ctrl+V (and vice versa). A pending
+    /// `navigator.clipboard` promise shares this one-shot grant and is rejected
+    /// instead of performing a second IPC operation at `finish`.
+    pub(crate) fn consume(rt: &mut JsRuntime, write: bool) {
+        let pending = {
+            let Some(shortcut) = rt.events.clipboard.as_mut() else {
+                return;
+            };
+            if shortcut.write != write {
+                return;
+            }
             shortcut.used = true;
+            shortcut.request.take()
+        };
+        if let Some((promise, _)) = pending {
+            let err = throw_dom_exception(rt, 0, "NotAllowedError");
+            rt.settle_promise(promise, err, true);
         }
     }
 }
@@ -66,6 +95,7 @@ impl JsRuntime {
 pub(super) fn begin(rt: &mut JsRuntime, event: ObjId, key: &str) {
     if rt.realms.current != 0
         || rt.frames.opaque
+        || rt.frames.parent_frame_node.is_some()
         || rt.events.clipboard.is_some()
         || rt.http_client.renderer.is_none()
         || !crate::webcrypto::is_secure_context(rt)
@@ -95,6 +125,15 @@ pub(crate) fn finish(rt: &mut JsRuntime, event: ObjId, prevented: bool) {
     let Some(shortcut) = rt.events.clipboard.take_if(|s| s.event == event) else {
         return;
     };
+    // If the one-shot grant was already spent by `execCommand`, any pending
+    // request must be rejected instead of issuing a second IPC write/read.
+    if shortcut.used {
+        if let Some((promise, _)) = shortcut.request {
+            let err = throw_dom_exception(rt, 0, "NotAllowedError");
+            rt.settle_promise(promise, err, true);
+        }
+        return;
+    }
     let Some((promise, text)) = shortcut.request else {
         return;
     };
@@ -130,6 +169,7 @@ fn request(rt: &mut JsRuntime, this: JsVal, data: Option<&JsVal>) -> Result<ObjI
     let text = data.map(|v| rt.checked_text(v)).transpose()?;
     if rt.realms.current != 0
         || rt.realms.caller != 0
+        || rt.frames.parent_frame_node.is_some()
         || text
             .as_ref()
             .is_some_and(|s| s.len() > MAX_TEXT || s.contains('\0'))

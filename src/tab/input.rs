@@ -254,6 +254,11 @@ impl Tab {
             Key::Char('c' | 'x') => Some("clipboard-write"),
             _ => None,
         };
+        // Top-level document only: iframes (host-managed child Tabs with a
+        // frame context, and in-heap realms mirrored without `allow_clipboard`)
+        // never receive a trusted clipboard shortcut grant. Permissions-Policy
+        // inheritance only propagates denials as defense in depth; it never
+        // delegates the page-visible clipboard API into a frame.
         let allow_clipboard = kind == "keydown" && mods.ctrl && !mods.alt && !repeat
             && self.frames.context.is_none() && self.popup_sandbox.is_none()
             && !js.doc.get_attribute(target, "type").is_some_and(|s| s.eq_ignore_ascii_case("password"))
@@ -1167,10 +1172,15 @@ impl Tab {
             }
             }
         }
+        // Native Ctrl+C/X/V defaults are browser-level user actions and are
+        // intentionally NOT gated by Permissions-Policy clipboard-read/write:
+        // that policy only governs the page-visible clipboard API (tested by
+        // tests/page_input.rs::native_clipboard_shortcuts_are_not_blocked_by_permissions_policy).
         if mods.ctrl && !mods.alt && matches!(key, Key::Char('c' | 'x' | 'v')) {
             let fallback = self.selected_text_str().to_owned();
             let mut handled = false;
             let mut repaint = false;
+            let mut cut_failed = false;
             if key == Key::Char('v') {
                 if let Some(text) = get_clipboard(&self.http)
                     && let Some(js) = &mut self.js
@@ -1214,11 +1224,15 @@ impl Tab {
                         Some(text) => set_clipboard(&self.http, &text),
                         None => false,
                     };
-                    if should_delete
-                        && wrote
-                        && let Some(js) = &mut self.js
-                    {
-                        ferrum_js::clipboard_default_cut(js);
+                    if should_delete {
+                        // Explicit contract: Ctrl+X reports handled only if the
+                        // cut completed. When the write failed or `beforeinput`
+                        // canceled / moved the selection, the clipboard may
+                        // already hold the text but the key is reported false.
+                        cut_failed = !wrote;
+                        if wrote && let Some(js) = &mut self.js {
+                            cut_failed = !ferrum_js::clipboard_default_cut(js);
+                        }
                     }
                     repaint = true;
                 }
@@ -1228,7 +1242,7 @@ impl Tab {
                 if repaint {
                     self.needs_repaint = true;
                 }
-                return true;
+                return !cut_failed;
             }
         }
         if mods.ctrl || mods.alt {
@@ -1296,6 +1310,9 @@ impl Tab {
             return false;
         };
         let cancelled = if let Some(target) = Self::mirror_key_target(js, realm) {
+            // Deliberately leaves `allow_clipboard` false: in-heap iframe realms
+            // must fail closed for the page-visible clipboard API even when the
+            // parent document's policy would allow clipboard features.
             dispatch_dom_event(
                 js,
                 Some(target),

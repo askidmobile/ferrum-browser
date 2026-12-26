@@ -1586,8 +1586,10 @@ pub(crate) fn active_realm_for_node(rt: &JsRuntime, nid: NodeId) -> Option<Realm
     }
 }
 
-/// Returns whether `doc_nid` is an active document allowed to enter fullscreen.
-pub(crate) fn document_allows_fullscreen(rt: &JsRuntime, doc_nid: NodeId) -> bool {
+/// Returns whether `doc_nid` is an active document whose in-heap iframe
+/// ancestor chain permits `feature` via container `allow` attributes
+/// (`allowfullscreen` also affects `fullscreen`).
+pub(crate) fn document_allows_feature(rt: &JsRuntime, doc_nid: NodeId, feature: &str) -> bool {
     if doc_nid == rt.doc.root() {
         return true;
     }
@@ -1607,7 +1609,7 @@ pub(crate) fn document_allows_fullscreen(rt: &JsRuntime, doc_nid: NodeId) -> boo
             if !crate::fullscreen::iframe_attr_allows_same_origin(
                 allow_attr.as_deref(),
                 allow_fs,
-                "fullscreen",
+                feature,
                 &rt.base_url.web_origin(),
             ) {
                 return false;
@@ -1621,17 +1623,28 @@ pub(crate) fn document_allows_fullscreen(rt: &JsRuntime, doc_nid: NodeId) -> boo
     false
 }
 
+/// Returns whether `doc_nid` is an active document allowed to enter fullscreen.
+pub(crate) fn document_allows_fullscreen(rt: &JsRuntime, doc_nid: NodeId) -> bool {
+    document_allows_feature(rt, doc_nid, "fullscreen")
+}
+
 impl JsRuntime {
     /// Returns whether an active realm (including its ancestor in-heap iframe
-    /// chain) permits `fullscreen` via container `allow`/`allowfullscreen`.
-    pub fn realm_allows_fullscreen(&self, realm: u16) -> bool {
+    /// chain) permits `feature` via container `allow` attributes.
+    pub fn realm_allows_feature(&self, realm: u16, feature: &str) -> bool {
         if realm == 0 {
             return true;
         }
         let Some(meta) = self.realms.meta(realm).filter(|m| m.active) else {
             return false;
         };
-        document_allows_fullscreen(self, meta.document_root)
+        document_allows_feature(self, meta.document_root, feature)
+    }
+
+    /// Returns whether an active realm (including its ancestor in-heap iframe
+    /// chain) permits `fullscreen` via container `allow`/`allowfullscreen`.
+    pub fn realm_allows_fullscreen(&self, realm: u16) -> bool {
+        self.realm_allows_feature(realm, "fullscreen")
     }
 }
 

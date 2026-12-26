@@ -1421,7 +1421,12 @@ fn range_clone_or_extract(
     idx: usize,
     extract: bool,
 ) -> Result<NodeId, JsVal> {
-    let r = rt.ranges[idx].clone();
+    let Some(r) = rt.ranges.get(idx).cloned() else {
+        return Err(rt.throw_str("TypeError: invalid range index"));
+    };
+    if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
+        return Err(rt.throw_str("TypeError: range endpoints are detached"));
+    }
     let owner = if matches!(rt.doc.nodes[r.start_container.0].kind, NodeKind::Document) {
         r.start_container
     } else {
@@ -1734,7 +1739,9 @@ pub(crate) fn clone_range_fragment(rt: &mut JsRuntime, idx: usize) -> Result<Nod
 /// Extract (delete) the contents of a live range with the same live-range
 /// notifications as `Range.deleteContents()`.
 pub(crate) fn delete_range_contents(rt: &mut JsRuntime, idx: usize) -> Result<(), JsVal> {
-    let before = rt.ranges[idx].clone();
+    let Some(before) = rt.ranges.get(idx).cloned() else {
+        return Err(rt.throw_str("TypeError: invalid range index"));
+    };
     let _ = range_clone_or_extract(rt, idx, true)?;
     if rt.ranges[idx] != before {
         crate::selection::notify_range_changed(rt, idx);
@@ -1757,4 +1764,102 @@ pub(crate) fn insert_node_at_range(
     }
     rt.dom_mutated = true;
     Ok(())
+}
+
+#[cfg(test)]
+mod range_temp_tests {
+    use super::*;
+    use crate::JsRuntime;
+    use ferrum_html::{NodeId, parse_html};
+    use ferrum_net::{HttpClient, Url};
+
+    fn eval(rt: &mut JsRuntime, src: &str) -> String {
+        let v = rt.eval_script(src).expect("script should succeed");
+        rt.val_to_string(&v)
+    }
+
+    #[test]
+    fn clone_and_delete_range_temporaries_are_released_and_errors_do_not_leak() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<!doctype html><body><div id="host"><p id="p">Hello <b id="b">big</b> world</p></div><div id="host2"><p id="p2">Second <i>part</i></p></div></body>"#,
+            ),
+            Url::parse("https://example.test/page.html").unwrap(),
+            HttpClient::new(),
+        );
+        eval(
+            &mut rt,
+            r#"
+            window.r = document.createRange();
+            const t = document.getElementById('p').firstChild;
+            const t2 = document.getElementById('p2').firstChild;
+            r.setStart(t, 2);
+            r.setEnd(t2, 3);
+            "#,
+        );
+        let baseline = rt.ranges.len();
+        assert_eq!(
+            eval(&mut rt, "r.cloneContents().textContent"),
+            "llo big worldSec"
+        );
+        assert_eq!(
+            rt.ranges.len(),
+            baseline,
+            "cloneContents leaked temporary RangeState entries"
+        );
+        assert_eq!(
+            eval(&mut rt, "r.extractContents().textContent"),
+            "llo big worldSec"
+        );
+        assert_eq!(
+            rt.ranges.len(),
+            baseline,
+            "extractContents leaked temporary RangeState entries"
+        );
+        assert_eq!(eval(&mut rt, "r.deleteContents(); 1"), "1");
+        assert_eq!(
+            rt.ranges.len(),
+            baseline,
+            "deleteContents leaked temporary RangeState entries"
+        );
+
+        // Valid single-node text range: temporary list stays untouched.
+        eval(
+            &mut rt,
+            r#"
+            window.p = document.getElementById('p');
+            p.textContent = 'Hello world';
+            r.setStart(p.firstChild, 0);
+            r.setEnd(p.firstChild, 5);
+            "#,
+        );
+        let baseline = rt.ranges.len();
+        assert_eq!(eval(&mut rt, "r.cloneContents().textContent"), "Hello");
+        assert_eq!(eval(&mut rt, "p.textContent"), "Hello world");
+        assert_eq!(eval(&mut rt, "r.deleteContents(); p.textContent"), " world");
+        assert_eq!(rt.ranges.len(), baseline);
+
+        // Error branches return Err without appending or truncating unrelated
+        // live range entries: out-of-bounds index and invalid/detached nodes.
+        assert!(clone_range_fragment(&mut rt, 99).is_err());
+        assert!(delete_range_contents(&mut rt, 99).is_err());
+        assert_eq!(rt.ranges.len(), baseline);
+        rt.ranges.push(RangeState {
+            start_container: NodeId(usize::MAX),
+            start_offset: 0,
+            end_container: NodeId(usize::MAX),
+            end_offset: 0,
+        });
+        let stale = rt.ranges.len() - 1;
+        assert!(clone_range_fragment(&mut rt, stale).is_err());
+        assert!(delete_range_contents(&mut rt, stale).is_err());
+        assert_eq!(
+            rt.ranges.len(),
+            stale + 1,
+            "failed clone/delete must not append temporaries"
+        );
+        assert_eq!(rt.ranges[stale].start_container, NodeId(usize::MAX));
+        rt.ranges.truncate(baseline);
+        assert_eq!(rt.ranges.len(), baseline);
+    }
 }

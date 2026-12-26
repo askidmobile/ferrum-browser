@@ -1324,10 +1324,14 @@ pub fn clipboard_input_transfer(rt: &mut JsRuntime, text: &str) -> ObjId {
 }
 
 /// Common preconditions for any system clipboard access from script.
+/// Clipboard API access is deliberately top-level-only: a host-managed child
+/// `Tab` has `parent_frame_node` set, and in-heap realms already fail the
+/// realm checks below. Permissions-Policy only narrows this decision.
 fn clipboard_available(rt: &JsRuntime) -> bool {
     rt.realms.current == 0
         && rt.realms.caller == 0
         && !rt.frames.opaque
+        && rt.frames.parent_frame_node.is_none()
         && rt.http_client.renderer.is_some()
         && crate::webcrypto::is_secure_context(rt)
 }
@@ -1341,19 +1345,38 @@ fn clipboard_read_grant(rt: &JsRuntime) -> bool {
         && crate::web_apis::clipboard::Shortcut::authorizes(rt, false)
 }
 
-/// Writes may use a trusted copy/cut shortcut or transient user activation.
-fn clipboard_write_grant(rt: &JsRuntime) -> bool {
-    clipboard_available(rt)
-        && rt.clipboard_allowed(true)
-        && (rt.fullscreen.transient()
-            || crate::web_apis::clipboard::Shortcut::authorizes(rt, true))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipboardWriteGrant {
+    Shortcut,
+    Transient,
 }
 
-/// One trusted gesture authorizes exactly one clipboard operation: the
-/// shortcut grant and any transient activation are both spent.
-fn consume_clipboard_grant(rt: &mut JsRuntime) {
-    crate::web_apis::clipboard::Shortcut::consume(rt);
-    rt.fullscreen.consume_transient();
+/// Writes may use a trusted copy/cut shortcut or transient user activation.
+/// A trusted shortcut wins when both are present; transient activation is
+/// reported only when it is actually the source of permission.
+fn clipboard_write_grant(rt: &JsRuntime) -> Option<ClipboardWriteGrant> {
+    if !clipboard_available(rt) || !rt.clipboard_allowed(true) {
+        return None;
+    }
+    if crate::web_apis::clipboard::Shortcut::authorizes(rt, true) {
+        Some(ClipboardWriteGrant::Shortcut)
+    } else if rt.fullscreen.transient() {
+        Some(ClipboardWriteGrant::Transient)
+    } else {
+        None
+    }
+}
+
+/// Spends only the grant that authorized the operation: a shortcut is
+/// direction-checked (and rejects any pending `navigator.clipboard` promise),
+/// transient activation is consumed only when it was the source.
+fn consume_write_grant(rt: &mut JsRuntime, grant: ClipboardWriteGrant) {
+    match grant {
+        ClipboardWriteGrant::Shortcut => {
+            crate::web_apis::clipboard::Shortcut::consume(rt, true);
+        }
+        ClipboardWriteGrant::Transient => rt.fullscreen.consume_transient(),
+    }
 }
 
 fn read_clipboard_ipc(rt: &JsRuntime) -> Option<String> {
@@ -1379,16 +1402,33 @@ fn write_clipboard_ipc(rt: &JsRuntime, text: &str) -> bool {
 }
 
 fn command_copy(rt: &mut JsRuntime, cut: bool) -> bool {
-    if !clipboard_write_grant(rt) {
+    if rt.events.clipboard_command {
         return false;
     }
-    // Spend the activation/shortcut before dispatching `copy`/`cut` so a
-    // handler cannot re-enter the command for a second write.
-    consume_clipboard_grant(rt);
+    let Some(grant) = clipboard_write_grant(rt) else {
+        return false;
+    };
+    rt.events.clipboard_command = true;
+    let outcome = command_copy_inner(rt, cut, grant);
+    rt.events.clipboard_command = false;
+    outcome
+}
+
+fn command_copy_inner(
+    rt: &mut JsRuntime,
+    cut: bool,
+    grant: ClipboardWriteGrant,
+) -> bool {
     let result = clipboard_copy_event(rt, cut, "");
     if result.prevented && !result.modified {
+        // The page canceled the clipboard event without replacing its data:
+        // report success and spend the one-shot grant, but issue no IPC write.
+        consume_write_grant(rt, grant);
         return true;
     }
+    // Cheap validations before spending the one-shot grant: an unsuccessful
+    // copy/cut (nothing selected, no editable context, only non-text content
+    // such as an `<img>`, or oversized/unsafe text) keeps the activation.
     if !result.has_selection && !result.editable && !result.modified {
         return false;
     }
@@ -1398,31 +1438,49 @@ fn command_copy(rt: &mut JsRuntime, cut: bool) -> bool {
     if result.plain.is_empty() && !result.modified {
         return false;
     }
-    // Write first. A cut only removes the selection once the clipboard write
-    // actually succeeded, so a failed write (or a selection with no text,
-    // such as an `<img>`) never destroys content.
     if result.plain.len() > MAX_CLIPBOARD_TEXT || result.plain.contains('\0') {
         return false;
     }
+    // Write first. A cut only removes the selection once the clipboard write
+    // actually succeeded, so a failed write (or a selection with no text,
+    // such as an `<img>`) never destroys content.
     if !write_clipboard_ipc(rt, &result.plain) {
         return false;
     }
+    consume_write_grant(rt, grant);
     if cut && !result.prevented && result.editable {
-        let _ = clipboard_default_cut(rt);
+        // Explicit contract: `execCommand('cut')` returns true only when the
+        // selection was actually removed. The clipboard write already
+        // happened; a canceled `beforeinput` or a selection shift keeps the
+        // content in place and reports false.
+        if !clipboard_default_cut(rt) {
+            return false;
+        }
     }
     true
 }
 
 fn command_paste(rt: &mut JsRuntime) -> bool {
+    if rt.events.clipboard_command {
+        return false;
+    }
     if !has_editable_context(rt) {
         return false;
     }
     if !clipboard_read_grant(rt) {
         return false;
     }
-    // Spend the read grant before dispatching `paste` so a handler cannot
-    // issue a second read.
-    consume_clipboard_grant(rt);
+    rt.events.clipboard_command = true;
+    let outcome = command_paste_inner(rt);
+    rt.events.clipboard_command = false;
+    outcome
+}
+
+fn command_paste_inner(rt: &mut JsRuntime) -> bool {
+    // Spend the read grant before the IPC read and `paste` dispatch so a
+    // handler cannot issue a second read. Reads are shortcut-only; transient
+    // activation is not consumed by a read.
+    crate::web_apis::clipboard::Shortcut::consume(rt, false);
     let Some(text) = read_clipboard_ipc(rt) else {
         return false;
     };

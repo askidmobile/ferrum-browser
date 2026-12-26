@@ -361,8 +361,11 @@ impl PermissionsPolicy {
         let mut features: HashSet<String> = HashSet::new();
         features.insert(String::from("fullscreen"));
         features.insert(String::from("cross-origin-isolated"));
-        // Clipboard features are default-allowed only for same-origin
-        // descendants; a parent policy or `allow` attribute may deny them.
+        // Clipboard features participate in policy inheritance only so an
+        // ancestor denial propagates as defense in depth. They never delegate
+        // clipboard access into a frame: the page-visible clipboard API is
+        // top-level-only (`web_apis/clipboard.rs`), so iframe calls fail closed
+        // even when their computed policy allows the feature.
         features.insert(String::from("clipboard-read"));
         features.insert(String::from("clipboard-write"));
         for k in parent.directives.keys() {
