@@ -402,6 +402,7 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
         second.entries,
         third.entries
     );
+    page.wait_settled();
     assert_eq!(page.eval("document.documentElement.dataset.jsVersion"), "v2");
     assert_eq!(
         page.eval("getComputedStyle(document.body).color"),
@@ -426,6 +427,7 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
     assert_eq!(fourth.image_misses, third.image_misses);
     assert_eq!(fourth.style_misses, third.style_misses);
     assert_eq!(fourth.script_misses, third.script_misses);
+    page.wait_settled();
     assert_eq!(page.eval("document.documentElement.dataset.jsVersion"), "v2");
     assert!(server.hits("/site.css") >= 3);
     assert!(server.hits("/app.js") >= 3);

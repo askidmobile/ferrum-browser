@@ -16968,16 +16968,16 @@ mod resource_cache_tab_tests {
             )
             .unwrap();
         }
+        let stats = crate::resource_cache::stats_for_scope(scope);
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.script_hits, 0);
+        assert_eq!(stats.script_misses, 0);
         let key = format!("{doc}#inline-0");
         assert!(
             crate::resource_cache::lookup_inline_script(scope, &key, variant, &digest, big.len())
                 .is_none(),
             "a no-store/private document must not seed the shared cache"
         );
-        let stats = crate::resource_cache::stats_for_scope(scope);
-        assert_eq!(stats.entries, 0);
-        assert_eq!(stats.script_hits, 0);
-        assert_eq!(stats.script_misses, 0);
 
         let _ = crate::resource_cache::parse_inline_script(
             scope,
