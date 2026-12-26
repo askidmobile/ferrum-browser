@@ -28,6 +28,19 @@ impl Observations {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.active.iter().chain(&self.delivery).copied()
     }
+    /// Visits the DOM nodes held by registered observers. Kept separate from
+    /// `JsRuntime::collect_live_dom_nodes` because the observer payloads live
+    /// in the JS heap, not in a runtime table.
+    pub(crate) fn trace_nodes(&self, heap: &crate::value::HeapArena, mut visit: impl FnMut(NodeId)) {
+        for &id in self.active.iter().chain(self.delivery.iter()) {
+            if let Some(obj) = heap.get(id.0)
+                && obj.alive
+                && let ObjectKind::LayoutObserver(o) = &obj.kind
+            {
+                o.trace_nodes(&mut visit);
+            }
+        }
+    }
     pub fn pending(&self) -> bool {
         !self.delivery.is_empty() || (self.dirty || self.scroll_dirty) && !self.active.is_empty()
     }
@@ -146,6 +159,26 @@ pub struct Observer {
 }
 
 impl Observer {
+    /// Visits every DOM node this observer keeps observable: its targets, the
+    /// `IntersectionObserver` root, and the endpoints of queued entries. The
+    /// GC uses this instead of pinning every element while an observer exists.
+    pub(crate) fn trace_nodes(&self, mut visit: impl FnMut(NodeId)) {
+        if let Some(info) = &self.intersection
+            && let Some(root) = &info.root
+        {
+            visit(*root);
+        }
+        for target in &self.targets {
+            visit(target.node);
+        }
+        for entry in &self.pending {
+            match entry {
+                Entry::Resize(node, _, _) => visit(*node),
+                Entry::Intersection { node, .. } => visit(*node),
+            }
+        }
+    }
+
     #[inline]
     /// Returns `true` when this observer observes `ancestor` itself, any
     /// descendant of `ancestor` (including across shadow/slot trees), or uses

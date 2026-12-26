@@ -2167,36 +2167,71 @@ impl Tab {
     }
 
     fn scan_eager_images(&mut self) {
-        let (new_imgs, has_changed, key) = {
-            let Some(js) = self.js.as_ref() else {
+        let Some(key) = self.js.as_ref().map(|js| self.scan_key(js)) else {
+            return;
+        };
+        let media_changed = self.last_eager_image_scan.is_none_or(|prev| {
+            prev.epoch != key.epoch
+                || prev.viewport_w != key.viewport_w
+                || prev.viewport_h != key.viewport_h
+                || prev.zoom != key.zoom
+                || prev.dark_mode != key.dark_mode
+                || prev.reduced_motion != key.reduced_motion
+                || prev.js_enabled != key.js_enabled
+        });
+        let mut new_imgs = {
+            let Some(js) = self.js.as_mut() else {
                 return;
             };
-            // Re-running the whole-arena `<img>` walk on every class/style
-            // toggle costs O(nodes) per frame on large pages. The scan key
-            // advances for structural/text/other-attribute mutations and for
-            // the media inputs that select `<picture><source media>` sources;
-            // `changed_images()` is still checked every pass.
-            let key = self.scan_key(js);
-            let changed = js.has_changed_images();
-            if !changed && self.last_eager_image_scan == Some(key) {
-                return;
-            }
-            let mut imgs = Vec::new();
-            for node in &js.doc.nodes {
-                let nid = node.id;
-                let Some(el) = js.doc.as_element(nid) else {
-                    continue;
-                };
-                if el.tag_name == "img" && js.doc.composed_root(nid) == js.doc.root() {
-                    imgs.push(nid);
+            // The arena hands over only `<img>` elements that were created,
+            // connected, or had source-affecting attributes changed since the
+            // last drain (full `NodeId`s, so a reused slot arrives with its new
+            // generation). A whole-arena pass is only the safety net for a
+            // bounded-queue overflow and for media-input changes below.
+            let (pending, overflow) = js.doc.take_pending_images();
+            let root = js.doc.root();
+            let mut imgs: Vec<NodeId> = pending
+                .into_iter()
+                .filter(|&nid| js.doc.composed_root(nid) == root)
+                .collect();
+            if overflow {
+                for node in &js.doc.nodes {
+                    let nid = node.id;
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img")
+                        && js.doc.composed_root(nid) == root
+                    {
+                        imgs.push(nid);
+                    }
                 }
             }
-            (imgs, changed, key)
+            // Attribute-driven changes from script (`image_attr_changed`) are
+            // merged here, before deduplication, so the same node is selected
+            // once per drain instead of twice through `select_images`.
+            imgs.extend(js.changed_images());
+            // Theme, reduced-motion, viewport, scripting mode and document
+            // epoch changes select `<picture><source media>` / `srcset`
+            // sources without touching the DOM. Re-run discovery for every
+            // connected image when they change; pure DOM mutations are already
+            // covered by the incremental queue above.
+            if media_changed {
+                for node in &js.doc.nodes {
+                    let nid = node.id;
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img")
+                        && js.doc.composed_root(nid) == root
+                    {
+                        imgs.push(nid);
+                    }
+                }
+            }
+            imgs
         };
         self.last_eager_image_scan = Some(key);
-        if !new_imgs.is_empty() || has_changed {
-            self.select_images(new_imgs);
+        if new_imgs.is_empty() {
+            return;
         }
+        new_imgs.sort_unstable();
+        new_imgs.dedup();
+        self.select_images(new_imgs);
     }
 
     pub fn doc(&self) -> Option<&Document> {

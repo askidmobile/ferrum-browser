@@ -492,6 +492,98 @@ fn detached_dom_nodes_stay_alive_while_wrappers_or_observers_reference_them() {
 }
 
 #[test]
+fn layout_observers_pin_only_observed_targets_roots_and_pending_entries() {
+    let mut rt = runtime();
+    let observed = rt
+        .doc
+        .create_element("div", ferrum_html::Namespace::Html, vec![]);
+    let unrelated = rt
+        .doc
+        .create_element("div", ferrum_html::Namespace::Html, vec![]);
+    let io_root = rt
+        .doc
+        .create_element("section", ferrum_html::Namespace::Html, vec![]);
+    let io_target = rt
+        .doc
+        .create_element("p", ferrum_html::Namespace::Html, vec![]);
+    rt.doc.append_child(io_root, io_target);
+    let observed_wrapper = wrap_dom_node(&mut rt, observed);
+    let root_wrapper = wrap_dom_node(&mut rt, io_root);
+    let target_wrapper = wrap_dom_node(&mut rt, io_target);
+    rt.set_global("roTarget", observed_wrapper);
+    rt.set_global("ioRoot", root_wrapper);
+    rt.set_global("ioTarget", target_wrapper);
+    rt.eval_script(
+        r#"
+        globalThis.ro = new ResizeObserver(() => {});
+        ro.observe(roTarget);
+        roTarget = null;
+        globalThis.io = new IntersectionObserver(() => {}, { root: ioRoot });
+        io.observe(ioTarget);
+        ioRoot = null;
+        ioTarget = null;
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    assert!(
+        rt.doc.contains(observed),
+        "observed ResizeObserver target must stay alive"
+    );
+    assert!(
+        rt.doc.contains(io_root),
+        "IntersectionObserver root must stay alive"
+    );
+    assert!(
+        rt.doc.contains(io_target),
+        "observed IntersectionObserver target must stay alive"
+    );
+    assert!(
+        !rt.doc.contains(unrelated),
+        "unobserved detached element must be reclaimed while layout observers exist"
+    );
+    rt.eval_script("ro.disconnect(); io.disconnect(); ro = null; io = null;")
+        .unwrap();
+    rt.collect_garbage();
+    assert!(!rt.doc.contains(observed));
+    assert!(!rt.doc.contains(io_root));
+    assert!(!rt.doc.contains(io_target));
+}
+
+#[test]
+fn dom_implementation_keeps_its_document_reachable_for_gc() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        let sub = document.implementation.createHTMLDocument('held');
+        globalThis.__subDocRef = new WeakRef(sub);
+        globalThis.__heldImpl = sub.implementation;
+        sub = null;
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    let result = rt
+        .eval_script(
+            r#"
+            const alive = globalThis.__subDocRef.deref();
+            if (!alive) {
+                'freed';
+            } else {
+                const dt = globalThis.__heldImpl.createDocumentType('html', '', '');
+                [alive.nodeType, dt.ownerDocument === alive, dt.ownerDocument === document].join('|');
+            }
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        rt.val_to_string(&result),
+        "9|true|false",
+        "DOMImplementation must keep its associated document alive and create doctypes for it"
+    );
+}
+
+#[test]
 fn heap_accounting_tracks_props_strings_arrays_envs_and_total() {
     let mut rt = runtime();
     rt.eval_script("globalThis.anchor = 1;").unwrap();
