@@ -28,6 +28,8 @@ pub(super) enum Update {
 impl BrowserStorage {
     pub(crate) fn for_tab(&self) -> Self {
         self.publish(true);
+        // Spelled out instead of `..Self::in_memory()`: the spread would
+        // allocate a throwaway processed-cache scope for every tab.
         Self {
             settings: self.settings.clone(),
             channels: self.channels.clone(),
@@ -35,7 +37,11 @@ impl BrowserStorage {
             shared: self.shared.clone(),
             persistent: self.persistent,
             replica: true,
-            ..Self::in_memory()
+            resource_cache_scope: self.resource_cache_scope,
+            bookmarks: super::default_bookmarks(BrowserSettings::default().language),
+            history: Vec::new(),
+            downloads: Vec::new(),
+            next_visit: 1,
         }
     }
     pub(super) fn publish(&self, initialize: bool) {

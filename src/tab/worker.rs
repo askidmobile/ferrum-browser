@@ -3183,6 +3183,10 @@ impl Tab {
     ) -> Self {
         let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        if popup.sandbox.is_some_and(|sb| !sb.allow_same_origin) {
+            // Opaque sandbox: isolate this tab's processed-resource cache.
+            shell.resource_cache_scope = crate::resource_cache::ephemeral_scope();
+        }
         if let Some(session) = session_storage {
             shell.session_storage = session;
         }
@@ -3207,7 +3211,8 @@ impl Tab {
             gpu_video: false,
         };
         let pipe = Pipe::with_waker(view, ui_wake);
-        let profile = store.for_tab();
+        let mut profile = store.for_tab();
+        profile.resource_cache_scope = shell.resource_cache_scope;
         let target = url.clone();
         let endpoint = pipe.clone();
         let task = thread::Builder::new()

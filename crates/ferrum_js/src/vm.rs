@@ -97,7 +97,7 @@ pub(crate) mod array;
 use crate::ast::*;
 #[cfg(test)]
 use crate::parser::parse_script;
-use crate::parser::{parse_script_with_origin, PreParsedScript};
+use crate::parser::{parse_script_with_origin, parse_script_with_origin_and_size, PreParsedScript};
 use crate::value::*;
 use ferrum_html::{Document, NodeId};
 use ferrum_image::ImageResource;
@@ -4185,14 +4185,18 @@ impl JsRuntime {
                 (!fallback_url.is_empty()).then_some(fallback_url.as_str())
             }
         };
-        let (stmts, origin) = match parse_script_with_origin(source, effective_url) {
+        let (stmts, origin, ast_bytes) = match parse_script_with_origin_and_size(source, effective_url) {
             Ok(s) => s,
             Err(e) => {
                 self.log_script_compile_error(&e);
                 return Err(e);
             }
         };
-        self.eval_pre_parsed(PreParsedScript { stmts, origin })
+        self.eval_pre_parsed(PreParsedScript {
+            stmts,
+            origin,
+            ast_bytes: ast_bytes.saturating_add(source.len()),
+        })
     }
 
     /// Compile an inline HTML `on*` event handler with WHATWG HTML §8.1.7.1

@@ -398,6 +398,32 @@ impl ScriptOrigin {
         })
     }
 
+    /// Fresh origin with the same text/URL/pragma and parent chain but no
+    /// runtime-bound `profile` or lazily computed line/offset caches.
+    /// Parent origins are memoised through `ctx` so nested template slices of
+    /// one clone keep sharing their root.
+    fn cold_clone_origin_memo(&self, ctx: &mut ColdCloneCtx) -> Arc<Self> {
+        let url = std::sync::OnceLock::new();
+        if let Some(value) = self.url.get() {
+            let _ = url.set(Arc::clone(value));
+        }
+        let pragma = std::sync::OnceLock::new();
+        if let Some(value) = self.pragma.get() {
+            let _ = pragma.set(Arc::clone(value));
+        }
+        let url_parent = self.url_parent.as_ref().map(|parent| ctx.origin(parent));
+        Arc::new(Self {
+            text: Arc::clone(&self.text),
+            url,
+            profile: std::sync::OnceLock::new(),
+            pragma,
+            url_parent,
+            parent_byte_offset: self.parent_byte_offset,
+            resolved_base: std::sync::OnceLock::new(),
+            line_table: std::sync::OnceLock::new(),
+        })
+    }
+
     /// Binds a lexer-recorded `sourceURL` pragma (bounded, control characters removed).
     pub fn set_pragma_url(&self, raw: &str) {
         if self.url_parent.is_some() {
@@ -1380,6 +1406,1207 @@ pub(crate) fn for_parts_may_capture<'a>(
         }
     }
     false
+}
+
+// --- Cold (runtime-independent) AST clone -----------------------------------
+//
+// `#[derive(Clone)]` on the AST is a *runtime* clone: it resets embedded
+// per-site caches (`MemberIc`, `LoopIc`/`LoopHot`, `IdentExpr::slot`,
+// quick/v2/numeric sites), but keeps `Arc<FunctionAst>` pointers shared. A
+// shared processed-resource cache hands the same source to several runtimes,
+// so it must not let two runtimes write through one AST's caches: numeric
+// loop templates embed `ObjId`/`EnvId`/shape indices valid only in the
+// capturing runtime.
+//
+// `JsExpr`/`JsStmt` are cloned iteratively with an explicit work stack:
+// the parser accepts arbitrarily long chained expressions (`a+b+c...`,
+// assignments, ternaries, member/call/unary chains, `if/else if` chains)
+// without growing its own recursion depth, so a recursive per-node clone
+// would overflow the 4 MiB parser-worker stack on a valid script.
+// Patterns, functions, classes and member payloads keep ordinary recursion:
+// the parser bounds their nesting depth (`MAX_NESTING_DEPTH`).
+//
+// One `ColdCloneCtx` spans a whole `PreParsedScript::cold_clone()` so every
+// function of one script shares one fresh `ScriptOrigin` (and its single lazy
+// line table), mirroring parser-time origin sharing.
+
+/// Fresh-origin memo shared by one cold clone.
+pub(crate) struct ColdCloneCtx {
+    origins: std::collections::HashMap<usize, Arc<ScriptOrigin>>,
+}
+
+impl ColdCloneCtx {
+    pub(crate) fn new() -> Self {
+        Self {
+            origins: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Fresh origin for `origin`, shared by every function of one clone.
+    pub(crate) fn origin(&mut self, origin: &Arc<ScriptOrigin>) -> Arc<ScriptOrigin> {
+        let key = Arc::as_ptr(origin) as usize;
+        if let Some(cloned) = self.origins.get(&key) {
+            return Arc::clone(cloned);
+        }
+        let cloned = origin.cold_clone_origin_memo(self);
+        self.origins.insert(key, Arc::clone(&cloned));
+        cloned
+    }
+
+    pub(crate) fn cold_stmts(&mut self, stmts: &[JsStmt]) -> Vec<JsStmt> {
+        let mut tasks = Vec::with_capacity(stmts.len());
+        for stmt in stmts.iter().rev() {
+            tasks.push(Task::Stmt(stmt));
+        }
+        self.run(tasks)
+            .into_iter()
+            .map(|out| match out {
+                Out::Stmt(stmt) => stmt,
+                _ => unreachable!("cold clone statement result"),
+            })
+            .collect()
+    }
+
+    fn cold_expr(&mut self, expr: &JsExpr) -> JsExpr {
+        match self.run(vec![Task::Expr(expr)]).pop() {
+            Some(Out::Expr(expr)) => expr,
+            _ => unreachable!("cold clone expression result"),
+        }
+    }
+
+    fn run<'a>(&mut self, mut tasks: Vec<Task<'a>>) -> Vec<Out> {
+        let mut outs = Vec::with_capacity(tasks.len());
+        while let Some(task) = tasks.pop() {
+            self.step(task, &mut tasks, &mut outs);
+        }
+        outs
+    }
+
+    fn step<'a>(&mut self, task: Task<'a>, tasks: &mut Vec<Task<'a>>, outs: &mut Vec<Out>) {
+        match task {
+            Task::Expr(expr) => self.step_expr(expr, tasks, outs),
+            Task::Stmt(stmt) => self.step_stmt(stmt, tasks, outs),
+            Task::ExprOpt(opt) => match opt {
+                Some(expr) => {
+                    tasks.push(Task::Build(Build::ExprSome));
+                    tasks.push(Task::Expr(expr));
+                }
+                None => outs.push(Out::ExprOpt(None)),
+            },
+            Task::StmtOpt(opt) => match opt {
+                Some(stmt) => {
+                    tasks.push(Task::Build(Build::StmtSome));
+                    tasks.push(Task::Stmt(stmt));
+                }
+                None => outs.push(Out::StmtOpt(None)),
+            },
+            Task::PatOpt(opt) => {
+                let cloned = opt.map(|pat| Box::new(self.cold_pattern(pat)));
+                outs.push(Out::PatOpt(cloned));
+            }
+            Task::Pat(pat) => {
+                let cloned = self.cold_pattern(pat);
+                outs.push(Out::Pat(cloned));
+            }
+            Task::ArrayElem(elem) => match elem {
+                ArrayElem::Single(expr) => {
+                    tasks.push(Task::Build(Build::ElemSingle));
+                    tasks.push(Task::Expr(expr));
+                }
+                ArrayElem::Spread(expr) => {
+                    tasks.push(Task::Build(Build::ElemSpread));
+                    tasks.push(Task::Expr(expr));
+                }
+                ArrayElem::Hole => outs.push(Out::ArrayElem(ArrayElem::Hole)),
+            },
+            Task::PropDef(prop) => match prop {
+                PropDef::Prototype(expr) => {
+                    tasks.push(Task::Build(Build::PropPrototype));
+                    tasks.push(Task::Expr(expr));
+                }
+                PropDef::Spread(expr) => {
+                    tasks.push(Task::Build(Build::PropSpread));
+                    tasks.push(Task::Expr(expr));
+                }
+                PropDef::KeyVal { key, val, kind } => {
+                    tasks.push(Task::Build(Build::PropKeyVal { kind: *kind }));
+                    tasks.push(Task::Expr(val));
+                    tasks.push(Task::PropKey(key));
+                }
+            },
+            Task::PropKey(key) => match key {
+                PropKey::Static(name) => outs.push(Out::PropKey(PropKey::Static(name.clone()))),
+                PropKey::Computed(expr) => {
+                    tasks.push(Task::Build(Build::PropKeyComputed));
+                    tasks.push(Task::Expr(expr));
+                }
+            },
+            Task::BlockOpt(opt) => match opt {
+                Some(list) => {
+                    tasks.push(Task::Build(Build::StmtListOpt(list.len())));
+                    for stmt in list.iter().rev() {
+                        tasks.push(Task::Stmt(stmt));
+                    }
+                }
+                None => outs.push(Out::StmtListOpt(None)),
+            },
+            Task::Block(list) => {
+                tasks.push(Task::Build(Build::StmtList(list.len())));
+                for stmt in list.iter().rev() {
+                    tasks.push(Task::Stmt(stmt));
+                }
+            }
+            Task::DeclPair(pattern, init) => {
+                tasks.push(Task::Build(Build::DeclPair {
+                    pattern: self.cold_pattern(pattern),
+                    has_init: init.is_some(),
+                }));
+                if let Some(expr) = init {
+                    tasks.push(Task::Expr(expr));
+                }
+            }
+            Task::SwitchCase(test, stmts) => {
+                tasks.push(Task::Build(Build::SwitchCase {
+                    has_test: test.is_some(),
+                }));
+                tasks.push(Task::Block(stmts));
+                if let Some(test) = test {
+                    tasks.push(Task::Expr(test));
+                }
+            }
+            Task::Build(build) => Self::build(build, outs),
+        }
+    }
+
+    fn step_expr<'a>(&mut self, expr: &'a JsExpr, tasks: &mut Vec<Task<'a>>, outs: &mut Vec<Out>) {
+        match expr {
+            JsExpr::Undefined => outs.push(Out::Expr(JsExpr::Undefined)),
+            JsExpr::Null => outs.push(Out::Expr(JsExpr::Null)),
+            JsExpr::Bool(value) => outs.push(Out::Expr(JsExpr::Bool(*value))),
+            JsExpr::Number(value) => outs.push(Out::Expr(JsExpr::Number(*value))),
+            JsExpr::BigInt(value) => outs.push(Out::Expr(JsExpr::BigInt(value.clone()))),
+            JsExpr::Str(value) => outs.push(Out::Expr(JsExpr::Str(value.clone()))),
+            JsExpr::Regex(pattern) => {
+                outs.push(Out::Expr(JsExpr::Regex(Arc::clone(pattern))));
+            }
+            JsExpr::This => outs.push(Out::Expr(JsExpr::This)),
+            JsExpr::NewTarget => outs.push(Out::Expr(JsExpr::NewTarget)),
+            JsExpr::Super => outs.push(Out::Expr(JsExpr::Super)),
+            JsExpr::Ident(ident) => outs.push(Out::Expr(JsExpr::Ident(IdentExpr::new(
+                ident.name.clone(),
+                ident.pos,
+            )))),
+            JsExpr::PrivateIn(pair) => {
+                tasks.push(Task::Build(Build::PrivateIn(pair.0.clone())));
+                tasks.push(Task::Expr(&pair.1));
+            }
+            JsExpr::Template(template) => {
+                tasks.push(Task::Build(Build::Template {
+                    parts: template.parts.clone(),
+                    count: template.exprs.len(),
+                }));
+                for child in template.exprs.iter().rev() {
+                    tasks.push(Task::Expr(child));
+                }
+            }
+            JsExpr::TaggedTemplate(template) => {
+                tasks.push(Task::Build(Build::TaggedTemplate {
+                    parts: Arc::clone(&template.parts),
+                    pos: template.pos,
+                    count: template.exprs.len(),
+                }));
+                for child in template.exprs.iter().rev() {
+                    tasks.push(Task::Expr(child));
+                }
+                tasks.push(Task::Expr(&template.tag));
+            }
+            JsExpr::Array(elements) => {
+                tasks.push(Task::Build(Build::Array(elements.len())));
+                for elem in elements.iter().rev() {
+                    tasks.push(Task::ArrayElem(elem));
+                }
+            }
+            JsExpr::Object(props) => {
+                tasks.push(Task::Build(Build::Object(props.len())));
+                for prop in props.iter().rev() {
+                    tasks.push(Task::PropDef(prop));
+                }
+            }
+            JsExpr::Function(func) => {
+                outs.push(Out::Expr(JsExpr::Function(Arc::new(self.cold_func(func)))));
+            }
+            JsExpr::Class(class) => {
+                outs.push(Out::Expr(JsExpr::Class(Box::new(self.cold_class(class)))));
+            }
+            JsExpr::Member(member) => {
+                tasks.push(Task::Build(Build::Member {
+                    prop: member.prop.clone(),
+                    optional: member.optional,
+                    pos: member.pos,
+                }));
+                tasks.push(Task::Expr(&member.object));
+            }
+            JsExpr::Index {
+                object,
+                index,
+                optional,
+                pos,
+            } => {
+                tasks.push(Task::Build(Build::Index {
+                    optional: *optional,
+                    pos: *pos,
+                }));
+                tasks.push(Task::Expr(&**index));
+                tasks.push(Task::Expr(&**object));
+            }
+            JsExpr::Call(call) => {
+                tasks.push(Task::Build(Build::Call {
+                    args_count: call.args.len(),
+                    optional: call.optional,
+                    pos: call.pos,
+                }));
+                for arg in call.args.iter().rev() {
+                    tasks.push(Task::ArrayElem(arg));
+                }
+                tasks.push(Task::Expr(&call.callee));
+            }
+            JsExpr::New(new_expr) => {
+                tasks.push(Task::Build(Build::New {
+                    args_count: new_expr.args.len(),
+                    pos: new_expr.pos,
+                }));
+                for arg in new_expr.args.iter().rev() {
+                    tasks.push(Task::ArrayElem(arg));
+                }
+                tasks.push(Task::Expr(&new_expr.callee));
+            }
+            JsExpr::Unary(op, inner) => {
+                tasks.push(Task::Build(Build::Unary(*op)));
+                tasks.push(Task::Expr(&**inner));
+            }
+            JsExpr::Delete(inner) => {
+                tasks.push(Task::Build(Build::Delete));
+                tasks.push(Task::Expr(&**inner));
+            }
+            JsExpr::OptionalChain(inner) => {
+                tasks.push(Task::Build(Build::OptionalChain));
+                tasks.push(Task::Expr(&**inner));
+            }
+            JsExpr::Await(inner) => {
+                tasks.push(Task::Build(Build::Await));
+                tasks.push(Task::Expr(&**inner));
+            }
+            JsExpr::Yield(inner, delegate) => {
+                tasks.push(Task::Build(Build::Yield(*delegate)));
+                tasks.push(Task::Expr(&**inner));
+            }
+            JsExpr::Update {
+                target,
+                delta,
+                prefix,
+            } => {
+                tasks.push(Task::Build(Build::Update {
+                    delta: *delta,
+                    prefix: *prefix,
+                }));
+                tasks.push(Task::Expr(&**target));
+            }
+            JsExpr::Binary(op, left, right) => {
+                tasks.push(Task::Build(Build::Binary(*op)));
+                tasks.push(Task::Expr(&**right));
+                tasks.push(Task::Expr(&**left));
+            }
+            JsExpr::Ternary(cond, then_expr, else_expr) => {
+                tasks.push(Task::Build(Build::Ternary));
+                tasks.push(Task::Expr(&**else_expr));
+                tasks.push(Task::Expr(&**then_expr));
+                tasks.push(Task::Expr(&**cond));
+            }
+            JsExpr::Assign {
+                op,
+                infer_name,
+                pos,
+                target,
+                value,
+            } => {
+                tasks.push(Task::Build(Build::Assign {
+                    op: *op,
+                    infer_name: *infer_name,
+                    pos: *pos,
+                }));
+                tasks.push(Task::Expr(&**value));
+                tasks.push(Task::Expr(&**target));
+            }
+            JsExpr::DestructureAssign { pattern, value } => {
+                tasks.push(Task::Build(Build::DestructureAssign));
+                tasks.push(Task::Expr(&**value));
+                tasks.push(Task::Pat(&**pattern));
+            }
+            JsExpr::Sequence(list) => {
+                tasks.push(Task::Build(Build::Sequence(list.len())));
+                for child in list.iter().rev() {
+                    tasks.push(Task::Expr(child));
+                }
+            }
+        }
+    }
+
+    fn step_stmt<'a>(&mut self, stmt: &'a JsStmt, tasks: &mut Vec<Task<'a>>, outs: &mut Vec<Out>) {
+        match stmt {
+            JsStmt::Empty => outs.push(Out::Stmt(JsStmt::Empty)),
+            JsStmt::Strict => outs.push(Out::Stmt(JsStmt::Strict)),
+            JsStmt::Break(label) => outs.push(Out::Stmt(JsStmt::Break(label.clone()))),
+            JsStmt::Continue(label) => outs.push(Out::Stmt(JsStmt::Continue(label.clone()))),
+            JsStmt::With(pair) => {
+                tasks.push(Task::Build(Build::With));
+                tasks.push(Task::Stmt(&pair.1));
+                tasks.push(Task::Expr(&pair.0));
+            }
+            JsStmt::Block(list) => {
+                tasks.push(Task::Build(Build::Block(list.len())));
+                for child in list.iter().rev() {
+                    tasks.push(Task::Stmt(child));
+                }
+            }
+            JsStmt::Labeled(label, inner) => {
+                tasks.push(Task::Build(Build::Labeled(label.clone())));
+                tasks.push(Task::Stmt(&**inner));
+            }
+            JsStmt::VarDecl { kind, decls } => {
+                tasks.push(Task::Build(Build::VarDecl {
+                    kind: *kind,
+                    count: decls.len(),
+                }));
+                for (pattern, init) in decls.iter().rev() {
+                    tasks.push(Task::DeclPair(pattern, init.as_ref()));
+                }
+            }
+            JsStmt::FuncDecl(func) => {
+                outs.push(Out::Stmt(JsStmt::FuncDecl(Arc::new(self.cold_func(func)))));
+            }
+            JsStmt::ClassDecl(class) => {
+                let expr = match &class.expr {
+                    JsExpr::Class(class_expr) => {
+                        JsExpr::Class(Box::new(self.cold_class(&**class_expr)))
+                    }
+                    other => self.cold_expr(other),
+                };
+                outs.push(Out::Stmt(JsStmt::ClassDecl(Box::new(ClassDeclStmt {
+                    name: class.name.clone(),
+                    expr,
+                }))));
+            }
+            JsStmt::Expr(expr) => {
+                tasks.push(Task::Build(Build::StmtExpr));
+                tasks.push(Task::Expr(expr));
+            }
+            JsStmt::Throw(expr) => {
+                tasks.push(Task::Build(Build::Throw));
+                tasks.push(Task::Expr(expr));
+            }
+            JsStmt::Return(expr) => {
+                tasks.push(Task::Build(Build::Return));
+                tasks.push(Task::ExprOpt(expr.as_ref()));
+            }
+            JsStmt::If(if_stmt) => {
+                tasks.push(Task::Build(Build::If));
+                tasks.push(Task::StmtOpt(if_stmt.else_branch.as_ref()));
+                tasks.push(Task::Stmt(&if_stmt.then_branch));
+                tasks.push(Task::Expr(&if_stmt.cond));
+            }
+            JsStmt::While(while_stmt) => {
+                tasks.push(Task::Build(Build::While {
+                    label: while_stmt.label.clone(),
+                }));
+                tasks.push(Task::Stmt(&while_stmt.body));
+                tasks.push(Task::Expr(&while_stmt.cond));
+            }
+            JsStmt::DoWhile(do_while) => {
+                tasks.push(Task::Build(Build::DoWhile {
+                    label: do_while.label.clone(),
+                }));
+                tasks.push(Task::Expr(&do_while.cond));
+                tasks.push(Task::Stmt(&do_while.body));
+            }
+            JsStmt::For(for_stmt) => {
+                tasks.push(Task::Build(Build::For {
+                    label: for_stmt.label.clone(),
+                }));
+                tasks.push(Task::Stmt(&for_stmt.body));
+                tasks.push(Task::ExprOpt(for_stmt.step.as_ref()));
+                tasks.push(Task::ExprOpt(for_stmt.cond.as_ref()));
+                tasks.push(Task::StmtOpt(for_stmt.init.as_ref()));
+            }
+            JsStmt::ForInOf(for_in_of) => {
+                tasks.push(Task::Build(Build::ForInOf {
+                    label: for_in_of.label.clone(),
+                    is_of: for_in_of.is_of,
+                    is_await: for_in_of.is_await,
+                    var_kind: for_in_of.var_kind,
+                }));
+                tasks.push(Task::Stmt(&for_in_of.body));
+                tasks.push(Task::Expr(&for_in_of.iterable));
+                tasks.push(Task::Pat(&for_in_of.pattern));
+            }
+            JsStmt::Switch(switch) => {
+                tasks.push(Task::Build(Build::Switch(switch.cases.len())));
+                for (test, body) in switch.cases.iter().rev() {
+                    tasks.push(Task::SwitchCase(test.as_ref(), body.as_slice()));
+                }
+                tasks.push(Task::Expr(&switch.discriminant));
+            }
+            JsStmt::Try(try_stmt) => {
+                tasks.push(Task::Build(Build::Try));
+                tasks.push(Task::BlockOpt(try_stmt.finally_block.as_deref()));
+                tasks.push(Task::BlockOpt(try_stmt.catch_block.as_deref()));
+                tasks.push(Task::PatOpt(try_stmt.catch_param.as_deref()));
+                tasks.push(Task::Block(try_stmt.try_block.as_slice()));
+            }
+        }
+    }
+
+    fn build(build: Build, outs: &mut Vec<Out>) {
+        match build {
+            Build::PrivateIn(name) => {
+                let expr = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::PrivateIn(Box::new((name, expr)))));
+            }
+            Build::Template { parts, count } => {
+                let exprs = pop_exprs(outs, count).into_boxed_slice();
+                outs.push(Out::Expr(JsExpr::Template(Box::new(TemplateExpr {
+                    parts,
+                    exprs,
+                }))));
+            }
+            Build::TaggedTemplate { parts, pos, count } => {
+                let exprs = pop_exprs(outs, count).into_boxed_slice();
+                let tag = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::TaggedTemplate(Box::new(
+                    TaggedTemplateExpr {
+                        tag,
+                        parts,
+                        exprs,
+                        pos,
+                    },
+                ))));
+            }
+            Build::Member { prop, optional, pos } => {
+                let object = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Member(Box::new(MemberExpr {
+                    object,
+                    prop,
+                    optional,
+                    pos,
+                    ic: MemberIc::new(),
+                }))));
+            }
+            Build::Index { optional, pos } => {
+                let index = pop_expr(outs);
+                let object = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Index {
+                    object: Box::new(object),
+                    index: Box::new(index),
+                    optional,
+                    pos,
+                }));
+            }
+            Build::Call {
+                args_count,
+                optional,
+                pos,
+            } => {
+                let args = pop_array_elems(outs, args_count).into_boxed_slice();
+                let callee = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Call(Box::new(CallExpr {
+                    callee,
+                    args,
+                    optional,
+                    pos,
+                }))));
+            }
+            Build::New { args_count, pos } => {
+                let args = pop_array_elems(outs, args_count).into_boxed_slice();
+                let callee = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::New(Box::new(NewExpr {
+                    callee,
+                    args,
+                    pos,
+                }))));
+            }
+            Build::ElemSingle => {
+                let expr = pop_expr(outs);
+                outs.push(Out::ArrayElem(ArrayElem::Single(expr)));
+            }
+            Build::ElemSpread => {
+                let expr = pop_expr(outs);
+                outs.push(Out::ArrayElem(ArrayElem::Spread(expr)));
+            }
+            Build::Array(count) => {
+                let elements = pop_array_elems(outs, count);
+                outs.push(Out::Expr(JsExpr::Array(elements)));
+            }
+            Build::PropPrototype => {
+                let expr = pop_expr(outs);
+                outs.push(Out::PropDef(PropDef::Prototype(expr)));
+            }
+            Build::PropSpread => {
+                let expr = pop_expr(outs);
+                outs.push(Out::PropDef(PropDef::Spread(expr)));
+            }
+            Build::PropKeyComputed => {
+                let expr = pop_expr(outs);
+                outs.push(Out::PropKey(PropKey::Computed(expr)));
+            }
+            Build::PropKeyVal { kind } => {
+                let val = pop_expr(outs);
+                let key = pop_prop_key(outs);
+                outs.push(Out::PropDef(PropDef::KeyVal { key, val, kind }));
+            }
+            Build::Object(count) => {
+                let props = pop_prop_defs(outs, count);
+                outs.push(Out::Expr(JsExpr::Object(props)));
+            }
+            Build::Unary(op) => {
+                let inner = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Unary(op, Box::new(inner))));
+            }
+            Build::Delete => {
+                let inner = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Delete(Box::new(inner))));
+            }
+            Build::OptionalChain => {
+                let inner = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::OptionalChain(Box::new(inner))));
+            }
+            Build::Await => {
+                let inner = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Await(Box::new(inner))));
+            }
+            Build::Yield(delegate) => {
+                let inner = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Yield(Box::new(inner), delegate)));
+            }
+            Build::Update { delta, prefix } => {
+                let target = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Update {
+                    target: Box::new(target),
+                    delta,
+                    prefix,
+                }));
+            }
+            Build::Binary(op) => {
+                let right = pop_expr(outs);
+                let left = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Binary(
+                    op,
+                    Box::new(left),
+                    Box::new(right),
+                )));
+            }
+            Build::Ternary => {
+                let else_expr = pop_expr(outs);
+                let then_expr = pop_expr(outs);
+                let cond = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Ternary(
+                    Box::new(cond),
+                    Box::new(then_expr),
+                    Box::new(else_expr),
+                )));
+            }
+            Build::Assign {
+                op,
+                infer_name,
+                pos,
+            } => {
+                let value = pop_expr(outs);
+                let target = pop_expr(outs);
+                outs.push(Out::Expr(JsExpr::Assign {
+                    op,
+                    infer_name,
+                    pos,
+                    target: Box::new(target),
+                    value: Box::new(value),
+                }));
+            }
+            Build::DestructureAssign => {
+                let value = pop_expr(outs);
+                let pattern = pop_pat(outs);
+                outs.push(Out::Expr(JsExpr::DestructureAssign {
+                    pattern: Box::new(pattern),
+                    value: Box::new(value),
+                }));
+            }
+            Build::Sequence(count) => {
+                let list = pop_exprs(outs, count);
+                outs.push(Out::Expr(JsExpr::Sequence(list)));
+            }
+            Build::ExprSome => {
+                let expr = pop_expr(outs);
+                outs.push(Out::ExprOpt(Some(expr)));
+            }
+            Build::StmtSome => {
+                let stmt = pop_stmt(outs);
+                outs.push(Out::StmtOpt(Some(stmt)));
+            }
+            Build::With => {
+                let body = pop_stmt(outs);
+                let expr = pop_expr(outs);
+                outs.push(Out::Stmt(JsStmt::With(Box::new((expr, body)))));
+            }
+            Build::Block(count) => {
+                let list = pop_stmts(outs, count);
+                outs.push(Out::Stmt(JsStmt::Block(list)));
+            }
+            Build::StmtList(count) => {
+                let list = pop_stmts(outs, count);
+                outs.push(Out::StmtList(list));
+            }
+            Build::StmtListOpt(count) => {
+                let list = pop_stmts(outs, count);
+                outs.push(Out::StmtListOpt(Some(list)));
+            }
+            Build::Labeled(label) => {
+                let inner = pop_stmt(outs);
+                outs.push(Out::Stmt(JsStmt::Labeled(label, Box::new(inner))));
+            }
+            Build::VarDecl { kind, count } => {
+                let decls = pop_decl_pairs(outs, count);
+                outs.push(Out::Stmt(JsStmt::VarDecl { kind, decls }));
+            }
+            Build::DeclPair { pattern, has_init } => {
+                if has_init {
+                    let init = pop_expr(outs);
+                    outs.push(Out::DeclPair(pattern, Some(init)));
+                } else {
+                    outs.push(Out::DeclPair(pattern, None));
+                }
+            }
+            Build::If => {
+                let else_branch = pop_stmt_opt(outs);
+                let then_branch = pop_stmt(outs);
+                let cond = pop_expr(outs);
+                outs.push(Out::Stmt(JsStmt::If(Box::new(IfStmt {
+                    cond,
+                    then_branch,
+                    else_branch,
+                }))));
+            }
+            Build::While { label } => {
+                let body = pop_stmt(outs);
+                let cond = pop_expr(outs);
+                outs.push(Out::Stmt(JsStmt::While(Box::new(WhileStmt {
+                    label,
+                    cond,
+                    body,
+                    hot: LoopHot::new(),
+                }))));
+            }
+            Build::DoWhile { label } => {
+                let cond = pop_expr(outs);
+                let body = pop_stmt(outs);
+                outs.push(Out::Stmt(JsStmt::DoWhile(Box::new(DoWhileStmt {
+                    label,
+                    body,
+                    cond,
+                }))));
+            }
+            Build::For { label } => {
+                let body = pop_stmt(outs);
+                let step = pop_expr_opt(outs);
+                let cond = pop_expr_opt(outs);
+                let init = pop_stmt_opt(outs);
+                outs.push(Out::Stmt(JsStmt::For(Box::new(ForStmt {
+                    label,
+                    init,
+                    cond,
+                    step,
+                    body,
+                    ic: LoopIc::new(),
+                }))));
+            }
+            Build::ForInOf {
+                label,
+                is_of,
+                is_await,
+                var_kind,
+            } => {
+                let body = pop_stmt(outs);
+                let iterable = pop_expr(outs);
+                let pattern = pop_pat(outs);
+                outs.push(Out::Stmt(JsStmt::ForInOf(Box::new(ForInOfStmt {
+                    label,
+                    is_of,
+                    is_await,
+                    var_kind,
+                    pattern,
+                    iterable,
+                    body,
+                    ic: LoopIc::new(),
+                }))));
+            }
+            Build::Switch(count) => {
+                let cases = pop_cases(outs, count);
+                let discriminant = pop_expr(outs);
+                outs.push(Out::Stmt(JsStmt::Switch(Box::new(SwitchStmt {
+                    discriminant,
+                    cases,
+                }))));
+            }
+            Build::SwitchCase { has_test } => {
+                let stmts = pop_stmt_list(outs);
+                let test = if has_test { Some(pop_expr(outs)) } else { None };
+                outs.push(Out::Case(test, stmts));
+            }
+            Build::Return => {
+                let expr = pop_expr_opt(outs);
+                outs.push(Out::Stmt(JsStmt::Return(expr)));
+            }
+            Build::Throw => {
+                let expr = pop_expr(outs);
+                outs.push(Out::Stmt(JsStmt::Throw(expr)));
+            }
+            Build::StmtExpr => {
+                let expr = pop_expr(outs);
+                outs.push(Out::Stmt(JsStmt::Expr(expr)));
+            }
+            Build::Try => {
+                let finally_block = pop_stmt_list_opt(outs);
+                let catch_block = pop_stmt_list_opt(outs);
+                let catch_param = pop_pat_opt(outs);
+                let try_block = pop_stmt_list(outs);
+                outs.push(Out::Stmt(JsStmt::Try(Box::new(TryStmt {
+                    try_block,
+                    catch_param,
+                    catch_block,
+                    finally_block,
+                }))));
+            }
+        }
+    }
+
+    // --- Recursive helpers for parser-depth-bounded containers ---------------
+
+    fn cold_pattern(&mut self, pattern: &BindingPattern) -> BindingPattern {
+        match pattern {
+            BindingPattern::Ident(name) => BindingPattern::Ident(name.clone()),
+            BindingPattern::Target(expr) => BindingPattern::Target(Box::new(self.cold_expr(expr))),
+            BindingPattern::Array(items, rest) => BindingPattern::Array(
+                items
+                    .iter()
+                    .map(|slot| {
+                        slot.as_ref().map(|(pat, default)| {
+                            (
+                                self.cold_pattern(pat),
+                                default.as_ref().map(|expr| self.cold_expr(expr)),
+                            )
+                        })
+                    })
+                    .collect(),
+                rest.as_ref().map(|rest| Box::new(self.cold_pattern(rest))),
+            ),
+            BindingPattern::Object(fields, rest) => BindingPattern::Object(
+                fields
+                    .iter()
+                    .map(|(key, pat, default)| {
+                        (
+                            self.cold_prop_key(key),
+                            self.cold_pattern(pat),
+                            default.as_ref().map(|expr| self.cold_expr(expr)),
+                        )
+                    })
+                    .collect(),
+                rest.as_ref().map(|rest| Box::new(self.cold_pattern(rest))),
+            ),
+        }
+    }
+
+    fn cold_prop_key(&mut self, key: &PropKey) -> PropKey {
+        match key {
+            PropKey::Static(name) => PropKey::Static(name.clone()),
+            PropKey::Computed(expr) => PropKey::Computed(self.cold_expr(expr)),
+        }
+    }
+
+    fn cold_decorator(&mut self, decorator: &Decorator) -> Decorator {
+        Decorator {
+            expr: self.cold_expr(&decorator.expr),
+            receiver: decorator.receiver.as_ref().map(|expr| self.cold_expr(expr)),
+        }
+    }
+
+    fn cold_class_key(&mut self, key: &ClassKey) -> ClassKey {
+        match key {
+            ClassKey::Public(name) => ClassKey::Public(name.clone()),
+            ClassKey::Computed(expr) => ClassKey::Computed(self.cold_expr(expr)),
+            ClassKey::Private(name) => ClassKey::Private(name.clone()),
+        }
+    }
+
+    fn cold_class_element(&mut self, element: &ClassElement) -> ClassElement {
+        match element {
+            ClassElement::Field {
+                decorators,
+                key,
+                init,
+                is_static,
+                auto,
+            } => ClassElement::Field {
+                decorators: decorators
+                    .iter()
+                    .map(|decorator| self.cold_decorator(decorator))
+                    .collect(),
+                key: self.cold_class_key(key),
+                init: init.as_ref().map(|expr| self.cold_expr(expr)),
+                is_static: *is_static,
+                auto: *auto,
+            },
+            ClassElement::Method {
+                decorators,
+                key,
+                func,
+                is_static,
+                kind,
+            } => ClassElement::Method {
+                decorators: decorators
+                    .iter()
+                    .map(|decorator| self.cold_decorator(decorator))
+                    .collect(),
+                key: self.cold_class_key(key),
+                func: Arc::new(self.cold_func(func)),
+                is_static: *is_static,
+                kind: *kind,
+            },
+            ClassElement::StaticBlock(body) => ClassElement::StaticBlock(self.cold_stmts(body)),
+        }
+    }
+
+    fn cold_class(&mut self, class: &ClassExpr) -> ClassExpr {
+        ClassExpr {
+            decorators: class
+                .decorators
+                .iter()
+                .map(|decorator| self.cold_decorator(decorator))
+                .collect(),
+            suspended_scope: None,
+            source: class.source.as_ref().map(|source| self.cold_source(source)),
+            name: class.name.clone(),
+            super_class: class
+                .super_class
+                .as_ref()
+                .map(|expr| Box::new(self.cold_expr(expr))),
+            constructor: class
+                .constructor
+                .as_ref()
+                .map(|func| Arc::new(self.cold_func(func))),
+            elements: class
+                .elements
+                .iter()
+                .map(|element| self.cold_class_element(element))
+                .collect(),
+            private_names: class.private_names.clone(),
+        }
+    }
+
+    fn cold_source(&mut self, source: &FunctionSource) -> FunctionSource {
+        FunctionSource {
+            origin: self.origin(&source.origin),
+            needs_arguments: source.needs_arguments,
+            needs_target: source.needs_target,
+            may_eval: source.may_eval,
+            params_start: source.params_start,
+            start: source.start,
+            end: source.end,
+        }
+    }
+
+    fn cold_param(&mut self, param: &ParamSpec) -> ParamSpec {
+        ParamSpec {
+            pattern: self.cold_pattern(&param.pattern),
+            default: param
+                .default
+                .as_ref()
+                .map(|expr| Box::new(self.cold_expr(expr))),
+            is_rest: param.is_rest,
+        }
+    }
+
+    fn cold_func(&mut self, func: &FunctionAst) -> FunctionAst {
+        FunctionAst {
+            constructor: func.constructor,
+            implicit: func.implicit,
+            strict: func.strict,
+            source: func.source.as_ref().map(|source| self.cold_source(source)),
+            name: func.name.clone(),
+            params: func.params.iter().map(|param| self.cold_param(param)).collect(),
+            body: self.cold_stmts(&func.body),
+            is_arrow: func.is_arrow,
+            is_method: func.is_method,
+            is_async: func.is_async,
+            is_generator: func.is_generator,
+            has_declarations: func.has_declarations,
+            simple_params: func.simple_params,
+            fast_num: func.fast_num.clone(),
+            quick: Default::default(),
+            hoist_plan: std::sync::OnceLock::new(),
+            coroutine_code: std::sync::OnceLock::new(),
+            v2: std::sync::OnceLock::new(),
+            numeric_fn: Default::default(),
+        }
+    }
+}
+
+enum Task<'a> {
+    Expr(&'a JsExpr),
+    Stmt(&'a JsStmt),
+    ExprOpt(Option<&'a JsExpr>),
+    StmtOpt(Option<&'a JsStmt>),
+    ArrayElem(&'a ArrayElem),
+    PropDef(&'a PropDef),
+    PropKey(&'a PropKey),
+    PatOpt(Option<&'a BindingPattern>),
+    Pat(&'a BindingPattern),
+    BlockOpt(Option<&'a [JsStmt]>),
+    Block(&'a [JsStmt]),
+    DeclPair(&'a BindingPattern, Option<&'a JsExpr>),
+    SwitchCase(Option<&'a JsExpr>, &'a [JsStmt]),
+    Build(Build),
+}
+
+enum Build {
+    PrivateIn(String),
+    Template {
+        parts: Box<[crate::value::JsString]>,
+        count: usize,
+    },
+    TaggedTemplate {
+        parts: Arc<TemplateParts>,
+        pos: u32,
+        count: usize,
+    },
+    Member {
+        prop: String,
+        optional: bool,
+        pos: u32,
+    },
+    Index {
+        optional: bool,
+        pos: u32,
+    },
+    Call {
+        args_count: usize,
+        optional: bool,
+        pos: u32,
+    },
+    New {
+        args_count: usize,
+        pos: u32,
+    },
+    ElemSingle,
+    ElemSpread,
+    Array(usize),
+    PropPrototype,
+    PropSpread,
+    PropKeyComputed,
+    PropKeyVal {
+        kind: MethodKind,
+    },
+    Object(usize),
+    Unary(JsUnaryOp),
+    Delete,
+    OptionalChain,
+    Await,
+    Yield(bool),
+    Update {
+        delta: f64,
+        prefix: bool,
+    },
+    Binary(JsBinOp),
+    Ternary,
+    Assign {
+        op: JsAssignOp,
+        infer_name: bool,
+        pos: u32,
+    },
+    DestructureAssign,
+    Sequence(usize),
+    ExprSome,
+    StmtSome,
+    With,
+    Block(usize),
+    StmtList(usize),
+    StmtListOpt(usize),
+    Labeled(String),
+    VarDecl {
+        kind: VarKind,
+        count: usize,
+    },
+    DeclPair {
+        pattern: BindingPattern,
+        has_init: bool,
+    },
+    If,
+    While {
+        label: Option<String>,
+    },
+    DoWhile {
+        label: Option<String>,
+    },
+    For {
+        label: Option<String>,
+    },
+    ForInOf {
+        label: Option<String>,
+        is_of: bool,
+        is_await: bool,
+        var_kind: Option<VarKind>,
+    },
+    Switch(usize),
+    SwitchCase {
+        has_test: bool,
+    },
+    Return,
+    Throw,
+    StmtExpr,
+    Try,
+}
+
+enum Out {
+    Expr(JsExpr),
+    Stmt(JsStmt),
+    Pat(BindingPattern),
+    ArrayElem(ArrayElem),
+    PropDef(PropDef),
+    PropKey(PropKey),
+    ExprOpt(Option<JsExpr>),
+    StmtOpt(Option<JsStmt>),
+    PatOpt(Option<Box<BindingPattern>>),
+    StmtList(Vec<JsStmt>),
+    StmtListOpt(Option<Vec<JsStmt>>),
+    DeclPair(BindingPattern, Option<JsExpr>),
+    Case(Option<JsExpr>, Vec<JsStmt>),
+}
+
+fn pop_expr(outs: &mut Vec<Out>) -> JsExpr {
+    match outs.pop() {
+        Some(Out::Expr(expr)) => expr,
+        _ => unreachable!("cold clone expression result"),
+    }
+}
+
+fn pop_expr_opt(outs: &mut Vec<Out>) -> Option<JsExpr> {
+    match outs.pop() {
+        Some(Out::ExprOpt(expr)) => expr,
+        _ => unreachable!("cold clone optional expression result"),
+    }
+}
+
+fn pop_exprs(outs: &mut Vec<Out>, count: usize) -> Vec<JsExpr> {
+    let start = outs.len() - count;
+    outs.drain(start..)
+        .map(|out| match out {
+            Out::Expr(expr) => expr,
+            _ => unreachable!("cold clone expression list result"),
+        })
+        .collect()
+}
+
+fn pop_stmt(outs: &mut Vec<Out>) -> JsStmt {
+    match outs.pop() {
+        Some(Out::Stmt(stmt)) => stmt,
+        _ => unreachable!("cold clone statement result"),
+    }
+}
+
+fn pop_stmt_opt(outs: &mut Vec<Out>) -> Option<JsStmt> {
+    match outs.pop() {
+        Some(Out::StmtOpt(stmt)) => stmt,
+        _ => unreachable!("cold clone optional statement result"),
+    }
+}
+
+fn pop_stmts(outs: &mut Vec<Out>, count: usize) -> Vec<JsStmt> {
+    let start = outs.len() - count;
+    outs.drain(start..)
+        .map(|out| match out {
+            Out::Stmt(stmt) => stmt,
+            _ => unreachable!("cold clone statement list result"),
+        })
+        .collect()
+}
+
+fn pop_array_elems(outs: &mut Vec<Out>, count: usize) -> Vec<ArrayElem> {
+    let start = outs.len() - count;
+    outs.drain(start..)
+        .map(|out| match out {
+            Out::ArrayElem(elem) => elem,
+            _ => unreachable!("cold clone array element result"),
+        })
+        .collect()
+}
+
+fn pop_prop_key(outs: &mut Vec<Out>) -> PropKey {
+    match outs.pop() {
+        Some(Out::PropKey(key)) => key,
+        _ => unreachable!("cold clone property key result"),
+    }
+}
+
+fn pop_prop_defs(outs: &mut Vec<Out>, count: usize) -> Vec<PropDef> {
+    let start = outs.len() - count;
+    outs.drain(start..)
+        .map(|out| match out {
+            Out::PropDef(def) => def,
+            _ => unreachable!("cold clone property definition result"),
+        })
+        .collect()
+}
+
+fn pop_stmt_list(outs: &mut Vec<Out>) -> Vec<JsStmt> {
+    match outs.pop() {
+        Some(Out::StmtList(list)) => list,
+        _ => unreachable!("cold clone statement list result"),
+    }
+}
+
+fn pop_stmt_list_opt(outs: &mut Vec<Out>) -> Option<Vec<JsStmt>> {
+    match outs.pop() {
+        Some(Out::StmtListOpt(list)) => list,
+        _ => unreachable!("cold clone optional statement list result"),
+    }
+}
+
+fn pop_pat(outs: &mut Vec<Out>) -> BindingPattern {
+    match outs.pop() {
+        Some(Out::Pat(pattern)) => pattern,
+        _ => unreachable!("cold clone pattern result"),
+    }
+}
+
+fn pop_pat_opt(outs: &mut Vec<Out>) -> Option<Box<BindingPattern>> {
+    match outs.pop() {
+        Some(Out::PatOpt(pattern)) => pattern,
+        _ => unreachable!("cold clone optional pattern result"),
+    }
+}
+
+fn pop_decl_pairs(outs: &mut Vec<Out>, count: usize) -> Vec<(BindingPattern, Option<JsExpr>)> {
+    let start = outs.len() - count;
+    outs.drain(start..)
+        .map(|out| match out {
+            Out::DeclPair(pattern, init) => (pattern, init),
+            _ => unreachable!("cold clone declaration result"),
+        })
+        .collect()
+}
+
+fn pop_cases(outs: &mut Vec<Out>, count: usize) -> Vec<(Option<JsExpr>, Vec<JsStmt>)> {
+    let start = outs.len() - count;
+    outs.drain(start..)
+        .map(|out| match out {
+            Out::Case(test, body) => (test, body),
+            _ => unreachable!("cold clone switch case result"),
+        })
+        .collect()
 }
 
 // --- Iterative Drop to prevent stack overflows on 10,000+ chained AST nodes ---

@@ -64,6 +64,14 @@ fn is_rgba_opaque(data: &[u8]) -> bool {
 }
 
 impl Level {
+    fn retained_bytes(&self) -> usize {
+        let mut total = self.image.data.len();
+        if let Some(smaller) = self.smaller.get() {
+            total = total.saturating_add(smaller.retained_bytes());
+        }
+        total
+    }
+
     #[inline]
     fn new(image: RgbaImage) -> Self {
         let opaque = is_rgba_opaque(&image.data);
@@ -378,6 +386,60 @@ impl ImageResource {
         }
     }
 
+    /// Conservative upper bound of decoded pixel bytes when every lazily
+    /// buildable mip level (down to `1x1`) is materialized. Cache accounting
+    /// charges this ceiling up front so a later thumbnail/display pass can
+    /// grow a shared image's pyramid without pushing it past the byte budget.
+    pub fn retained_bytes_ceiling(&self) -> usize {
+        fn pyramid_bytes(width: u32, height: u32) -> usize {
+            let mut total = 0usize;
+            let mut w = width.max(1) as usize;
+            let mut h = height.max(1) as usize;
+            loop {
+                total = total.saturating_add(w.saturating_mul(h).saturating_mul(4));
+                if w <= 1 || h <= 1 {
+                    break;
+                }
+                w = w.div_ceil(2);
+                h = h.div_ceil(2);
+            }
+            total
+        }
+        match &self.inner {
+            ResourceInner::Static(level) => {
+                pyramid_bytes(level.image.width, level.image.height)
+            }
+            ResourceInner::Animated { data, .. } => {
+                let mut total = data.default_image.as_ref().map_or(0, |img| img.data.len());
+                for frame in &data.frames {
+                    total = total.saturating_add(pyramid_bytes(
+                        frame.level.image.width,
+                        frame.level.image.height,
+                    ));
+                }
+                total
+            }
+        }
+    }
+
+    /// Total retained decoded pixels including lazily-built mip levels
+    /// (when `prewarm_mip_pyramid` populated them), for cache accounting.
+    pub fn retained_bytes(&self) -> usize {
+        match &self.inner {
+            ResourceInner::Static(level) => level.retained_bytes(),
+            ResourceInner::Animated { data, .. } => {
+                let mut total = data
+                    .default_image
+                    .as_ref()
+                    .map_or(0, |img| img.data.len());
+                for frame in &data.frames {
+                    total = total.saturating_add(frame.level.retained_bytes());
+                }
+                total
+            }
+        }
+    }
+
     #[inline]
     pub fn is_opaque(&self) -> bool {
         match &self.inner {
@@ -559,6 +621,24 @@ mod tests {
         assert_eq!(anim.get_pixel(0, 0), [0, 255, 0, 255]);
         assert_eq!(anim.for_display(2.0, 2.0).get_pixel(0, 0), [0, 255, 0, 255]);
         assert_eq!(anim.current_delay_ms(), Some(120));
+    }
+
+    #[test]
+    fn retained_bytes_ceiling_covers_lazy_mip_growth() {
+        let big = ImageResource::from(RgbaImage::new(1024, 256));
+        assert_eq!(big.decoded_byte_len(), 1024 * 256 * 4);
+        let ceiling = big.retained_bytes_ceiling();
+        assert!(ceiling > big.retained_bytes());
+        // Building the smallest thumbnail grows retained bytes but stays
+        // within the ceiling charged at cache insertion time.
+        let _ = big.for_display(1.0, 1.0);
+        assert!(big.retained_bytes() > big.decoded_byte_len());
+        assert!(big.retained_bytes() <= ceiling);
+        // The geometric sum of 2x2 levels is below 4/3 of the base level.
+        assert!(ceiling <= big.decoded_byte_len() * 4 / 3 + 1024);
+        // Tiny images converge to 1x1 without dividing by zero.
+        let tiny = ImageResource::from(RgbaImage::new(1, 1));
+        assert_eq!(tiny.retained_bytes_ceiling(), 4);
     }
 
     #[test]

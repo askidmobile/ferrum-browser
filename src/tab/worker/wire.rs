@@ -144,6 +144,8 @@ pub(super) struct Init {
     pub popup: TabPopupInit,
     pub net_epoch_id: u32,
     pub net_clock_base_ms: u64,
+    /// Profile-scoped key for the shared processed-resource cache.
+    pub resource_cache_scope: u64,
 }
 wire_fields!(Init {
     tab,
@@ -156,7 +158,8 @@ wire_fields!(Init {
     user_activated,
     popup,
     net_epoch_id,
-    net_clock_base_ms
+    net_clock_base_ms,
+    resource_cache_scope
 });
 wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance});
 wire_enum!(NetReqState{0=>Queued,1=>Pending,2=>Streaming,3=>Done,4=>Failed,5=>Canceled,6=>Opaque});

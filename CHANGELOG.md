@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### Кэш обработанных ресурсов между перезагрузками и вкладками (T-017)
+
+- `src/resource_cache.rs` (новый): ограниченный LRU-кэш (256 МиБ, 1024 записи, до 4 Vary-вариантов) декодированных статических изображений, разобранных внешних таблиц стилей, `@font-face`-шрифтов и «холодных» `PreParsedScript`. Ключ — scope профиля, вид ресурса, итоговый URL и SHA-256 содержимого; `no-store`/`private`/`Vary: *`/`Set-Cookie`/`Authorization` и не-2xx не кэшируются; `@import`/`@font-face` нормализуются относительно итогового URL; taint изображений применяется заново к каждому ответу.
+- `crates/ferrum_js/src/ast.rs`, `parser.rs`, `vm/numeric_loop/compiler/cache.rs`: `PreParsedScript::cold_clone()` и `ScriptOrigin::cold_clone_origin()` отдают глубокую холодную копию AST со сбросом IC/quick/v2/numeric/coroutine/hoist-кэшей; numeric-loop `Template` привязан к `runtime_id`; `ast_bytes()` считает фактический объём AST.
+- `crates/ferrum_css/src/parser.rs`, `container.rs`, `crates/ferrum_image/src/resource.rs`, `crates/ferrum_render/src/ttf.rs`: `Stylesheet::estimated_bytes()`, `ImageResource::retained_bytes()`, `TrueTypeFont::storage_bytes()` для честного байтового бюджета.
+- `src/tab.rs`, `src/tab/frames.rs`, `src/tab/worker.rs`, `src/tab/images.rs`, `src/tab/fonts.rs`, `src/storage.rs`, `src/storage/shared.rs`, `src/app/site_info.rs`: интеграция кэша в загрузку стилей/скриптов/изображений/шрифтов; отдельные `ephemeral_scope()` для непрозрачных/песочных popup и iframe; `clear_origin()` при удалении данных сайта и `clear_scope()` при закрытии последних вкладок/shutdown; профиль scope передаётся в worker/process-renderer.
+- `docs/NETWORKING_AND_SECURITY.md`: раздел «Кэш обработанных ресурсов» с лимитами, ключами, изоляцией и ограничениями.
+- Тесты: `tests/resource_cache_reuse.rs` (повторное использование между вкладками одного профиля и разными runtime, изоляция сессий/popup/iframe, SHA-256 и Vary/304/credentials/`no-store`, `clear_origin`/`clear_scope`, inline-скрипты, байтовый бюджет, `@import`, отклонение слишком большого изображения); документально зафиксировано ограничение Windows AppContainer (каждый документ — новый процесс, кэш между процессами не переносится).
+
 ### Ускорение горячих путей страничного JS: RegExp, `Array.prototype.push` и `Function.prototype.call` (T-015)
 
 - `crates/ferrum_js/src/vm/patterns.rs`: встроенный RegExp читает `flags`, `exec`, `lastIndex` и `@@match` без полного Get/Set, когда прототип не переопределён (`builtin_flags`, `is_regex`, `uses_builtin_exec`, `read_index`/`write_index`); переопределения через `RegExp.prototype` и пользовательские объекты идут общим путём.

@@ -486,6 +486,7 @@ impl Tab {
                             stylesheet: None,
                             parsed_script: None,
                             from_preload: true,
+                            no_store: false,
                         });
                         waker();
                     }
@@ -586,6 +587,7 @@ impl Tab {
                             stylesheet: None,
                             parsed_script: None,
                             from_preload: true,
+                            no_store: false,
                         });
                         waker();
                     }
@@ -2141,6 +2143,7 @@ mod stop_loading_tests {
                 stylesheet: None,
                 parsed_script: None,
                 from_preload: false,
+                no_store: false,
             })
             .unwrap();
         tab.tick_input(&mut storage);

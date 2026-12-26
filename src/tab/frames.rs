@@ -126,7 +126,11 @@ impl Host {
         result
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(super) fn reset(&mut self, owner_scope: u64) {
+        let mut retired_scopes = Vec::new();
+        for child in self.children.values() {
+            child.tab.collect_cache_scopes(&mut retired_scopes);
+        }
         self.surfaces.clear();
         self.children.clear();
         self.scanned = None;
@@ -138,6 +142,7 @@ impl Host {
         self.mirror_press_remote = None;
         self.ancestor_microtasks_pending = false;
         self.denied = false;
+        crate::resource_cache::release_ephemeral_scopes(&retired_scopes, &[owner_scope]);
     }
 
     fn is_committed_same_origin_child(
@@ -658,6 +663,18 @@ impl Tab {
             300.,
             150.,
         ));
+        // Frames inherit their embedder's processed-cache scope so an opaque
+        // context's descendants stay inside its isolation; an opaque
+        // sandboxed frame gets a fresh ephemeral scope of its own.
+        tab.resource_cache_scope = self.resource_cache_scope;
+        // srcdoc/written frames inherit the embedder's document cache policy;
+        // remote children replace it from their own MainDocument response.
+        tab.document_cacheable = self.document_cacheable;
+        if opaque {
+            // Opaque sandboxed frame: never share processed artifacts with
+            // the embedding document or its profile.
+            tab.resource_cache_scope = crate::resource_cache::ephemeral_scope();
+        }
         tab.preserve_net_log = self.preserve_net_log;
         if let Some(waker) = &self.net_waker {
             tab.set_net_waker(Arc::clone(waker));
@@ -989,9 +1006,11 @@ impl Tab {
         }
         let mut preserved_names: HashMap<NodeId, (String, Option<String>)> = HashMap::new();
         let mut retired_children: Vec<(Box<Tab>, bool)> = Vec::new();
+        let mut retired_scopes: Vec<u64> = Vec::new();
         for (id, was_mirror) in stale {
             let removed = self.frames.children.remove(&id);
             if let Some(prev_child) = removed {
+                prev_child.tab.collect_cache_scopes(&mut retired_scopes);
                 if !was_mirror
                     && specs.iter().any(|(n, _, _, _)| *n == id)
                     && let Some(prev_ctx) = prev_child.tab.frames.context.as_ref()
@@ -1066,6 +1085,7 @@ impl Tab {
                 self.embed(id, spec, inherit, inherit_csp, preserved, storage);
             }
         }
+        self.release_dropped_child_scopes(&retired_scopes);
         let active_pending: HashSet<NodeId> = self
             .frames
             .children
@@ -4777,6 +4797,7 @@ fn install_mirror_doc(
             300.,
             150.,
         ));
+        nested_tab.resource_cache_scope = tab.resource_cache_scope;
         nested_tab.js_enabled = false;
         nested_tab.frames.is_visual_mirror = true;
         nested_tab.frames.tree = tab.frames.tree.clone();
@@ -6056,5 +6077,207 @@ mod stop_loading_tests {
         assert_eq!(tab.embedded_tabs().count(), 1);
         let nav_child = tab.frames.children.get(&nav_id).unwrap();
         assert_eq!(nav_child.loaded, Some(nav_child.tab.nav_generation));
+    }
+}
+
+#[cfg(test)]
+mod resource_cache_scope_tests {
+    use super::*;
+
+    fn seed_scope(scope: u64, url: &str) {
+        let body = b"scope-image";
+        let digest = crate::resource_cache::content_digest(body);
+        let image = ferrum_image::ImageResource::from(ferrum_image::RgbaImage::new(1, 1));
+        crate::resource_cache::store_image(
+            scope,
+            crate::resource_cache::scope_generation(scope),
+            url,
+            crate::resource_cache::variant_tag(&digest, body.len()),
+            digest,
+            body.len(),
+            &image,
+        );
+    }
+
+    fn settle(tab: &mut Tab, storage: &mut BrowserStorage, expected: usize) {
+        for _ in 0..20 {
+            tab.tick(storage);
+            if !tab.is_loading() && tab.frames.children.len() == expected {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn sandboxed_frame_gets_an_isolated_scope_but_same_origin_frame_shares_it() {
+        let _guard = crate::resource_cache::test_lock();
+        let mut storage = BrowserStorage::in_memory();
+        let parent_scope = storage.resource_cache_scope();
+        // about:blank parent: no top-level http(s) favicon/network request is
+        // attempted in this unit test.
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 640., 480.);
+        tab.install_html_document(
+            url,
+            r#"<!doctype html><body>
+                <iframe id="sand" sandbox="" srcdoc="<p>sand</p>"></iframe>
+                <iframe id="plain" srcdoc="<p>plain</p>"></iframe>
+            </body>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        settle(&mut tab, &mut storage, 2);
+        assert_eq!(tab.frames.children.len(), 2);
+        let sand_id = tab.doc().unwrap().get_element_by_id("sand").unwrap();
+        let plain_id = tab.doc().unwrap().get_element_by_id("plain").unwrap();
+        let sand = tab.frames.children.get(&sand_id).unwrap().tab.as_ref();
+        let plain = tab.frames.children.get(&plain_id).unwrap().tab.as_ref();
+        assert_eq!(plain.cache_scope(), parent_scope);
+        assert_ne!(sand.cache_scope(), parent_scope);
+        assert_eq!(sand.cache_scope() >> 63, 1);
+        crate::resource_cache::clear_scope(sand.cache_scope());
+    }
+
+    #[test]
+    fn removing_an_opaque_iframe_clears_its_ephemeral_scope() {
+        let _guard = crate::resource_cache::test_lock();
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 640., 480.);
+        tab.install_html_document(
+            url.clone(),
+            r#"<!doctype html><body>
+                <iframe id="sand" sandbox="" srcdoc="<p>sand</p>"></iframe>
+            </body>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        settle(&mut tab, &mut storage, 1);
+        let sand_id = tab.doc().unwrap().get_element_by_id("sand").unwrap();
+        let sand_scope = tab.frames.children.get(&sand_id).unwrap().tab.cache_scope();
+        assert_ne!(sand_scope, storage.resource_cache_scope());
+        seed_scope(sand_scope, "https://ephemeral.example/x.png");
+        assert_eq!(crate::resource_cache::stats_for_scope(sand_scope).entries, 1);
+        // Detach the iframe from the DOM: the next frame scan retires the
+        // child and must release its ephemeral scope.
+        tab.js.as_mut().unwrap().doc.detach(sand_id);
+        settle(&mut tab, &mut storage, 0);
+        assert!(tab.frames.children.is_empty());
+        assert_eq!(
+            crate::resource_cache::stats_for_scope(sand_scope).entries,
+            0,
+            "a retired opaque iframe must not leave its ephemeral cache behind"
+        );
+    }
+
+    #[test]
+    fn navigation_reset_clears_ephemeral_child_scopes_but_keeps_profile_scope() {
+        let _guard = crate::resource_cache::test_lock();
+        let mut storage = BrowserStorage::in_memory();
+        let parent_scope = storage.resource_cache_scope();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 640., 480.);
+        tab.install_html_document(
+            url.clone(),
+            r#"<!doctype html><body>
+                <iframe id="sand" sandbox="" srcdoc="<p>sand</p>"></iframe>
+                <iframe id="plain" srcdoc="<p>plain</p>"></iframe>
+            </body>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        settle(&mut tab, &mut storage, 2);
+        let sand_id = tab.doc().unwrap().get_element_by_id("sand").unwrap();
+        let sand_scope = tab.frames.children.get(&sand_id).unwrap().tab.cache_scope();
+        seed_scope(sand_scope, "https://ephemeral.example/x.png");
+        seed_scope(parent_scope, "https://profile.example/x.png");
+        tab.frames.reset(parent_scope);
+        assert!(tab.frames.children.is_empty());
+        assert_eq!(
+            crate::resource_cache::stats_for_scope(sand_scope).entries,
+            0,
+            "frame reset releases embedded ephemeral scopes"
+        );
+        assert_eq!(
+            crate::resource_cache::stats_for_scope(parent_scope).entries,
+            1,
+            "the parent profile scope survives a frame reset"
+        );
+        crate::resource_cache::clear_scope(parent_scope);
+    }
+
+    #[test]
+    fn collecting_tab_cache_scopes_walks_nested_children() {
+        let _guard = crate::resource_cache::test_lock();
+        let mut storage = BrowserStorage::in_memory();
+        let parent_scope = storage.resource_cache_scope();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 640., 480.);
+        tab.install_html_document(
+            url.clone(),
+            r#"<!doctype html><body>
+                <iframe id="sand" sandbox="" srcdoc="<iframe id='inner' srcdoc='<p>nested</p>'></iframe>"></iframe>
+            </body>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        settle(&mut tab, &mut storage, 1);
+        let sand_id = tab.doc().unwrap().get_element_by_id("sand").unwrap();
+        let sand_child = tab.frames.children.get_mut(&sand_id).unwrap();
+        let sand_scope = sand_child.tab.cache_scope();
+        let nested_scope = wait_for_nested_child_scope(&mut sand_child.tab, &mut storage);
+        // An opaque frame's own child is opaque too and gets its own
+        // ephemeral scope; neither is the profile scope.
+        assert_ne!(nested_scope, sand_scope);
+        assert_ne!(nested_scope, parent_scope);
+        assert_ne!(sand_scope, parent_scope);
+        let mut scopes = Vec::new();
+        tab.collect_cache_scopes(&mut scopes);
+        assert!(scopes.contains(&parent_scope));
+        assert!(scopes.contains(&sand_scope));
+        assert!(
+            scopes.contains(&nested_scope),
+            "collect_cache_scopes must walk nested frame children"
+        );
+        assert!(
+            scopes
+                .iter()
+                .all(|&s| s == parent_scope || s == sand_scope || s == nested_scope)
+        );
+        // Closing the window (shutdown/close_tab path) releases every
+        // ephemeral scope collected from the tab tree, while the profile
+        // scope is handled separately.
+        seed_scope(sand_scope, "https://ephemeral.example/tree.png");
+        seed_scope(nested_scope, "https://ephemeral.example/nested.png");
+        crate::resource_cache::release_ephemeral_scopes(&scopes, &[parent_scope]);
+        assert_eq!(
+            crate::resource_cache::stats_for_scope(sand_scope).entries,
+            0,
+            "ephemeral scopes collected from the tab tree are released on shutdown"
+        );
+        assert_eq!(
+            crate::resource_cache::stats_for_scope(nested_scope).entries,
+            0,
+            "nested ephemeral scopes are released on shutdown too"
+        );
+        crate::resource_cache::clear_scope(parent_scope);
+    }
+
+    fn wait_for_nested_child_scope(tab: &mut Tab, storage: &mut BrowserStorage) -> u64 {
+        for _ in 0..20 {
+            tab.tick(storage);
+            if let Some(child) = tab.frames.children.values().next() {
+                return child.tab.cache_scope();
+            }
+        }
+        tab.cache_scope()
     }
 }
