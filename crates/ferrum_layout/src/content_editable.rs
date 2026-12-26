@@ -1,21 +1,40 @@
 //! Hit-testing and caret geometry for `contenteditable` editing hosts.
 
 use crate::{LayoutNode, LayoutTree, Rect, TextRun};
-use ferrum_css::{ComputedStyle, TextTransform};
-use ferrum_html::{Document, NodeId, NodeKind};
+use ferrum_css::ComputedStyle;
+use ferrum_html::{Document, Namespace, NodeId, NodeKind};
 use ferrum_render::FontSystem;
-use ferrum_render::text::grapheme_boundaries;
+use ferrum_render::text::{grapheme_boundaries, shape_arabic_logical_str};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-/// Counts host text-run index constructions in tests so a single Up/Down key
-/// press can be asserted to walk the host layout subtree once.
+/// Per-thread work counters used by unit tests to assert that one Up/Down key
+/// press builds the host run index and line contexts exactly once. Thread-local
+/// so parallel tests cannot see each other's increments.
 #[cfg(test)]
-static HOST_RUN_INDEX_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static CONTEXT_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+mod stats {
+    use std::cell::Cell;
+    thread_local! {
+        static HOST_RUN_INDEX_BUILDS: Cell<usize> = Cell::new(0);
+        static CONTEXT_BUILDS: Cell<usize> = Cell::new(0);
+    }
+    pub(super) fn bump_run_index() {
+        HOST_RUN_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
+    }
+    pub(super) fn bump_contexts() {
+        CONTEXT_BUILDS.with(|c| c.set(c.get() + 1));
+    }
+    pub(super) fn run_index_builds() -> usize {
+        HOST_RUN_INDEX_BUILDS.with(Cell::get)
+    }
+    pub(super) fn context_builds() -> usize {
+        CONTEXT_BUILDS.with(Cell::get)
+    }
+    pub(super) fn reset() {
+        HOST_RUN_INDEX_BUILDS.with(|c| c.set(0));
+        CONTEXT_BUILDS.with(|c| c.set(0));
+    }
+}
 
 /// UTF-8 boundary at or before `index`.
 fn floor_char_boundary(text: &str, index: usize) -> usize {
@@ -30,15 +49,29 @@ fn is_collapsible_ws(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C')
 }
 
-/// Case folding used to align layout text (already `text-transform`ed) with
-/// the untransformed DOM text.
-fn folded_for_match(text: &str, tt: TextTransform) -> String {
-    match tt {
-        TextTransform::Uppercase => text.to_uppercase(),
-        TextTransform::Lowercase | TextTransform::Capitalize | TextTransform::None => {
-            text.to_lowercase()
-        }
+/// Case-insensitive equality that also matches `text-transform` expansions:
+/// `ß` lays out as `SS`, `ǰ` as `J\u{30C}`, and Greek `Σ` may lower to final
+/// `ς`. Comparing through both case mappings handles every direction.
+fn eq_case_insensitive(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
     }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.to_uppercase() == b.to_uppercase() || a.to_lowercase() == b.to_lowercase()
+}
+
+/// Upper bound on how many layout characters one DOM character can expand to
+/// (`ß` -> `SS`, `ǰ` -> `J` + combining caron).
+fn max_fold_chars(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    s.to_uppercase()
+        .chars()
+        .count()
+        .max(s.to_lowercase().chars().count())
+        .max(1)
 }
 
 /// Aligns `run` (layout text after `text-transform` and whitespace collapsing)
@@ -48,12 +81,7 @@ fn folded_for_match(text: &str, tt: TextTransform) -> String {
 /// byte boundaries and `first_dom` is the DOM byte of the first matched
 /// character (`from` when nothing matched). Every DOM offset in `pairs` is a
 /// UTF-8 character boundary.
-fn align_run_to_dom(
-    run: &str,
-    dom: &str,
-    from: usize,
-    tt: TextTransform,
-) -> (Vec<(usize, usize)>, usize) {
+fn align_run_to_dom(run: &str, dom: &str, from: usize) -> (Vec<(usize, usize)>, usize) {
     let from = floor_char_boundary(dom, from.min(dom.len()));
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     let mut first_dom: Option<usize> = None;
@@ -96,17 +124,19 @@ fn align_run_to_dom(
         if rc == dc || rc.eq_ignore_ascii_case(&dc) {
             if first_dom.is_none() {
                 first_dom = Some(di);
-                pairs.push((0, di));
+                pairs.push((ri, di));
             }
             ri += rc.len_utf8();
             di += dc.len_utf8();
             pairs.push((ri, di));
             continue;
         }
-        let dom_fold = folded_for_match(&dc.to_string(), tt);
         // One DOM character may expand into several layout characters
-        // (`ß` -> `SS`, `İ` -> `i\u{307}`): consume the run prefix that folds
-        // to the same DOM character.
+        // (`ß` -> `SS`, `İ` -> `i\u{307}`, `ǰ` -> `J\u{30C}`): consume the run
+        // prefix that folds to the same DOM character.
+        let mut dom_buf = [0u8; 4];
+        let dom_s = dc.encode_utf8(&mut dom_buf);
+        let max_chars = max_fold_chars(dc);
         let mut consumed = String::new();
         let mut rj = ri;
         let mut matched = false;
@@ -116,22 +146,20 @@ fn align_run_to_dom(
             };
             consumed.push(ch);
             rj += ch.len_utf8();
-            let run_fold = folded_for_match(&consumed, tt);
-            if run_fold == dom_fold {
+            if eq_case_insensitive(&consumed, dom_s) {
                 matched = true;
                 break;
             }
-            if dom_fold.len() > run_fold.len() && dom_fold.starts_with(&run_fold) {
-                continue;
+            if consumed.chars().count() >= max_chars {
+                break;
             }
-            break;
         }
         if !matched {
             break;
         }
         if first_dom.is_none() {
             first_dom = Some(di);
-            pairs.push((0, di));
+            pairs.push((ri, di));
         }
         ri = rj;
         di += dc.len_utf8();
@@ -159,10 +187,9 @@ fn align_run_window(
     logical: &str,
     dom_text: &str,
     cursor: usize,
-    tt: TextTransform,
 ) -> (Vec<(usize, usize)>, usize, usize) {
     let cursor = floor_char_boundary(dom_text, cursor.min(dom_text.len()));
-    let (pairs, first_dom) = align_run_to_dom(logical, dom_text, cursor, tt);
+    let (pairs, first_dom) = align_run_to_dom(logical, dom_text, cursor);
     let start_byte = floor_char_boundary(dom_text, first_dom.min(dom_text.len()));
     let end_byte = pairs
         .last()
@@ -173,7 +200,8 @@ fn align_run_window(
         return (pairs, start_byte, end_byte);
     }
     // Fallback for runs the alignment cannot place (`::first-letter`
-    // duplicates, bidi reordering): locate the literal substring.
+    // duplicates, bidi reordering): locate the literal substring, preferring
+    // this cursor window over an earlier occurrence of the same word.
     let found = dom_text
         .get(cursor..)
         .and_then(|rest| rest.find(logical))
@@ -199,28 +227,10 @@ fn run_in_host(doc: &Document, node: NodeId, host: NodeId) -> bool {
     false
 }
 
-fn collect_host_runs<'a>(
-    ln: &'a LayoutNode,
-    doc: &Document,
-    host: NodeId,
-    out: &mut Vec<&'a TextRun>,
-) {
-    for run in &ln.text_runs {
-        if run.style_node == NodeId(0) || run.style.visibility_hidden {
-            continue;
-        }
-        if !matches!(
-            doc.nodes.get(run.text_node.0).map(|n| &n.kind),
-            Some(NodeKind::Text(_))
-        ) {
-            continue;
-        }
-        if run_in_host(doc, run.text_node, host) {
-            out.push(run);
-        }
-    }
-    for child in ln.children() {
-        collect_host_runs(child, doc, host, out);
+fn text_of(doc: &Document, node: NodeId) -> Option<&str> {
+    match doc.nodes.get(node.0).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => Some(t.as_str()),
+        _ => None,
     }
 }
 
@@ -237,18 +247,50 @@ fn utf16_to_byte(text: &str, offset: usize) -> usize {
 }
 
 /// Maps a byte offset in `run` (layout text, after `text-transform` and
-/// whitespace collapsing) back to a UTF-8 boundary in `dom`.
-fn map_run_byte_to_dom(run: &str, dom: &str, byte: usize, tt: TextTransform) -> usize {
+/// whitespace collapsing) back to a UTF-8 boundary in `dom`, searching from the
+/// DOM byte window start `from` of that run.
+fn map_run_byte_to_dom(run: &str, dom: &str, byte: usize, from: usize) -> usize {
     let byte = floor_char_boundary(run, byte.min(run.len()));
-    if run == dom {
-        return floor_char_boundary(dom, byte.min(dom.len()));
+    let from = floor_char_boundary(dom, from.min(dom.len()));
+    if let Some(rest) = dom.get(from..) {
+        if rest.starts_with(run) {
+            return floor_char_boundary(dom, (from + byte).min(dom.len()));
+        }
+        if let Some(pos) = rest.find(run) {
+            let pos = floor_char_boundary(dom, from + pos);
+            return floor_char_boundary(dom, (pos + byte).min(dom.len()));
+        }
     }
-    if let Some(pos) = dom.find(run) {
-        let pos = floor_char_boundary(dom, pos);
-        return floor_char_boundary(dom, (pos + byte).min(dom.len()));
+    let (pairs, first_dom) = align_run_to_dom(run, dom, from);
+    floor_char_boundary(
+        dom,
+        map_align_offset(&pairs, byte, first_dom).min(dom.len()),
+    )
+}
+
+/// DOM byte window `[start, end)` covered by `target` among the runs of the
+/// same text node, walking the preceding runs to advance the cursor.
+fn run_window(
+    doc: &Document,
+    text_node: NodeId,
+    runs: &[&TextRun],
+    target: &TextRun,
+) -> (usize, usize) {
+    let Some(dom_text) = text_of(doc, text_node) else {
+        return (0, 0);
+    };
+    let mut cursor = 0usize;
+    for &run in runs {
+        let logical = run.logical_text.as_deref().unwrap_or(run.text.as_str());
+        let (_, start, end) = align_run_window(logical, dom_text, cursor);
+        let start = floor_char_boundary(dom_text, start.min(dom_text.len()));
+        let end = floor_char_boundary(dom_text, end.max(start).min(dom_text.len()));
+        if std::ptr::eq(run, target) {
+            return (start, end);
+        }
+        cursor = end.max(cursor);
     }
-    let (pairs, first_dom) = align_run_to_dom(run, dom, 0, tt);
-    floor_char_boundary(dom, map_align_offset(&pairs, byte, first_dom).min(dom.len()))
+    (0, 0)
 }
 
 /// Maps a page-space point inside `host` to the nearest `(Text node, UTF-16 offset)`.
@@ -260,13 +302,9 @@ pub fn content_editable_offset(
     point: (f32, f32),
     zoom: f32,
 ) -> Option<(NodeId, usize)> {
-    let mut runs = Vec::new();
-    collect_host_runs(&tree.root, doc, host, &mut runs);
-    if runs.is_empty() {
-        return None;
-    }
-    let mut best: Option<(&TextRun, f32, f32)> = None;
-    for run in runs {
+    let runs = HostTextRuns::build(tree, doc, host);
+    let mut best: Option<(&TextRun, NodeId, f32)> = None;
+    for &(run, text_node) in runs.all_runs.iter() {
         let r = run.rect;
         let dy = if point.1 < r.y {
             r.y - point.1
@@ -283,13 +321,14 @@ pub fn content_editable_offset(
             0.0
         };
         let score = dy * 8.0 + dx;
-        if best.is_none_or(|(_, best_score, _)| score < best_score) {
-            best = Some((run, score, point.0 - r.x));
+        if best.is_none_or(|(_, _, best_score)| score < best_score) {
+            best = Some((run, text_node, score));
         }
     }
-    let (run, _, local_x) = best?;
+    let (run, text_node, _) = best?;
     let text = run.text.as_str();
     let positions = fonts.styled_positions(text, &run.style, zoom);
+    let local_x = point.0 - run.rect.x;
     let mut best_col = 0usize;
     let mut best_dist = f32::INFINITY;
     for (col, x) in positions.iter().enumerate() {
@@ -312,32 +351,21 @@ pub fn content_editable_offset(
     if positions.len() <= best_col && best_col > 0 {
         run_byte = text.len();
     }
-    let dom_text = match doc.nodes.get(run.text_node.0).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) => t.as_str(),
-        _ => text,
-    };
-    let (mapped_text, mapped_byte) = if let Some(logical) = run.logical_text.as_deref() {
+    let dom_text = text_of(doc, text_node).unwrap_or(text);
+    let (mapped_text, mapped_byte) = if let Some(logical) = run_logical_text(run) {
         (logical, visual_byte_to_logical(logical, text, run_byte))
     } else {
         (text, run_byte)
     };
-    let dom_byte = map_run_byte_to_dom(
-        mapped_text,
-        dom_text,
-        mapped_byte,
-        run.style.text_transform,
-    )
-    .min(dom_text.len());
+    let (from, _) = run_window(doc, text_node, runs.runs(text_node), run);
+    let dom_byte = map_run_byte_to_dom(mapped_text, dom_text, mapped_byte, from)
+        .min(dom_text.len());
     let dom_byte = floor_char_boundary(dom_text, dom_byte);
     let utf16 = dom_text[..dom_byte].encode_utf16().count();
-    Some((run.text_node, utf16))
+    Some((text_node, utf16))
 }
 
-fn collect_node_runs<'a>(
-    ln: &'a LayoutNode,
-    text_node: NodeId,
-    out: &mut Vec<&'a TextRun>,
-) {
+fn collect_node_runs<'a>(ln: &'a LayoutNode, text_node: NodeId, out: &mut Vec<&'a TextRun>) {
     for run in &ln.text_runs {
         if run.text_node == text_node && run.style_node != NodeId(0) && !run.style.visibility_hidden
         {
@@ -349,12 +377,7 @@ fn collect_node_runs<'a>(
     }
 }
 
-fn caret_in_run(
-    fonts: &mut FontSystem,
-    run: &TextRun,
-    local_u16: usize,
-    zoom: f32,
-) -> Option<Rect> {
+fn caret_in_run(fonts: &mut FontSystem, run: &TextRun, local_u16: usize, zoom: f32) -> Option<Rect> {
     let byte = utf16_to_byte(&run.text, local_u16).min(run.text.len());
     let byte = floor_char_boundary(&run.text, byte);
     let col = run.text[..byte].chars().count();
@@ -376,14 +399,14 @@ fn caret_in_run(
 /// in the laid-out run text (`logical` is the post-transform layout string).
 fn local_offset_in_run(
     logical: &str,
-    run_text: &str,
     pairs: &[(usize, usize)],
     dom_text: &str,
     utf16_offset: usize,
     start_u16: usize,
 ) -> usize {
+    let logical_u16 = logical.encode_utf16().count();
     if pairs.is_empty() {
-        return utf16_offset.saturating_sub(start_u16);
+        return utf16_offset.saturating_sub(start_u16).min(logical_u16);
     }
     let target_dom = floor_char_boundary(dom_text, utf16_to_byte(dom_text, utf16_offset));
     let mut run_byte = None;
@@ -394,11 +417,10 @@ fn local_offset_in_run(
         }
     }
     let Some(rb) = run_byte else {
-        return logical.encode_utf16().count().min(run_text.encode_utf16().count());
+        return logical_u16;
     };
     let rb = floor_char_boundary(logical, rb.min(logical.len()));
-    let local = logical[..rb].encode_utf16().count();
-    local.min(run_text.encode_utf16().count())
+    logical[..rb].encode_utf16().count().min(logical_u16)
 }
 
 fn caret_rect_in_runs(
@@ -412,38 +434,38 @@ fn caret_rect_in_runs(
     if runs.is_empty() {
         return None;
     }
-    let dom_text = match doc.nodes.get(text_node.0).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) => t.as_str(),
-        _ => return None,
+    let Some(dom_text) = text_of(doc, text_node) else {
+        return None;
     };
     let mut cursor = 0usize;
-    let mut fallback: Option<(&TextRun, usize)> = None;
+    // Nearest window for offsets that fall outside every run window (leading
+    // or trailing collapsed whitespace): keep the smallest distance instead of
+    // overwriting the guess with the last run.
+    let mut nearest: Option<(&TextRun, usize, usize)> = None;
     for &run in runs {
         let logical = run.logical_text.as_deref().unwrap_or(run.text.as_str());
-        let (pairs, start_byte, end_byte) =
-            align_run_window(logical, dom_text, cursor, run.style.text_transform);
+        let (pairs, start_byte, end_byte) = align_run_window(logical, dom_text, cursor);
         let start_byte = floor_char_boundary(dom_text, start_byte.min(dom_text.len()));
-        let end_byte =
-            floor_char_boundary(dom_text, end_byte.max(start_byte).min(dom_text.len()));
+        let end_byte = floor_char_boundary(dom_text, end_byte.max(start_byte).min(dom_text.len()));
         let start_u16 = dom_text[..start_byte].encode_utf16().count();
         let end_u16 = dom_text[..end_byte].encode_utf16().count();
         if utf16_offset >= start_u16 && utf16_offset <= end_u16 {
             let local =
-                local_offset_in_run(logical, &run.text, &pairs, dom_text, utf16_offset, start_u16);
+                local_offset_in_run(logical, &pairs, dom_text, utf16_offset, start_u16);
             let local = logical_run_offset(run, local);
             return caret_in_run(fonts, run, local, zoom);
         }
-        fallback = Some((
-            run,
-            if utf16_offset < start_u16 {
-                0
-            } else {
-                logical_run_offset(run, logical.encode_utf16().count())
-            },
-        ));
+        let (local, dist) = if utf16_offset < start_u16 {
+            (logical_run_offset(run, 0), start_u16 - utf16_offset)
+        } else {
+            (logical_run_offset(run, logical.encode_utf16().count()), utf16_offset - end_u16)
+        };
+        if nearest.is_none_or(|(_, _, best)| dist < best) {
+            nearest = Some((run, local, dist));
+        }
         cursor = end_byte.max(cursor);
     }
-    fallback.and_then(|(run, local)| caret_in_run(fonts, run, local, zoom))
+    nearest.and_then(|(run, local, _)| caret_in_run(fonts, run, local, zoom))
 }
 
 /// Returns the page-space caret rectangle for a collapsed selection point in
@@ -484,10 +506,17 @@ fn skipped_tag(tag: &str) -> bool {
     )
 }
 
-/// Explicit `contenteditable` state of `node`, if it sets one. The empty
-/// attribute value is the HTML `true` state.
+fn is_form_control_tag(tag: &str) -> bool {
+    matches!(tag, "input" | "textarea" | "select" | "button")
+}
+
+/// Explicit `contenteditable` state of `node` in the HTML namespace, if it
+/// sets one. The empty attribute value is the HTML `true` state.
 fn contenteditable_override(doc: &Document, node: NodeId) -> Option<bool> {
     let el = doc.as_element(node)?;
+    if el.namespace != Namespace::Html {
+        return None;
+    }
     let v = el.get_attr("contenteditable")?;
     if v.eq_ignore_ascii_case("false") {
         Some(false)
@@ -517,37 +546,6 @@ fn editable_at(doc: &Document, host: NodeId, node: NodeId) -> bool {
         cur = doc.nodes.get(id.0).and_then(|n| n.parent);
     }
     false
-}
-
-fn find_layout_node<'a>(ln: &'a LayoutNode, target: NodeId) -> Option<&'a LayoutNode> {
-    if ln.dom_node == Some(target) {
-        return Some(ln);
-    }
-    for child in ln.children() {
-        if let Some(found) = find_layout_node(child, target) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn collect_line_contexts<'a>(
-    ln: &'a LayoutNode,
-    host: NodeId,
-    doc: &Document,
-    out: &mut Vec<&'a LayoutNode>,
-) {
-    if let Some(dom) = ln.dom_node
-        && dom != host
-        && run_in_host(doc, dom, host)
-        && let Some(el) = doc.as_element(dom)
-        && (is_block_tag(&el.tag_name) || !ln.text_runs.is_empty())
-    {
-        out.push(ln);
-    }
-    for child in ln.children() {
-        collect_line_contexts(child, host, doc, out);
-    }
 }
 
 fn line_height_of(style: &ComputedStyle) -> f32 {
@@ -626,52 +624,93 @@ struct ContextGeom<'a> {
     lines: Vec<LineGeom<'a>>,
 }
 
-/// Visible text runs of one editing host, indexed by DOM text node. Built
-/// with a single walk of the host layout subtree; every lookup replaces a
-/// full layout-tree walk.
+/// Visible text runs of one editing host plus the block-level line contexts
+/// inside it, collected by a single pruned walk of the layout tree.
+///
+/// The walk descends through the host's DOM ancestors and anonymous layout
+/// boxes, prunes unrelated sibling subtrees, and keeps runs whose DOM text node
+/// is a descendant of the host — so inline/flattened hosts and out-of-flow
+/// descendants placed outside the host's own layout subtree are still covered.
 struct HostTextRuns<'a> {
     host_layout: Option<&'a LayoutNode>,
-    /// Runs in layout-tree order (logical order for the caret text mapping).
+    /// Runs of each DOM text node, in layout order (logical caret order).
     by_text: HashMap<NodeId, Vec<&'a TextRun>>,
-    /// The same runs sorted by visual position for line geometry.
-    sorted_by_text: HashMap<NodeId, Vec<&'a TextRun>>,
+    /// The same runs sorted by visual position, built on first use.
+    sorted_by_text: OnceCell<HashMap<NodeId, Vec<&'a TextRun>>>,
+    /// All host runs in layout order (for hit-testing the nearest run).
+    all_runs: Vec<(&'a TextRun, NodeId)>,
+    /// Block-level (or text-bearing) layout nodes strictly inside the host.
+    candidates: Vec<&'a LayoutNode>,
 }
 
 impl<'a> HostTextRuns<'a> {
-    fn build(tree: &'a LayoutTree, host: NodeId) -> Self {
+    fn build(tree: &'a LayoutTree, doc: &Document, host: NodeId) -> Self {
         #[cfg(test)]
-        HOST_RUN_INDEX_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let host_layout = find_layout_node(&tree.root, host);
-        // Inline editing hosts may be flattened into an ancestor's inline
-        // context (no layout node of their own); fall back to the whole tree so
-        // the run-based caret path keeps working for them.
-        let walk_root = host_layout.unwrap_or(&tree.root);
+        stats::bump_run_index();
+        let mut ancestors: HashSet<NodeId> = HashSet::new();
+        let mut cur = Some(host);
+        while let Some(id) = cur {
+            ancestors.insert(id);
+            cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+        }
+        let mut host_layout: Option<&'a LayoutNode> = None;
         let mut by_text: HashMap<NodeId, Vec<&'a TextRun>> = HashMap::new();
-        let mut stack = vec![walk_root];
-        while let Some(ln) = stack.pop() {
+        let mut all_runs: Vec<(&'a TextRun, NodeId)> = Vec::new();
+        let mut candidates: Vec<&'a LayoutNode> = Vec::new();
+        let mut stack: Vec<(&'a LayoutNode, bool)> = vec![(&tree.root, false)];
+        while let Some((ln, inside)) = stack.pop() {
+            if host_layout.is_none() && ln.dom_node == Some(host) {
+                host_layout = Some(ln);
+            }
+            let next_inside = match ln.dom_node {
+                Some(d) => {
+                    if inside || d == host || !ancestors.contains(&d) && run_in_host(doc, d, host) {
+                        true
+                    } else if ancestors.contains(&d) {
+                        false
+                    } else {
+                        // Unrelated sibling subtree: the host cannot live here.
+                        continue;
+                    }
+                }
+                None => inside,
+            };
+            // Runs may live on an ancestor's layout node (inline/flattened
+            // host), so inspect every non-pruned node and filter by DOM
+            // membership instead of relying on `inside`.
             for run in &ln.text_runs {
                 if run.style_node == NodeId(0) || run.style.visibility_hidden {
                     continue;
                 }
-                by_text.entry(run.text_node).or_default().push(run);
+                if !matches!(
+                    doc.nodes.get(run.text_node.0).map(|n| &n.kind),
+                    Some(NodeKind::Text(_))
+                ) {
+                    continue;
+                }
+                if run_in_host(doc, run.text_node, host) {
+                    by_text.entry(run.text_node).or_default().push(run);
+                    all_runs.push((run, run.text_node));
+                }
+            }
+            if next_inside
+                && let Some(d) = ln.dom_node
+                && d != host
+                && let Some(el) = doc.as_element(d)
+                && (is_block_tag(&el.tag_name) || !ln.text_runs.is_empty())
+            {
+                candidates.push(ln);
             }
             for child in ln.children().iter().rev() {
-                stack.push(child);
+                stack.push((child, next_inside));
             }
-        }
-        let mut sorted_by_text = by_text.clone();
-        for runs in sorted_by_text.values_mut() {
-            runs.sort_by(|a, b| {
-                a.rect
-                    .y
-                    .total_cmp(&b.rect.y)
-                    .then(a.rect.x.total_cmp(&b.rect.x))
-            });
         }
         Self {
             host_layout,
             by_text,
-            sorted_by_text,
+            sorted_by_text: OnceCell::new(),
+            all_runs,
+            candidates,
         }
     }
 
@@ -680,9 +719,19 @@ impl<'a> HostTextRuns<'a> {
     }
 
     fn sorted_runs(&self, node: NodeId) -> &[&'a TextRun] {
-        self.sorted_by_text
-            .get(&node)
-            .map_or(&[], |v| v.as_slice())
+        let sorted = self.sorted_by_text.get_or_init(|| {
+            let mut map = self.by_text.clone();
+            for runs in map.values_mut() {
+                runs.sort_by(|a, b| {
+                    a.rect
+                        .y
+                        .total_cmp(&b.rect.y)
+                        .then(a.rect.x.total_cmp(&b.rect.x))
+                });
+            }
+            map
+        });
+        sorted.get(&node).map_or(&[], |v| v.as_slice())
     }
 }
 
@@ -814,24 +863,14 @@ fn build_context_lines<'a>(
     lines
 }
 
-fn build_contexts<'a>(
-    doc: &'a Document,
-    host: NodeId,
-    runs: &HostTextRuns<'a>,
-) -> BuiltContexts<'a> {
+fn build_contexts<'a>(doc: &'a Document, host: NodeId, runs: &HostTextRuns<'a>) -> BuiltContexts<'a> {
     #[cfg(test)]
-    CONTEXT_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let Some(host_layout) = runs.host_layout else {
-        return BuiltContexts {
-            list: Vec::new(),
-            by_dom: HashMap::new(),
-        };
-    };
-    let mut candidates: Vec<&'a LayoutNode> = Vec::new();
-    candidates.push(host_layout);
-    for child in host_layout.children() {
-        collect_line_contexts(child, host, doc, &mut candidates);
+    stats::bump_contexts();
+    let mut candidates: Vec<&'a LayoutNode> = Vec::with_capacity(runs.candidates.len() + 1);
+    if let Some(host_layout) = runs.host_layout {
+        candidates.push(host_layout);
     }
+    candidates.extend(runs.candidates.iter().copied());
     // Which candidates nest inside each candidate: walk each candidate's DOM
     // ancestors once instead of the old pairwise O(C^2 * depth) scan.
     let mut index_of: HashMap<NodeId, Vec<usize>> = HashMap::new();
@@ -1032,59 +1071,160 @@ fn line_based_caret_rect(
     Some(rect)
 }
 
-/// Maps a paint-text byte offset back to the logical (unreversed) byte offset
-/// when `unicode-bidi: bidi-override` reversed grapheme clusters.
-fn visual_byte_to_logical(logical: &str, visual: &str, visual_byte: usize) -> usize {
-    let visual_byte = floor_char_boundary(visual, visual_byte.min(visual.len()));
-    if logical == visual || logical.len() != visual.len() {
-        return floor_char_boundary(logical, visual_byte.min(logical.len()));
-    }
-    let bounds: Vec<usize> = grapheme_boundaries(visual).collect();
-    let total = visual.len();
-    if bounds.contains(&visual_byte) {
-        return total.saturating_sub(visual_byte);
-    }
-    for w in bounds.windows(2) {
-        if visual_byte > w[0] && visual_byte < w[1] {
-            // Visual clusters are the logical clusters in reverse order.
-            let logical_start = total - w[1];
-            return (logical_start + (visual_byte - w[0])).min(logical.len());
-        }
-    }
-    floor_char_boundary(logical, visual_byte.min(logical.len()))
+// ---------------------------------------------------------------------------
+// `unicode-bidi: bidi-override` + `direction: rtl` runs store their logical
+// text next to the reversed, shaped paint text. Offsets are mapped through the
+// shaped grapheme clusters the layout reversed instead of comparing byte
+// lengths: Arabic shaping collapses Lam-Alef pairs into one ligature character,
+// so the logical and painted strings do not have equal lengths.
+// ---------------------------------------------------------------------------
+
+struct OverrideCluster {
+    shaped_start: usize,
+    /// Number of logical characters folded into this shaped cluster (2 for a
+    /// mandatory Lam-Alef ligature, otherwise the cluster's char count).
+    logical_chars: usize,
 }
 
-/// Maps a logical byte offset inside a reversed (`bidi-override`) run to the
-/// byte offset in the painted `visual` string.
+fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+/// Original logical text of a `unicode-bidi: bidi-override` RTL run. The
+/// layout stores it separately only when reversing changed the string; for
+/// palindromic / single-cluster overrides the painted text equals the logical
+/// text, but offsets still need the cluster mapping below.
+fn run_logical_text(run: &TextRun) -> Option<&str> {
+    if let Some(logical) = run.logical_text.as_deref() {
+        return Some(logical);
+    }
+    if run.style.unicode_bidi.is_override() && run.style.direction_rtl {
+        return Some(run.text.as_str());
+    }
+    None
+}
+
+/// Shapes `logical` like the layout does and records how many logical
+/// characters each shaped grapheme cluster consumes. The layout only reverses
+/// the shaped clusters when there are at least two of them (the single-cluster
+/// path mirrors the shaped characters in place).
+fn override_clusters(logical: &str) -> (String, Vec<OverrideCluster>, bool) {
+    let shaped = shape_arabic_logical_str(logical);
+    let bounds: Vec<usize> = grapheme_boundaries(&shaped).collect();
+    let mut clusters = Vec::with_capacity(bounds.len().saturating_sub(1));
+    for win in bounds.windows(2) {
+        let cluster = &shaped[win[0]..win[1]];
+        let chars = cluster.chars().count();
+        let first_is_ligature = cluster
+            .chars()
+            .next()
+            .is_some_and(|c| (0xFEF5..=0xFEFC).contains(&(c as u32)));
+        clusters.push(OverrideCluster {
+            shaped_start: win[0],
+            logical_chars: if first_is_ligature { chars + 1 } else { chars },
+        });
+    }
+    let reversed = bounds.len() > 2;
+    (shaped, clusters, reversed)
+}
+
+/// Visual byte position of the boundary before shaped cluster `boundary`
+/// (`0..=clusters.len()`), in the order the layout paints (reversed for
+/// multi-cluster runs, unchanged for a single shaped cluster).
+fn override_visual_boundary(
+    shaped_len: usize,
+    clusters: &[OverrideCluster],
+    reversed: bool,
+    boundary: usize,
+) -> usize {
+    let shaped_start = clusters
+        .get(boundary)
+        .map_or(shaped_len, |cluster| cluster.shaped_start);
+    if reversed {
+        shaped_len.saturating_sub(shaped_start)
+    } else {
+        shaped_start
+    }
+}
+
+/// Offset in the painted text for a caret at `logical_byte`. Offsets inside a
+/// shaped ligature have no separate visual stop and snap to its trailing edge.
 fn logical_byte_to_visual(logical: &str, visual: &str, logical_byte: usize) -> usize {
     let logical_byte = floor_char_boundary(logical, logical_byte.min(logical.len()));
-    if logical == visual || logical.len() != visual.len() {
-        return floor_char_boundary(visual, logical_byte.min(visual.len()));
+    let (shaped, clusters, reversed) = override_clusters(logical);
+    let total_logical_chars = logical.chars().count();
+    let consumed: usize = clusters.iter().map(|c| c.logical_chars).sum();
+    if consumed != total_logical_chars || shaped.len() != visual.len() {
+        // Shaping did not line up with this run text; fall back to a
+        // boundary-safe proportional mapping.
+        let lchars = total_logical_chars.max(1);
+        let n = logical[..logical_byte].chars().count();
+        let vchars = visual.chars().count();
+        let target = (n * vchars + lchars - 1) / lchars;
+        return char_to_byte(visual, target.min(vchars));
     }
-    let bounds: Vec<usize> = grapheme_boundaries(logical).collect();
-    let total = logical.len();
-    if bounds.contains(&logical_byte) {
-        return total.saturating_sub(logical_byte);
-    }
-    for w in bounds.windows(2) {
-        if logical_byte > w[0] && logical_byte < w[1] {
-            let visual_start = total - w[1];
-            return (visual_start + (logical_byte - w[0])).min(visual.len());
+    let n = logical[..logical_byte].chars().count();
+    let mut boundary = clusters.len();
+    let mut cum = 0usize;
+    for (k, cluster) in clusters.iter().enumerate() {
+        if n <= cum {
+            boundary = k;
+            break;
         }
+        let end = cum + cluster.logical_chars;
+        if n <= end {
+            boundary = k + 1;
+            break;
+        }
+        cum = end;
     }
-    floor_char_boundary(visual, logical_byte.min(visual.len()))
+    if n == 0 {
+        boundary = 0;
+    }
+    let pos = override_visual_boundary(shaped.len(), &clusters, reversed, boundary);
+    floor_char_boundary(visual, pos.min(visual.len()))
 }
 
-/// Re-maps a `caret_in_run` offset (which indexes `run.text`) when the run
-/// stores its logical text separately because of a bidi override reversal.
+/// Logical offset for a caret at `visual_byte` in the painted text: the shaped
+/// cluster boundary nearest to the painted position, converted back to a
+/// logical character boundary.
+fn visual_byte_to_logical(logical: &str, visual: &str, visual_byte: usize) -> usize {
+    let visual_byte = floor_char_boundary(visual, visual_byte.min(visual.len()));
+    let (shaped, clusters, reversed) = override_clusters(logical);
+    let total_logical_chars = logical.chars().count();
+    let consumed: usize = clusters.iter().map(|c| c.logical_chars).sum();
+    if consumed != total_logical_chars || shaped.len() != visual.len() {
+        let vchars = visual.chars().count().max(1);
+        let n = visual[..visual_byte].chars().count();
+        let lchars = total_logical_chars;
+        let target = (n * lchars + vchars / 2) / vchars;
+        return char_to_byte(logical, target.min(lchars));
+    }
+    let mut best_k = 0usize;
+    let mut best_dist = usize::MAX;
+    for k in 0..=clusters.len() {
+        let pos = override_visual_boundary(shaped.len(), &clusters, reversed, k);
+        let dist = pos.abs_diff(visual_byte);
+        let better = dist < best_dist || (dist == best_dist && k > best_k);
+        if better {
+            best_dist = dist;
+            best_k = k;
+        }
+    }
+    let logical_chars: usize = clusters[..best_k].iter().map(|c| c.logical_chars).sum();
+    char_to_byte(logical, logical_chars.min(total_logical_chars))
+}
+
+/// Re-maps a caret offset expressed in the logical text to the painted
+/// (`run.text`) text when a bidi override reversed the clusters.
 fn logical_run_offset(run: &TextRun, logical_u16: usize) -> usize {
-    let Some(logical) = run.logical_text.as_deref() else {
+    let Some(logical) = run_logical_text(run) else {
         return logical_u16;
     };
-    if logical == run.text {
-        return logical_u16;
-    }
-    let logical_byte = utf16_to_byte(logical, logical_u16).min(logical.len());
+    let logical_byte = floor_char_boundary(logical, utf16_to_byte(logical, logical_u16));
     let visual_byte = logical_byte_to_visual(logical, &run.text, logical_byte);
     let visual_byte = floor_char_boundary(&run.text, visual_byte.min(run.text.len()));
     run.text[..visual_byte].encode_utf16().count()
@@ -1099,6 +1239,7 @@ struct RowLine<'a> {
 
 fn vertical_target_from<'a>(
     contexts: &[ContextGeom<'a>],
+    runs: &HostTextRuns<'a>,
     doc: &Document,
     host: NodeId,
     fonts: &mut FontSystem,
@@ -1199,16 +1340,15 @@ fn vertical_target_from<'a>(
         }
     }
     let run = best_run?;
-    let dom_text = match doc.nodes.get(run.text_node.0).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) => t.as_str(),
-        _ => run.text.as_str(),
-    };
+    let dom_text = text_of(doc, run.text_node).unwrap_or(run.text.as_str());
+    let (from, _) = run_window(doc, run.text_node, runs.runs(run.text_node), run);
     let off = run_offset_at_x(
         fonts,
         run,
         dom_text,
         goal_x.clamp(run.rect.x, run.rect.right()),
         zoom,
+        from,
     );
     Some((run.text_node, off))
 }
@@ -1216,10 +1356,11 @@ fn vertical_target_from<'a>(
 /// Precomputed caret geometry for one editing host.
 ///
 /// Build once per key press and pass it to every geometry query for that
-/// press (`caret_rect`, `caret_rect_at`, `vertical_target`). This replaces the
-/// previous up-to-three `build_line_geometry` walks per Up/Down key. All
-/// methods are read-only and borrow only the layout tree and document the
-/// geometry was built from.
+/// press (`caret_rect`, `caret_rect_at`, `vertical_step`). This replaces the
+/// previous up-to-three `build_line_geometry` walks per Up/Down key: the run
+/// index is built once in [`Self::new`] and the line contexts lazily on the
+/// first query that needs them. All methods are read-only and borrow only the
+/// layout tree and document the geometry was built from.
 pub struct ContentEditableGeometry<'a> {
     tree: &'a LayoutTree,
     doc: &'a Document,
@@ -1234,23 +1375,18 @@ impl<'a> ContentEditableGeometry<'a> {
             tree,
             doc,
             host,
-            runs: HostTextRuns::build(tree, host),
+            runs: HostTextRuns::build(tree, doc, host),
             contexts: OnceCell::new(),
         }
     }
 
-    fn contexts(&self) -> Option<&BuiltContexts<'a>> {
-        if self.runs.host_layout.is_none() {
-            return None;
-        }
-        Some(
-            self.contexts
-                .get_or_init(|| build_contexts(self.doc, self.host, &self.runs)),
-        )
+    fn contexts(&self) -> &BuiltContexts<'a> {
+        self.contexts
+            .get_or_init(|| build_contexts(self.doc, self.host, &self.runs))
     }
 
-    /// Run-based caret rectangle (fast path): one host layout-subtree walk,
-    /// no DOM line contexts.
+    /// Run-based caret rectangle (fast path): uses the prebuilt run index, no
+    /// DOM line contexts.
     pub fn caret_rect(
         &self,
         fonts: &mut FontSystem,
@@ -1262,13 +1398,9 @@ impl<'a> ContentEditableGeometry<'a> {
         if !runs.is_empty() {
             return caret_rect_in_runs(fonts, self.doc, node, offset, zoom, runs);
         }
-        // A text node laid out outside the host layout subtree (escaped
-        // out-of-flow box): fall back to the whole-tree lookup.
-        let is_text = matches!(
-            self.doc.nodes.get(node.0).map(|n| &n.kind),
-            Some(NodeKind::Text(_))
-        );
-        if !is_text {
+        // A text node whose runs were not indexed (detached or unrelated
+        // layout subtree): fall back to the whole-tree lookup.
+        if text_of(self.doc, node).is_none() {
             return None;
         }
         let mut all = Vec::new();
@@ -1287,7 +1419,7 @@ impl<'a> ContentEditableGeometry<'a> {
         if let Some(rect) = self.caret_rect(fonts, node, offset, zoom) {
             return Some(rect);
         }
-        let built = self.contexts()?;
+        let built = self.contexts();
         line_based_caret_rect(
             self.doc,
             &built.list,
@@ -1298,7 +1430,9 @@ impl<'a> ContentEditableGeometry<'a> {
         )
     }
 
-    fn vertical_target_for(
+    /// Vertical target for an already computed caret rectangle (the caller may
+    /// have derived `goal_x` from it).
+    pub fn vertical_target_after_caret(
         &self,
         fonts: &mut FontSystem,
         caret: Rect,
@@ -1306,14 +1440,22 @@ impl<'a> ContentEditableGeometry<'a> {
         down: bool,
         goal_x: f32,
     ) -> Option<(NodeId, usize)> {
-        let built = self.contexts()?;
+        let built = self.contexts();
         vertical_target_from(
-            &built.list, self.doc, self.host, fonts, caret, zoom, down, goal_x,
+            &built.list,
+            &self.runs,
+            self.doc,
+            self.host,
+            fonts,
+            caret,
+            zoom,
+            down,
+            goal_x,
         )
     }
 
-    /// Vertical caret target using the geometry already built for this
-    /// key press.
+    /// Vertical caret target from a DOM point, reusing the geometry already
+    /// built for this key press.
     pub fn vertical_target(
         &self,
         fonts: &mut FontSystem,
@@ -1324,7 +1466,26 @@ impl<'a> ContentEditableGeometry<'a> {
         goal_x: f32,
     ) -> Option<(NodeId, usize)> {
         let caret = self.caret_rect_at(fonts, node, offset, zoom)?;
-        self.vertical_target_for(fonts, caret, zoom, down, goal_x)
+        self.vertical_target_after_caret(fonts, caret, zoom, down, goal_x)
+    }
+
+    /// One Up/Down step: computes the caret rectangle once, derives `goal_x`
+    /// from it when the caller has no stored goal, and returns both the caret
+    /// and the (possibly absent) vertical target. A missing target does not
+    /// discard the caret.
+    pub fn vertical_step(
+        &self,
+        fonts: &mut FontSystem,
+        node: NodeId,
+        offset: usize,
+        zoom: f32,
+        down: bool,
+        goal_x: Option<f32>,
+    ) -> Option<(Rect, Option<(NodeId, usize)>)> {
+        let caret = self.caret_rect_at(fonts, node, offset, zoom)?;
+        let goal = goal_x.unwrap_or(caret.x);
+        let target = self.vertical_target_after_caret(fonts, caret, zoom, down, goal);
+        Some((caret, target))
     }
 }
 
@@ -1348,6 +1509,7 @@ fn run_offset_at_x(
     dom_text: &str,
     x: f32,
     zoom: f32,
+    from: usize,
 ) -> usize {
     let positions = fonts.styled_positions(&run.text, &run.style, zoom);
     let local = x - run.rect.x;
@@ -1381,22 +1543,13 @@ fn run_offset_at_x(
         0
     };
     let byte = floor_char_boundary(&run.text, byte.min(run.text.len()));
-    let logical_byte = if let Some(logical) = run.logical_text.as_deref() {
-        visual_byte_to_logical(logical, &run.text, byte)
+    let (mapped_text, logical_byte) = if let Some(logical) = run_logical_text(run) {
+        (logical, visual_byte_to_logical(logical, &run.text, byte))
     } else {
-        byte
+        (run.text.as_str(), byte)
     };
-    let dom_byte = map_run_byte_to_dom(
-        if let Some(logical) = run.logical_text.as_deref() {
-            logical
-        } else {
-            &run.text
-        },
-        dom_text,
-        logical_byte,
-        run.style.text_transform,
-    )
-    .min(dom_text.len());
+    let dom_byte = map_run_byte_to_dom(mapped_text, dom_text, logical_byte, from)
+        .min(dom_text.len());
     let dom_byte = floor_char_boundary(dom_text, dom_byte);
     dom_text[..dom_byte].encode_utf16().count()
 }
@@ -1418,9 +1571,10 @@ pub fn content_editable_vertical_target(
     geometry.vertical_target(fonts, node, offset, zoom, down, goal_x)
 }
 
-/// Returns both the current caret rectangle and the vertical-movement target
-/// from a single geometry pass, so one key press walks the host layout
-/// subtree once (the caller can use `caret.x` as the preserved `goal_x`).
+/// Returns the current caret rectangle and the vertical-movement target from a
+/// single geometry pass, so one key press walks the host layout tree once. The
+/// caller can reuse `caret.x` as the preserved `goal_x` when `goal_x` is
+/// `None`. The target may be absent (first/last line) without losing the caret.
 pub fn content_editable_vertical_step(
     tree: &LayoutTree,
     fonts: &mut FontSystem,
@@ -1430,16 +1584,17 @@ pub fn content_editable_vertical_step(
     offset: usize,
     zoom: f32,
     down: bool,
-    goal_x: f32,
-) -> Option<(Rect, (NodeId, usize))> {
-    let geometry = ContentEditableGeometry::new(tree, doc, host);
-    let caret = geometry.caret_rect_at(fonts, node, offset, zoom)?;
-    let target = geometry.vertical_target_for(fonts, caret, zoom, down, goal_x)?;
-    Some((caret, target))
+    goal_x: Option<f32>,
+) -> Option<(Rect, Option<(NodeId, usize)>)> {
+    ContentEditableGeometry::new(tree, doc, host).vertical_step(
+        fonts, node, offset, zoom, down, goal_x,
+    )
 }
 
 /// Outermost editable element enclosing `node` (the contenteditable editing
-/// host), mirroring the JS `editing_host` rules for the caret stop chain.
+/// host). Mirrors the JS `editing_host` rules: HTML namespace only, form
+/// controls are never editable, and an explicit `contenteditable="false"`
+/// terminates the chain.
 fn caret_host(doc: &Document, from: NodeId) -> Option<NodeId> {
     let mut cur = Some(from);
     let mut host = None;
@@ -1449,7 +1604,10 @@ fn caret_host(doc: &Document, from: NodeId) -> Option<NodeId> {
             break;
         };
         match &node.kind {
-            NodeKind::Element(_) => {
+            NodeKind::Element(el) => {
+                if el.namespace == Namespace::Html && is_form_control_tag(&el.tag_name) {
+                    return None;
+                }
                 if let Some(flag) = contenteditable_override(doc, id) {
                     if flag {
                         host = Some(id);
@@ -1466,24 +1624,57 @@ fn caret_host(doc: &Document, from: NodeId) -> Option<NodeId> {
     host
 }
 
+/// Editing host implied by design mode: `<body>`, or the document element when
+/// the document has no body.
+fn design_mode_host(doc: &Document, from: NodeId) -> Option<NodeId> {
+    if let Some(body) = doc.body()
+        && run_in_host(doc, from, body)
+    {
+        return Some(body);
+    }
+    doc.document_element().filter(|&root| run_in_host(doc, from, root))
+}
+
+fn is_form_control_node(doc: &Document, node: NodeId) -> bool {
+    doc.as_element(node)
+        .is_some_and(|el| el.namespace == Namespace::Html && is_form_control_tag(&el.tag_name))
+}
+
 /// Collects the nearest text-run color and the deepest containing-box color in
-/// a single pass. When `host` is known, only that editing host's subtree
-/// contributes colors; the walk stops as soon as the host was found and
-/// traversed (siblings after it are skipped).
+/// a single pass, restricted to the editing host's DOM subtree.
+///
+/// The traversal prunes unrelated sibling layout subtrees and accepts runs
+/// whose DOM text node is a descendant of the host, so inline/flattened hosts
+/// and out-of-flow descendants placed outside the host's own layout box still
+/// contribute.
 fn sample_caret_colors(
+    doc: &Document,
     root: &LayoutNode,
     host: Option<NodeId>,
     caret: Rect,
 ) -> (Option<[u8; 4]>, Option<[u8; 4]>) {
-    fn visit(
+    struct Acc {
+        run: Option<(f32, [u8; 4])>,
+        boxed: Option<(usize, [u8; 4])>,
+    }
+    fn sample(
         ln: &LayoutNode,
+        doc: &Document,
+        host: Option<NodeId>,
+        sample_box: bool,
         caret: Rect,
         depth: usize,
-        best_run: &mut Option<(f32, [u8; 4])>,
-        best_box: &mut Option<(usize, [u8; 4])>,
+        acc: &mut Acc,
     ) {
         for run in &ln.text_runs {
             if run.style_node == NodeId(0) || run.style.visibility_hidden {
+                continue;
+            }
+            // Runs of a flattened/inline host live on an ancestor's layout
+            // node; filter by DOM membership instead of the box position.
+            if let Some(h) = host
+                && !run_in_host(doc, run.text_node, h)
+            {
                 continue;
             }
             let r = run.rect;
@@ -1503,68 +1694,85 @@ fn sample_caret_colors(
                 0.0
             };
             let score = dy * 8.0 + dx;
-            if best_run.is_none_or(|(s, _)| score < s) {
-                *best_run = Some((score, run.style.color.to_rgba_array()));
+            if acc.run.is_none_or(|(s, _)| score < s) {
+                acc.run = Some((score, run.style.color.to_rgba_array()));
             }
+        }
+        if !sample_box {
+            return;
         }
         let r = ln.dims.content;
         let inside_box = caret.x >= r.x - 1.0
             && caret.x <= r.right() + 1.0
             && caret.y + caret.height * 0.5 >= r.y - 1.0
             && caret.y + caret.height * 0.5 <= r.bottom() + 1.0;
-        if inside_box && best_box.is_none_or(|(d, _)| depth >= d) {
-            *best_box = Some((depth, ln.style.color.to_rgba_array()));
-        }
-        for child in ln.children() {
-            visit(child, caret, depth + 1, best_run, best_box);
+        if inside_box && acc.boxed.is_none_or(|(d, _)| depth >= d) {
+            acc.boxed = Some((depth, ln.style.color.to_rgba_array()));
         }
     }
-    // One DFS: find the host (when given) and sample its subtree in the same
-    // pass, skipping siblings after the host.
-    fn seek(
+    fn walk(
         ln: &LayoutNode,
+        doc: &Document,
         host: Option<NodeId>,
+        ancestors: &HashSet<NodeId>,
+        inside: bool,
         caret: Rect,
         depth: usize,
-        best_run: &mut Option<(f32, [u8; 4])>,
-        best_box: &mut Option<(usize, [u8; 4])>,
-    ) -> bool {
-        match host {
-            Some(h) if ln.dom_node == Some(h) => {
-                visit(ln, caret, depth, best_run, best_box);
-                true
-            }
-            Some(_) => {
-                for child in ln.children() {
-                    if seek(child, host, caret, depth + 1, best_run, best_box) {
-                        return true;
+        acc: &mut Acc,
+    ) {
+        // Descend into ancestors of the host (inline/flattened hosts live in
+        // their ancestors' layout boxes) and into the host's own DOM subtree,
+        // but only sample box colors for host descendants: an ancestor box
+        // must not contribute a containing-box color.
+        let node_inside = match host {
+            None => true,
+            Some(h) => {
+                inside
+                    || match ln.dom_node {
+                        Some(d) => d == h || run_in_host(doc, d, h),
+                        None => false,
                     }
-                }
-                false
             }
-            None => {
-                visit(ln, caret, depth, best_run, best_box);
-                true
-            }
+        };
+        let ancestor = match (host, ln.dom_node) {
+            (Some(_), Some(d)) => ancestors.contains(&d),
+            _ => false,
+        };
+        if ln.dom_node.is_some() && !inside && !node_inside && !ancestor {
+            return;
+        }
+        sample(ln, doc, host, node_inside, caret, depth, acc);
+        for child in ln.children() {
+            walk(child, doc, host, ancestors, inside || node_inside, caret, depth + 1, acc);
         }
     }
-    let mut best_run = None;
-    let mut best_box = None;
-    seek(root, host, caret, 0, &mut best_run, &mut best_box);
+    let mut ancestors: HashSet<NodeId> = HashSet::new();
+    if let Some(h) = host {
+        let mut cur = Some(h);
+        while let Some(id) = cur {
+            ancestors.insert(id);
+            cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+        }
+    }
+    let mut acc = Acc {
+        run: None,
+        boxed: None,
+    };
+    walk(root, doc, host, &ancestors, false, caret, 0, &mut acc);
     (
-        best_run.map(|(_, color)| color),
-        best_box.map(|(_, color)| color),
+        acc.run.map(|(_, color)| color),
+        acc.boxed.map(|(_, color)| color),
     )
 }
 
 /// Best-effort caret color for painting, scoped to the editing host.
 ///
-/// Walks the layout subtree of the editing host once, collecting the nearest
-/// text-run color and the deepest containing-box color in the same pass (the
-/// previous implementation walked the whole tree twice per frame).
+/// Called once per frame (before the clip loop) and performs a single pruned
+/// pass over the host's layout subtree, collecting the nearest text-run color
+/// and the deepest containing-box color together.
 ///
 /// `caret-color` is not modelled by `ComputedStyle` yet, so the CSS
-/// `caret-color: auto` case is used: the nearest text run inside the host,
+/// `caret-color: auto` behaviour is used: the nearest text run inside the host,
 /// then the containing box, then the host's own computed `color`
 /// (`currentColor`). An explicit `caret-color` declaration needs a
 /// `ComputedStyle` field and is tracked separately.
@@ -1576,11 +1784,18 @@ pub fn content_editable_caret_color(
     caret: Rect,
 ) -> [u8; 4] {
     let host = focused.and_then(|f| {
+        if let Some(h) = caret_host(doc, f) {
+            return Some(h);
+        }
         // Design mode makes `<body>` the editing host even though it carries
-        // no `contenteditable` attribute.
-        caret_host(doc, f).or_else(|| (doc.body() == Some(f)).then_some(f))
+        // no `contenteditable` attribute. A focused form control is not part
+        // of any editing host.
+        if is_form_control_node(doc, f) {
+            return None;
+        }
+        design_mode_host(doc, f)
     });
-    let (best_run, best_box) = sample_caret_colors(&tree.root, host, caret);
+    let (best_run, best_box) = sample_caret_colors(doc, &tree.root, host, caret);
     if let Some(color) = best_run.or(best_box) {
         return color;
     }
@@ -1600,19 +1815,62 @@ pub fn content_editable_caret_color(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_css::TextTransform;
 
-    #[test]
-    fn run_window_keeps_utf8_boundaries_for_transforms() {
-        let cases = [
-            (TextTransform::Uppercase, "ПРИВЕТ", "привет мир", 0usize),
-            (TextTransform::Uppercase, "МИР", "привет мир", 12),
-            (TextTransform::Lowercase, "hello", "HELLO WORLD", 0),
-            (TextTransform::Capitalize, "Привет", "привет мир", 0),
-            (TextTransform::Uppercase, "SSTRASSE", "ßtraße", 0),
-            (TextTransform::Uppercase, "😀A", "😀a", 0),
-        ];
-        for (tt, logical, dom, cursor) in cases {
-            let (_, start, end) = align_run_window(logical, dom, cursor, tt);
+    /// First DOM text node under `node`, descending into nested elements.
+    fn first_text_node(doc: &Document, node: NodeId) -> Option<NodeId> {
+        for child in doc.children(node) {
+            if matches!(
+                doc.nodes.get(child.0).map(|n| &n.kind),
+                Some(NodeKind::Text(_))
+            ) {
+                return Some(child);
+            }
+            if let Some(found) = first_text_node(doc, child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Mirrors the layout's RTL override visual order for tests.
+    fn override_visual(logical: &str) -> String {
+        let shaped = shape_arabic_logical_str(logical);
+        let mirror = |ch: char| -> char {
+            match ch {
+                '(' => ')',
+                ')' => '(',
+                '[' => ']',
+                ']' => '[',
+                '{' => '}',
+                '}' => '{',
+                '<' => '>',
+                '>' => '<',
+                other => other,
+            }
+        };
+        let bounds: Vec<usize> = grapheme_boundaries(&shaped).collect();
+        if bounds.len() <= 2 {
+            return shaped.chars().map(mirror).collect();
+        }
+        let mut out = String::with_capacity(shaped.len());
+        for win in bounds.windows(2).rev() {
+            let cluster = &shaped[win[0]..win[1]];
+            let mut chars = cluster.chars();
+            if let Some(first) = chars.next() {
+                if chars.as_str().is_empty() {
+                    out.push(mirror(first));
+                } else {
+                    out.push_str(cluster);
+                }
+            }
+        }
+        out
+    }
+
+    fn case_bytes(cases: &[(TextTransform, &str, &str, usize)]) {
+        for &(_, logical, dom, cursor) in cases {
+            let (_, start, end) = align_run_window(logical, dom, cursor);
             assert!(
                 dom.is_char_boundary(start),
                 "{logical:?} start {start} is not a char boundary of {dom:?}"
@@ -1623,35 +1881,150 @@ mod tests {
             );
             assert!(start <= end && end <= dom.len());
         }
+    }
+
+    #[test]
+    fn run_window_keeps_utf8_boundaries_for_transforms() {
+        case_bytes(&[
+            (TextTransform::Uppercase, "ПРИВЕТ", "привет мир", 0),
+            (TextTransform::Uppercase, "МИР", "привет мир", 12),
+            (TextTransform::Lowercase, "hello", "HELLO WORLD", 0),
+            (TextTransform::Capitalize, "Привет", "привет мир", 0),
+            (TextTransform::Uppercase, "SSTRASSE", "ßtraße", 0),
+            (TextTransform::Uppercase, "😀A", "😀a", 0),
+            (TextTransform::Capitalize, "SSETA", "ßeta", 0),
+            (TextTransform::Capitalize, "J\u{30C}EM", "ǰem", 0),
+            (TextTransform::Lowercase, "οδος,", "ΟΔΟΣ,", 0),
+        ]);
 
         // The second Cyrillic word must map onto the second DOM word.
-        let (_, start, end) =
-            align_run_window("МИР", "привет мир", 12, TextTransform::Uppercase);
+        let (_, start, end) = align_run_window("МИР", "привет мир", 12);
         assert_eq!(&"привет мир"[start..end], "мир");
 
+        // Repeated word: the cursor selects the second occurrence, not always
+        // the first `find` hit.
+        let (_, start, end) = align_run_window("МИР", "привет мир мир", 19);
+        assert_eq!(start, 20);
+        assert_eq!(&"привет мир мир"[start..end], "мир");
+
         // `ß` expands to `SS`: one DOM character consumes two layout chars.
-        let (_, start, end) = align_run_window("SSTRASSE", "ßtraße", 0, TextTransform::Uppercase);
+        let (_, start, end) = align_run_window("SSTRASSE", "ßtraße", 0);
         assert_eq!(&"ßtraße"[start..end], "ßtraße");
+
+        // `Capitalize` expands `ß` to `SS` as well.
+        let (_, start, end) = align_run_window("SSETA", "ßeta", 0);
+        assert_eq!(&"ßeta"[start..end], "ßeta");
+
+        // Greek final sigma: `Σ` lowercases to `ς` at the word end.
+        let (_, start, end) = align_run_window("οδος,", "ΟΔΟΣ,", 0);
+        assert_eq!(&"ΟΔΟΣ,"[start..end], "ΟΔΟΣ,");
 
         // An expanding word followed by multibyte text keeps every offset on a
         // character boundary (the old `cursor + logical.len()` fallback sliced
         // through `у` and panicked in `utf16` counting).
-        let (_, start, end) = align_run_window("МИРУ", "ßa миру", 3, TextTransform::Uppercase);
+        let (_, start, end) = align_run_window("МИРУ", "ßa миру", 3);
         assert_eq!(&"ßa миру"[start..end], "миру");
 
         // Emoji surrogate pair: cursor after the emoji maps inside `мир`.
-        let (_, start, end) = align_run_window("МИР", "😀 мир", 4, TextTransform::Uppercase);
+        let (_, start, end) = align_run_window("МИР", "😀 мир", 4);
         assert_eq!(&"😀 мир"[start..end], "мир");
     }
 
     #[test]
-    fn map_run_byte_to_dom_is_case_and_multibyte_safe() {
+    fn map_run_byte_to_dom_uses_the_run_window_cursor() {
+        let dom = "привет мир мир";
+        let second = dom.rfind("мир").unwrap();
+        assert!(dom.is_char_boundary(second));
+        // Uppercase layout run of the last word starts at its own DOM window.
+        assert_eq!(map_run_byte_to_dom("МИР", dom, 0, second), second);
+        assert_eq!(map_run_byte_to_dom("МИР", dom, 6, second), second + 6);
+        // The first word window maps to the first occurrence.
+        let first = dom.find("мир").unwrap();
+        assert_eq!(map_run_byte_to_dom("МИР", dom, 0, first), first);
+
         let dom = "ßa миру";
-        let byte = map_run_byte_to_dom("SSA МИРУ", dom, 4, TextTransform::Uppercase);
+        let byte = map_run_byte_to_dom("SSA МИРУ", dom, 4, 0);
         assert!(dom.is_char_boundary(byte));
         // Byte 4 in "SSA МИРУ" is right after the space, so the DOM boundary
         // is the start of the second word.
         assert_eq!(&dom[..byte], "ßa ");
+    }
+
+    #[test]
+    fn bidi_override_offsets_follow_the_cluster_reversal() {
+        let logical = "abc";
+        let visual = override_visual(logical);
+        assert_eq!(visual, "cba");
+        assert_eq!(logical_byte_to_visual(logical, &visual, 0), 3);
+        assert_eq!(logical_byte_to_visual(logical, &visual, 1), 2);
+        assert_eq!(logical_byte_to_visual(logical, &visual, 3), 0);
+        assert_eq!(visual_byte_to_logical(logical, &visual, 3), 0);
+        assert_eq!(visual_byte_to_logical(logical, &visual, 2), 1);
+        assert_eq!(visual_byte_to_logical(logical, &visual, 0), 3);
+
+        // A palindrome reverses to the same string, yet the logical cluster
+        // order is still reversed, so cluster offsets are not the identity.
+        let logical = "aba";
+        let visual = override_visual(logical);
+        assert_eq!(visual, "aba");
+        assert_eq!(logical_byte_to_visual(logical, &visual, 0), 3);
+        assert_eq!(logical_byte_to_visual(logical, &visual, 1), 2);
+        assert_eq!(logical_byte_to_visual(logical, &visual, 3), 0);
+        assert_eq!(visual_byte_to_logical(logical, &visual, 2), 1);
+        assert_eq!(visual_byte_to_logical(logical, &visual, 0), 3);
+
+        // Arabic Lam-Alef collapses to one ligature character, so the logical
+        // and painted strings differ in length. A single shaped cluster is not
+        // reversed by the layout (the mirroring path keeps its order).
+        let logical = "لا";
+        let visual = override_visual(logical);
+        assert_ne!(logical.len(), visual.len());
+        for cut in [0usize, 2, 4] {
+            let at = logical_byte_to_visual(logical, &visual, cut);
+            assert!(visual.is_char_boundary(at), "cut {cut} -> {at}");
+        }
+        assert_eq!(logical_byte_to_visual(logical, &visual, 0), 0);
+        assert_eq!(
+            logical_byte_to_visual(logical, &visual, 4),
+            visual.len()
+        );
+        assert_eq!(visual_byte_to_logical(logical, &visual, 0), 0);
+        assert_eq!(
+            visual_byte_to_logical(logical, &visual, visual.len()),
+            logical.len()
+        );
+        for at in 0..=visual.len() {
+            if !visual.is_char_boundary(at) {
+                continue;
+            }
+            let cut = visual_byte_to_logical(logical, &visual, at);
+            assert!(logical.is_char_boundary(cut), "visual {at} -> logical {cut}");
+        }
+
+        // A single Arabic letter is shaped to one mirrored presentation form
+        // (still one cluster), so logical start/end keep visual start/end.
+        let logical = "ب";
+        let visual = override_visual(logical);
+        assert_eq!(logical_byte_to_visual(logical, &visual, 0), 0);
+        assert_eq!(
+            logical_byte_to_visual(logical, &visual, logical.len()),
+            visual.len()
+        );
+        assert_eq!(visual_byte_to_logical(logical, &visual, 0), 0);
+        assert_eq!(
+            visual_byte_to_logical(logical, &visual, visual.len()),
+            logical.len()
+        );
+
+        // Mixed Arabic + Latin override: shaping connects the Arabic letters and
+        // the reversal keeps logical cluster boundaries addressable.
+        let logical = "aلاb";
+        let visual = override_visual(logical);
+        for cut in [0usize, 1, 3, 5, 6] {
+            let at = logical_byte_to_visual(logical, &visual, cut);
+            assert!(visual.is_char_boundary(at), "cut {cut} -> {at}");
+            assert!(at <= visual.len());
+        }
     }
 
     #[test]
@@ -1664,7 +2037,10 @@ mod tests {
             ("uppercase", "привет мир", 9usize),
             ("lowercase", "ПРИВЕТ МИР", 9),
             ("capitalize", "привет мир", 9),
+            ("capitalize", "ßeta ǰem", 6),
+            ("lowercase", "ΟΔΟΣ, ΑΒΓ", 4),
             ("none", "😀 мир", 5),
+            ("uppercase", "мир мир", 7),
         ];
         for (transform, text, offset) in cases {
             let html = format!(
@@ -1695,7 +2071,7 @@ mod tests {
             let text_node = doc.children(host).into_iter().next().unwrap();
             let caret =
                 content_editable_caret_rect_at(&tree, &mut fonts, &doc, host, text_node, offset, 1.0)
-                    .unwrap_or_else(|| panic!("caret rect for {transform}"));
+                    .unwrap_or_else(|| panic!("caret rect for {transform} {text:?}"));
             assert!(caret.x.is_finite() && caret.y.is_finite(), "{transform}");
             let bounds = tree.node_bounds[&host];
             assert!(
@@ -1717,17 +2093,47 @@ mod tests {
         assert_eq!(caret_host(&doc, inner), Some(outer));
         assert_eq!(caret_host(&doc, off), None);
         assert_eq!(caret_host(&doc, empty), Some(outer));
+
+        // Form controls are never editable hosts.
+        let doc = ferrum_html::parse_html(
+            r#"<div contenteditable="true"><input id="in"><textarea id="ta"></textarea></div>"#,
+        );
+        let input = doc.get_element_by_id("in").unwrap();
+        let textarea = doc.get_element_by_id("ta").unwrap();
+        assert_eq!(caret_host(&doc, input), None);
+        assert_eq!(caret_host(&doc, textarea), None);
+
+        // Design mode falls back to <body> (or the document element) for
+        // focused descendants without a contenteditable attribute.
+        let doc = ferrum_html::parse_html("<body><p id=\"p\">x</p></body>");
+        let body = doc.body().unwrap();
+        let p = doc.get_element_by_id("p").unwrap();
+        assert_eq!(design_mode_host(&doc, p), Some(body));
+        let root = doc.document_element().unwrap();
+        assert_eq!(design_mode_host(&doc, root), Some(root));
+
+        // `contenteditable` only applies to HTML elements, never SVG.
+        let doc = ferrum_html::parse_html(
+            r#"<svg><text id="s" contenteditable="true">x</text></svg>"#,
+        );
+        let s = doc.get_element_by_id("s").unwrap();
+        assert_eq!(contenteditable_override(&doc, s), None);
+        assert_eq!(caret_host(&doc, s), None);
     }
 
     #[test]
-    fn caret_color_is_scoped_to_editing_host() {
+    fn out_of_flow_host_index_and_color_stay_inside_the_host() {
         use ferrum_css::{InteractionState, MediaViewport, compute_styles};
         use ferrum_html::parse_html;
 
         let doc = parse_html(
             r#"<!doctype html><body style="margin:0">
             <div id="out" style="position:absolute;top:0;left:0;color:#ff0000">xx</div>
-            <div id="host" contenteditable="true" style="position:absolute;top:0;left:0;color:#0000ff">xx</div>
+            <div id="host" contenteditable="true" style="position:relative;margin:20px;color:#0000ff">
+                <div id="abs" style="position:absolute;top:0;left:80px;color:#00ff00">yy</div>
+                <div id="fix" style="position:fixed;bottom:0;right:0">ww</div>
+                <p id="p">zz</p>
+            </div>
             </body>"#,
         );
         let styles = compute_styles(
@@ -1735,7 +2141,7 @@ mod tests {
             &[],
             MediaViewport {
                 width: 200.0,
-                height: 100.0,
+                height: 120.0,
                 dark_mode: false,
                 reduced_motion: false,
             },
@@ -1749,20 +2155,107 @@ mod tests {
             fonts: &mut fonts,
             images: &images,
             viewport_w: 200.0,
-            viewport_h: 100.0,
+            viewport_h: 120.0,
         });
         let host = doc.get_element_by_id("host").unwrap();
-        let text_node = doc.children(host).into_iter().next().unwrap();
-        let caret = content_editable_caret_rect_at(&tree, &mut fonts, &doc, host, text_node, 0, 1.0)
-            .expect("caret at host start");
-        // The red run outside `host` sits at the same point; color sampling
-        // must stay inside the editing host and return its blue run.
+        let abs = doc.get_element_by_id("abs").unwrap();
+        let abs_text = doc.children(abs).into_iter().next().unwrap();
+        // The out-of-flow text is indexed for the host (it lives outside the
+        // host's own layout box but is a DOM descendant).
+        let runs = HostTextRuns::build(&tree, &doc, host);
+        assert!(
+            !runs.runs(abs_text).is_empty(),
+            "absolute descendant runs must be indexed for the host"
+        );
+        let fixed = doc.get_element_by_id("fix").unwrap();
+        let fixed_text = doc.children(fixed).into_iter().next().unwrap();
+        assert!(
+            !runs.runs(fixed_text).is_empty(),
+            "fixed descendant runs must be indexed for the host"
+        );
+        let caret = content_editable_caret_rect_at(&tree, &mut fonts, &doc, host, abs_text, 0, 1.0)
+            .expect("caret in the absolute descendant");
         let color = content_editable_caret_color(&tree, &doc, &styles, Some(host), caret);
-        assert_eq!(color, [0, 0, 255, 255]);
+        // The green run of the absolute descendant wins over the host's blue
+        // fallback and the red run outside the host.
+        assert_eq!(color, [0, 255, 0, 255]);
     }
 
     #[test]
-    fn vertical_target_builds_host_run_index_once() {
+    fn caret_color_is_scoped_to_editing_host() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles};
+        use ferrum_html::parse_html;
+
+        let check = |html: &str, host_id: &str, expected: [u8; 4]| {
+            let doc = parse_html(html);
+            let styles = compute_styles(
+                &doc,
+                &[],
+                MediaViewport {
+                    width: 200.0,
+                    height: 100.0,
+                    dark_mode: false,
+                    reduced_motion: false,
+                },
+                &InteractionState::default(),
+            );
+            let images = HashMap::new();
+            let mut fonts = FontSystem::new();
+            let tree = crate::build_layout_tree(crate::LayoutContext {
+                doc: &doc,
+                styles: &styles,
+                fonts: &mut fonts,
+                images: &images,
+                viewport_w: 200.0,
+                viewport_h: 100.0,
+            });
+            let host = doc.get_element_by_id(host_id).unwrap();
+            let text_node = first_text_node(&doc, host).expect("host text node");
+            let runs = HostTextRuns::build(&tree, &doc, host);
+            assert!(
+                !runs.runs(text_node).is_empty(),
+                "text run of {host_id} must be indexed"
+            );
+            let caret =
+                content_editable_caret_rect_at(&tree, &mut fonts, &doc, host, text_node, 0, 1.0)
+                    .unwrap_or_else(|| panic!("caret at {host_id} start"));
+            let color = content_editable_caret_color(&tree, &doc, &styles, Some(host), caret);
+            assert_eq!(color, expected, "caret color for {host_id}");
+        };
+
+        // The red run outside the positioned host sits at the same point;
+        // color sampling must stay inside the host.
+        check(
+            r#"<!doctype html><body style="margin:0">
+            <div id="out" style="position:absolute;top:0;left:0;color:#ff0000">xx</div>
+            <span id="inline" contenteditable="true" style="position:absolute;top:0;left:0;color:#0000ff">xx</span>
+            </body>"#,
+            "inline",
+            [0, 0, 255, 255],
+        );
+        // Flattened inline host: it has no layout node of its own. The inner
+        // span's run is blue while the host's own inherited color is red, so
+        // the sampled run color (not the host fallback) must win.
+        check(
+            r#"<!doctype html><body style="margin:0">
+            <div style="color:#ff0000">outside</div>
+            <div><span id="inline" contenteditable="true" style="color:#ff0000"><span style="color:#0000ff">xx</span></span></div>
+            </body>"#,
+            "inline",
+            [0, 0, 255, 255],
+        );
+        // display:contents host is also flattened into the ancestor's box.
+        check(
+            r#"<!doctype html><body style="margin:0">
+            <div id="inline" contenteditable="true" style="display:contents;color:#ff0000"><span style="color:#0000ff">xx</span></div>
+            </body>"#,
+            "inline",
+            [0, 0, 255, 255],
+        );
+    }
+
+    #[test]
+    fn vertical_step_builds_geometry_once() {
         use ferrum_css::{InteractionState, MediaViewport, compute_styles};
         use ferrum_html::parse_html;
 
@@ -1792,9 +2285,8 @@ mod tests {
         });
         let host = doc.get_element_by_id("ed").unwrap();
         let first_text = doc.children(host).into_iter().next().unwrap();
-        HOST_RUN_INDEX_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
-        CONTEXT_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
-        let target = content_editable_vertical_target(
+        stats::reset();
+        let step = content_editable_vertical_step(
             &tree,
             &mut fonts,
             &doc,
@@ -1803,43 +2295,71 @@ mod tests {
             0,
             1.0,
             true,
-            0.0,
-        );
-        assert!(
-            target.is_some(),
-            "vertical movement between <br> lines must resolve"
-        );
+            None,
+        )
+        .expect("vertical step");
+        assert!(step.1.is_some(), "movement between <br> lines resolves");
         assert_eq!(
-            HOST_RUN_INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+            stats::run_index_builds(),
             1,
             "one Up/Down key press must build the host run index once"
         );
         assert_eq!(
-            CONTEXT_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+            stats::context_builds(),
             1,
             "one Up/Down key press must build the host contexts once"
         );
-        // Reusing a prebuilt geometry must not rebuild the index or contexts.
-        HOST_RUN_INDEX_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
-        CONTEXT_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        // Reusing one geometry serves caret + target without new builds.
+        stats::reset();
         let geometry = ContentEditableGeometry::new(&tree, &doc, host);
-        assert_eq!(
-            HOST_RUN_INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "constructing geometry builds the host run index once"
-        );
-        let _ = geometry.vertical_target(&mut fonts, first_text, 0, 1.0, true, 0.0);
-        let _ = geometry.vertical_target(&mut fonts, first_text, 0, 1.0, true, 0.0);
+        assert_eq!(stats::run_index_builds(), 1);
+        let (caret, target) = geometry
+            .vertical_step(&mut fonts, first_text, 0, 1.0, true, None)
+            .expect("reused vertical step");
+        assert!(target.is_some());
         let _ = geometry.caret_rect_at(&mut fonts, first_text, 0, 1.0);
+        let _ = geometry.vertical_target_after_caret(&mut fonts, caret, 1.0, false, caret.x);
         assert_eq!(
-            HOST_RUN_INDEX_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+            stats::run_index_builds(),
             1,
             "reusing ContentEditableGeometry must not repeat the tree walk"
         );
         assert_eq!(
-            CONTEXT_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+            stats::context_builds(),
             1,
             "reusing ContentEditableGeometry must not rebuild contexts"
         );
+
+        // A missing target (single line) still returns the caret.
+        let doc = parse_html(
+            r#"<!doctype html><body style="margin:0"><div id="ed" contenteditable="true" style="width:200px;font-size:16px;font-family:monospace;line-height:20px">single</div></body>"#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 400.0,
+                height: 300.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let tree = crate::build_layout_tree(crate::LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.0,
+            viewport_h: 300.0,
+        });
+        let host = doc.get_element_by_id("ed").unwrap();
+        let text = doc.children(host).into_iter().next().unwrap();
+        let (caret, target) =
+            content_editable_vertical_step(&tree, &mut fonts, &doc, host, text, 0, 1.0, true, None)
+                .expect("caret must survive a missing target");
+        assert!(target.is_none());
+        assert!(caret.x.is_finite());
     }
 }

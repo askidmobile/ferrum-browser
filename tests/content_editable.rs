@@ -545,43 +545,100 @@ fn contenteditable_caret_is_painted_and_moves() {
 fn contenteditable_caret_paints_with_text_transform_and_multibyte_text() {
     // Regression for the review critical: a fallback run window in the second
     // word used to slice through a UTF-8 character and panic in paint.
+    // Checks both the computed caret geometry (offset/height) and that a
+    // caret-colored column of roughly caret height is painted at that X.
+    fn caret_geometry(
+        p: &mut Page,
+    ) -> Option<(ferrum_layout::Rect, ferrum_layout::Rect, f32, f32, f32)> {
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref()?);
+        let zoom = tab.zoom;
+        let scroll_x = tab.scroll_x;
+        let scroll_y = tab.scroll_y;
+        let id = tab.doc()?.get_element_by_id("ed")?;
+        let host = layout.node_bounds[&id];
+        let caret =
+            ferrum_js::content_editable::focused_caret_rect(tab.js.as_mut()?, &layout, zoom)?;
+        Some((caret, host, zoom, scroll_x, scroll_y))
+    }
+    // Longest vertical run of caret-colored pixels in a narrow column around
+    // `screen_x`, limited to the editing host's vertical span.
+    fn caret_column_run(
+        p: &Page,
+        screen_x: f32,
+        top: f32,
+        bottom: f32,
+    ) -> (usize, usize) {
+        let w = p.app.painter.width as usize;
+        let h = p.app.painter.height as usize;
+        let top = top.floor().max(0.0) as usize;
+        let bottom = (bottom.ceil().max(0.0) as usize).min(h);
+        let cx = screen_x.round().max(0.0) as usize;
+        let mut best = (0usize, 0usize);
+        let x_start = cx.saturating_sub(2);
+        let x_end = (cx + 2).min(w.saturating_sub(1));
+        for x in x_start..=x_end {
+            let mut run = 0usize;
+            let mut max_run = 0usize;
+            for y in top..bottom {
+                if p.app.painter.pixels[y * w + x] & 0x00ff_ffff == 0x0011_2233 {
+                    run += 1;
+                    max_run = max_run.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+            if max_run > best.1 {
+                best = (x, max_run);
+            }
+        }
+        best
+    }
+
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0;background:#fff">
         <div id="ed" contenteditable="true" style="width:420px;height:60px;font-size:24px;line-height:32px;color:#112233;background:#fff;text-transform:uppercase">привет мир</div>
         </body>"#,
     );
     p.eval("var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, 9)");
+    let (caret_start, host, zoom, scroll_x, scroll_y) =
+        caret_geometry(&mut p).expect("caret geometry for uppercased Cyrillic text");
+    assert!(caret_start.width > 0.0 && caret_start.height > 0.0);
+    assert!(
+        caret_start.x >= host.x - 1.0 && caret_start.x <= host.x + host.width + 1.0,
+        "caret {caret_start:?} outside host {host:?}"
+    );
     p.app.render_and_present(&mut p.window);
     let vp = p.app.chrome_layout.webpage_viewport;
-    let rect = {
-        let tab = p.app.cur_tab();
-        let id = tab.doc().unwrap().get_element_by_id("ed").unwrap();
-        tab.layout.as_ref().unwrap().node_bounds[&id]
-    };
-    let scan = |p: &Page| -> Option<usize> {
-        let w = p.app.painter.width as usize;
-        let h = p.app.painter.height as usize;
-        let left = (vp.x + rect.x).floor().max(0.0) as usize;
-        let right = (vp.x + rect.x + rect.width).ceil().max(0.0) as usize;
-        let top = (vp.y + rect.y).floor().max(0.0) as usize;
-        let bottom = (vp.y + rect.y + rect.height).ceil().max(0.0) as usize;
-        let mut found = None;
-        for y in top..bottom.min(h) {
-            for x in left..right.min(w) {
-                if p.app.painter.pixels[y * w + x] & 0x00ff_ffff == 0x0011_2233 {
-                    found = Some(x);
-                }
-            }
-        }
-        found
-    };
-    let x_start = scan(&p).expect("caret must paint in the uppercased Cyrillic text");
-    p.key(Key::End, 35, Modifiers::default(), None);
-    p.app.render_and_present(&mut p.window);
-    let x_end = scan(&p).expect("caret must paint at the end of the transformed text");
+    let screen_top = vp.y + host.y * zoom - scroll_y;
+    let screen_bottom = screen_top + host.height * zoom;
+    let screen_x = vp.x + caret_start.x * zoom - scroll_x;
+    let (column, painted_run) =
+        caret_column_run(&p, screen_x, screen_top, screen_bottom);
+    let expected_run = (caret_start.height * zoom * 0.85).floor().max(1.0) as usize;
     assert!(
-        x_end > x_start,
-        "caret should move right across the transformed text: {x_start} -> {x_end}"
+        painted_run >= expected_run,
+        "caret column at x={column} (sx={screen_x}) should span ~line height: \
+         {painted_run}px < {expected_run}px (caret {caret_start:?})"
+    );
+
+    p.key(Key::End, 35, Modifiers::default(), None);
+    let (caret_end, host_end, zoom_end, scroll_x_end, scroll_y_end) =
+        caret_geometry(&mut p).expect("caret geometry at end of text");
+    assert!(
+        caret_end.x > caret_start.x + 1.0,
+        "caret should move right after End: {} -> {}",
+        caret_start.x,
+        caret_end.x
+    );
+    p.app.render_and_present(&mut p.window);
+    let screen_top = vp.y + host_end.y * zoom_end - scroll_y_end;
+    let screen_bottom = screen_top + host_end.height * zoom_end;
+    let screen_x = vp.x + caret_end.x * zoom_end - scroll_x_end;
+    let (_, painted_run) = caret_column_run(&p, screen_x, screen_top, screen_bottom);
+    assert!(
+        painted_run >= (caret_end.height * zoom_end * 0.85).floor().max(1.0) as usize,
+        "caret must paint at the end of the transformed text: {painted_run}px"
     );
 
     // Lowercase, capitalize and emoji text must also lay out a caret without
@@ -597,29 +654,29 @@ fn contenteditable_caret_paints_with_text_transform_and_multibyte_text() {
         q.eval(&format!(
             "var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, {offset})"
         ));
+        let (caret, host, zoom, scroll_x, scroll_y) = caret_geometry(&mut q)
+            .unwrap_or_else(|| panic!("caret geometry for text-transform:{transform}"));
+        assert!(
+            caret.x.is_finite() && caret.y.is_finite() && caret.height > 0.0,
+            "invalid caret {caret:?} for text-transform:{transform}"
+        );
+        assert!(
+            caret.x >= host.x - 1.0 && caret.x <= host.x + host.width + 1.0,
+            "caret {caret:?} outside host {host:?} for text-transform:{transform}"
+        );
         q.app.render_and_present(&mut q.window);
         let vp = q.app.chrome_layout.webpage_viewport;
-        let rect = {
-            let tab = q.app.cur_tab();
-            let id = tab.doc().unwrap().get_element_by_id("ed").unwrap();
-            tab.layout.as_ref().unwrap().node_bounds[&id]
-        };
-        let mut painted = false;
-        let w = q.app.painter.width as usize;
-        let h = q.app.painter.height as usize;
-        let left = (vp.x + rect.x).floor().max(0.0) as usize;
-        let right = (vp.x + rect.x + rect.width).ceil().max(0.0) as usize;
-        let top = (vp.y + rect.y).floor().max(0.0) as usize;
-        let bottom = (vp.y + rect.y + rect.height).ceil().max(0.0) as usize;
-        'outer: for y in top..bottom.min(h) {
-            for x in left..right.min(w) {
-                if q.app.painter.pixels[y * w + x] & 0x00ff_ffff == 0x0011_2233 {
-                    painted = true;
-                    break 'outer;
-                }
-            }
-        }
-        assert!(painted, "caret must paint for text-transform:{transform}");
+        let screen_top = vp.y + host.y * zoom - scroll_y;
+        let screen_bottom = screen_top + host.height * zoom;
+        let screen_x = vp.x + caret.x * zoom - scroll_x;
+        let (_, painted_run) =
+            caret_column_run(&q, screen_x, screen_top, screen_bottom);
+        let expected_run = (caret.height * zoom * 0.75).floor().max(1.0) as usize;
+        assert!(
+            painted_run >= expected_run,
+            "caret must paint a column for text-transform:{transform}: \
+             {painted_run}px < {expected_run}px"
+        );
     }
 }
 

@@ -1936,24 +1936,11 @@ fn move_caret_vertical(
         .contenteditable_goal_x
         .filter(|&(h, _)| h == host)
         .map(|(_, x)| x);
-    let mut goal_x = stored_goal;
-    if goal_x.is_none()
-        && let Some(layout) = layout
-        && let Some(rect) = ferrum_layout::content_editable_caret_rect_at(
-            layout,
-            &mut rt.fonts,
-            &rt.doc,
-            host,
-            focus.node,
-            focus.offset,
-            zoom,
-        )
-    {
-        goal_x = Some(rect.x);
-    }
-    let goal_x = goal_x.unwrap_or(0.0);
-    let layout_target = layout.and_then(|layout| {
-        ferrum_layout::content_editable_vertical_target(
+    // One geometry pass per key press: the caret and the vertical target share
+    // the same host run index and line contexts. A missing target (first/last
+    // line) still returns the caret so `goal_x` can be preserved.
+    let step = layout.and_then(|layout| {
+        ferrum_layout::content_editable_vertical_step(
             layout,
             &mut rt.fonts,
             &rt.doc,
@@ -1962,9 +1949,16 @@ fn move_caret_vertical(
             focus.offset,
             zoom,
             down,
-            goal_x,
+            stored_goal,
         )
     });
+    let (caret, layout_target) = match step {
+        Some((caret, target)) => (Some(caret), target),
+        None => (None, None),
+    };
+    let goal_x = stored_goal
+        .or_else(|| caret.map(|rect| rect.x))
+        .unwrap_or(0.0);
     let target = match layout_target {
         Some((node, offset)) => Point { node, offset },
         None => dom_vertical_target(rt, host, focus, down),

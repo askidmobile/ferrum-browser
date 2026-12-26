@@ -251,6 +251,22 @@ pub fn paint_plane(
         None
     };
 
+    // The caret color depends only on the host content around the caret, not
+    // on the dirty clip: resolve it once per frame before the clip loop.
+    let caret_color = if params.caret_visible {
+        params.caret_rect.map(|caret| {
+            crate::content_editable::content_editable_caret_color(
+                params.layout,
+                params.doc,
+                params.styles,
+                params.focused_node,
+                caret,
+            )
+        })
+    } else {
+        None
+    };
+
     for clip_vp in clips {
         painter.push_clip(clip_vp.x, clip_vp.y, clip_vp.width, clip_vp.height);
         if fixed != Some(true) {
@@ -284,6 +300,7 @@ pub fn paint_plane(
             skip_html_bg,
             elem_scroll_empty,
             fixed,
+            caret_color,
         );
     }
 }
@@ -304,6 +321,7 @@ fn paint_placed_clip(
     skip_html_bg: bool,
     elem_scroll_empty: bool,
     fixed: Option<bool>,
+    caret_color: Option<[u8; 4]>,
 ) {
     let base_clip = painter.current_clip();
     let mut layers = crate::effects::Layers::default();
@@ -670,16 +688,10 @@ fn paint_placed_clip(
     // 5b. Paint the focused contenteditable caret
     if params.caret_visible
         && let Some(caret) = params.caret_rect
+        && let Some(color) = caret_color
     {
         let sx = vp.x + caret.x * z - params.scroll_x;
         let sy = vp.y + caret.y * z - params.scroll_y;
-        let color = crate::content_editable::content_editable_caret_color(
-            params.layout,
-            params.doc,
-            params.styles,
-            params.focused_node,
-            caret,
-        );
         painter.fill_rect(
             sx,
             sy,
