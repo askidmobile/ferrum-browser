@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### Исправление: композиторные анимации стартуют с фазы зафиксированного кадра (T-009a/T-027)
+
+- `crates/ferrum_js/src/animations.rs` (`JsRuntime::compositor_animations`, `State::sample_time_ms`): композиторный снимок CSS/WAAPI-треков использует отметку времени последнего сэмплирования стилей кадра, а не момент захвата, поэтому локальный реплей не опережает зафиксированные пиксели прокручиваемой страницы. Правка входила в PR #149 (T-009a) под типом `test(...)`; продуктовый код не переписывался.
+- Тесты T-027: `tests/anim_motion_scroll.rs` и `tests/common/desktop.rs` снова подают wheel-импульсы фиксированным шагом 20 мс (меньше 120 мс окна жеста) и проверяют прогресс и `max_gap` rAF во время непрерывного жеста; внешняя иконка `al-icon.png` в `tools/perf_fixtures/google/legacy_{light,dark}.html` заменена локальной `al_icon.png`, `tools/perf_fixtures/manifest.sha256` пересчитан.
+
 ### Исправление: свежесть стилей при исчерпанном бюджете forced-чтений (T-009c)
 
 - `crates/ferrum_css/src/style/reuse.rs`: `StyleCache::node_style_stale` без запуска каскада определяет, может ли pending-мутация изменить computed style узла: собственные и унаследованные атрибуты/state формы (`:checked`, `:disabled`, `:empty`), соседние комбинаторы `+`/`~`, позиционные псевдоклассы, `:has()` и изменения списка детей; проверка идёт по запечатанным записям `Elements` и штампам `subtree_mutation`/`attribute_generation`, а при отсутствии изменений отвечает за O(depth).

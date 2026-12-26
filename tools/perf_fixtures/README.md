@@ -27,8 +27,8 @@ sha256sum -c manifest.sha256
 | `heavy/raf_read_28k.html` | 9000 HTML-комментариев (`Nodes` ≈ 36 тыс.), rAF переключает `body.flip` и читает `#probe.offsetHeight` (принудительный layout). |
 | `heavy/raf_read_anim.html` | 9000 комментариев + бесконечная CSS-анимация `.spin` (`@keyframes spin`), rAF переключает `body.flip` и читает `#probe.offsetHeight`. |
 | `heavy/raf_read_leaf.html` | 9000 комментариев, rAF переключает `.hi` (outline) на `#i0` и читает `#i0.offsetHeight` — локальное чтение геометрии листа. |
-| `google/legacy_light.html` | Локальная копия legacy-страницы Google (светлая тема) с локальными `logo272x92.png`, `tia.png`. |
-| `google/legacy_dark.html` | Та же legacy-страница для тёмной темы (`Sec-CH-Prefers-Color-Scheme: dark`) с `logo_white_272x92.png`, `tia.png`. |
+| `google/legacy_light.html` | Локальная копия legacy-страницы Google (светлая тема) с локальными `logo272x92.png`, `tia.png`, `al_icon.png`. |
+| `google/legacy_dark.html` | Та же legacy-страница для тёмной темы (`Sec-CH-Prefers-Color-Scheme: dark`) с `logo_white_272x92.png`, `tia.png`, `al_icon.png`. |
 | `wikipedia/article.html` | Снимок статьи ru.wikipedia «Яндекс Маркет», ревизия 156193810. |
 | `wikipedia/main.html` | Снимок главной страницы ru.wikipedia, ревизия 153942229. |
 
@@ -38,11 +38,17 @@ sha256sum -c manifest.sha256
   вёрстки; перенесены без изменения содержимого (переводы строк приведены к LF
   согласно `.gitattributes`). Внешних ресурсов и сети не требуют.
 - **Google legacy** — публичный HTML legacy-варианта Google, сохранённый 2026-12-24
-  для светлой и тёмной темы. Локальные логотипы/иконка лежат рядом. Одна картинка
-  (`https://ssl.gstatic.com/gb/images/bar/al-icon.png`) намеренно оставлена внешним
-  URL: оба браузера получают одинаковый HTML/ресурс; без сети она просто не
-  загрузится. Cookies, аккаунт и персональные данные не сохранялись. Живой Google
-  не сравнивается: из-за честного UA Ferrum получает другой контент.
+  для светлой и тёмной темы. Все `src` и CSS `url()` указывают на локальные
+  относительные пути: `logo272x92.png`, `logo_white_272x92.png`, `tia.png`,
+  `al_icon.png`; отсутствующий спрайт `nav_logo229.png` (светлая тема) тоже
+  запрашивается локально и даёт локальный 404. `al_icon.png` (24×24, серые
+  точки `#5f6368`) — синтетическая замена внешней иконки
+  `https://ssl.gstatic.com/gb/images/bar/al-icon.png` в `<image>` шапки;
+  разметка, атрибуты `width`/`height` и геометрия страницы не изменились.
+  Внешних загружаемых ресурсов нет: оставшиеся `https://` в разметке — только
+  ссылки/действия форм (`<a href>`, `form action`), которые не запрашиваются
+  при открытии. Cookies, аккаунт и персональные данные не сохранялись. Живой
+  Google не сравнивается: из-за честного UA Ferrum получает другой контент.
 - **Wikipedia article** — снимок `perf-analysis/wiki-article.html` (2026-12-24),
   `wgRevisionId=156193810`, исходный SHA-256
   `7d9f667780fd73cb4b81a69cb9037f0d11a8e9910b0aa87faabd15237588c9ab`.

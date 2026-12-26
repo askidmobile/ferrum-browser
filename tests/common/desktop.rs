@@ -1,6 +1,8 @@
 // Shared scenarios for thread and process renderers. No real profile.
 use ferrum_browser::{app::BrowserApp, ui::ActiveFocus};
-use ferrum_platform::{Key, Modifiers, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
+use ferrum_platform::{
+    Key, Modifiers, MouseButton, PlatformWindow, WheelScrollSetting, WindowConfig, WindowEvent,
+};
 use std::time::{Duration, Instant};
 
 struct Desktop {
@@ -815,7 +817,10 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
             from { transform: translateX(0px); }
             to { transform: translateX(200px); }
         }
-        #sentinel { position: absolute; top: 900px; left: 10px; width: 100px; height: 100px; }
+        /* Spans to the page bottom: a fast/coalesced wheel burst cannot skip
+           past the observer target between ticks, but it still starts below
+           the initial viewport and only intersects after scrolling. */
+        #sentinel { position: absolute; top: 900px; left: 10px; width: 100px; height: 1700px; }
     </style><div id="probe"></div><div id="anim"></div><div id="sentinel"></div><script>
         var changes = [];
         var mq = matchMedia('(prefers-reduced-motion: reduce)');
@@ -878,9 +883,19 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
     d.app.set_reduced_motion(ReducedMotionPreference::Off);
     d.until(|a| a.cur_tab().title.contains("rm=false|w=40|") && a.cur_tab().title.contains("false"));
 
-    // Drive a continuous burst of wheel events (every 20ms for 220ms) so scroll_gesture
-    // stays continuously active; rAF must keep advancing and IntersectionObserver + wheel
-    // must trigger during the scroll gesture (NOT frozen for 300ms!).
+    // Drive a continuous wheel gesture at a fixed 20 ms impulse step. The
+    // scroll gesture stays active for 120 ms after the last scroll input
+    // (`last_scroll_input` in src/tab/worker.rs and
+    // `Tab::note_active_scroll_gesture` in src/tab.rs), so 20 ms leaves a 6x
+    // margin and cannot let the gesture expire between impulses. Impulses are
+    // not gated on title updates: under load the loop keeps sending them (up
+    // to the deadline) until rAF, wheel, scroll and IntersectionObserver all
+    // progress while the gesture is active; a renderer that freezes rAF for
+    // the gesture never reports progress and fails below. The 5 s `max_gap`
+    // bound is hundreds of 16 ms frames, so slow scheduling cannot trip it,
+    // while a frozen rAF spans the whole 10 s deadline.
+    d.app
+        .set_wheel_scroll_setting_override(Some(WheelScrollSetting::Lines(3)));
     let parse_field = |title: &str, key: &str| -> i64 {
         title
             .split('|')
@@ -892,55 +907,56 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
     let vp = d.app.chrome_layout.webpage_viewport;
     let cx = vp.x + 120.0;
     let cy = vp.y + 120.0;
-    let wheel_start = Instant::now();
+    const IMPULSE_STEP: Duration = Duration::from_millis(20);
+    const MAX_RAF_GAP: Duration = Duration::from_secs(5);
+    let gesture_start = Instant::now();
+    let mut next_impulse = gesture_start;
     let mut title_during_scroll = d.app.cur_tab().title.clone();
-    let mut last_sy = parse_field(&title_during_scroll, "sy=");
-    while wheel_start.elapsed() < Duration::from_secs(10) {
-        d.event(WindowEvent::MouseWheel {
-            delta_x: 0.0,
-            delta_y: -1.5,
-            x: cx,
-            y: cy,
-            modifiers: Modifiers::default(),
-        });
-        let impulse = Instant::now();
-        let mut observed = false;
-        while impulse.elapsed() < Duration::from_secs(2) {
-            d.pump();
-            let title = d.app.cur_tab().title.clone();
-            let raf = parse_field(&title, "raf=");
-            let io = parse_field(&title, "io=");
-            let wh = parse_field(&title, "wh=");
-            let sy = parse_field(&title, "sy=");
-            if sy != last_sy
-                || (raf >= raf_before + 3 && wh >= 1 && sy > 200 && io >= 1)
-            {
-                last_sy = sy;
-                title_during_scroll = title;
-                observed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+    let mut last_raf = raf_before;
+    let mut last_progress_at = gesture_start;
+    let mut max_gap = Duration::ZERO;
+    while gesture_start.elapsed() < Duration::from_secs(10) {
+        let now = Instant::now();
+        if now >= next_impulse {
+            d.event(WindowEvent::MouseWheel {
+                delta_x: 0.0,
+                delta_y: -1.5,
+                x: cx,
+                y: cy,
+                modifiers: Modifiers::default(),
+            });
+            next_impulse = now + IMPULSE_STEP;
         }
-        if !observed {
-            title_during_scroll = d.app.cur_tab().title.clone();
-            std::thread::sleep(Duration::from_millis(5));
+        d.pump();
+        let sampled_at = Instant::now();
+        let title = d.app.cur_tab().title.clone();
+        let raf = parse_field(&title, "raf=");
+        if raf > last_raf {
+            max_gap = max_gap.max(sampled_at.saturating_duration_since(last_progress_at));
+            last_raf = raf;
+            last_progress_at = sampled_at;
         }
-        let raf_during = parse_field(&title_during_scroll, "raf=");
-        let io_during = parse_field(&title_during_scroll, "io=");
-        let wh_during = parse_field(&title_during_scroll, "wh=");
-        let sy_during = parse_field(&title_during_scroll, "sy=");
-        if raf_during >= raf_before + 3 && wh_during >= 1 && sy_during > 200 && io_during >= 1 {
+        title_during_scroll = title;
+        let io = parse_field(&title_during_scroll, "io=");
+        let wh = parse_field(&title_during_scroll, "wh=");
+        let sy = parse_field(&title_during_scroll, "sy=");
+        if raf >= raf_before + 3 && wh >= 1 && sy > 200 && io >= 1 {
             break;
         }
+        std::thread::sleep(Duration::from_millis(5));
     }
+    let max_gap = max_gap.max(Instant::now().saturating_duration_since(last_progress_at));
     let raf_during = parse_field(&title_during_scroll, "raf=");
     let io_during = parse_field(&title_during_scroll, "io=");
     let wh_during = parse_field(&title_during_scroll, "wh=");
     let sy_during = parse_field(&title_during_scroll, "sy=");
     assert!(
         raf_during >= raf_before + 3,
-        "rAF froze during active wheel scroll gesture: before={raf_before}, during={raf_during}, title={title_during_scroll}"
+        "rAF froze during active wheel scroll gesture: before={raf_before}, during={raf_during}, max_gap={max_gap:?}, title={title_during_scroll}"
+    );
+    assert!(
+        max_gap <= MAX_RAF_GAP,
+        "rAF gap during active wheel scroll gesture exceeded {MAX_RAF_GAP:?}: max_gap={max_gap:?}, title={title_during_scroll}"
     );
     assert!(
         wh_during >= 1,

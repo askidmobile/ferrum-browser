@@ -10,9 +10,24 @@ use crate::selector::{
 use crate::gradient::{Gradient, parse_layers};
 use crate::ua::USER_AGENT_CSS;
 use crate::values::{
+    ascii_lower,
     parse_box_shadows, parse_color_themed, parse_length, parse_px,
     split_top_level_spaces, BoxShadow, CssColor, LengthVal, UnitContext,
 };
+
+/// Case-insensitive ASCII substring check without allocating a lowercased copy.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    !n.is_empty() && n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// `sibling-index()` / `sibling-count()` need the live sibling position even
+/// when the element's own attributes did not change.
+fn contains_sibling_fn(value: &str) -> bool {
+    contains_ascii_ci(value, "sibling-index") || contains_ascii_ci(value, "sibling-count")
+}
+
 use ferrum_html::{Document, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -2864,7 +2879,7 @@ fn compute_node<'a, 'b>(
                             | "grid-row-end"
                             | "grid-column-start"
                             | "grid-column-end"
-                    ) && iv.to_ascii_lowercase().contains("sibling-index")
+                    ) && contains_sibling_fn(iv)
                     {
                         let sib_idx = *cached_sibling_index.get_or_insert_with(|| {
                             doc.nodes[node.0]
@@ -2898,7 +2913,7 @@ fn compute_node<'a, 'b>(
                 | "grid-row-end"
                 | "grid-column-start"
                 | "grid-column-end"
-        ) && trimmed_val.to_ascii_lowercase().contains("sibling-index")
+        ) && contains_sibling_fn(trimmed_val)
         {
             let sib_idx = *cached_sibling_index.get_or_insert_with(|| {
                 doc.nodes[node.0]
@@ -3719,7 +3734,7 @@ fn apply_declaration(
             }
         }
         "unicode-bidi" => {
-            st.unicode_bidi = match val.trim().to_ascii_lowercase().as_str() {
+            st.unicode_bidi = match ascii_lower(val.trim()).as_ref() {
                 "normal" => UnicodeBidi::Normal,
                 "embed" => UnicodeBidi::Embed,
                 "isolate" => UnicodeBidi::Isolate,
@@ -3730,7 +3745,7 @@ fn apply_declaration(
             };
         }
         "reading-flow" => {
-            st.reading_flow = match val.to_ascii_lowercase().as_str() {
+            st.reading_flow = match ascii_lower(val).as_ref() {
                 "normal" => ReadingFlow::Normal,
                 "flex-visual" => ReadingFlow::FlexVisual,
                 "flex-flow" => ReadingFlow::FlexFlow,
@@ -3759,7 +3774,7 @@ fn apply_declaration(
             }
         }
         "position" => {
-            st.position = match val.to_ascii_lowercase().as_str() {
+            st.position = match ascii_lower(val).as_ref() {
                 "static" => Position::Static,
                 "relative" => Position::Relative,
                 "absolute" => Position::Absolute,
@@ -3798,7 +3813,7 @@ fn apply_declaration(
         }
         "isolation" => st.isolate = val.eq_ignore_ascii_case("isolate"),
         "backdrop-filter" | "-webkit-backdrop-filter" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "none" {
                 st.has_backdrop_filter = false;
             } else if crate::effects::parse(val, cc, ctx).is_some() || extract_css_url(val).is_some() {
@@ -3806,7 +3821,7 @@ fn apply_declaration(
             }
         }
         "clip" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "auto" {
                 st.clip_rect = None;
             } else if let Some(inner) = low.strip_prefix("rect(").and_then(|s| s.strip_suffix(')')) {
@@ -3827,7 +3842,7 @@ fn apply_declaration(
             }
         }
         "clip-path" | "-webkit-clip-path" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "none" {
                 st.has_clip_path = false;
                 st.clip_inset = None;
@@ -3863,11 +3878,11 @@ fn apply_declaration(
             }
         }
         "mix-blend-mode" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "normal" {
                 st.mix_blend_mode_non_normal = false;
             } else if matches!(
-                low.as_str(),
+                low.as_ref(),
                 "multiply"
                     | "screen"
                     | "overlay"
@@ -3890,7 +3905,7 @@ fn apply_declaration(
             }
         }
         "perspective" | "-webkit-perspective" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "none" {
                 st.has_perspective = false;
             } else if let Some(px) = parse_px(val, ctx)
@@ -3901,7 +3916,7 @@ fn apply_declaration(
             }
         }
         "transform-style" | "-webkit-transform-style" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "preserve-3d" {
                 st.preserve_3d = true;
             } else if low == "flat" {
@@ -3909,7 +3924,7 @@ fn apply_declaration(
             }
         }
         "contain" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "none" {
                 st.contain_layout = false;
                 st.contain_paint = false;
@@ -3929,7 +3944,7 @@ fn apply_declaration(
             }
         }
         "will-change" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "auto" {
                 st.will_change_stacking = false;
                 st.will_change_containing_block = false;
@@ -4016,7 +4031,7 @@ fn apply_declaration(
             }
         }
         "z-index" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "auto" {
                 st.z_index = 0;
                 st.has_z_index = false;
@@ -4032,7 +4047,7 @@ fn apply_declaration(
             }
         }
         "float" => {
-            st.float = match val.to_ascii_lowercase().as_str() {
+            st.float = match ascii_lower(val).as_ref() {
                 "left" => FloatMode::Left,
                 "right" => FloatMode::Right,
                 "inline-start" => {
@@ -4055,7 +4070,7 @@ fn apply_declaration(
             };
         }
         "clear" => {
-            st.clear = match val.to_ascii_lowercase().as_str() {
+            st.clear = match ascii_lower(val).as_ref() {
                 "left" => ClearMode::Left,
                 "right" => ClearMode::Right,
                 "inline-start" => {
@@ -4227,7 +4242,7 @@ fn apply_declaration(
             }
         }
         "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             let url = if low == "none" {
                 None
             } else {
@@ -4763,7 +4778,7 @@ fn apply_declaration(
             st.appearance_none = val.trim().eq_ignore_ascii_case("none");
         }
         "accent-color" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "auto" {
                 st.accent_color = None;
             } else if let Some(c) = parse_color_themed(val, cc, dark) {
@@ -4775,7 +4790,7 @@ fn apply_declaration(
         }
         "vertical-align" => {
             use VerticalAlign as V;
-            let alignment = match val.trim().to_ascii_lowercase().as_str() {
+            let alignment = match ascii_lower(val.trim()).as_ref() {
                 "baseline" => V::Baseline,
                 "top" => V::Top,
                 "middle" | "center" => V::Middle,
@@ -4822,8 +4837,8 @@ fn apply_declaration(
             }
         }
         "pointer-events" => {
-            let low = val.trim().to_ascii_lowercase();
-            let parsed = match low.as_str() {
+            let low = ascii_lower(val.trim());
+            let parsed = match low.as_ref() {
                 "none" => Some(PointerEvents::None),
                 "auto" => Some(PointerEvents::Auto),
                 "visiblepainted" => Some(PointerEvents::VisiblePainted),
@@ -4851,12 +4866,12 @@ fn apply_declaration(
             st.outline_color = color;
         }
         "outline-style" => {
-            let low = val.trim().to_ascii_lowercase();
-            if matches!(low.as_str(), "none" | "auto" | "solid" | "dashed" | "dotted"
+            let low = ascii_lower(val.trim());
+            if matches!(low.as_ref(), "none" | "auto" | "solid" | "dashed" | "dotted"
                 | "double" | "groove" | "ridge" | "inset" | "outset")
             {
                 st.outline_none = low == "none";
-                st.outline_visible = !matches!(low.as_str(), "none" | "auto");
+                st.outline_visible = !matches!(low.as_ref(), "none" | "auto");
             }
         }
         "outline-width" => {
@@ -4877,7 +4892,7 @@ fn apply_declaration(
             }
         }
         "aspect-ratio" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             if low == "auto" {
                 st.aspect_ratio = None;
             } else if let Some((a, b)) = low.split_once('/') {
@@ -4899,7 +4914,7 @@ fn apply_declaration(
             }
         }
         "object-fit" | "-o-object-fit" => {
-            st.object_fit = match val.trim().to_ascii_lowercase().as_str() {
+            st.object_fit = match ascii_lower(val.trim()).as_ref() {
                 "contain" => ObjectFit::Contain,
                 "cover" => ObjectFit::Cover,
                 "none" => ObjectFit::None,
@@ -4924,14 +4939,14 @@ fn apply_declaration(
         }
         "text-overflow" => st.text_overflow_ellipsis = val.eq_ignore_ascii_case("ellipsis"),
         "scrollbar-width" => {
-            st.scrollbar_width = match val.to_ascii_lowercase().as_str() {
+            st.scrollbar_width = match ascii_lower(val).as_ref() {
                 "none" => ScrollbarWidth::None,
                 "thin" => ScrollbarWidth::Thin,
                 _ => ScrollbarWidth::Auto,
             };
         }
         "overflow" | "overflow-x" | "overflow-y" => {
-            let lower=val.to_ascii_lowercase();
+            let lower=ascii_lower(val);
             let mut tokens=lower.split_ascii_whitespace();
             let Some(first)=tokens.next().and_then(Overflow::parse) else {return};
             let second=match tokens.next() {
@@ -5000,7 +5015,7 @@ fn apply_declaration(
             st.font_features.parse(name, val);
         }
         "font-weight" => {
-            let parsed = match val.to_ascii_lowercase().as_str() {
+            let parsed = match ascii_lower(val).as_ref() {
                 "normal" => Some(400),
                 "bold" => Some(700),
                 "bolder" => Some((parent.font_weight + 300).min(900)),
@@ -5013,8 +5028,8 @@ fn apply_declaration(
             }
         }
         "font-style" => {
-            let low = val.to_ascii_lowercase();
-            if matches!(low.as_str(), "normal" | "italic" | "oblique") {
+            let low = ascii_lower(val);
+            if matches!(low.as_ref(), "normal" | "italic" | "oblique") {
                 st.italic = low != "normal";
                 st.own_text_props |= text_prop_bits::FONT_STYLE;
             }
@@ -5035,7 +5050,7 @@ fn apply_declaration(
             }
         }
         "text-align" => {
-            st.text_align = match val.trim().to_ascii_lowercase().as_str() {
+            st.text_align = match ascii_lower(val.trim()).as_ref() {
                 "left" => TextAlign::Left,
                 "start" => TextAlign::Start,
                 "center" => TextAlign::Center,
@@ -5049,7 +5064,7 @@ fn apply_declaration(
             };
         }
         "text-decoration" | "text-decoration-line" => {
-            let low = val.to_ascii_lowercase();
+            let low = ascii_lower(val);
             let has = |token| low.split_ascii_whitespace().any(|t| t == token);
             if has("none") || has("underline") || has("line-through") || has("overline") {
                 st.explicit_decoration_inherit = false;
@@ -5059,7 +5074,7 @@ fn apply_declaration(
             }
         }
         "text-transform" => {
-            let parsed = match val.to_ascii_lowercase().as_str() {
+            let parsed = match ascii_lower(val).as_ref() {
                 "uppercase" => Some(TextTransform::Uppercase),
                 "lowercase" => Some(TextTransform::Lowercase),
                 "capitalize" => Some(TextTransform::Capitalize),
@@ -5082,7 +5097,7 @@ fn apply_declaration(
             }
         }
         "white-space" => {
-            st.white_space = match val.to_ascii_lowercase().as_str() {
+            st.white_space = match ascii_lower(val).as_ref() {
                 "normal" => WhiteSpace::Normal,
                 "nowrap" => WhiteSpace::Nowrap,
                 "pre" => WhiteSpace::Pre,
@@ -5091,19 +5106,19 @@ fn apply_declaration(
             };
         }
         "flex-direction" => {
-            if let Some(direction) = flex_direction(&val.to_ascii_lowercase()) {
+            if let Some(direction) = flex_direction(&ascii_lower(val)) {
                 st.flex_direction = direction;
             }
         }
         "flex-wrap" => {
-            if let Some(wrap) = flex_wrap(&val.to_ascii_lowercase()) {
+            if let Some(wrap) = flex_wrap(&ascii_lower(val)) {
                 st.flex_wrap = wrap;
             }
         }
         "flex-flow" => {
             let mut direction = None;
             let mut wrap = None;
-            for word in val.to_ascii_lowercase().split_ascii_whitespace() {
+            for word in ascii_lower(val).split_ascii_whitespace() {
                 if let Some(d) = flex_direction(word) {
                     if direction.replace(d).is_some() { return; }
                 } else if let Some(w) = flex_wrap(word) {
@@ -5118,7 +5133,7 @@ fn apply_declaration(
             }
         }
         "justify-content" | "align-content" | "place-content" => {
-            let lower = val.to_ascii_lowercase();
+            let lower = ascii_lower(val);
             let mut words = lower.split_ascii_whitespace().peekable();
             let mut next = || {
                 let mut value = words.next()?;
@@ -5375,7 +5390,7 @@ fn apply_declaration(
             st.grid_row_line_names = names;
         }
         "grid-auto-flow" => {
-            let value = val.to_ascii_lowercase();
+            let value = ascii_lower(val);
             st.grid_auto_flow_column = value.split_ascii_whitespace().any(|s| s == "column");
             st.grid_auto_flow_dense = value.split_ascii_whitespace().any(|s| s == "dense");
         }
@@ -5393,7 +5408,7 @@ fn apply_declaration(
             grid::apply(st, prop, val, ctx, 1);
         }
         "list-style" | "list-style-type" => {
-            let low = val.to_ascii_lowercase();
+            let low = ascii_lower(val);
             if low.contains("none") {
                 st.list_style_type = ListStyleType::None;
             } else if low.contains("decimal") {
@@ -5421,9 +5436,9 @@ fn apply_declaration(
             }
         }
         "cursor" => {
-            let low = val.trim().to_ascii_lowercase();
+            let low = ascii_lower(val.trim());
             let valid = matches!(
-                low.as_str(),
+                low.as_ref(),
                 "auto"
                     | "default"
                     | "none"
@@ -5463,7 +5478,7 @@ fn apply_declaration(
             );
             if valid {
                 st.cursor_pointer = low == "pointer";
-                st.cursor = low;
+                st.cursor = low.into_owned();
             }
         }
         _ => {}
