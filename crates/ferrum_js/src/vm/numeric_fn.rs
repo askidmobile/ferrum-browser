@@ -182,6 +182,14 @@ pub(crate) fn try_call(
     if test_disabled() {
         return None;
     }
+    // Most calls carry objects, strings or callbacks. Reject them before
+    // touching heap metadata or source flags; pure numeric plans need every
+    // argument to be a Number.
+    if args.len() > MAX_PARAMS
+        || args.iter().any(|arg| !matches!(arg, JsVal::Number(_)))
+    {
+        return None;
+    }
     // Cheap eligibility gate: anything non-numeric or exotic keeps the old path.
     let (cached, closure, arity) = {
         let ObjectKind::Function(JsFunction::User { ast, closure, extra }) =
@@ -1682,5 +1690,83 @@ mod tests {
         assert_eq!(rt.step_budget, 0);
         let after = stats();
         assert!(after.0 > before.0 && after.1 > before.1, "{before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn non_numeric_and_extra_arguments_bypass_warmup_and_compilation() {
+        use crate::value::{JsFunction, JsVal, ObjectKind};
+
+        let _flags = Flags::set(false, false);
+        reset_stats();
+        let mut rt = test_rt();
+        rt.eval_script("function count(n){return n>0?count(n-1)+1:0}")
+            .expect("definition must evaluate");
+        let value = rt.eval_script("count").expect("count lookup");
+        let JsVal::Object(id) = value else {
+            panic!("count must be a function object");
+        };
+        let warm_calls = |rt: &JsRuntime| -> u32 {
+            match &rt.heap[id.0].kind {
+                ObjectKind::Function(JsFunction::User { ast, .. }) => {
+                    ast.numeric_fn
+                        .calls
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                }
+                _ => panic!("expected a user function"),
+            }
+        };
+        let compiled = |rt: &JsRuntime| -> bool {
+            match &rt.heap[id.0].kind {
+                ObjectKind::Function(JsFunction::User { ast, .. }) => {
+                    matches!(ast.numeric_fn.plan.get(), Some(Some(_)))
+                }
+                _ => panic!("expected a user function"),
+            }
+        };
+        let eval = |rt: &mut JsRuntime, source: &str| -> String {
+            let value = rt
+                .eval_script(source)
+                .unwrap_or_else(|error| panic!("{source}: {error}"));
+            rt.val_to_string(&value)
+        };
+
+        // Below the warmup threshold numeric calls increment the counter.
+        for _ in 0..(WARMUP_CALLS - 1) {
+            assert_eq!(eval(&mut rt, "count(0)"), "0");
+        }
+        assert_eq!(warm_calls(&rt), WARMUP_CALLS - 1);
+        assert!(!compiled(&rt));
+        assert_eq!(stats(), (0, 0, 0));
+
+        // Non-numeric arguments and wrong arity take the general path without
+        // touching the warmup counter or compiling a plan.
+        assert_eq!(eval(&mut rt, "count('x')"), "0");
+        assert_eq!(eval(&mut rt, "count({})"), "0");
+        assert_eq!(eval(&mut rt, "count(false)"), "0");
+        assert_eq!(eval(&mut rt, "count()"), "0");
+        assert_eq!(eval(&mut rt, "count(0, 2)"), "0");
+        assert_eq!(eval(&mut rt, "count(0, 1, 2, 3, 4, 5, 6, 7, 8)"), "0");
+        assert_eq!(eval(&mut rt, "count('x', 2)"), "0");
+        assert_eq!(warm_calls(&rt), WARMUP_CALLS - 1);
+        assert!(!compiled(&rt));
+        assert_eq!(stats(), (0, 0, 0));
+
+        // One non-recursive numeric call finishes warmup; the following call
+        // with a cached plan executes on the numeric VM.
+        assert_eq!(eval(&mut rt, "count(0)"), "0");
+        assert_eq!(warm_calls(&rt), WARMUP_CALLS);
+        assert!(compiled(&rt));
+        assert_eq!(stats(), (0, 0, 0), "the compiling call stays off the plan");
+        assert_eq!(eval(&mut rt, "count(3)"), "3");
+        assert!(stats().0 > 0, "plan must execute after compilation");
+
+        // Once active, non-numeric and wrong-arity calls still fall back
+        // without changing plan counters or stats.
+        let before_stats = stats();
+        let before_calls = warm_calls(&rt);
+        assert_eq!(eval(&mut rt, "count('x')"), "0");
+        assert_eq!(eval(&mut rt, "count(0, 10)"), "0");
+        assert_eq!(stats(), before_stats);
+        assert_eq!(warm_calls(&rt), before_calls);
     }
 }
