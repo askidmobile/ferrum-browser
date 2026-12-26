@@ -101,7 +101,7 @@ fn selection_index(rt: &JsRuntime, this: &JsVal) -> Option<usize> {
     // from a discarded document must not resolve to a slot that was later
     // reused for another document; a detached tombstone (`doc_root: None`)
     // keeps the wrapper bound and behaves as an empty selection.
-    (st.wrapper == Some(oid)).then_some(idx)
+    (st.wrapper == Some(*oid)).then_some(idx)
 }
 
 fn require_selection(rt: &mut JsRuntime, this: &JsVal) -> Result<usize, JsVal> {
