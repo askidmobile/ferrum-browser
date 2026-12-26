@@ -25,6 +25,19 @@ pub struct BoxMetrics {
     pub margin: ferrum_layout::EdgeSizes,
 }
 
+/// Provenance of deferred paint-only tree patches: the document arena, layout
+/// generation and root/epoch of the exact layout tree they were computed for.
+/// Applying them to any other snapshot could patch stale nodes or skip boxes
+/// whose DOM ancestor chain changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingPaintProvenance {
+    pub doc_epoch: u64,
+    pub layout_generation: u64,
+    pub root: NodeId,
+    pub tree_epoch: u64,
+    pub tree_ptr: usize,
+}
+
 #[derive(Default)]
 pub struct View {
     pub sources: StyleSources,
@@ -101,6 +114,9 @@ pub struct View {
     /// the host tab. Applied to the tree when the host adopts the snapshot,
     /// avoiding a deep tree clone on every paint-only geometry read.
     pending_paint_styles: HashMap<NodeId, ComputedStyle>,
+    /// Provenance of `pending_paint_styles` (doc epoch/layout generation/root
+    /// and the exact tree epoch). Checked before any pruned patch walk.
+    pending_paint_provenance: Option<PendingPaintProvenance>,
     /// True when `prepared` carries a paint-only snapshot whose tree styles
     /// still need the pending patches applied by the host.
     paint_only_prepared: bool,
@@ -171,7 +187,6 @@ impl View {
         self.pending_style_layout_nodes.clear();
         self.pending_style_layout_ancestors.clear();
         self.pending_style_layout_all = false;
-        self.sheets_cache = None;
     }
 
     /// Invalidate the style snapshot when hover/active/focus interaction state
@@ -573,7 +588,7 @@ fn position(rt: &JsRuntime, id: Option<NodeId>) -> (f32, f32) {
         rt.scroll_pos
     }
 }
-fn scrollable(overflow: ferrum_css::style::Overflow) -> bool {
+pub(super) fn scrollable(overflow: ferrum_css::style::Overflow) -> bool {
     use ferrum_css::style::Overflow;
     matches!(overflow, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
 }

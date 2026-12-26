@@ -1021,15 +1021,21 @@ impl StyleCache {
         epoch: u64,
         all: bool,
     ) {
-        let ids: Vec<NodeId> = if all {
-            styles.keys().copied().collect()
-        } else {
-            self.last_fresh.clone()
-        };
-        for id in ids {
-            if let Some(st) = styles.get(&id) {
+        if all {
+            for (&id, st) in styles.iter() {
                 self.nodes.set_style(id, st);
             }
+        } else {
+            // No per-pass Vec clone: move `last_fresh` out while writing the
+            // adopted styles back into `self.nodes`, then restore it so
+            // callers still see the same fresh-node list.
+            let fresh = std::mem::take(&mut self.last_fresh);
+            for &id in &fresh {
+                if let Some(st) = styles.get(&id) {
+                    self.nodes.set_style(id, st);
+                }
+            }
+            self.last_fresh = fresh;
         }
         self.line_height_epoch = Some(epoch);
     }
