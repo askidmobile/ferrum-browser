@@ -3923,6 +3923,7 @@ impl Tab {
                         if let Some(fid) = focus_target
                             && ferrum_js::content_editable::is_editing_host(js, fid)
                         {
+                            ferrum_js::content_editable::reset_composition(js);
                             if let Some((live_text, off)) = live_editable_caret {
                                 ferrum_js::content_editable::place_caret(
                                     js,
@@ -5971,8 +5972,15 @@ fn scroll_mirror_chain(
 
 fn resolve_live_focus_target(js: &JsRuntime, start: NodeId) -> Option<NodeId> {
     let doc = &js.doc;
+    let editing_host = ferrum_js::content_editable::editing_host(js, start);
     let mut cur = Some(start);
     while let Some(id) = cur {
+        if editing_host == Some(id) {
+            // Inside an editing host the host wins over wrapper ancestors
+            // with tabindex (and over its own tabindex): clicking editable
+            // content must focus the editing host so a caret can be placed.
+            return Some(id);
+        }
         if let Some(el) = doc.as_element(id) {
             let focusable = matches!(
                 el.tag_name.as_str(),
@@ -6006,7 +6014,7 @@ fn resolve_live_focus_target(js: &JsRuntime, start: NodeId) -> Option<NodeId> {
         }
         cur = doc.nodes.get(id.0).and_then(|n| n.parent);
     }
-    ferrum_js::content_editable::editing_host(js, start)
+    editing_host
 }
 
 #[cfg(test)]

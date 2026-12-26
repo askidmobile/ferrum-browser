@@ -12200,10 +12200,14 @@ impl Tab {
                             })
                     } else {
                         hit.as_ref().and_then(|h| {
-                            h.form_input
-                                .or_else(|| {
-                                    std::iter::once(h.node)
+                            h.form_input.or_else(|| {
+                                if let Some(host) = editable_host {
+                                    // A focusable descendant below the editing
+                                    // host may win, but an ancestor wrapper's
+                                    // tabindex must not steal focus from it.
+                                    return std::iter::once(h.node)
                                         .chain(js.doc.ancestors(h.node))
+                                        .take_while(|&n| n != host)
                                         .find(|&n| {
                                             js.doc.as_element(n).is_some_and(|e| {
                                                 e.get_attr("tabindex").is_some()
@@ -12211,11 +12215,24 @@ impl Tab {
                                                         && e.get_attr("href").is_some())
                                             })
                                         })
-                                })
-                                .or(editable_host)
+                                        .or(Some(host));
+                                }
+                                std::iter::once(h.node)
+                                    .chain(js.doc.ancestors(h.node))
+                                    .find(|&n| {
+                                        js.doc.as_element(n).is_some_and(|e| {
+                                            e.get_attr("tabindex").is_some()
+                                                || (e.tag_name == "a"
+                                                    && e.get_attr("href").is_some())
+                                        })
+                                    })
+                            })
                         })
                     }
                     .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                    if editable_host.is_some() {
+                        ferrum_js::content_editable::reset_composition(js);
+                    }
                     if captured.is_none()
                         && let (Some(id), Some(layout), Some(h)) = (next, &self.layout, &hit)
                         && id == h.node
