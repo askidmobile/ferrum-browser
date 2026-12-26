@@ -368,7 +368,7 @@ fn removed_or_retargeted_stylesheet_does_not_apply_to_another_tree() {
     let link = rt.doc.get_elements_by_tag_name(rt.doc.root(), "link")[0];
     let mut sheet = ferrum_css::parse_stylesheet("div{width:71px}");
     sheet.owner = Some((link, String::from("style.css")));
-    rt.view.sources.external.push((1, std::rc::Rc::new(sheet)));
+    rt.view.sources.push_external(1, std::rc::Rc::new(sheet));
     assert_eq!(
         run(
             &mut rt,

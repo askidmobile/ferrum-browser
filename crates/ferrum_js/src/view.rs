@@ -24,6 +24,19 @@ pub struct BoxMetrics {
     pub margin: ferrum_layout::EdgeSizes,
 }
 
+/// Provenance of deferred paint-only tree patches: the document arena, layout
+/// generation and root/epoch of the exact layout tree they were computed for.
+/// Applying them to any other snapshot could patch stale nodes or skip boxes
+/// whose DOM ancestor chain changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingPaintProvenance {
+    pub doc_epoch: u64,
+    pub layout_generation: u64,
+    pub root: NodeId,
+    pub tree_epoch: u64,
+    pub tree_ptr: usize,
+}
+
 #[derive(Default)]
 pub struct View {
     pub sources: StyleSources,
@@ -79,6 +92,9 @@ pub struct View {
     /// the host tab. Applied to the tree when the host adopts the snapshot,
     /// avoiding a deep tree clone on every paint-only geometry read.
     pending_paint_styles: HashMap<NodeId, ComputedStyle>,
+    /// Provenance of `pending_paint_styles` (doc epoch/layout generation/root
+    /// and the exact tree epoch). Checked before any pruned patch walk.
+    pending_paint_provenance: Option<PendingPaintProvenance>,
     /// True when `prepared` carries a paint-only snapshot whose tree styles
     /// still need the pending patches applied by the host.
     paint_only_prepared: bool,
