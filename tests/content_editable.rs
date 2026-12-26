@@ -2141,3 +2141,77 @@ fn contenteditable_regressions_shift_enter_nbsp_range_and_floor() {
     assert_eq!(p.eval("foreign.parentNode===document.getElementById('d')"), "true");
     assert_eq!(p.eval("document.getElementById('d').innerHTML"), "x<br>Q");
 }
+
+#[test]
+fn contenteditable_p2_review_regressions() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:200px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Emptying the final Text after ab<br>x must leave the caret at the
+    // parent/index boundary, not jump back across <br> into ab.
+    p.eval(
+        "ed.innerHTML='ab<br>x'; ed.focus(); window.getSelection().collapse(ed.lastChild,1)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.innerHTML"), "ab<br>");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode===ed, s.anchorOffset].join(':')"),
+        "true:2"
+    );
+    p.type_text("Z");
+    assert_eq!(p.eval("ed.innerHTML"), "ab<br>Z");
+
+    // Adjacent Text around an image merges the text side normally.
+    p.eval(
+        "ed.innerHTML='a<img id=pic>b'; ed.focus(); window.getSelection().collapse(ed.lastChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('img').length"), "0");
+    assert_eq!(p.eval("ed.textContent"), "ab");
+
+    // Composition over a selection that is cancelled before the first update
+    // must not delete the original selected content.
+    p.eval(
+        "ed.innerHTML='abcd'; ed.focus(); var t=ed.firstChild; window.getSelection().setBaseAndExtent(t,1,t,3); window.log=[]",
+    );
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_cancel());
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "abcd");
+    // Ending without an update and empty data likewise preserves content.
+    p.eval("window.getSelection().setBaseAndExtent(ed.firstChild,1,ed.firstChild,3)");
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_end(""));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "abcd");
+
+    // A preformatted block with spaces is visible content: Backspace at the
+    // next block start merges instead of dropping the whitespace block.
+    p.eval(
+        "ed.innerHTML='<div id=a style=\"white-space:pre\">  </div><p id=b>x</p>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "1");
+    assert_eq!(p.eval("document.getElementById('a').textContent"), "  x");
+    assert_eq!(p.eval("ed.querySelectorAll('p').length"), "0");
+
+    // Document-authored NBSP is never rebalanced when typing after it.
+    p.eval(
+        "ed.innerHTML='a\u{00A0}b'; ed.focus(); window.getSelection().collapse(ed.firstChild,2)",
+    );
+    p.type_text("x");
+    assert_eq!(p.eval("ed.textContent"), "a\u{00A0}xb");
+    assert_eq!(p.eval("ed.firstChild.data.charCodeAt(1)"), "160");
+
+    // Editor-created leading NBSP still becomes a normal space once interior.
+    p.eval("ed.innerHTML=''; ed.focus(); window.getSelection().collapse(ed,0)");
+    p.type_text("a b");
+    assert_eq!(p.eval("ed.textContent"), "a b");
+    assert_eq!(p.eval("ed.firstChild.data.charCodeAt(1)"), "32");
+}

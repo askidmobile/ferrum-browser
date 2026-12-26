@@ -446,6 +446,10 @@ pub struct JsRuntime {
     /// placeholders. Tracked explicitly so foreign empty Text anchors are
     /// never mutated by typing.
     pub(crate) caret_placeholders: std::collections::HashSet<NodeId>,
+    /// Per-Text offsets of U+00A0 characters inserted by this editor as
+    /// temporary collapsible spaces. Only these may be rebalanced back to
+    /// U+0020 when the space becomes interior; document/paste NBSP stays.
+    pub(crate) temporary_nbsp: FxHashMap<NodeId, std::collections::HashSet<usize>>,
     pub dark_mode: bool,
     pub reduced_motion: bool,
     /// When `true`, the embedder (`Tab` / `View` IPC) owns `reduced_motion` and
@@ -948,6 +952,7 @@ impl JsRuntime {
             contenteditable_goal_x: None,
             composition: None,
             caret_placeholders: std::collections::HashSet::new(),
+            temporary_nbsp: fx_hash_map(),
             dark_mode: false,
             reduced_motion: false,
             reduced_motion_managed: false,

@@ -628,6 +628,7 @@ fn detach_node(rt: &mut JsRuntime, node: NodeId) {
         return;
     }
     rt.caret_placeholders.remove(&node);
+    rt.temporary_nbsp.remove(&node);
     crate::frames::live::detach_in_mirror(rt, node);
     notify_dom_pre_remove(rt, node);
     rt.doc.detach(node);
@@ -832,6 +833,36 @@ fn remap_ranges_split(
     }
     for idx in changed {
         selection::notify_range_changed(rt, idx);
+    }
+}
+
+/// Moves tracked temporary-NBSP offsets at/after `split_at` from the left Text
+/// to the newly created right Text (shifted by `split_at`).
+fn transfer_temporary_nbsp_tail(
+    rt: &mut JsRuntime,
+    left: NodeId,
+    right: NodeId,
+    split_at: usize,
+) {
+    let Some(offsets) = rt.temporary_nbsp.get(&left).cloned() else {
+        return;
+    };
+    let mut left_kept = std::collections::HashSet::new();
+    let mut right_moved = std::collections::HashSet::new();
+    for off in offsets {
+        if off < split_at {
+            left_kept.insert(off);
+        } else {
+            right_moved.insert(off - split_at);
+        }
+    }
+    if left_kept.is_empty() {
+        rt.temporary_nbsp.remove(&left);
+    } else {
+        rt.temporary_nbsp.insert(left, left_kept);
+    }
+    if !right_moved.is_empty() {
+        rt.temporary_nbsp.insert(right, right_moved);
     }
 }
 
@@ -1310,7 +1341,7 @@ fn adjacent_block_sibling(
             Some(NodeKind::Comment(_)) | Some(NodeKind::Doctype(_)) | None => {
                 cur = sibling(id);
             }
-            Some(NodeKind::Text(t)) if is_collapsible_whitespace(t) => {
+            Some(NodeKind::Text(t)) if whitespace_is_collapsible_at(rt, id, t) => {
                 cur = sibling(id);
             }
             Some(NodeKind::Element(el)) => {
@@ -1674,6 +1705,7 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
         let right = utf16_slice(&data, off, len);
         let tail_len = utf16_len(&right);
         let right_node = make_text(rt, &right);
+        transfer_temporary_nbsp_tail(rt, point.node, right_node, off);
         insert_node_at(rt, parent, right_node, next);
         remap_ranges_split(rt, point.node, right_node, off, tail_len);
         replace_data_with_mirror(rt, point.node, off, len - off, "").ok()?;
@@ -1939,23 +1971,100 @@ fn move_children_after(
     }
 }
 
-/// HTML-collapsible whitespace only. U+00A0 (NBSP) and other non-ASCII spacing
-/// characters are visible content and must not make a block look empty.
+/// ASCII whitespace that HTML collapses. U+00A0 (NBSP) and other non-ASCII
+/// spacing characters are always visible content.
 fn is_collapsible_whitespace(s: &str) -> bool {
     s.chars()
         .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
 }
 
+fn white_space_preserves(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "pre" | "pre-wrap" | "pre-line" | "break-spaces" => Some(true),
+        "normal" | "nowrap" => Some(false),
+        _ => None,
+    }
+}
+
+fn inline_white_space_preserves(raw: &str) -> Option<bool> {
+    let mut result = None;
+    for decl in ferrum_css::parse_declarations(raw) {
+        if decl.property.eq_ignore_ascii_case("white-space") {
+            if let Some(v) = white_space_preserves(&decl.value) {
+                result = Some(v);
+            }
+        }
+    }
+    result
+}
+
+fn cssom_white_space_preserves(items: &[(String, String, bool)]) -> Option<bool> {
+    let mut result = None;
+    for (property, value, _) in items {
+        if property.eq_ignore_ascii_case("white-space") {
+            if let Some(v) = white_space_preserves(value) {
+                result = Some(v);
+            }
+        }
+    }
+    result
+}
+
+/// Resolves whether whitespace at `node` is preserved (`white-space: pre` /
+/// `pre-wrap` / `pre-line` / `break-spaces`). Uses the published computed
+/// style map (which includes inherited values), then walks ancestors and
+/// checks inline `style`/CSSOM declarations and the UA `<pre>` default when
+/// styles have not been published yet.
+fn node_preserves_whitespace(rt: &JsRuntime, node: NodeId) -> bool {
+    let mut cur = Some(node);
+    for _ in 0..4096 {
+        let Some(id) = cur else { break };
+        if let Some(el) = rt.doc.as_element(id) {
+            if let Some(items) = el.cssom_style.as_ref() {
+                if let Some(value) = cssom_white_space_preserves(items) {
+                    return value;
+                }
+            }
+            if let Some(raw) = el.get_attr("style") {
+                if let Some(value) = inline_white_space_preserves(raw) {
+                    return value;
+                }
+            }
+        }
+        if let Some(style) = rt.view.styles.get(&id) {
+            return matches!(
+                style.white_space,
+                ferrum_css::WhiteSpace::Pre
+                    | ferrum_css::WhiteSpace::PreWrap
+            );
+        }
+        if let Some(el) = rt.doc.as_element(id)
+            && el.namespace == Namespace::Html
+            && el.tag_name == "pre"
+        {
+            return true;
+        }
+        // Text nodes inherit from their element parent; styles map may not
+        // contain Text entries, so continue to the parent element.
+        cur = rt.doc.nodes.get(id.0).and_then(|n| n.parent);
+    }
+    false
+}
+
+fn whitespace_is_collapsible_at(rt: &JsRuntime, node: NodeId, text: &str) -> bool {
+    is_collapsible_whitespace(text) && !node_preserves_whitespace(rt, node)
+}
+
 /// True when `child` is visible content for trailing-placeholder checks:
-/// comments, ASCII-whitespace-only Text (including empty anchors) and
-/// invisible subtrees are not content.
+/// comments, collapsible-whitespace-only Text (including empty anchors) and
+/// invisible subtrees are not content; preserved whitespace stays visible.
 fn is_visible_block_content(rt: &JsRuntime, child: NodeId) -> bool {
     if is_invisible_subtree(rt, child) {
         return false;
     }
     match rt.doc.nodes.get(child.0).map(|n| &n.kind) {
         Some(NodeKind::Comment(_)) | Some(NodeKind::Doctype(_)) => false,
-        Some(NodeKind::Text(t)) => !is_collapsible_whitespace(t),
+        Some(NodeKind::Text(t)) => !whitespace_is_collapsible_at(rt, child, t),
         Some(NodeKind::Element(_)) => true,
         _ => false,
     }
@@ -1970,7 +2079,7 @@ fn block_is_visually_empty(rt: &JsRuntime, block: NodeId) -> bool {
         for (idx, child) in kids.iter().copied().enumerate() {
             match rt.doc.nodes.get(child.0).map(|n| &n.kind) {
                 Some(NodeKind::Text(t)) if utf16_len(t) == 0 => {}
-                Some(NodeKind::Text(t)) if is_collapsible_whitespace(t) => {}
+                Some(NodeKind::Text(t)) if whitespace_is_collapsible_at(rt, child, t) => {}
                 Some(NodeKind::Text(_)) => return false,
                 Some(NodeKind::Comment(_)) | Some(NodeKind::Doctype(_)) => {}
                 Some(NodeKind::Element(_)) if is_invisible_subtree(rt, child) => {}
@@ -2081,7 +2190,7 @@ fn has_list_material(rt: &JsRuntime, nodes: &[NodeId]) -> bool {
         match rt.doc.nodes.get(c.0).map(|n| &n.kind) {
             Some(NodeKind::Element(el)) if el.tag_name == "br" => false,
             Some(NodeKind::Element(_)) => true,
-            Some(NodeKind::Text(t)) => !is_collapsible_whitespace(t),
+            Some(NodeKind::Text(t)) => !whitespace_is_collapsible_at(rt, c, t),
             _ => false,
         }
     })
@@ -2228,6 +2337,7 @@ fn split_block_at_point(
             if let Some(owner) = rt.doc.nodes.get(point.node.0).map(|n| n.owner_doc) {
                 rt.doc.nodes[right.0].owner_doc = owner;
             }
+            transfer_temporary_nbsp_tail(rt, point.node, right, off);
             let next = rt.doc.nodes.get(point.node.0).and_then(|n| n.next_sibling);
             insert_node_at(rt, parent, right, next);
             remap_ranges_split(rt, point.node, right, off, tail_len);
@@ -2434,6 +2544,12 @@ fn merge_text_pair(
     if replace_data_with_mirror(rt, first, first_len, 0, &second_data).is_err() {
         return false;
     }
+    if let Some(second_set) = rt.temporary_nbsp.remove(&second) {
+        let entry = rt.temporary_nbsp.entry(first).or_default();
+        for off in second_set {
+            entry.insert(first_len + off);
+        }
+    }
     rt.dom_mutated = true;
     remap_ranges_merge(rt, second, first, first_len, second_len);
     let kids = rt.doc.children(parent);
@@ -2478,18 +2594,21 @@ fn remove_emptied_text(rt: &mut JsRuntime, host: NodeId, point: &mut Point, empt
         let Some(idx) = kids.iter().position(|&c| c == node) else {
             continue;
         };
-        let remap = kids[..idx]
-            .iter()
-            .rev()
-            .find(|&&c| kind_is_text(rt, c) && position_editable(rt, host, c))
-            .map(|&c| (c, text_len(rt, c)))
-            .or_else(|| {
-                kids[idx + 1..]
-                    .iter()
-                    .find(|&&c| kind_is_text(rt, c) && position_editable(rt, host, c))
-                    .map(|&c| (c, 0))
-            })
-            .unwrap_or((parent, idx));
+        let remap = if idx > 0
+            && kind_is_text(rt, kids[idx - 1])
+            && position_editable(rt, host, kids[idx - 1])
+        {
+            (kids[idx - 1], text_len(rt, kids[idx - 1]))
+        } else if idx + 1 < kids.len()
+            && kind_is_text(rt, kids[idx + 1])
+            && position_editable(rt, host, kids[idx + 1])
+        {
+            (kids[idx + 1], 0)
+        } else {
+            // Do not skip intervening <br>/img/island to a non-adjacent Text:
+            // leave the caret at the deleted node's parent/index boundary.
+            (parent, idx)
+        };
         remap_ranges_merge(rt, node, remap.0, remap.1, 0);
         if point.node == node {
             *point = Point {
@@ -2625,11 +2744,10 @@ fn space_needs_nbsp(rt: &JsRuntime, host: NodeId, point: Point) -> bool {
     before.is_none_or(whitespace) || after.is_none_or(whitespace)
 }
 
-/// Chrome-like temporary-NBSP rebalancing: when non-space text is inserted
-/// next to an NBSP that was only needed because the space sat at a boundary or
-/// next to another space, that NBSP turns back into U+0020 once it becomes an
-/// isolated interior space. Leading/trailing and consecutive spaces keep
-/// U+00A0 so they stay rendered.
+/// Chrome-like temporary-NBSP rebalancing: only NBSP positions that the
+/// editor itself inserted as temporary collapsible spaces are turned back into
+/// U+0020 once the space becomes an ordinary interior space. Document-authored
+/// or pasted U+00A0 is preserved untouched.
 fn rebalance_temporary_nbsp(rt: &mut JsRuntime, caret: Point, insert: &str) {
     if insert.is_empty() || !kind_is_text(rt, caret.node) {
         return;
@@ -2653,7 +2771,12 @@ fn rebalance_temporary_nbsp(rt: &mut JsRuntime, caret: Point, insert: &str) {
         let byte = utf16_to_byte(&data, start);
         let before = &data[..byte];
         let prev_char = before.chars().next_back();
-        if prev_char == Some('\u{00A0}') {
+        if prev_char == Some('\u{00A0}')
+            && rt
+                .temporary_nbsp
+                .get(&caret.node)
+                .is_some_and(|set| set.contains(&(start - 1)))
+        {
             let prev_byte = before.len() - '\u{00A0}'.len_utf8();
             let before_nbsp = before[..prev_byte].chars().next_back();
             if before_nbsp.is_some_and(|c| !c.is_whitespace()) {
@@ -2665,7 +2788,12 @@ fn rebalance_temporary_nbsp(rt: &mut JsRuntime, caret: Point, insert: &str) {
         let byte = utf16_to_byte(&data, end);
         let after = &data[byte..];
         let mut chars = after.chars();
-        if chars.next() == Some('\u{00A0}') {
+        if chars.next() == Some('\u{00A0}')
+            && rt
+                .temporary_nbsp
+                .get(&caret.node)
+                .is_some_and(|set| set.contains(&end))
+        {
             let next_after = chars.next();
             if next_after.is_some_and(|c| !c.is_whitespace()) {
                 offsets.push(end);
@@ -2677,6 +2805,12 @@ fn rebalance_temporary_nbsp(rt: &mut JsRuntime, caret: Point, insert: &str) {
     for off in offsets.into_iter().rev() {
         if replace_data_with_mirror(rt, caret.node, off, 1, " ").is_ok() {
             rt.dom_mutated = true;
+            if let Some(set) = rt.temporary_nbsp.get_mut(&caret.node) {
+                set.remove(&off);
+                if set.is_empty() {
+                    rt.temporary_nbsp.remove(&caret.node);
+                }
+            }
         }
     }
 }
@@ -2830,6 +2964,18 @@ fn apply_dom_edit_with_range(
                 return had_selection;
             };
             if kind == "insertText" {
+                // Only NBSP characters written by this edit (temporary
+                // collapsible spaces) are rebalanced later; existing
+                // document/paste NBSPs must stay untouched.
+                if insert == "\u{00A0}" && kind_is_text(rt, caret.node) {
+                    let start = caret.offset.saturating_sub(utf16_len(insert));
+                    crate::character_data::note_temporary_nbsp_insert(
+                        rt,
+                        caret.node,
+                        start,
+                        insert,
+                    );
+                }
                 rebalance_temporary_nbsp(rt, caret, insert);
             }
             let caret = normalize_text_at(rt, host, caret, &emptied);
@@ -3541,6 +3687,10 @@ pub(crate) struct CompositionState {
     /// Text selected when composition started; used to validate a pending
     /// selection-replacement range before the first update.
     pub selected_text: String,
+    /// True after at least one update applied composition text. Before the
+    /// first update `start..end` is the user's original selection, not
+    /// intermediate composition text, so cancel/end must not delete it.
+    pub applied: bool,
 }
 
 fn host_focused(rt: &JsRuntime, host: NodeId) -> bool {
@@ -3590,6 +3740,7 @@ fn composition_is_current(rt: &JsRuntime, state: &CompositionState) -> bool {
             && current.end == state.end
             && current.data == state.data
             && current.selected_text == state.selected_text
+            && current.applied == state.applied
     })
 }
 
@@ -3710,6 +3861,7 @@ pub fn composition_start(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
         end,
         data: String::new(),
         selected_text,
+        applied: false,
     };
     rt.composition = Some(state.clone());
     let canceled = dispatch_composition_event(rt, host, "compositionstart", data, true);
@@ -3745,8 +3897,9 @@ pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool 
         finish_composition_if_current(rt, &state);
         return false;
     }
-    let has_old = state.start != state.end || !state.data.is_empty();
-    let delete_kind = data.is_empty() && has_old;
+    let has_old = state.applied && (state.start != state.end || !state.data.is_empty());
+    let delete_kind =
+        data.is_empty() && (has_old || (!state.applied && state.start != state.end));
     let kind = if delete_kind {
         "deleteCompositionText"
     } else {
@@ -3805,12 +3958,14 @@ pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool 
                 && s.end == state.end
                 && s.data == state.data
                 && s.selected_text == state.selected_text
+                && s.applied == state.applied
         })
         .map(|active| {
             active.start = start;
             active.end = end;
             active.data = data.to_owned();
             active.selected_text = String::new();
+            active.applied = true;
         })
         .is_some();
     if !updated {
@@ -3856,10 +4011,18 @@ pub fn composition_end(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
         rt.composition = taken;
         return false;
     }
-    let has_old = state.start != state.end || !state.data.is_empty();
-    let needs_change = data != state.data || (data.is_empty() && has_old);
+    let has_old = state.applied && (state.start != state.end || !state.data.is_empty());
+    let needs_change = if state.applied {
+        data != state.data || (data.is_empty() && has_old)
+    } else {
+        // A commit without prior updates applies the final data over the
+        // original selection; an empty commit leaves the selection untouched.
+        !data.is_empty()
+    };
     if !needs_change {
-        set_caret_collapsed(rt, host, state.end);
+        if state.applied {
+            set_caret_collapsed(rt, host, state.end);
+        }
         emit_composition_end(rt, host, data);
         return true;
     }
@@ -3928,7 +4091,7 @@ pub fn composition_cancel(rt: &mut JsRuntime, host: NodeId) -> bool {
         rt.composition = taken;
         return false;
     }
-    let has_old = state.start != state.end || !state.data.is_empty();
+    let has_old = state.applied && (state.start != state.end || !state.data.is_empty());
     if !has_old {
         emit_composition_end(rt, host, "");
         return true;
