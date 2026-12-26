@@ -565,8 +565,10 @@ pub(crate) fn is_transform_property(name: &str) -> bool {
 }
 
 fn effect_animates_transform(e: &Effect) -> bool {
-    if let Some((key, _, _)) = &e.transition {
-        return is_transform_property(key);
+    if let Some((key, _, _)) = &e.transition
+        && is_transform_property(key)
+    {
+        return true;
     }
     e.frames
         .iter()
@@ -574,12 +576,28 @@ fn effect_animates_transform(e: &Effect) -> bool {
 }
 
 fn effect_animates_display(e: &Effect) -> bool {
-    if let Some((key, _, _)) = &e.transition {
-        return key == "display";
+    if let Some((key, _, _)) = &e.transition
+        && key == "display"
+    {
+        return true;
     }
     e.frames
         .iter()
         .any(|f| f.values.iter().any(|(k, _)| k == "display"))
+}
+
+/// A running transition on a paint-only, non-transform property (the common
+/// colour/background retarget) can never affect layout. Callers use this to
+/// skip per-animation target/geometry checks on large transition sets.
+fn paint_only_transition(e: &Effect) -> bool {
+    // A real CSS transition carries no keyframes. Stay on the general walk
+    // if a future call site attaches frames alongside a transition, so the
+    // shortcut can never hide a layout-affecting keyframe.
+    e.frames.is_empty()
+        && e.transition.as_ref().is_some_and(|(key, _, _)| {
+            let name = key.strip_prefix("-webkit-").unwrap_or(key);
+            !is_transform_property(name) && is_paint_only_property(name)
+        })
 }
 
 fn display_subtree_context_changed(
@@ -1633,6 +1651,9 @@ impl JsRuntime {
             animation(self, id)
                 .and_then(|a| effect(self, a.effect))
                 .is_some_and(|e| {
+                    if paint_only_transition(e) {
+                        return false;
+                    }
                     e.target.is_some_and(|t| nodes.contains_key(&t))
                         && self.effect_layout_affecting(e, e.target.unwrap())
                 })
@@ -1652,6 +1673,9 @@ impl JsRuntime {
             animation(self, id)
                 .and_then(|a| effect(self, a.effect))
                 .is_some_and(|e| {
+                    if paint_only_transition(e) {
+                        return false;
+                    }
                     e.target.is_some_and(|t| nodes.contains_key(&t))
                         && self.effect_requires_full_layout_animation(e, e.target.unwrap())
                 })
@@ -1708,18 +1732,23 @@ impl JsRuntime {
         if effect_animates_display(e) {
             return true;
         }
-        let has_children = self.target_has_flat_children(target);
         let affects = |name: &str| -> bool {
             let name = name.strip_prefix("-webkit-").unwrap_or(name);
             if is_transform_property(name) {
-                has_children
+                // Only transform-like properties inspect the target's
+                // children; keep the common paint-only transition fast.
+                self.target_has_flat_children(target)
             } else {
                 !is_paint_only_property(name)
             }
         };
-        if let Some((key, _, _)) = &e.transition {
-            return affects(key);
+        if let Some((key, _, _)) = &e.transition
+            && affects(key)
+        {
+            return true;
         }
+        // Keyframes normally exist only on the non-transition path; if a
+        // caller attaches both, every property they animate must be checked.
         e.frames
             .iter()
             .any(|f| f.values.iter().any(|(key, _)| affects(key)))
@@ -1729,8 +1758,7 @@ impl JsRuntime {
         if effect_animates_display(e) {
             return true;
         }
-        let has_children = self.target_has_flat_children(target);
-        let full = |name: &str| -> bool {
+        let full_with_children = |name: &str, has_children: bool| -> bool {
             let name = name.strip_prefix("-webkit-").unwrap_or(name);
             (is_transform_property(name) && has_children)
                 || matches!(
@@ -1751,11 +1779,21 @@ impl JsRuntime {
                 )
         };
         if let Some((key, _, _)) = &e.transition {
-            return full(key);
+            let name = key.strip_prefix("-webkit-").unwrap_or(key);
+            let children = is_transform_property(name) && self.target_has_flat_children(target);
+            if full_with_children(name, children) {
+                return true;
+            }
         }
-        e.frames
-            .iter()
-            .any(|f| f.values.iter().any(|(key, _)| full(key)))
+        if e.frames.is_empty() {
+            return false;
+        }
+        let children = self.target_has_flat_children(target);
+        e.frames.iter().any(|f| {
+            f.values
+                .iter()
+                .any(|(key, _)| full_with_children(key, children))
+        })
     }
 
     /// Reconciles and samples CSS animations/transitions ONLY for `delta` nodes in
@@ -2910,5 +2948,129 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     }
     if let Some(&p) = rt.dom_interfaces.get("ShadowRoot") {
         rt.set_native_method(p, "getAnimations", all);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_css::motion::{Frame, Value};
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+
+    fn transition(key: &str) -> Effect {
+        Effect {
+            transition: Some((key.to_owned(), Value::Scalar(0.0), Value::Scalar(1.0))),
+            ..Effect::default()
+        }
+    }
+
+    fn keyframe_effect(key: &str, value: &str) -> Effect {
+        let mut frame = Frame::new(0.0);
+        frame.values.push((key.to_owned(), value.to_owned()));
+        Effect {
+            frames: vec![frame].into(),
+            ..Effect::default()
+        }
+    }
+
+    fn runtime() -> JsRuntime {
+        JsRuntime::new(
+            parse_html(
+                "<!doctype html><body><div id=leaf></div><div id=box><span></span></div></body>",
+            ),
+            Url::parse("https://anim.test/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    #[test]
+    fn paint_only_transition_shortcut_covers_only_paint_properties_without_frames() {
+        for key in ["color", "background-color", "opacity", "-webkit-opacity"] {
+            assert!(paint_only_transition(&transition(key)), "{key}");
+        }
+        for key in [
+            "width",
+            "height",
+            "left",
+            "top",
+            "font-size",
+            "font-family",
+            "display",
+            "transform",
+            "-webkit-transform",
+        ] {
+            assert!(!paint_only_transition(&transition(key)), "{key}");
+        }
+        // Defensive: a transition effect that also carries keyframes must take
+        // the general layout-affecting walk.
+        let mut combined = transition("color");
+        combined.frames = keyframe_effect("width", "10px").frames;
+        assert!(!paint_only_transition(&combined));
+    }
+
+    #[test]
+    fn layout_affection_classifies_transitions_and_keyframes() {
+        let rt = runtime();
+        let leaf = rt.doc.get_element_by_id("leaf").unwrap();
+        let container = rt.doc.get_element_by_id("box").unwrap();
+        for key in ["color", "background-color", "opacity"] {
+            let e = transition(key);
+            assert!(!rt.effect_layout_affecting(&e, leaf), "{key}");
+            assert!(
+                !rt.effect_requires_full_layout_animation(&e, leaf),
+                "{key}"
+            );
+        }
+        for key in ["width", "height", "left", "top"] {
+            let e = transition(key);
+            assert!(rt.effect_layout_affecting(&e, leaf), "{key}");
+            assert!(
+                !rt.effect_requires_full_layout_animation(&e, leaf),
+                "{key} should stay on incremental layout"
+            );
+        }
+        for key in ["font-size", "font-family", "display"] {
+            let e = transition(key);
+            assert!(rt.effect_layout_affecting(&e, leaf), "{key}");
+            assert!(
+                rt.effect_requires_full_layout_animation(&e, leaf),
+                "{key} must force a full layout rebuild"
+            );
+        }
+        for key in ["transform", "-webkit-transform"] {
+            let e = transition(key);
+            assert!(
+                !rt.effect_layout_affecting(&e, leaf),
+                "{key} on a leaf is paint-only"
+            );
+            assert!(
+                rt.effect_layout_affecting(&e, container),
+                "{key} on a container changes child geometry"
+            );
+            assert!(!rt.effect_requires_full_layout_animation(&e, leaf), "{key}");
+            assert!(rt.effect_requires_full_layout_animation(&e, container), "{key}");
+        }
+        // A real transition never carries keyframes, but defensive checks
+        // must still classify a mixed effect by every property it animates.
+        let mut mixed = transition("color");
+        mixed.frames = keyframe_effect("width", "10px").frames;
+        assert!(rt.effect_layout_affecting(&mixed, leaf));
+        assert!(!rt.effect_requires_full_layout_animation(&mixed, leaf));
+        assert!(!rt.effect_layout_affecting(&keyframe_effect("opacity", "0"), container));
+        assert!(rt.effect_layout_affecting(&keyframe_effect("width", "10px"), leaf));
+        assert!(!rt.effect_requires_full_layout_animation(&keyframe_effect("width", "10px"), leaf));
+        assert!(rt.effect_layout_affecting(
+            &keyframe_effect("transform", "translateX(1px)"),
+            container
+        ));
+        assert!(rt.effect_requires_full_layout_animation(
+            &keyframe_effect("transform", "translateX(1px)"),
+            container
+        ));
+        assert!(!rt.effect_layout_affecting(
+            &keyframe_effect("transform", "translateX(1px)"),
+            leaf
+        ));
     }
 }
