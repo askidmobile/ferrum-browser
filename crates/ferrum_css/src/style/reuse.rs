@@ -3317,14 +3317,19 @@ impl Elements {
             if !hidden_before && e.svg_descendants == Some(false) {
                 e.svg_descendants = None;
             }
-            let rescan_hidden_svg =
+            let mut rescan_hidden_svg =
                 hidden_before && subtree_mutated && e.svg_descendants == Some(false);
             if rescan_hidden_svg {
                 // A hidden subtree that had no SVG descendants may have gained
-                // an SVG resource while `display: none` stayed in place. Drop
-                // the cached marker so the scan below finds it instead of
-                // pruning the changed subtree.
-                e.svg_descendants = None;
+                // one while `display: none` stayed in place. Probe the subtree
+                // first: when no SVG resource was added, keep the cached
+                // no-SVG marker so `skip_children` still prunes it (and the
+                // large variable-delta path stays available). Only a real SVG
+                // insertion re-opens child traversal.
+                let mut svg_paths = HashSet::new();
+                let found = super::mark_svg_paths(doc, node, &mut svg_paths);
+                e.svg_descendants = Some(found);
+                rescan_hidden_svg = found;
             }
             let skip_children = !changed
                 && !dirty_containers.contains(&node)
