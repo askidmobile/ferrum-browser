@@ -133,6 +133,252 @@ fn inline_widths(ctx: &mut LayoutSession, owner: NodeId, nodes: &[NodeId]) -> (f
     (minimum, widest)
 }
 
+/// Blink's `TableTypes::kTableMaxInlineSize`: when percentage columns consume
+/// the whole table width, non-percentage content still forces the table to
+/// grow up to the containing block instead of collapsing.
+const K_TABLE_MAX_INLINE_SIZE: f32 = 1_000_000.0;
+
+/// One auto-layout column constraint. `percent` is a fraction in `0..=1`;
+/// `is_percent` stays set even when cumulative clamping turns the percentage
+/// into zero, matching Blink's optional `Column::percent`.
+#[derive(Clone, Copy)]
+struct DistColumn {
+    min: f32,
+    max: f32,
+    percent: f32,
+    is_percent: bool,
+    constrained: bool,
+}
+
+fn resolve_column_percent(column: &DistColumn, target_inline_size: f32) -> f32 {
+    column.min.max(column.percent * target_inline_size)
+}
+
+/// Auto-layout width distribution ported from Blink's TablesNG
+/// (`DistributeInlineSizeToComputedInlineSizeAuto` in `table_layout_utils.cc`).
+/// `target_inline_size` is the assignable table width: the used table width
+/// minus border-spacing, i.e. the sum of all column widths.
+fn distribute_auto(
+    target_inline_size: f32,
+    columns: &[DistColumn],
+    treat_target_size_as_constrained: bool,
+) -> Vec<f32> {
+    const K_MIN_GUESS: usize = 0;
+    const K_PERCENTAGE_GUESS: usize = 1;
+    const K_SPECIFIED_GUESS: usize = 2;
+    const K_MAX_GUESS: usize = 3;
+    const K_ABOVE_MAX: usize = 4;
+    let mut percent_columns_count = 0usize;
+    let mut fixed_columns_count = 0usize;
+    let mut auto_columns_count = 0usize;
+    let mut guess_sizes = [0f32; K_ABOVE_MAX];
+    let mut guess_increases = [0f32; K_ABOVE_MAX];
+    let mut total_percent = 0.0f32;
+    let mut total_auto_max = 0.0f32;
+    let mut total_fixed_max = 0.0f32;
+    for column in columns {
+        if column.is_percent {
+            percent_columns_count += 1;
+            total_percent += column.percent;
+            let percent_size = resolve_column_percent(column, target_inline_size);
+            guess_sizes[K_MIN_GUESS] += column.min;
+            guess_sizes[K_PERCENTAGE_GUESS] += percent_size;
+            guess_sizes[K_SPECIFIED_GUESS] += percent_size;
+            guess_sizes[K_MAX_GUESS] += percent_size;
+            guess_increases[K_PERCENTAGE_GUESS] += percent_size - column.min;
+        } else if column.constrained {
+            fixed_columns_count += 1;
+            total_fixed_max += column.max;
+            guess_sizes[K_MIN_GUESS] += column.min;
+            guess_sizes[K_PERCENTAGE_GUESS] += column.min;
+            guess_sizes[K_SPECIFIED_GUESS] += column.max;
+            guess_sizes[K_MAX_GUESS] += column.max;
+            guess_increases[K_SPECIFIED_GUESS] += column.max - column.min;
+        } else {
+            auto_columns_count += 1;
+            total_auto_max += column.max;
+            guess_sizes[K_MIN_GUESS] += column.min;
+            guess_sizes[K_PERCENTAGE_GUESS] += column.min;
+            guess_sizes[K_SPECIFIED_GUESS] += column.min;
+            guess_sizes[K_MAX_GUESS] += column.max;
+            guess_increases[K_MAX_GUESS] += column.max - column.min;
+        }
+    }
+    let target_inline_size = target_inline_size.max(guess_sizes[K_MIN_GUESS]);
+    let mut starting_guess = K_ABOVE_MAX;
+    for i in K_MIN_GUESS..K_ABOVE_MAX {
+        if guess_sizes[i] >= target_inline_size {
+            starting_guess = i;
+            break;
+        }
+    }
+    let mut computed = vec![0f32; columns.len()];
+    match starting_guess {
+        K_MIN_GUESS => {
+            for (i, column) in columns.iter().enumerate() {
+                computed[i] = column.min;
+            }
+        }
+        K_PERCENTAGE_GUESS => {
+            let increase_total = guess_increases[K_PERCENTAGE_GUESS];
+            let distributable = target_inline_size - guess_sizes[K_MIN_GUESS];
+            let mut remaining = distributable;
+            let mut last_computed = None;
+            for (i, column) in columns.iter().enumerate() {
+                if column.is_percent {
+                    last_computed = Some(i);
+                    let percent_size = resolve_column_percent(column, target_inline_size);
+                    let increase = percent_size - column.min;
+                    let delta = if increase_total > 0.0 {
+                        distributable * increase / increase_total
+                    } else {
+                        distributable / percent_columns_count as f32
+                    };
+                    remaining -= delta;
+                    computed[i] = column.min + delta;
+                } else {
+                    computed[i] = column.min;
+                }
+            }
+            if remaining != 0.0
+                && let Some(i) = last_computed
+            {
+                computed[i] += remaining;
+            }
+        }
+        K_SPECIFIED_GUESS => {
+            let increase_total = guess_increases[K_SPECIFIED_GUESS];
+            let distributable = target_inline_size - guess_sizes[K_PERCENTAGE_GUESS];
+            let mut remaining = distributable;
+            let mut last_computed = None;
+            for (i, column) in columns.iter().enumerate() {
+                if column.is_percent {
+                    computed[i] = resolve_column_percent(column, target_inline_size);
+                } else if column.constrained {
+                    last_computed = Some(i);
+                    let increase = column.max - column.min;
+                    let delta = if increase_total > 0.0 {
+                        distributable * increase / increase_total
+                    } else {
+                        distributable / fixed_columns_count as f32
+                    };
+                    remaining -= delta;
+                    computed[i] = column.min + delta;
+                } else {
+                    computed[i] = column.min;
+                }
+            }
+            if remaining != 0.0
+                && let Some(i) = last_computed
+            {
+                computed[i] += remaining;
+            }
+        }
+        K_MAX_GUESS => {
+            let increase_total = guess_increases[K_MAX_GUESS];
+            let distributable = target_inline_size - guess_sizes[K_SPECIFIED_GUESS];
+            let is_exact_match = (target_inline_size - guess_sizes[K_MAX_GUESS]).abs() <= 1e-3;
+            let mut remaining = if is_exact_match { 0.0 } else { distributable };
+            let mut last_computed = None;
+            for (i, column) in columns.iter().enumerate() {
+                if column.is_percent {
+                    computed[i] = resolve_column_percent(column, target_inline_size);
+                } else if column.constrained || is_exact_match {
+                    computed[i] = column.max;
+                } else {
+                    last_computed = Some(i);
+                    let increase = column.max - column.min;
+                    let delta = if increase_total > 0.0 {
+                        distributable * increase / increase_total
+                    } else {
+                        distributable / auto_columns_count as f32
+                    };
+                    remaining -= delta;
+                    computed[i] = column.min + delta;
+                }
+            }
+            if remaining != 0.0
+                && let Some(i) = last_computed
+            {
+                computed[i] += remaining;
+            }
+        }
+        _ => {
+            let distributable = target_inline_size - guess_sizes[K_MAX_GUESS];
+            if auto_columns_count > 0 {
+                let mut remaining = distributable;
+                let mut last_computed = None;
+                for (i, column) in columns.iter().enumerate() {
+                    if column.is_percent {
+                        computed[i] = resolve_column_percent(column, target_inline_size);
+                    } else if column.constrained {
+                        computed[i] = column.max;
+                    } else {
+                        last_computed = Some(i);
+                        let delta = if total_auto_max > 0.0 {
+                            distributable * column.max / total_auto_max
+                        } else {
+                            distributable / auto_columns_count as f32
+                        };
+                        remaining -= delta;
+                        computed[i] = column.max + delta;
+                    }
+                }
+                if remaining != 0.0
+                    && let Some(i) = last_computed
+                {
+                    computed[i] += remaining;
+                }
+            } else if fixed_columns_count > 0 && treat_target_size_as_constrained {
+                let mut remaining = distributable;
+                let mut last_computed = None;
+                for (i, column) in columns.iter().enumerate() {
+                    if column.is_percent {
+                        computed[i] = resolve_column_percent(column, target_inline_size);
+                    } else if column.constrained {
+                        last_computed = Some(i);
+                        let delta = if total_fixed_max > 0.0 {
+                            distributable * column.max / total_fixed_max
+                        } else {
+                            distributable / fixed_columns_count as f32
+                        };
+                        remaining -= delta;
+                        computed[i] = column.max + delta;
+                    }
+                }
+                if remaining != 0.0
+                    && let Some(i) = last_computed
+                {
+                    computed[i] += remaining;
+                }
+            } else if percent_columns_count > 0 {
+                let mut remaining = distributable;
+                let mut last_computed = None;
+                for (i, column) in columns.iter().enumerate() {
+                    if !column.is_percent {
+                        continue;
+                    }
+                    last_computed = Some(i);
+                    let percent_size = resolve_column_percent(column, target_inline_size);
+                    let delta = if total_percent != 0.0 {
+                        distributable * column.percent / total_percent
+                    } else {
+                        distributable / percent_columns_count as f32
+                    };
+                    remaining -= delta;
+                    computed[i] = percent_size + delta;
+                }
+                if remaining != 0.0
+                    && let Some(i) = last_computed
+                {
+                    computed[i] += remaining;
+                }
+            }
+        }
+    }
+    computed
+}
+
 impl Model {
     fn collect(ctx: &LayoutSession, id: NodeId) -> Self {
         let kids = table_children(ctx, id);
@@ -319,6 +565,188 @@ impl Model {
     }
 
     fn widths(
+        &self,
+        ctx: &mut LayoutSession,
+        style: &ComputedStyle,
+        available: f32,
+        gap: f32,
+    ) -> Vec<f32> {
+        let n = self.count;
+        if n == 0 {
+            return Vec::new();
+        }
+        if style.table_fixed && !style.width.is_auto() {
+            return self.widths_fixed(ctx, style, available, gap);
+        }
+        let auto_width = style.width.is_auto();
+        let room = (available - gap * (n + 1) as f32).max(0.);
+        let mut min = vec![0f32; n];
+        let mut max = vec![0f32; n];
+        let mut percent = vec![0f32; n];
+        let mut has_percent = vec![false; n];
+        let mut constrained = vec![false; n];
+        for (i, col) in self.columns.iter().enumerate() {
+            match col {
+                LengthVal::Percent(p) => {
+                    has_percent[i] = true;
+                    percent[i] = percent[i].max((*p / 100.0).clamp(0.0, 1.0));
+                }
+                _ => {
+                    if let Some(w) = col.resolve(room) {
+                        max[i] = max[i].max(w.max(0.));
+                        constrained[i] = true;
+                    }
+                }
+            }
+        }
+        let mut spans = Vec::new();
+        for row in &self.rows {
+            for cell in &row.cells {
+                let width_spec = match &cell.content {
+                    CellContent::Element(id) => Some(ctx.styles[id].width.clone()),
+                    CellContent::Inline { .. } => None,
+                };
+                let cell_percent = match &width_spec {
+                    Some(LengthVal::Percent(p)) => Some((*p / 100.0).clamp(0.0, 1.0)),
+                    _ => None,
+                };
+                let specified = if cell_percent.is_some() {
+                    None
+                } else {
+                    width_spec.as_ref().and_then(|w| w.resolve(room))
+                };
+                let (small, normal) = match &cell.content {
+                    CellContent::Element(id) => (
+                        min_content_width(ctx, *id),
+                        measure_intrinsic_width(ctx, *id),
+                    ),
+                    CellContent::Inline { owner, nodes } => inline_widths(ctx, *owner, nodes),
+                };
+                let pref = specified.unwrap_or(normal).max(small);
+                if cell.cols.len() == 1 {
+                    let i = cell.cols.start;
+                    if let Some(p) = cell_percent {
+                        has_percent[i] = true;
+                        percent[i] = percent[i].max(p);
+                    } else if specified.is_some() {
+                        constrained[i] = true;
+                    }
+                    max[i] = max[i].max(pref);
+                    min[i] = min[i].max(small);
+                } else {
+                    spans.push((cell.cols.clone(), small, pref, specified.is_some()));
+                }
+            }
+        }
+        // A spanning cell constrains the sum of its columns. Distribute its
+        // min/max constraints with the same algorithm used for the table width
+        // so percentage columns already covering part of the span keep their
+        // share instead of being enlarged uniformly.
+        spans.sort_unstable_by_key(|(cols, _, _, _)| cols.len());
+        for (cols, small, pref, span_constrained) in spans {
+            let gaps = gap * (cols.len() - 1) as f32;
+            let span_cols: Vec<DistColumn> = cols
+                .clone()
+                .map(|i| DistColumn {
+                    min: min[i],
+                    max: max[i],
+                    percent: percent[i],
+                    is_percent: has_percent[i],
+                    constrained: constrained[i],
+                })
+                .collect();
+            let computed_min = distribute_auto((small - gaps).max(0.0), &span_cols, true);
+            for (idx, i) in cols.clone().enumerate() {
+                min[i] = min[i].max(computed_min[idx]);
+            }
+            let span_cols_max: Vec<DistColumn> = cols
+                .clone()
+                .map(|i| DistColumn {
+                    min: min[i],
+                    max: max[i],
+                    percent: percent[i],
+                    is_percent: has_percent[i],
+                    constrained: constrained[i],
+                })
+                .collect();
+            let computed_max =
+                distribute_auto((pref - gaps).max(0.0), &span_cols_max, span_constrained);
+            for (idx, i) in cols.enumerate() {
+                max[i] = max[i].max(min[i]).max(computed_max[idx]);
+            }
+        }
+        for i in 0..n {
+            max[i] = max[i].max(min[i]);
+        }
+        // Blink/WebKit clamp the cumulative percentage width to 100% in source
+        // order for auto tables; columns past the limit keep their percentage
+        // identity with zero percent.
+        let mut total_percent = 0.0f32;
+        for i in 0..n {
+            if has_percent[i] {
+                if percent[i] + total_percent > 1.0 {
+                    percent[i] = (1.0 - total_percent).max(0.0);
+                }
+                total_percent += percent[i];
+            }
+        }
+        let sum_max: f32 = max.iter().sum();
+        let sum_min: f32 = min.iter().sum();
+        let mut target = if auto_width {
+            // CSS Tables 3 / TablesNG table width: shrink-to-fit clamped to the
+            // containing block, with percentage columns deriving the max-content
+            // estimate from their content and percent share.
+            let mut grid_max = sum_max;
+            if total_percent > 0.0
+                && total_percent.is_finite()
+                && style.width_intrinsic != IntrinsicSize::MaxContent
+            {
+                let mut percent_max_estimate = 0.0f32;
+                let mut non_percent_max = 0.0f32;
+                for i in 0..n {
+                    if has_percent[i] && percent[i] > 0.0 {
+                        if max[i] > 0.0 {
+                            percent_max_estimate =
+                                percent_max_estimate.max(max[i] / percent[i]);
+                        }
+                    } else {
+                        non_percent_max += max[i];
+                    }
+                }
+                if non_percent_max > 0.0 {
+                    let from_percent = if total_percent >= 1.0 - 1e-6 {
+                        K_TABLE_MAX_INLINE_SIZE
+                    } else {
+                        non_percent_max / (1.0 - total_percent)
+                    };
+                    grid_max = grid_max.max(from_percent);
+                }
+                grid_max = grid_max.max(percent_max_estimate);
+            }
+            grid_max.min(room).max(sum_min)
+        } else {
+            room
+        };
+        for &cap in &self.captions {
+            target = target.max((min_content_width(ctx, cap) - gap * (n + 1) as f32).min(room));
+        }
+        target = target.max(sum_min);
+        let columns: Vec<DistColumn> = (0..n)
+            .map(|i| DistColumn {
+                min: min[i],
+                max: max[i],
+                percent: percent[i],
+                is_percent: has_percent[i],
+                constrained: constrained[i],
+            })
+            .collect();
+        distribute_auto(target, &columns, true)
+    }
+
+    /// `table-layout: fixed` with a definite table width keeps the fixed-column
+    /// model: widths come from the first row and column declarations, while
+    /// auto columns share the remaining space.
+    fn widths_fixed(
         &self,
         ctx: &mut LayoutSession,
         style: &ComputedStyle,
@@ -546,6 +974,34 @@ impl Model {
     }
 }
 
+/// Mirrors Blink's `TableNode::AllowColumnPercentages(is_layout_pass=false)`:
+/// column percentages do not contribute to intrinsic max-content sizes when the
+/// table is `width: max-content`, or when it is measured inside a table cell,
+/// flex container or grid container.
+fn allow_column_percentages(ctx: &LayoutSession, id: NodeId, style: &ComputedStyle) -> bool {
+    if style.width_intrinsic == IntrinsicSize::MaxContent {
+        return false;
+    }
+    let mut current = ctx.doc.nodes.get(id.0).and_then(|node| node.parent);
+    while let Some(ancestor) = current {
+        if let Some(ancestor_style) = ctx.styles.get(&ancestor) {
+            let display = used_display(ctx.doc, ancestor, ancestor_style);
+            if matches!(
+                display,
+                Display::TableCell
+                    | Display::Flex
+                    | Display::InlineFlex
+                    | Display::Grid
+                    | Display::InlineGrid
+            ) {
+                return false;
+            }
+        }
+        current = ctx.doc.nodes.get(ancestor.0).and_then(|node| node.parent);
+    }
+    true
+}
+
 /// Computes the intrinsic content-box width (min-content or max-content) of a table
 /// or `inline-table` by summing column track intrinsic widths plus `border-spacing`.
 pub(super) fn intrinsic_width(
@@ -566,39 +1022,56 @@ pub(super) fn intrinsic_width(
         let mut preferred = vec![0f32; n];
         let mut minimum = vec![0f32; n];
         let mut explicit = vec![false; n];
+        let mut percent = vec![0f32; n];
+        let mut has_percent = vec![false; n];
         for (i, col) in model.columns.iter().enumerate() {
-            if let LengthVal::Px(w) = *col {
-                let w = w.max(0.);
-                preferred[i] = w;
-                minimum[i] = w;
-                explicit[i] = true;
+            match col {
+                LengthVal::Px(w) => {
+                    let w = w.max(0.);
+                    preferred[i] = w;
+                    minimum[i] = w;
+                    explicit[i] = true;
+                }
+                LengthVal::Percent(p) => {
+                    has_percent[i] = true;
+                    percent[i] = percent[i].max((*p / 100.0).clamp(0.0, 1.0));
+                }
+                _ => {}
             }
         }
         let mut spans = Vec::new();
         for row in &model.rows {
             for cell in &row.cells {
-                let (has_explicit, small, normal) = match &cell.content {
+                let (has_explicit, cell_percent, small, normal) = match &cell.content {
                     CellContent::Element(cid) => {
                         let has_px = ctx
                             .styles
                             .get(cid)
                             .is_some_and(|s| matches!(s.width, LengthVal::Px(_)));
+                        let cell_percent = ctx.styles.get(cid).and_then(|s| match &s.width {
+                            LengthVal::Percent(p) => Some((*p / 100.0).clamp(0.0, 1.0)),
+                            _ => None,
+                        });
                         let small = min_content_width(ctx, *cid);
                         let normal = if min_only {
                             small
                         } else {
                             measure_intrinsic_width(ctx, *cid)
                         };
-                        (has_px, small, normal)
+                        (has_px, cell_percent, small, normal)
                     }
                     CellContent::Inline { owner, nodes } => {
                         let (small, normal) = inline_widths(ctx, *owner, nodes);
-                        (false, small, normal)
+                        (false, None, small, normal)
                     }
                 };
                 let pref = normal.max(small);
                 if cell.cols.len() == 1 {
                     let i = cell.cols.start;
+                    if let Some(p) = cell_percent {
+                        has_percent[i] = true;
+                        percent[i] = percent[i].max(p);
+                    }
                     preferred[i] = preferred[i].max(pref);
                     minimum[i] = minimum[i].max(small);
                     explicit[i] |= has_explicit;
@@ -633,7 +1106,43 @@ pub(super) fn intrinsic_width(
         let tracks_sum: f32 = if min_only {
             minimum.iter().sum()
         } else {
-            preferred.iter().sum()
+            let mut total_percent = 0.0f32;
+            for i in 0..n {
+                if has_percent[i] {
+                    if percent[i] + total_percent > 1.0 {
+                        percent[i] = (1.0 - total_percent).max(0.0);
+                    }
+                    total_percent += percent[i];
+                }
+            }
+            let mut sum = preferred.iter().sum::<f32>();
+            if total_percent > 0.0
+                && total_percent.is_finite()
+                && allow_column_percentages(ctx, id, style)
+            {
+                let mut percent_max_estimate = 0.0f32;
+                let mut non_percent_max = 0.0f32;
+                for i in 0..n {
+                    if has_percent[i] && percent[i] > 0.0 {
+                        if preferred[i] > 0.0 {
+                            percent_max_estimate =
+                                percent_max_estimate.max(preferred[i] / percent[i]);
+                        }
+                    } else {
+                        non_percent_max += preferred[i];
+                    }
+                }
+                if non_percent_max > 0.0 {
+                    let from_percent = if total_percent >= 1.0 - 1e-6 {
+                        K_TABLE_MAX_INLINE_SIZE
+                    } else {
+                        non_percent_max / (1.0 - total_percent)
+                    };
+                    sum = sum.max(from_percent);
+                }
+                sum = sum.max(percent_max_estimate);
+            }
+            sum
         };
         table_w = tracks_sum + xgap * (n + 1) as f32;
     }
@@ -1303,6 +1812,129 @@ mod tests {
             "inline-table with caption and tfoot must export tbody first-row baseline: C={} body={}",
             c_run.baseline_y,
             body_run.baseline_y
+        );
+    }
+
+    #[test]
+    fn percentage_columns_use_chrome_track_distribution() {
+        // Reference widths measured in Headless Chrome 159 with
+        // `body{margin:0;width:800px}`, `table{border-spacing:0}` and
+        // `td{padding:0}`; cell content is a fixed-width div so font metrics
+        // cannot influence the columns.
+        check(
+            r#"<!doctype html><body style="margin:0;font:16px monospace">
+            <table id="t1" style="border-spacing:0"><tr><td id="a1" style="width:50%;padding:0"><div style="width:200px;height:10px"></div></td></tr></table>
+            <table id="t2" style="border-spacing:0"><tr><td id="a2" style="width:33%;padding:0"><div style="width:100px;height:10px"></div></td><td id="b2" style="width:33%;padding:0"><div style="width:100px;height:10px"></div></td><td id="c2" style="width:33%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table>
+            <table id="t3" style="border-spacing:0"><tr><td id="a3" style="width:60%;padding:0"><div style="width:100px;height:10px"></div></td><td id="b3" style="width:60%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table>
+            <table id="t4" style="border-spacing:0"><tr><td id="a4" style="width:100%;padding:0"><div style="width:100px;height:10px"></div></td><td id="b4" style="width:100%;padding:0"><div style="width:50px;height:10px"></div></td></tr></table>
+            <table id="t5" style="border-spacing:0"><tr><td id="a5" style="width:25%;padding:0"><div style="width:100px;height:10px"></div></td><td id="b5" style="padding:0"><div style="width:300px;height:10px"></div></td></tr></table>
+            <table id="t6" style="border-spacing:0"><col style="width:50%"><tr><td id="a6" style="padding:0"><div style="width:200px;height:10px"></div></td></tr></table>
+            <table id="t7" style="width:100%;border-spacing:0"><tr><td id="a7" style="width:33%;padding:0"><div style="width:100px;height:10px"></div></td><td id="b7" style="width:33%;padding:0"><div style="width:100px;height:10px"></div></td><td id="c7" style="width:33%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table>
+            <table id="t8" style="width:500px;border-spacing:0"><tr><td id="a8" style="width:60%;padding:0"><div style="width:100px;height:10px"></div></td><td id="b8" style="width:60%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table>
+            <table id="t9" style="width:400px;border-spacing:0"><tr><td id="a9" style="width:50%;padding:0"><div style="width:300px;height:10px"></div></td><td id="b9" style="padding:0"><div style="width:50px;height:10px"></div></td></tr></table>
+            <table id="t10" style="border-spacing:0"><tr><td id="a10" style="width:50%;padding:0"></td><td id="b10" style="width:50%;padding:0"></td><td id="c10" style="width:50%;padding:0"></td></tr></table>
+            <table id="t11" width="400" style="border-spacing:0"><tr><td id="a11" style="width:50%;padding:0"><div style="width:100px;height:10px"></div></td><td id="b11" style="width:50%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table>
+            </body>"#,
+            |b| {
+                let close = |got: f32, want: f32, what: &str| {
+                    assert!(
+                        (got - want).abs() < 0.2,
+                        "{what}: got {got}, want {want}"
+                    );
+                };
+                close(b("t1").width, 400., "single 50% table");
+                close(b("a1").width, 400., "single 50% cell");
+                close(b("t2").width, 303.02, "3x33% table");
+                close(b("a2").width, 101., "3x33% a");
+                close(b("b2").width, 101., "3x33% b");
+                close(b("c2").width, 101.02, "3x33% c");
+                close(b("t3").width, 250., "over-100 table");
+                close(b("a3").width, 150., "over-100 first");
+                close(b("b3").width, 100., "over-100 second");
+                close(b("t4").width, 800., "2x100% table");
+                close(b("a4").width, 750., "2x100% first");
+                close(b("b4").width, 50., "2x100% second");
+                close(b("t5").width, 400., "25%+auto table");
+                close(b("a5").width, 100., "25%+auto percent");
+                close(b("b5").width, 300., "25%+auto auto");
+                close(b("t6").width, 400., "col 50% table");
+                close(b("a6").width, 400., "col 50% cell");
+                close(b("t7").width, 800., "width 100% 3x33%");
+                close(b("a7").width, 266.66, "width 100% a");
+                close(b("b7").width, 266.66, "width 100% b");
+                close(b("c7").width, 266.69, "width 100% c");
+                close(b("t8").width, 500., "width 500 60/60");
+                close(b("a8").width, 300., "width 500 a");
+                close(b("b8").width, 200., "width 500 b");
+                close(b("t9").width, 400., "width 400 50%+auto");
+                close(b("a9").width, 300., "width 400 a");
+                close(b("b9").width, 100., "width 400 b");
+                assert_eq!(b("t10").width, 0., "empty percentage table");
+                assert_eq!(b("a10").width, 0., "empty percentage cell");
+                close(b("t11").width, 400., "width attribute table");
+                close(b("a11").width, 200., "width attribute first");
+                close(b("b11").width, 200., "width attribute second");
+            },
+        );
+    }
+
+    #[test]
+    fn percentage_tables_resolve_nested_and_inline_intrinsic_widths() {
+        // Chrome 159 reference widths for deterministic fixed-width divs.
+        check(
+            r#"<!doctype html><body style="margin:0;font:16px monospace">
+            <table id="outer" style="border-spacing:0"><tr><td id="outer_cell" style="width:50%;padding:0"><table id="inner" style="border-spacing:0"><tr><td id="inner_cell" style="width:50%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table></td></tr></table>
+            <table id="n2" style="border-spacing:0"><tr><td style="padding:0"><table id="n2i" style="border-spacing:0"><tr><td id="n2c" style="width:50%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table></td></tr></table>
+            <table id="n3" style="border-spacing:0"><tr><td id="n3a" style="width:25%;padding:0"><div style="width:100px;height:10px"></div></td><td style="padding:0"><table id="n3i" style="border-spacing:0"><tr><td id="n3b" style="width:33%;padding:0"><div style="width:50px;height:10px"></div></td><td id="n3c" style="width:33%;padding:0"><div style="width:50px;height:10px"></div></td><td id="n3d" style="width:33%;padding:0"><div style="width:50px;height:10px"></div></td></tr></table></td></tr></table>
+            <div style="width:600px"><table id="it" style="display:inline-table;border-spacing:0"><tr><td id="it1" style="width:50%;padding:0"><div style="width:100px;height:10px"></div></td><td id="it2" style="width:50%;padding:0"><div style="width:100px;height:10px"></div></td><td id="it3" style="width:50%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table></div>
+            <div style="display:inline-block"><table id="ib" style="border-spacing:0"><tr><td id="ib1" style="width:50%;padding:0"><div style="width:100px;height:10px"></div></td></tr></table></div>
+            </body>"#,
+            |b| {
+                let close = |got: f32, want: f32, what: &str| {
+                    assert!(
+                        (got - want).abs() < 0.2,
+                        "{what}: got {got}, want {want}"
+                    );
+                };
+                close(b("outer").width, 200., "nested outer table");
+                close(b("outer_cell").width, 200., "nested outer cell");
+                close(b("inner").width, 200., "nested inner table");
+                close(b("inner_cell").width, 200., "nested inner cell");
+                close(b("n2").width, 100., "nested auto outer table");
+                close(b("n2i").width, 100., "nested auto inner table");
+                close(b("n2c").width, 100., "nested auto cell");
+                close(b("n3").width, 400., "nested mixed table");
+                close(b("n3a").width, 100., "nested mixed 25% cell");
+                close(b("n3i").width, 151.5, "nested mixed inner table");
+                close(b("n3b").width, 50.5, "nested mixed inner a");
+                close(b("n3c").width, 50.5, "nested mixed inner b");
+                close(b("n3d").width, 50.5, "nested mixed inner c");
+                close(b("it").width, 600., "inline-table width");
+                close(b("it1").width, 250., "inline-table first");
+                close(b("it2").width, 250., "inline-table second");
+                close(b("it3").width, 100., "inline-table clamped");
+                close(b("ib").width, 200., "inline-block table");
+                close(b("ib1").width, 200., "inline-block cell");
+            },
+        );
+    }
+
+    #[test]
+    fn a_percentage_cell_does_not_collapse_text_to_min_content() {
+        check(
+            r#"<!doctype html><body style="margin:0;padding:0">
+            <table style="border-spacing:0"><tr><td id="auto" style="padding:0;font:16px monospace">Hello world</td></tr></table>
+            <table style="border-spacing:0"><tr><td id="pct" style="width:50%;padding:0;font:16px monospace">Hello world</td></tr></table>
+            </body>"#,
+            |b| {
+                let auto = b("auto").width;
+                assert!(auto > 0., "auto table cell must have width");
+                assert!(
+                    (b("pct").width - auto * 2.0).abs() < 0.5,
+                    "50% cell should use 2x its max-content width: pct={} auto={auto}",
+                    b("pct").width
+                );
+            },
         );
     }
 }

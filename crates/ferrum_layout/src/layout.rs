@@ -7242,7 +7242,17 @@ fn layout_block_and_inline_children(
     } else {
         cursor_y
     };
-    let min_h = ln.style.min_height.resolve(pos_cb.height);
+    // CSS2.1 §10.7: `min-height` resolves against the box sizing. Compare the
+    // content height with the content-box minimum so border-box boxes do not
+    // keep a trailing child margin that Blink absorbs.
+    let vert_pb = ln.dims.padding.vertical() + ln.dims.border.vertical();
+    let min_h = ln.style.min_height.resolve(pos_cb.height).map(|h| {
+        if ln.style.box_sizing == BoxSizing::BorderBox {
+            (h - vert_pb).max(0.0)
+        } else {
+            h.max(0.0)
+        }
+    });
     let min_h_zero = min_h.is_none_or(|h| h <= 0.0);
     // CSS 2.1 §8.3.1 & §10.6.3: the bottom margin of an auto-height block box
     // with no bottom border/padding collapses with its last in-flow child's
@@ -12148,6 +12158,32 @@ mod overlay_and_scroll_tests {
         assert_eq!(r("outer").height, 10.0);
         let body_id = doc.body().unwrap();
         assert_eq!(tree.node_bounds[&body_id].y, 20.0);
+    }
+
+    #[test]
+    fn min_height_border_box_absorbs_trailing_margin_like_chrome() {
+        // Chrome 159 reference: border-box min-height 20 with padding-top 20
+        // leaves 0px content minimum, so the child's 30px bottom margin is
+        // absorbed inside the 30px box and the next sibling starts at y=60.
+        // content-box min-height 20 binds at 20px content, keeping the
+        // collapsed margin outside and pushing the next sibling to y=110.
+        let (doc, tree) = layout_for(
+            r#"<div id="p1"><div id="ch1"></div></div><div id="a1"></div>
+               <div id="p2"><div id="ch2"></div></div><div id="a2"></div>"#,
+            "html,body{margin:0}
+             #p1{box-sizing:border-box;min-height:20px;padding-top:20px;margin:0}
+             #p2{box-sizing:content-box;min-height:20px;padding-top:20px;margin:0}
+             #ch1,#ch2{height:10px;margin-bottom:30px}
+             #a1,#a2{height:10px}",
+            400., 400.,
+        );
+        let r = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(r("p1").height, 30.0);
+        assert_eq!(r("ch1").y, 20.0);
+        assert_eq!(r("a1").y, 60.0);
+        assert_eq!(r("p2").y, 70.0);
+        assert_eq!(r("p2").height, 40.0);
+        assert_eq!(r("a2").y, 110.0);
     }
 
     #[test]

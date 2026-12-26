@@ -1427,6 +1427,21 @@ impl StyleCache {
         {
             return None;
         }
+        // `cellpadding` is read from the nearest ancestor table while styling
+        // each cell, so an attribute delta rooted at the table would not visit
+        // the affected cells. Fall back to the regular invalidation path that
+        // propagates the table change to its subtree.
+        let table_cell_spacing_changed = changed.iter().any(|(id, old)| {
+            old.namespace == Namespace::Html
+                && old.tag_name == "table"
+                && ["cellpadding", "cellspacing"].into_iter().any(|attr| {
+                    old.get_attr(attr)
+                        != doc.as_element(*id).and_then(|el| el.get_attr(attr))
+                })
+        });
+        if table_cell_spacing_changed {
+            return None;
+        }
         let html = doc.document_element()?;
         let changed_index: HashMap<NodeId, usize> = changed
             .iter()
@@ -6843,5 +6858,35 @@ mod tests {
         let noop = cache.compute(&doc, &sheets, vp, &state);
         assert_exact(&doc, &sheets, vp, &state, &noop, "noop pass");
         assert_eq!(cache.last_recomputed(), 0);
+    }
+
+    #[test]
+    fn incremental_delta_restyles_table_cells_when_cellpadding_changes() {
+        let mut doc = parse_html(
+            "<!doctype html><body>\
+             <table id='outer' cellpadding='3'><tr><td id='a'>A</td><td id='b'>B</td></tr></table>\
+             <table id='inner'><tr><td id='c'>C</td></tr></table>\
+             </body>",
+        );
+        let sheets: Vec<Rc<Stylesheet>> = Vec::new();
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let before = cache.compute(&doc, &sheets, vp, &state);
+        let a = doc.get_element_by_id("a").unwrap();
+        let c = doc.get_element_by_id("c").unwrap();
+        assert_eq!(before[&a].padding_top, LengthVal::Px(3.0));
+        assert_eq!(before[&c].padding_top, LengthVal::Px(1.0));
+        let outer = doc.get_element_by_id("outer").unwrap();
+        doc.set_attribute(outer, "cellpadding", "9");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "cellpadding change");
+        assert_eq!(after[&a].padding_top, LengthVal::Px(9.0));
+        assert_eq!(after[&a].padding_left, LengthVal::Px(9.0));
+        assert_eq!(after[&c].padding_top, LengthVal::Px(1.0));
+        doc.remove_attribute(outer, "cellpadding");
+        let removed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &removed, "cellpadding removal");
+        assert_eq!(removed[&a].padding_top, LengthVal::Px(1.0));
     }
 }

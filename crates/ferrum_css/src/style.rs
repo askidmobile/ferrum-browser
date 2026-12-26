@@ -14,7 +14,6 @@ use crate::values::{
     parse_box_shadows, parse_color_themed, parse_length, parse_px,
     split_top_level_spaces, BoxShadow, CssColor, LengthVal, UnitContext,
 };
-
 /// Case-insensitive ASCII substring check without allocating a lowercased copy.
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     let h = haystack.as_bytes();
@@ -28,7 +27,7 @@ fn contains_sibling_fn(value: &str) -> bool {
     contains_ascii_ci(value, "sibling-index") || contains_ascii_ci(value, "sibling-count")
 }
 
-use ferrum_html::{Document, NodeId};
+use ferrum_html::{Document, NodeId, NodeKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -1526,6 +1525,51 @@ fn ua_stylesheet() -> &'static Stylesheet {
     UA.get_or_init(|| parse_stylesheet(USER_AGENT_CSS))
 }
 
+/// Mirrors `document_compat_mode` in `ferrum_js`: a document without a valid
+/// standards DOCTYPE renders in quirks mode.
+fn document_is_quirks(doc: &Document) -> bool {
+    let children = doc.children(doc.root());
+    // Standalone SVG documents render in standards mode even without a DOCTYPE.
+    if children.iter().any(|&c| {
+        doc.as_element(c)
+            .is_some_and(|el| el.namespace == ferrum_html::Namespace::Svg)
+    }) {
+        return false;
+    }
+    let Some((name, public_id, system_id)) = children.iter().find_map(|&c| {
+        if let NodeKind::Doctype(dt) = &doc.nodes[c.0].kind {
+            Some((
+                dt.name.as_str(),
+                dt.public_id.as_str(),
+                dt.system_id.as_str(),
+            ))
+        } else {
+            None
+        }
+    }) else {
+        return true;
+    };
+    if !name.eq_ignore_ascii_case("html") {
+        return true;
+    }
+    let pub_low = public_id.trim().to_ascii_lowercase();
+    if pub_low.is_empty() {
+        return false;
+    }
+    let sys_empty = system_id.trim().is_empty();
+    if (pub_low.contains("html 4.01 transitional") || pub_low.contains("html 4.01 frameset"))
+        && sys_empty
+    {
+        return true;
+    }
+    pub_low.contains("html 4.0 transitional")
+        || pub_low.contains("html 4.0 frameset")
+        || pub_low.contains("html 3.")
+        || pub_low.contains("html 2.")
+        || pub_low.contains("html level")
+        || pub_low == "html"
+}
+
 mod filter;
 mod layers;
 mod wide;
@@ -2384,6 +2428,27 @@ fn compute_node<'a, 'b>(
         tree.local.collect_candidates(el,cand_buf);
     }
     apply(cand_buf,node,host,None,3,7);
+
+    // Quirks mode: Blink's quirks stylesheet has `table { text-align: start; }`
+    // so `body { text-align: center }` is not inherited by table cells on
+    // pages without a standards DOCTYPE. Presentational and author rules still
+    // override this UA declaration through their higher origin rank.
+    if el.namespace == ferrum_html::Namespace::Html
+        && el.tag_name == "table"
+        && document_is_quirks(doc)
+    {
+        static QUIRKS_TABLE_TEXT_ALIGN: OnceLock<Declaration> = OnceLock::new();
+        matched.push(MatchedDecl {
+            key: (0, 0, 0, u32::MAX, Specificity(0, 0, 1), u32::MAX, 0),
+            normal_layer: (0, u32::MAX),
+            decl: QUIRKS_TABLE_TEXT_ALIGN.get_or_init(|| Declaration {
+                property: "text-align".to_owned(),
+                value: "start".to_owned(),
+                important: false,
+            }),
+            pseudo_el: None,
+        });
+    }
 
     if doc.has_shadow_trees() {
         if let Some(id) = doc.shadow_root(node)
@@ -7385,5 +7450,52 @@ mod stacking_and_bg_tests {
             let p = &styles[&doc.get_element_by_id("p").unwrap()];
             assert_eq!(p.color, expected, "dark={dark} inherited");
         }
+    }
+
+    #[test]
+    fn quirks_mode_resets_table_text_align_without_affecting_standards() {
+        let (doc, styles) = styles_for(
+            r#"<body style="text-align:center">
+                <table id="quirks"><tr><td id="quirks_cell">x</td></tr></table>
+                <table id="quirks_inline" style="text-align:right"><tr><td id="quirks_inline_cell">x</td></tr></table>
+            </body>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("quirks").text_align, TextAlign::Start);
+        assert_eq!(st("quirks_cell").text_align, TextAlign::Start);
+        assert_eq!(st("quirks_inline").text_align, TextAlign::Right);
+        assert_eq!(st("quirks_inline_cell").text_align, TextAlign::Right);
+
+        let (doc, styles) = styles_for(
+            r#"<!doctype html><html><body style="text-align:center">
+                <table id="std"><tr><td id="std_cell">x</td></tr></table>
+            </body></html>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("std").text_align, TextAlign::Center);
+        assert_eq!(st("std_cell").text_align, TextAlign::Center);
+
+        // HTML 4.01 Transitional without a system identifier is quirks mode.
+        let (doc, styles) = styles_for(
+            r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><html><body style="text-align:center">
+                <table id="legacy"><tr><td id="legacy_cell">x</td></tr></table>
+            </body></html>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("legacy").text_align, TextAlign::Start);
+        assert_eq!(st("legacy_cell").text_align, TextAlign::Start);
+
+        // The system identifier switches the same doctype to standards mode.
+        let (doc, styles) = styles_for(
+            r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd"><html><body style="text-align:center">
+                <table id="loose"><tr><td id="loose_cell">x</td></tr></table>
+            </body></html>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("loose").text_align, TextAlign::Center);
     }
 }
