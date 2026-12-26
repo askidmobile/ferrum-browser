@@ -1189,6 +1189,21 @@ impl RealmTable {
         }
     }
 
+    /// Shifts the wall-clock time origin of the main timeline and every
+    /// suspended child-realm timeline by a parked interval.
+    pub(crate) fn shift_timeline_origins(
+        &mut self,
+        current: &mut crate::performance::Timeline,
+        ms: f64,
+    ) {
+        current.shift_origin_ms(ms);
+        for slot in self.slots.iter_mut().skip(1).flatten() {
+            if let Some(saved) = slot.saved.as_mut() {
+                saved.timeline.shift_origin_ms(ms);
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn any_timeline_busy(&self) -> bool {
         self.slots.iter().skip(1).flatten().any(|s| {

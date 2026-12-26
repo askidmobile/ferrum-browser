@@ -13,6 +13,9 @@ pub(super) struct Entry {
     pub(super) state: Option<Rc<Snapshot>>,
     pub(super) scroll: Option<(f32, f32)>,
     blank_creator: Option<super::BlankCreator>,
+    /// HTTP method of the request that created this document entry. POST and
+    /// other non-GET documents are never admitted to the page cache.
+    pub(super) method: String,
 }
 impl Tab {
     #[cfg(windows)]
@@ -31,6 +34,7 @@ impl Tab {
             state: None,
             scroll: None,
             blank_creator: None,
+            method: String::from("GET"),
         });
         self.history_idx = cursor;
         self.history[cursor] = self.url.clone();
@@ -66,6 +70,7 @@ impl Tab {
                 state,
                 scroll,
                 blank_creator: None,
+                method: String::from("GET"),
             };
             if i == self.history_idx {
                 self.restore_scroll = scroll;
@@ -125,19 +130,33 @@ impl Tab {
     }
     fn prune_bfcache_after_history_change(&mut self) {
         let keep: Vec<u64> = self.entries.iter().map(|entry| entry.document).collect();
-        self.bfcache.retain_documents(&keep);
+        let entry_count = self.entries.len();
+        self.bfcache.retain_documents(&keep, entry_count);
     }
     pub(super) fn navigation_entry(&mut self, url: &Url, push: bool, from_history: bool) {
         let same = self.history.get(self.history_idx) == Some(url);
         let blank_creator = self.current_blank_creator();
-        if from_history || (!push && same) {
-            if !from_history
-                && blank_creator.is_some()
-                && let Some(entry) = self.entries.get_mut(self.history_idx)
-            {
-                entry.blank_creator = blank_creator;
-            }
+        if from_history {
             self.restore_scroll = self.entries.get(self.history_idx).and_then(|e| e.scroll);
+            return;
+        }
+        if !push && same {
+            // Reload / same-URL replacement creates a new document realm in
+            // the current history entry. Move the entry to the new document
+            // group so sibling pushState entries keep pointing at the old
+            // group and are treated as cross-document history steps.
+            let method = self.navigation_method.clone();
+            let mut restore_scroll = None;
+            if let Some(entry) = self.entries.get_mut(self.history_idx) {
+                entry.document = self.nav_generation;
+                entry.method = method;
+                if blank_creator.is_some() {
+                    entry.blank_creator = blank_creator;
+                }
+                restore_scroll = entry.scroll;
+            }
+            self.restore_scroll = restore_scroll;
+            self.prune_bfcache_after_history_change();
             return;
         }
         let entry = Entry {
@@ -145,6 +164,7 @@ impl Tab {
             state: None,
             scroll: None,
             blank_creator,
+            method: self.navigation_method.clone(),
         };
         self.restore_scroll = None;
         self.write_entry(url.clone(), entry, !push || same)
@@ -162,12 +182,17 @@ impl Tab {
                     state: None,
                     scroll: None,
                     blank_creator: None,
+                    method: self.navigation_method.clone(),
                 };
                 self.restore_scroll = None;
             }
             *old = url.clone();
         }
         if redirected {
+            let method = self.navigation_method.clone();
+            if let Some(entry) = self.entries.get_mut(self.history_idx) {
+                entry.method = method;
+            }
             // A redirect replaces the document in place; it must never inherit
             // stale URL-keyed page-cache entries from either generation.
             let entry_document = self
@@ -215,11 +240,16 @@ impl Tab {
                 .entries
                 .get(self.history_idx)
                 .and_then(|e| e.blank_creator.clone());
+            let method = self
+                .entries
+                .get(self.history_idx)
+                .map_or_else(|| self.document_method.clone(), |e| e.method.clone());
             let entry = Entry {
                 document,
                 state: change.state,
                 scroll: None,
                 blank_creator,
+                method,
             };
             self.url = change.url.clone();
             self.write_entry(change.url, entry, change.replace);
@@ -305,6 +335,19 @@ impl Tab {
             && self.url.same_origin(&self.history[idx])
             && self.js.is_some();
         #[cfg(windows)]
+        {
+            let broker_present = self.history_broker().is_some();
+            if !same && broker_present && self.js.is_some() {
+                // Browser-driven back/forward is forwarded to a process
+                // renderer as a command; the child asks the host broker to
+                // move, and the host replaces the whole process. Notify the
+                // old document before that request blocks on the host.
+                // Address-bar navigation and reload never reach the child
+                // (documented limitation in `tab::bfcache`).
+                self.emit_pagehide(false);
+            }
+        }
+        #[cfg(windows)]
         if let Some(peer) = self.history_broker() {
             let _ = peer.request::<bool>(Service::History, &History::Move(idx));
             // The outer broker navigates across documents. Never treat
@@ -346,6 +389,10 @@ impl Tab {
                 .entries
                 .get(self.history_idx)
                 .and_then(|e| e.blank_creator.clone());
+            let method = self
+                .entries
+                .get(self.history_idx)
+                .map_or_else(|| self.document_method.clone(), |e| e.method.clone());
             self.write_entry(
                 url.clone(),
                 Entry {
@@ -353,6 +400,7 @@ impl Tab {
                     state: None,
                     scroll: None,
                     blank_creator,
+                    method,
                 },
                 !push,
             );

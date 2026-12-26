@@ -1577,7 +1577,7 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
             "CustomEvent", "UIEvent", "ProgressEvent",
             "StorageEvent", "MessageEvent", "MediaQueryListEvent", "CloseEvent",
             "ErrorEvent", "HashChangeEvent", "PopStateEvent", "TransitionEvent",
-            "AnimationEvent", "FormDataEvent", "Event",
+            "AnimationEvent", "FormDataEvent", "PageTransitionEvent", "Event",
         ] {
             if prototype(rt, name) == Some(p) {
                 return name;
@@ -1695,6 +1695,9 @@ fn apply_event_defaults(rt: &mut JsRuntime, ev: ObjId, interface: &str) {
         let ports = JsVal::Object(rt.alloc_frozen_array(Vec::new()));
         set_event_field(rt, ev, "ports", ports);
     }
+    if interface == "PageTransitionEvent" {
+        set_event_field(rt, ev, "persisted", JsVal::Bool(false));
+    }
     if interface == "ErrorEvent" {
         set_event_field(rt, ev, "message", JsVal::str(""));
         set_event_field(rt, ev, "filename", JsVal::str(""));
@@ -1745,6 +1748,7 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
             "repeat",
             "isPrimary",
             "matches",
+            "persisted",
         ] {
             let v = rt.get_prop(opts, k)?;
             if !matches!(v, JsVal::Undefined) {
@@ -1997,6 +2001,7 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
         "hashchange" => "HashChangeEvent",
         "popstate" => "PopStateEvent",
         "formdata" => "FormDataEvent",
+        "pagehide" | "pageshow" => "PageTransitionEvent",
         _ => "Event",
     };
     create_as(rt, interface, ty, trusted)
@@ -2025,6 +2030,7 @@ const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
     ("AnimationEvent", &[("animationName",0), ("elapsedTime",0), ("pseudoElement",0), ("pseudoTarget",0), ("animation",0), ("constructor",3)]),
     ("SubmitEvent", &[("submitter",0), ("constructor",3)]),
     ("FormDataEvent", &[("formData",0), ("constructor",3)]),
+    ("PageTransitionEvent", &[("persisted",0), ("constructor",3)]),
 ];
 
 
@@ -2044,6 +2050,7 @@ fn event_attr_default(interface: &str, name: &str) -> JsVal {
         ("UIEvent", "detail") => return JsVal::Number(0.),
         ("StorageEvent", "key" | "oldValue" | "newValue") => return JsVal::Null,
         ("StorageEvent", "url") => return JsVal::str(""),
+        ("PageTransitionEvent", "persisted") => return JsVal::Bool(false),
         _ => {}
     }
     match name {
@@ -2323,6 +2330,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         ("AnimationEvent", "Event"),
         ("SubmitEvent", "Event"),
         ("FormDataEvent", "Event"),
+        ("PageTransitionEvent", "Event"),
     ] {
         let base = prototype(rt, parent).unwrap_or(rt.object_proto);
         let proto = rt.alloc_obj(Some(base), ObjectKind::Ordinary);

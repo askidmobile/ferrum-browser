@@ -1,20 +1,38 @@
 //! Conservative back/forward page cache for the in-process Tab and the
-//! worker-thread renderer. The whole document runtime (DOM, JS heap, styles,
-//! layout, images, fonts, frames and view state) is parked and restored as
-//! one snapshot; no network, parser, cascade or layout runs on restore.
-//! Cross-process renderers keep their own process-per-document model and are
-//! not served from this cache.
+//! worker-thread renderer. A parked document keeps its DOM, JS realm, styles,
+//! layout, images, fonts and view state as one snapshot and restores locally
+//! without network or parsing. Restores normally reuse the saved cascade and
+//! layout; layout is recomputed only when tab-level viewport/theme/language
+//! settings changed while parked, the target history entry is a sibling
+//! pushState/replaceState entry, or a pageshow handler mutates the DOM.
+//!
+//! Pages with iframes are never cached (the top-level Host rejects any child
+//! tab). Only `http`/`https` documents loaded with GET are eligible.
+//!
+//! The Windows production desktop uses the process-per-document renderer
+//! (`worker::process::enabled()` after `initialize_desktop`). Documents in
+//! that mode live in a restricted child process (the host `Tab` has no JS
+//! runtime and the child has `http.renderer` set), so this cache rejects
+//! that path (`tab_settled_for_cache`) and never stores or restores any
+//! snapshot for it. Child-initiated cross-document navigations and browser
+//! back/forward forwarded to the child dispatch `pagehide(false)` before
+//! the host replaces the process; `pageshow` still fires for fresh
+//! documents. Address-bar navigation and reload are intercepted on the
+//! host and replace the child without dispatching `pagehide`; full
+//! process-renderer lifecycle support is a separate task.
+//! A tab's cache is private to that Tab/browsing context and is never shared
+//! with another tab or process.
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// At most two parked documents per tab. Entries belong to this Tab only and
-/// are never shared between tabs or browsing contexts.
+/// At most two parked documents per tab. Eviction is oldest-parked-first
+/// (FIFO); a restored document leaves the store and is reinserted as newest
+/// if it is parked again.
 const MAX_PAGES: usize = 2;
-/// Conservative total accounting cap; exceed it and the oldest entry is
-/// evicted before the new snapshot is admitted.
+/// Per-tab accounting cap; oversized snapshots are refused before `pagehide`.
 const MAX_TOTAL_BYTES: u64 = 192 * 1024 * 1024;
 
 #[derive(Default)]
@@ -33,9 +51,43 @@ pub(super) struct CachedPage {
     state: PageState,
 }
 
+/// Pure eviction policy: returns how many oldest pages (after dropping an
+/// existing page for `document`) must be evicted to admit `bytes`, or `None`
+/// when the snapshot alone exceeds the tab budget. Exposed for unit tests.
+fn eviction_count(existing: &[(u64, u64)], document: u64, bytes: u64) -> Option<usize> {
+    if bytes > MAX_TOTAL_BYTES {
+        return None;
+    }
+    let kept: Vec<u64> = existing
+        .iter()
+        .filter(|(doc, _)| *doc != document)
+        .map(|(_, size)| *size)
+        .collect();
+    let mut total = kept.iter().copied().fold(0u64, u64::saturating_add);
+    let mut remaining = kept.len();
+    let mut evict = 0usize;
+    while remaining >= MAX_PAGES || total.saturating_add(bytes) > MAX_TOTAL_BYTES {
+        total = total.saturating_sub(kept[evict]);
+        evict += 1;
+        remaining -= 1;
+    }
+    Some(evict)
+}
+
 impl Store {
-    fn contains(&self, document: u64) -> bool {
-        self.pages.iter().any(|page| page.document == document)
+    fn sizes(&self) -> Vec<(u64, u64)> {
+        self.pages
+            .iter()
+            .map(|page| (page.document, page.bytes))
+            .collect()
+    }
+
+    fn can_admit(&self, document: u64, bytes: u64) -> bool {
+        eviction_count(&self.sizes(), document, bytes).is_some()
+    }
+
+    fn peek(&self, document: u64) -> Option<&CachedPage> {
+        self.pages.iter().find(|page| page.document == document)
     }
 
     fn take(&mut self, document: u64) -> Option<CachedPage> {
@@ -46,32 +98,21 @@ impl Store {
         self.pages.remove(index)
     }
 
-    fn total_bytes(&self) -> u64 {
-        self.pages
-            .iter()
-            .fold(0u64, |sum, page| sum.saturating_add(page.bytes))
-    }
-
     fn insert(&mut self, page: CachedPage) -> bool {
-        if page.bytes > MAX_TOTAL_BYTES {
+        let Some(evict) = eviction_count(&self.sizes(), page.document, page.bytes) else {
             return false;
-        }
+        };
         self.pages.retain(|old| old.document != page.document);
-        while !self.pages.is_empty()
-            && (self.pages.len() >= MAX_PAGES
-                || self
-                    .total_bytes()
-                    .saturating_add(page.bytes)
-                    > MAX_TOTAL_BYTES)
-        {
+        for _ in 0..evict {
             self.pages.pop_front();
         }
         self.pages.push_back(page);
         true
     }
 
-    pub(super) fn retain_documents(&mut self, keep: &[u64]) {
-        self.pages.retain(|page| keep.contains(&page.document));
+    pub(super) fn retain_documents(&mut self, keep: &[u64], entry_count: usize) {
+        self.pages
+            .retain(|page| keep.contains(&page.document) && page.park_idx < entry_count);
     }
 
     fn remove_document(&mut self, document: u64) {
@@ -118,7 +159,7 @@ struct PageState {
     permissions_policy: ferrum_js::fullscreen::PermissionsPolicy,
     navigation_started: Instant,
     navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
-    window_name: Option<String>,
+    document_method: String,
     http_referrer_policy: ferrum_net::ReferrerPolicy,
     http_embedder_policy: ferrum_net::EmbedderPolicy,
     frames: frames::Host,
@@ -187,17 +228,106 @@ struct PageState {
     reduced_motion: bool,
     language: Language,
     js_enabled: bool,
+    edited_field: Option<NodeId>,
+}
+
+fn stylesheet_estimated_bytes(sheet: &Stylesheet) -> u64 {
+    let mut bytes = 256u64;
+    for rule in &sheet.rules {
+        bytes = bytes
+            .saturating_add(128)
+            .saturating_add((rule.selectors.len() as u64).saturating_mul(64));
+        if let Some(media) = &rule.media_condition {
+            bytes = bytes.saturating_add(media.len() as u64);
+        }
+        for decl in &rule.declarations {
+            bytes = bytes
+                .saturating_add(decl.property.len() as u64)
+                .saturating_add(decl.value.len() as u64)
+                .saturating_add(32);
+        }
+    }
+    for face in &sheet.font_faces {
+        bytes = bytes.saturating_add(face.family.len() as u64 + 64);
+        for src in &face.sources {
+            bytes = bytes.saturating_add(src.len() as u64 + 16);
+        }
+    }
+    for import in &sheet.imports {
+        bytes = bytes.saturating_add(import.len() as u64 + 16);
+    }
+    for rule in &sheet.import_rules {
+        bytes = bytes.saturating_add(rule.url.len() as u64 + 64);
+    }
+    bytes
 }
 
 fn estimate_live_page_bytes(tab: &Tab) -> u64 {
     let mut bytes = 4096u64;
     bytes = bytes.saturating_add(tab.raw_html.len() as u64);
     bytes = bytes.saturating_add(tab.title.len() as u64);
+    for sheet in tab
+        .stylesheets
+        .iter()
+        .chain(tab.external_stylesheets.iter())
+        .map(|(_, sheet)| sheet)
+        .chain(tab.preserved_mirror_css.values())
+    {
+        bytes = bytes.saturating_add(stylesheet_estimated_bytes(sheet));
+    }
+    if let Some(favicon) = &tab.favicon {
+        bytes = bytes.saturating_add(favicon.data.len() as u64);
+    }
+    bytes = bytes.saturating_add(tab.font_set.storage_bytes() as u64);
+    bytes = bytes.saturating_add(tab.svg_sprites.storage_bytes() as u64);
+    bytes = bytes.saturating_add(tab.image_queue.bytes as u64);
+    bytes = bytes.saturating_add(tab.selected_text.len() as u64 + 64);
+    bytes = bytes.saturating_add((tab.search_matches.len() as u64).saturating_mul(128));
+    bytes = bytes.saturating_add((tab.net_logs.len() as u64).saturating_mul(192));
+    for url in &tab.history {
+        bytes = bytes.saturating_add(url.to_string().len() as u64 + 16);
+    }
+    for entry in &tab.entries {
+        if let Some(state) = &entry.state {
+            bytes = bytes.saturating_add(state.estimated_bytes() as u64 + 64);
+        }
+    }
     if let Some(js) = &tab.js {
         // Arena slots only cover fixed-size objects; scale up to approximate
         // property tables, strings and arrays without a full heap scan.
         bytes = bytes.saturating_add(js.heap.stats().page_bytes.saturating_mul(3));
         bytes = bytes.saturating_add((js.doc.nodes.len() as u64).saturating_mul(192));
+        for surface in js.doc.canvas_surfaces.values() {
+            bytes = bytes.saturating_add(surface.rgba.len() as u64);
+        }
+        for canvas in js.canvas2d_map.values() {
+            bytes = bytes.saturating_add(canvas.surface.data.len() as u64);
+        }
+        bytes = bytes.saturating_add(js.fonts.storage_bytes() as u64);
+        for gl in js.webgl_map.values() {
+            bytes = bytes.saturating_add(gl.color_buffer.len() as u64);
+            bytes = bytes.saturating_add((gl.depth_buffer.len() as u64).saturating_mul(4));
+            for buffer in gl.buffers.values() {
+                bytes = bytes.saturating_add(buffer.data.len() as u64);
+            }
+            for texture in gl.textures.values() {
+                bytes = bytes.saturating_add(texture.rgba.len() as u64);
+            }
+            for renderbuffer in gl.renderbuffers.values() {
+                bytes = bytes.saturating_add((renderbuffer.depth.len() as u64).saturating_mul(4));
+            }
+            for shader in gl.shaders.values() {
+                bytes = bytes.saturating_add(
+                    shader.source.len() as u64 + shader.info_log.len() as u64 + 512,
+                );
+            }
+            for program in gl.programs.values() {
+                bytes = bytes.saturating_add(program.info_log.len() as u64 + 1024);
+            }
+            bytes = bytes.saturating_add(
+                ((gl.vaos.len() + gl.framebuffers.len()) as u64).saturating_mul(128),
+            );
+        }
     }
     bytes = bytes.saturating_add((tab.styles.len() as u64).saturating_mul(160));
     if let Some(layout) = &tab.layout {
@@ -213,48 +343,57 @@ fn estimate_live_page_bytes(tab: &Tab) -> u64 {
         if let Some(response) = &resource.response {
             bytes = bytes.saturating_add(response.body.len() as u64);
         }
-    }
-    for child in tab.frames.child_tabs() {
-        bytes = bytes.saturating_add(estimate_live_page_bytes(child));
+        if let Some(image) = &resource.decoded_image {
+            bytes = bytes.saturating_add(image.decoded_byte_len() as u64);
+        }
+        if let Some(sheet) = &resource.stylesheet {
+            bytes = bytes.saturating_add(stylesheet_estimated_bytes(sheet));
+        }
     }
     bytes
 }
 
 impl Tab {
-    fn tab_settled_for_cache(&self, top: bool) -> bool {
-        if !top && self.frames.is_visual_mirror {
-            return true;
+    fn tab_settled_for_cache(&self) -> bool {
+        if self.worker.is_some()
+            // A process-renderer document lives in a child process owned by
+            // the host; replacing or killing it discards this runtime, so it
+            // can never be restored from the in-process cache.
+            || self.http.renderer.is_some()
+            || self.frames.context.is_some()
+            || self.frames.is_visual_mirror
+            || self.frames.child_tabs().next().is_some()
+            || self.opened_by_script
+            || self.opener.is_some()
+            || self.named_opener.is_some()
+            || !self.popup_aliases.is_empty()
+            || !self.popup_alias_origins.is_empty()
+            || self.popup_sandbox.is_some()
+        {
+            return false;
         }
-        if top {
-            if self.worker.is_some()
-                || self.frames.context.is_some()
-                || self.frames.child_tabs().next().is_some()
-                || self.opened_by_script
-                || self.opener.is_some()
-                || self.named_opener.is_some()
-                || !self.popup_aliases.is_empty()
-                || !self.popup_alias_origins.is_empty()
-                || self.popup_sandbox.is_some()
-            {
-                return false;
-            }
-            if !matches!(
-                self.url.scheme.as_str(),
-                "http" | "https" | "data" | "file"
-            ) {
-                return false;
-            }
-            if self.doc_committed_gen != Some(self.nav_generation) {
-                return false;
-            }
+        if self.url.opaque.is_some() || !matches!(self.url.scheme.as_str(), "http" | "https") {
+            return false;
+        }
+        if !self.document_method.eq_ignore_ascii_case("GET")
+            || self
+                .entries
+                .get(self.history_idx)
+                .is_some_and(|entry| !entry.method.eq_ignore_ascii_case("GET"))
+        {
+            return false;
+        }
+        if self.doc_committed_gen != Some(self.nav_generation) {
+            return false;
         }
         let Some(js) = &self.js else {
-            return !top && !self.is_loading();
+            return false;
         };
         if !js.bfcache_eligible() {
             return false;
         }
         if self.is_loading()
+            || !self.window_load_fired
             || self.needs_style_and_layout
             || self.hover_style_dirty
             || self.deferred_tick_work
@@ -281,24 +420,41 @@ impl Tab {
         {
             return false;
         }
-        for child in self.frames.child_tabs() {
-            if !child.tab_settled_for_cache(false) {
-                return false;
-            }
-        }
         true
     }
 
     pub(super) fn bfcache_eligible(&self) -> bool {
-        self.tab_settled_for_cache(true)
+        self.tab_settled_for_cache()
     }
 
-    fn dispatch_page_event_tree(&mut self, event_type: &str, persisted: bool) {
+    /// Dispatches `pagehide`/`pageshow` to this document and to every hosted
+    /// child frame document. Frames themselves are never page-cached, but
+    /// their documents still receive the standard lifecycle events.
+    fn dispatch_page_event(&mut self, event_type: &str, persisted: bool) {
         if let Some(js) = &mut self.js {
-            js.bfcache_dispatch_page_event(event_type, persisted);
+            js.dispatch_page_transition_event(event_type, persisted);
         }
         for child in self.frames.child_tabs_mut() {
-            child.dispatch_page_event_tree(event_type, persisted);
+            child.dispatch_page_event(event_type, persisted);
+        }
+    }
+
+    /// Emits `pagehide` at most once per document generation. Normal unloads
+    /// call this with `persisted=false`; a successful park emits `true`.
+    pub(super) fn emit_pagehide(&mut self, persisted: bool) {
+        if self.js.is_none() || self.pagehide_emitted_gen == Some(self.nav_generation) {
+            return;
+        }
+        self.pagehide_emitted_gen = Some(self.nav_generation);
+        self.dispatch_page_event("pagehide", persisted);
+    }
+
+    fn capture_window_name_from_js(&mut self) {
+        if self.frames.context.is_none()
+            && let Some(js) = &self.js
+        {
+            let cur_name = ferrum_js::frames::window_name(js);
+            self.window_name = (!cur_name.is_empty()).then_some(cur_name);
         }
     }
 
@@ -322,7 +478,7 @@ impl Tab {
             permissions_policy: std::mem::take(&mut self.permissions_policy),
             navigation_started: self.navigation_started,
             navigation_network: self.navigation_network,
-            window_name: self.window_name.clone(),
+            document_method: self.document_method.clone(),
             http_referrer_policy: self.http.referrer_policy,
             http_embedder_policy: self.http.embedder_policy,
             frames: std::mem::take(&mut self.frames),
@@ -391,6 +547,7 @@ impl Tab {
             reduced_motion: self.reduced_motion,
             language: self.language,
             js_enabled: self.js_enabled,
+            edited_field: self.edited_field,
         }
     }
 
@@ -412,7 +569,7 @@ impl Tab {
         self.permissions_policy = state.permissions_policy;
         self.navigation_started = state.navigation_started;
         self.navigation_network = state.navigation_network;
-        self.window_name = state.window_name;
+        self.document_method = state.document_method;
         // Eligible documents are never about:blank popups, so creator
         // metadata cannot belong to a cached page.
         self.creator_base_url = None;
@@ -482,6 +639,7 @@ impl Tab {
         self.hover_style_dirty = state.hover_style_dirty;
         self.hover_changed_nodes = state.hover_changed_nodes;
         self.wheel_retest_after = state.wheel_retest_after;
+        self.edited_field = state.edited_field;
         // Viewport, zoom, theme, reduced motion, language and scripting switch
         // are tab-level settings. Keep their current values; restore_cached_page
         // propagates any difference into the restored runtime.
@@ -502,7 +660,6 @@ impl Tab {
         self.popup_click_consumed = false;
         self.popup_open_origin = None;
         self.suppress_char = false;
-        self.edited_field = None;
         self.inspected_node = None;
         self.context_reply = None;
         self.preferences_pending = false;
@@ -521,25 +678,35 @@ impl Tab {
         if !self.bfcache_eligible() {
             return false;
         }
-        self.dispatch_page_event_tree("pagehide", true);
-        if !self.bfcache_eligible() {
-            return false;
-        }
-        if self.frames.context.is_none()
-            && let Some(js) = &self.js
-        {
-            let cur_name = ferrum_js::frames::window_name(js);
-            self.window_name = (!cur_name.is_empty()).then_some(cur_name);
-        }
+        self.capture_window_name_from_js();
         let bytes = estimate_live_page_bytes(self);
-        if bytes > MAX_TOTAL_BYTES {
-            return false;
-        }
         let document = self
             .entries
             .get(self.history_idx)
             .map_or(self.nav_generation, |entry| entry.document);
-        let document = if document == 0 { self.nav_generation } else { document };
+        let document = if document == 0 {
+            self.nav_generation
+        } else {
+            document
+        };
+        if !self.bfcache.can_admit(document, bytes) {
+            return false;
+        }
+        if let Some(js) = &mut self.js {
+            // Active fullscreen already failed eligibility; clearing here also
+            // drops transient user activation so a restored page cannot
+            // request fullscreen again without a fresh host gesture.
+            js.clear_fullscreen_state();
+        }
+        self.emit_pagehide(true);
+        if !self.bfcache_eligible() {
+            // The pagehide handler introduced work (for example fetch(),
+            // WebSocket, storage or observer work) that makes the page unsafe
+            // to cache. Explicitly notify the page that this unload is not
+            // persisted instead of silently keeping the earlier claim.
+            self.dispatch_page_event("pagehide", false);
+            return false;
+        }
         let generation = self.nav_generation;
         let park_idx = self.history_idx;
         let state = self.take_page_state();
@@ -677,6 +844,8 @@ impl Tab {
         self.pending_popup_messages.clear();
         self.doc_committed_gen = None;
         self.synced_parent_doc_gen = None;
+        self.pagehide_emitted_gen = None;
+        self.restored_from_bfcache = false;
         self.needs_style_and_layout = true;
         self.needs_repaint = true;
     }
@@ -723,17 +892,32 @@ impl Tab {
             self.svg_cache_dark_mode = self.dark_mode;
         }
         self.doc_committed_gen = Some(generation);
-        // A restored document is served entirely from the local page cache.
-        self.loaded_from_cache = true;
+        self.pagehide_emitted_gen = None;
+        self.restored_from_bfcache = true;
         self.restore_scroll = None;
         if let Some(js) = &mut self.js {
             js.bfcache_resume_clock(paused);
             js.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
+            // A fullscreen stack never enters the cache; clear defensively so
+            // a restored realm can never auto-enter fullscreen without a new
+            // host-delivered user gesture.
+            js.clear_fullscreen_state();
             if viewport_changed || dark_changed {
                 js.resize_viewport(
                     (self.viewport_w / self.zoom, self.viewport_h / self.zoom),
                     self.dark_mode,
                 );
+                if viewport_changed {
+                    let _ = ferrum_js::dispatch_dom_event(
+                        js,
+                        None,
+                        ferrum_js::DomEventInit {
+                            event_type: String::from("resize"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
             if reduced_changed {
                 let _ = js.set_reduced_motion(self.reduced_motion);
@@ -741,6 +925,11 @@ impl Tab {
             if language_changed {
                 js.set_languages(self.language.navigator_languages());
             }
+            // `window.name` belongs to the browsing context, not the document:
+            // keep the name written by the page that was active just before
+            // this restore and publish it into the restored realm.
+            let name = self.window_name.clone().unwrap_or_default();
+            ferrum_js::frames::set_window_name(js, &name);
             js.update_visibility(self.page_visible, self.page_focused);
         }
         self.restore_bfcache_history(target_idx, park_idx);
@@ -752,7 +941,7 @@ impl Tab {
                 super::view::notify(js, None);
             }
         }
-        self.dispatch_page_event_tree("pageshow", true);
+        self.dispatch_page_event("pageshow", true);
         if let Some(js) = &self.js
             && js.dom_mutated
         {
@@ -793,37 +982,68 @@ impl Tab {
         self.bfcache.len()
     }
 
+    /// Whether the active document was restored from the page cache rather
+    /// than fetched or served from the HTTP cache.
+    pub fn restored_from_bfcache(&self) -> bool {
+        self.restored_from_bfcache
+    }
+
     /// Restores a parked document entry for a cross-document history step.
-    /// Returns false without touching the tab when no cached page exists.
+    /// Returns false without touching the tab when no cached page exists or
+    /// the snapshot no longer matches the tab's scripting policy.
     pub(super) fn try_restore_from_bfcache(
         &mut self,
         idx: usize,
         _storage: &mut BrowserStorage,
     ) -> bool {
-        let target_doc = match self.entries.get(idx) {
-            Some(entry) if idx < self.history.len() => entry.document,
-            _ => return false,
-        };
-        if target_doc == 0 || !self.bfcache.contains(target_doc) {
+        if idx >= self.entries.len() || idx >= self.history.len() {
             return false;
         }
-        if self.frames.context.is_none()
-            && let Some(js) = &self.js
-        {
-            let cur_name = ferrum_js::frames::window_name(js);
-            self.window_name = (!cur_name.is_empty()).then_some(cur_name);
+        let target_doc = self.entries[idx].document;
+        if target_doc == 0 {
+            return false;
+        }
+        let Some(cached) = self.bfcache.peek(target_doc) else {
+            return false;
+        };
+        if cached.state.js_enabled != self.js_enabled {
+            // Validate before removing the snapshot so a scripting toggle
+            // leaves the cache intact for the matching configuration.
+            return false;
         }
         let Some(cached) = self.bfcache.take(target_doc) else {
             return false;
         };
-        if cached.state.js_enabled != self.js_enabled {
-            // Scripting was toggled while the page was parked; fall back to a
-            // fresh document so the runtime's scripting policy stays exact.
-            return false;
+        self.capture_window_name_from_js();
+        if self.js.is_some() {
+            let _ = self.park_current_page();
+            if self.js.is_some() {
+                self.emit_pagehide(false);
+            }
         }
-        let _ = self.park_current_page();
         self.reset_page_after_leave();
         self.history_idx = idx;
         self.restore_cached_page(cached, idx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PAGES, MAX_TOTAL_BYTES, eviction_count};
+
+    #[test]
+    fn byte_budget_refuses_oversized_and_evicts_oldest_to_fit() {
+        assert_eq!(eviction_count(&[], 1, MAX_TOTAL_BYTES + 1), None);
+        assert_eq!(eviction_count(&[], 1, MAX_TOTAL_BYTES), Some(0));
+        // Two-page cap: a third document evicts the oldest page.
+        let two = [(10, 1000), (11, 1000)];
+        assert_eq!(eviction_count(&two, 12, 1000), Some(1));
+        // Re-parking an existing document does not count it twice.
+        assert_eq!(eviction_count(&two, 11, 1000), Some(0));
+        // Aggregate byte cap evicts the oldest entry before admitting the new one.
+        let big = MAX_TOTAL_BYTES / 2 + 1;
+        let pages = [(10, big), (11, 1024)];
+        assert_eq!(eviction_count(&pages, 12, big), Some(1));
+        assert!(MAX_PAGES >= 2);
     }
 }

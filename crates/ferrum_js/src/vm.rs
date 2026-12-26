@@ -4895,6 +4895,26 @@ impl JsRuntime {
         }
     }
 
+    /// Background work that makes a document unsafe to park in the
+    /// back/forward page cache. Timers, rAF callbacks and running animations
+    /// are deliberately allowed here: the host freezes them by parking the
+    /// runtime and shifting its monotonic clock on restore.
+    pub fn bfcache_blocked_by_background_work(&self) -> bool {
+        self.web_storage.busy()
+            || self.timeline.busy()
+            || self.realms.any_timeline_busy()
+            || self.events.busy()
+            || self.scheduling.busy()
+            || self.gc_reclaim.busy()
+            || !self.cleanups.is_empty()
+            || self.view.observers.pending()
+            || self.queries.pending(self)
+            || self.realms.busy()
+            || self.doc.mutations.busy()
+            || self.doc.pending_reactions()
+            || !self.frames.pending_child_ops.is_empty()
+    }
+
     fn has_non_timer_active_work(&self) -> bool {
         !self.reads.is_empty()
             || self.gc_reclaim.busy()

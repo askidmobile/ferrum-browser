@@ -810,11 +810,14 @@ fn behavior_multitab_reopen_overflow_context_menu_site_info_and_downloads() {
         );
     }
 
-    // Back -> Page One (served from HTTP cache!)
+    // Back -> Page One (restored from the page cache, or HTTP cache without one)
     app.tabs[app.active_tab].go_back(&mut app.storage);
     wait_loaded(&mut app, &mut win);
     assert_eq!(app.cur_tab().title, "Page One");
-    assert!(app.cur_tab().loaded_from_cache);
+    assert!(
+        app.cur_tab().restored_from_bfcache() || app.cur_tab().loaded_from_cache,
+        "Back must be satisfied from the page cache or the HTTP cache"
+    );
 
     // Forward -> Page Two
     app.tabs[app.active_tab].go_forward(&mut app.storage);

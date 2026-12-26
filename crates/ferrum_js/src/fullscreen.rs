@@ -660,6 +660,28 @@ impl JsRuntime {
             .copied()
             .filter(|&id| self.doc.composed_root(id) == self.doc.root())
     }
+    /// True while the document has an active fullscreen element/stack or
+    /// pending fullscreen lifecycle work. Page-cache admission rejects it.
+    pub fn has_active_fullscreen(&self) -> bool {
+        self.fullscreen_element().is_some()
+            || !self.fullscreen.active_stack.is_empty()
+            || !self.doc.fullscreen.is_empty()
+            || !self.fullscreen.pending.is_empty()
+            || !self.fullscreen.completions.is_empty()
+    }
+    /// Clears fullscreen state and transient user activation when a document
+    /// is parked or restored from the page cache. A cached page must never
+    /// re-enter fullscreen without a fresh host-delivered gesture.
+    pub fn clear_fullscreen_state(&mut self) {
+        self.fullscreen.consume_transient();
+        if !self.fullscreen.active_stack.is_empty() || self.fullscreen_element().is_some() {
+            self.leave_fullscreen();
+        }
+        self.doc.fullscreen.clear();
+        self.fullscreen.pending.clear();
+        self.fullscreen.completions.clear();
+        self.consume_user_activation();
+    }
     pub fn consume_user_activation(&mut self) {
         self.fullscreen.consume_transient();
     }

@@ -1,12 +1,18 @@
 //! Conservative back/forward page-cache (BFCache) tests.
 //!
 //! Covers in-process tabs (`BrowserApp::new_isolated`) and worker-thread
-//! renderer tabs (`BrowserApp::new_isolated_desktop` with process sandbox
-//! disabled in this test binary).
+//! renderer tabs (`BrowserApp::new_isolated_desktop`, which uses the threaded
+//! renderer because process sandbox startup is disabled in this test binary).
+//! The Windows production process-per-document renderer does not use this
+//! page cache: every document lives in a child process, the host `Tab`
+//! rejects that path in eligibility, and cross-document history reloads
+//! through the host broker. Address-bar navigation and reload there still
+//! cannot dispatch `pagehide` (documented limitation in
+//! `src/tab/bfcache.rs`).
 
 use ferrum_browser::app::BrowserApp;
-use ferrum_net::Url;
-use ferrum_platform::{PlatformWindow, WindowConfig};
+use ferrum_net::{HttpRequest, Url};
+use ferrum_platform::{Modifiers, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,14 +21,34 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PAGE_A: &str = r##"<!doctype html><html><head><title>page-a</title><style>
-html,body{margin:0}body{min-height:2200px}#box{width:100px;height:100px;background:#123456}
+html,body{margin:0}body{min-height:2200px}
+#field{position:absolute;left:0;top:0;width:150px;height:24px}
+#box{position:absolute;left:250px;top:0;width:100px;height:100px;background:#123456}
+#edit{position:absolute;left:0;top:30px;width:200px;height:30px}
+#next{position:absolute;left:400px;top:0}
 </style></head><body><input id="field" value="initial"><div id="box"></div>
+<a id="next" href="/b">B</a>
+<div id="edit" contenteditable="true">abc</div>
 <script>
 window.pageMarker = 'a';
 window.showPersisted = undefined;
 window.hidePersisted = undefined;
-window.addEventListener('pageshow', e => { window.showPersisted = e.persisted; });
-window.addEventListener('pagehide', e => { window.hidePersisted = e.persisted; });
+window.lifeLog = [];
+window.changes = [];
+document.getElementById('field').addEventListener('change', () => window.changes.push('changed'));
+document.getElementById('edit').addEventListener('change', () => window.changes.push('changed'));
+function logLife(kind, e) {
+  window.lifeLog.push(kind + ':' + e.persisted + ':' + (e instanceof PageTransitionEvent) + ':' + e.isTrusted + ':' + e.bubbles);
+  localStorage.setItem('aLife', window.lifeLog.join('|'));
+}
+window.addEventListener('pageshow', e => {
+  window.showPersisted = e.persisted;
+  logLife('show', e);
+});
+window.addEventListener('pagehide', e => {
+  window.hidePersisted = e.persisted;
+  logLife('hide', e);
+});
 </script></body></html>"##;
 
 const PAGE_ASHOW: &str = r##"<!doctype html><html><head><title>page-a</title></head><body>
@@ -30,6 +56,7 @@ const PAGE_ASHOW: &str = r##"<!doctype html><html><head><title>page-a</title></h
 <script>
 window.addEventListener('pageshow', e => {
   if (e.persisted) document.title = 'page-a-persisted';
+  else document.title = 'page-a-ready';
 });
 </script></body></html>"##;
 
@@ -53,11 +80,119 @@ window.hidePersisted = undefined;
 window.showPersisted = undefined;
 window.addEventListener('pagehide', e => {
   window.hidePersisted = e.persisted;
-  setInterval(() => { window.tickCount++; }, 250);
-  setTimeout(() => { window.leakFired = true; fetch('/leak'); }, 400);
+  setInterval(() => { window.tickCount++; }, 400);
+  setTimeout(() => { window.leakFired = true; fetch('/leak'); }, 600);
 });
 window.addEventListener('pageshow', e => { window.showPersisted = e.persisted; });
 </script></body></html>"##;
+
+const PAGE_POST: &str = r##"<!doctype html><html><head><title>page-post</title></head><body>
+<div id="p">post</div>
+<script>
+window.sessionMark = 'post-fresh';
+window.hidePersisted = undefined;
+window.addEventListener('pagehide', e => { window.hidePersisted = e.persisted; });
+</script></body></html>"##;
+
+const PAGE_FULLSCREEN: &str = r##"<!doctype html><html><head><title>page-full</title><style>
+html,body{margin:0}#fs{position:absolute;left:0;top:0;width:200px;height:100px;background:#246}
+</style></head><body><div id="fs"></div><script>
+window.fsState = 'idle';
+window.hidePersisted = undefined;
+document.getElementById('fs').onclick = () => {
+  document.getElementById('fs').requestFullscreen()
+    .then(() => { window.fsState = 'full'; })
+    .catch(e => { window.fsState = 'err:' + e.name; });
+};
+window.addEventListener('pagehide', e => { window.hidePersisted = e.persisted; });
+</script></body></html>"##;
+
+const PAGE_IFRAME_LIFE: &str = r##"<!doctype html><html><head><title>page-iframe</title></head><body>
+<iframe id="child" src="/b" style="width:200px;height:100px"></iframe>
+<script>
+window.lifeLog = [];
+function logLife(s) {
+  window.lifeLog.push(s);
+  localStorage.setItem('lifeShared', (localStorage.getItem('lifeShared') || '') + s + ';');
+}
+window.addEventListener('pageshow', e => {
+  logLife('show:' + e.persisted + ':' + (e instanceof PageTransitionEvent) + ':' + e.isTrusted);
+});
+window.addEventListener('pagehide', e => {
+  logLife('hide:' + e.persisted + ':' + (e instanceof PageTransitionEvent) + ':' + e.isTrusted);
+});
+</script></body></html>"##;
+
+const PAGE_REFUSE: &str = r##"<!doctype html><html><head><title>page-refuse</title></head><body>
+<div id="r">refuse</div>
+<script>
+window.sessionMark = 'refuse-fresh';
+window.hideEvents = [];
+window.addEventListener('pagehide', e => {
+  window.hideEvents.push(String(e.persisted) + ':' + (e instanceof PageTransitionEvent));
+  localStorage.setItem('refuseLog', window.hideEvents.join(','));
+  if (e.persisted) {
+    localStorage.setItem('refuseFetches', String((Number(localStorage.getItem('refuseFetches')) || 0) + 1));
+    fetch('/leak');
+  }
+});
+window.addEventListener('pageshow', e => { window.showPersisted = e.persisted; });
+</script></body></html>"##;
+
+const PAGE_FETCH_BUSY: &str = r##"<!doctype html><html><head><title>page-fetchbusy</title></head><body>
+<div id="f">fetch</div>
+<script>
+window.sessionMark = 'fetch-fresh';
+window.fetchStarted = true;
+fetch('/slow').then(() => { window.fetchDone = true; }).catch(() => {});
+</script></body></html>"##;
+
+const PAGE_NAME: &str = r##"<!doctype html><html><head><title>page-name</title></head><body>
+<div id="n">name</div>
+<script>
+var k = location.pathname.indexOf('-b') >= 0 ? '-b' : '-a';
+window.name = k === '-b' ? 'B' : 'A';
+document.title = 'page-name' + k;
+window.sessionMark = 'name' + k;
+</script></body></html>"##;
+
+const PAGE_PUSH: &str = r##"<!doctype html><html><head><title>page-push</title><style>
+html,body{margin:0}body{min-height:2200px}
+</style></head><body><div id="p">push</div>
+<script>
+if (!location.hash) {
+  history.replaceState({step:0}, '', '/push');
+  history.pushState({step:1}, '', '/push#one');
+  history.pushState({step:2}, '', '/push#two');
+}
+window.sessionMark = 'mark-' + (history.state ? history.state.step : 'none');
+window.lifeEvents = [];
+window.addEventListener('popstate', e => {
+  window.lifeEvents.push('pop:' + (e.state ? e.state.step : 'none') + ':' + location.hash + ':' + history.length);
+});
+window.addEventListener('hashchange', e => {
+  window.lifeEvents.push('hash:' + (e.oldURL.split('#')[1] || '') + '->' + (e.newURL.split('#')[1] || ''));
+});
+window.addEventListener('pageshow', e => { window.lifeEvents.push('show:' + e.persisted); });
+window.addEventListener('pagehide', e => { window.lifeEvents.push('hide:' + e.persisted); });
+</script></body></html>"##;
+
+const PAGE_CLOCK: &str = r##"<!doctype html><html><head><title>page-clock</title></head><body>
+<div id="c">clock</div>
+<script>
+window.__clock = () => [performance.timeOrigin + performance.now(), Date.now(), performance.now()];
+</script></body></html>"##;
+
+fn data_url(html: &str) -> String {
+    let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+    format!("data:text/html;charset=utf-8,{encoded}")
+}
+
+fn parse_clock(raw: &str) -> Vec<f64> {
+    raw.split('|')
+        .map(|part| part.parse::<f64>().expect("clock value"))
+        .collect()
+}
 
 fn simple_page(title: &str, marker: &str) -> String {
     format!(
@@ -126,12 +261,27 @@ fn serve_connection(mut stream: TcpStream, hits: Arc<Mutex<Vec<String>>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut request = Vec::new();
     let mut chunk = [0u8; 512];
+    let mut header_end = None;
+    let mut content_length = 0usize;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 request.extend_from_slice(&chunk[..n]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                if header_end.is_none()
+                    && let Some(pos) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&request[..pos]).to_ascii_lowercase();
+                    for line in head.lines() {
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && request.len() >= end + content_length
+                {
                     break;
                 }
             }
@@ -163,12 +313,32 @@ fn serve_connection(mut stream: TcpStream, hits: Arc<Mutex<Vec<String>>>) {
             "text/html; charset=utf-8",
             simple_page("page-d", "d"),
         ),
-        "/timer" => (
+        "/timer" => ("200 OK", "text/html; charset=utf-8", PAGE_TIMER.to_owned()),
+        "/leak" => ("200 OK", "text/plain; charset=utf-8", "leak".to_owned()),
+        "/slow" => {
+            thread::sleep(Duration::from_millis(1200));
+            ("200 OK", "text/plain; charset=utf-8", "slow".to_owned())
+        }
+        "/post" => ("200 OK", "text/html; charset=utf-8", PAGE_POST.to_owned()),
+        "/full" => (
             "200 OK",
             "text/html; charset=utf-8",
-            PAGE_TIMER.to_owned(),
+            PAGE_FULLSCREEN.to_owned(),
         ),
-        "/leak" => ("200 OK", "text/plain; charset=utf-8", "leak".to_owned()),
+        "/iframe" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_IFRAME_LIFE.to_owned(),
+        ),
+        "/refuse" => ("200 OK", "text/html; charset=utf-8", PAGE_REFUSE.to_owned()),
+        "/fetchbusy" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_FETCH_BUSY.to_owned(),
+        ),
+        "/name-a" | "/name-b" => ("200 OK", "text/html; charset=utf-8", PAGE_NAME.to_owned()),
+        "/push" => ("200 OK", "text/html; charset=utf-8", PAGE_PUSH.to_owned()),
+        "/clock" => ("200 OK", "text/html; charset=utf-8", PAGE_CLOCK.to_owned()),
         _ => (
             "404 Not Found",
             "text/plain; charset=utf-8",
@@ -262,11 +432,7 @@ impl Harness {
 
     fn navigate(&mut self, url: &str) {
         let active = self.app.active_tab;
-        self.app.tabs[active].navigate(
-            Url::parse(url).unwrap(),
-            true,
-            &mut self.app.storage,
-        );
+        self.app.tabs[active].navigate(Url::parse(url).unwrap(), true, &mut self.app.storage);
     }
 
     fn back(&mut self) {
@@ -287,6 +453,44 @@ impl Harness {
     fn scroll_by(&mut self, dy: f32) {
         let active = self.app.active_tab;
         self.app.tabs[active].scroll_by(0.0, dy);
+    }
+
+    fn reload_bypass_cache(&mut self) {
+        let active = self.app.active_tab;
+        self.app.tabs[active].reload_bypass_cache(&mut self.app.storage);
+    }
+
+    fn click_page(&mut self, x: f32, y: f32) {
+        let vp = self.app.chrome_layout.webpage_viewport;
+        let (x, y) = (vp.x + x, vp.y + y);
+        let modifiers = Modifiers::default();
+        let button = MouseButton::Left;
+        for event in [
+            WindowEvent::MouseMove { x, y, modifiers },
+            WindowEvent::MouseDown {
+                button,
+                x,
+                y,
+                modifiers,
+            },
+            WindowEvent::MouseUp {
+                button,
+                x,
+                y,
+                modifiers,
+            },
+        ] {
+            self.app.handle_event(event, &mut self.window);
+        }
+        self.tick();
+    }
+
+    fn send_post(&mut self, url: &str, body: &str) {
+        let mut req = HttpRequest::get(Url::parse(url).unwrap());
+        req.method = String::from("POST");
+        req.body = Some(body.as_bytes().to_vec());
+        let active = self.app.active_tab;
+        self.app.tabs[active].send_request(req, true, &mut self.app.storage);
     }
 }
 
@@ -321,6 +525,7 @@ fn back_and_forward_restore_document_state_without_network() {
 
     h.navigate(&url_b);
     h.wait_title("page-b");
+    h.settle();
     assert_eq!(fixture.hits("/a"), 1);
     assert_eq!(fixture.hits("/b"), 1);
 
@@ -340,6 +545,17 @@ fn back_and_forward_restore_document_state_without_network() {
          String(window.hidePersisted) + '|' + String(window.showPersisted)",
     );
     assert_eq!(state, "alpha|true|typed|true|true");
+    assert_eq!(
+        h.eval("window.lifeLog.join('|')"),
+        "show:false:true:true:false|hide:true:true:true:false|show:true:true:true:false",
+        "pagehide/pageshow must be trusted PageTransitionEvents in cached order"
+    );
+    assert_eq!(
+        h.eval(
+            "String(new PageTransitionEvent('pageshow',{persisted:true}).persisted) + '|' + \n             String(new PageTransitionEvent('pageshow',{persisted:true}) instanceof Event) + '|' + \n             String(new PageTransitionEvent('pageshow',{persisted:true}).bubbles)"
+        ),
+        "true|true|false"
+    );
     let restored_scroll = h.app.cur_tab().scroll_y;
     assert!(
         (restored_scroll - scroll_a).abs() < 2.0,
@@ -354,6 +570,54 @@ fn back_and_forward_restore_document_state_without_network() {
         "Forward to a bfcached document must not issue a new request"
     );
     assert_eq!(fixture.hits("/a"), 1);
+}
+
+/// A trusted in-page link click navigates a cacheable document through the
+/// normal path: the outgoing realm gets pagehide(persisted=true), the fresh
+/// document gets pageshow(false), and Back restores the parked realm with
+/// pageshow(persisted=true).
+#[test]
+fn trusted_link_click_parks_document_and_back_restores_it() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    // Click the trusted link using its laid-out box instead of a fixed point.
+    let (x, y) = {
+        let tab = h.app.cur_tab();
+        let id = tab.doc().unwrap().get_element_by_id("next").unwrap();
+        let r = tab.layout.as_ref().unwrap().node_bounds[&id];
+        (r.x + r.width * 0.5, r.y + r.height * 0.5)
+    };
+    h.click_page(x, y);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(fixture.hits("/a"), 1);
+    assert_eq!(fixture.hits("/b"), 1);
+    assert_eq!(
+        h.eval("String(localStorage.getItem('aLife'))"),
+        "show:false:true:true:false|hide:true:true:true:false",
+        "trusted link click must park the page with pagehide(persisted=true)"
+    );
+
+    h.back();
+    h.wait_title("page-a");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/a"),
+        1,
+        "Back must restore from the page cache"
+    );
+    assert_eq!(
+        h.eval("String(window.lifeLog.join('|'))"),
+        "show:false:true:true:false|hide:true:true:true:false|show:true:true:true:false"
+    );
+    assert_eq!(
+        h.eval("String(window.showPersisted) + '|' + String(window.hidePersisted)"),
+        "true|true"
+    );
 }
 
 /// Timers and network scheduled while parked stay frozen until restore, then
@@ -372,7 +636,7 @@ fn parked_document_timers_and_network_do_not_run_in_background() {
     assert_eq!(fixture.hits("/timer"), 1);
 
     // Stay away well beyond both the interval and timeout delays.
-    let until = Instant::now() + Duration::from_millis(700);
+    let until = Instant::now() + Duration::from_millis(950);
     while Instant::now() < until {
         h.tick();
         thread::sleep(Duration::from_millis(3));
@@ -445,6 +709,11 @@ fn reload_and_new_navigation_do_not_restore_from_cache() {
         "undefined",
         "reload must create a fresh document realm"
     );
+    assert_eq!(
+        h.eval("window.lifeLog.join('|')"),
+        "show:false:true:true:false",
+        "a fresh non-cached document gets pageshow(persisted=false) and no pagehide until leaving"
+    );
 
     // A new navigation to a URL that has a cached snapshot must still load a
     // fresh document rather than restoring the cache entry.
@@ -457,9 +726,9 @@ fn reload_and_new_navigation_do_not_restore_from_cache() {
     assert_eq!(h.eval("String(window.sessionMark)"), "undefined");
 }
 
-/// Multi-level history restores several parked entries; beyond the LRU limit
-/// the oldest snapshot is evicted and its history step reloads over the
-/// network.
+/// Multi-level history restores several parked entries; beyond the two-page
+/// limit the oldest parked (FIFO) snapshot is evicted and its history step
+/// reloads over the network.
 #[test]
 fn cache_restores_multiple_entries_and_evicts_oldest() {
     let fixture = Fixture::start();
@@ -472,10 +741,7 @@ fn cache_restores_multiple_entries_and_evicts_oldest() {
     h.eval("window.sessionMark='A';");
     h.settle();
 
-    for (url, title, mark) in [
-        (&url_b, "page-b", "B"),
-        (&url_c, "page-c", "C"),
-    ] {
+    for (url, title, mark) in [(&url_b, "page-b", "B"), (&url_c, "page-c", "C")] {
         h.navigate(url);
         h.wait_title(title);
         h.eval(&format!("window.sessionMark='{mark}';"));
@@ -506,7 +772,7 @@ fn cache_restores_multiple_entries_and_evicts_oldest() {
     assert_eq!(fixture.hits("/c"), 1);
 
     // Parking C while walking to D makes the store hold {B, C}: A is the
-    // oldest entry and gets evicted before C is admitted.
+    // oldest parked entry and gets evicted before C is admitted.
     h.navigate(&url_d);
     h.wait_title("page-d");
     assert_eq!(fixture.hits("/d"), 1);
@@ -562,7 +828,11 @@ fn page_cache_is_isolated_per_tab() {
     h.app.open_new_tab(Url::parse(&url_a).unwrap(), true);
     assert_eq!(h.app.active_tab, 1);
     h.wait_title("page-a");
-    assert_eq!(fixture.hits("/a"), 2, "second tab must load its own document");
+    assert_eq!(
+        fixture.hits("/a"),
+        2,
+        "second tab must load its own document"
+    );
     assert_eq!(
         h.app.cur_tab().bfcache_page_count(),
         0,
@@ -594,13 +864,10 @@ fn thread_renderer_restores_cached_page_without_network() {
     let url_a = format!("{}/ashow", fixture.base);
     let url_b = format!("{}/b", fixture.base);
     let mut h = Harness::open_desktop(&url_a);
-    h.pump_until(|app| app.cur_tab().title == "page-a" && !app.cur_tab().is_loading());
-    // Let the renderer finish its first paint and release the startup gate.
-    let settle = Instant::now() + Duration::from_millis(350);
-    while Instant::now() < settle {
-        h.tick();
-        thread::sleep(Duration::from_millis(5));
-    }
+    // The initial pageshow(false) sets the title once the renderer finished
+    // parsing and load events; this replaces fixed wall-clock sleeps.
+    h.pump_until(|app| app.cur_tab().title == "page-a-ready" && !app.cur_tab().is_loading());
+    h.settle();
     assert_eq!(fixture.hits("/ashow"), 1);
 
     h.navigate(&url_b);
@@ -613,13 +880,664 @@ fn thread_renderer_restores_cached_page_without_network() {
     assert_eq!(fixture.hits("/b"), 1);
 
     h.back();
-    h.pump_until(|app| {
-        app.cur_tab().title == "page-a-persisted" && !app.cur_tab().is_loading()
-    });
+    h.pump_until(|app| app.cur_tab().title == "page-a-persisted" && !app.cur_tab().is_loading());
     assert_eq!(
         fixture.hits("/ashow"),
         1,
         "threaded renderer must restore the cached page without a new request"
     );
     assert_eq!(fixture.hits("/b"), 1);
+}
+
+#[test]
+fn fullscreen_document_is_not_cached_and_does_not_auto_enter_on_back() {
+    let fixture = Fixture::start();
+    let url_full = format!("{}/full", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_full);
+    h.wait_title("page-full");
+    h.settle();
+    h.click_page(50., 50.);
+    h.pump_until(|app| app.is_fullscreen());
+    h.settle();
+    assert_eq!(h.eval("String(window.fsState)"), "full");
+    assert_eq!(
+        h.eval("String(document.fullscreenElement && document.fullscreenElement.id)"),
+        "fs"
+    );
+    assert_eq!(fixture.hits("/full"), 1);
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.pump_until(|app| !app.is_fullscreen());
+    assert_eq!(fixture.hits("/full"), 1);
+
+    h.back();
+    h.wait_title("page-full");
+    h.settle();
+    assert!(
+        !h.app.is_fullscreen(),
+        "Back must not auto-enter fullscreen"
+    );
+    assert_eq!(h.eval("String(document.fullscreenElement)"), "null");
+    assert_eq!(
+        fixture.hits("/full"),
+        2,
+        "a document active in fullscreen must not be admitted to the page cache"
+    );
+}
+
+#[test]
+fn window_name_follows_browsing_context_after_restore() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/name-a", fixture.base);
+    let url_b = format!("{}/name-b", fixture.base);
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-name-a");
+    h.settle();
+    assert_eq!(h.eval("window.name"), "A");
+    h.navigate(&url_b);
+    h.wait_title("page-name-b");
+    h.settle();
+    assert_eq!(h.eval("window.name"), "B");
+
+    h.back();
+    h.wait_title("page-name-a");
+    h.settle();
+    assert_eq!(
+        h.eval("window.name"),
+        "B",
+        "window.name is browsing-context state: Back keeps the name written by page B"
+    );
+    assert_eq!(h.eval("String(window.sessionMark)"), "name-a");
+}
+
+#[test]
+fn reload_starts_new_document_group_with_pushstate_siblings() {
+    let fixture = Fixture::start();
+    let url_push = format!("{}/push", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_push);
+    h.wait_title("page-push");
+    h.settle();
+    assert_eq!(h.eval("String(window.sessionMark)"), "mark-2");
+    assert_eq!(h.eval("String(location.hash)"), "#two");
+    assert_eq!(h.eval("String(history.length)"), "3");
+
+    h.reload();
+    h.pump_until(|app| {
+        fixture.hits("/push") == 2
+            && app.cur_tab().title == "page-push"
+            && !app.cur_tab().is_loading()
+    });
+    h.settle();
+    assert_eq!(h.eval("String(window.sessionMark)"), "mark-2");
+    assert_eq!(h.eval("String(history.state.step)"), "2");
+    assert_eq!(h.eval("String(history.length)"), "3");
+    h.eval("window.sessionMark='mark-reloaded';");
+    h.settle();
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    assert_eq!(fixture.hits("/push"), 2);
+    h.back();
+    h.wait_title("page-push");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/push"),
+        2,
+        "the reloaded document is cached under its own new document group"
+    );
+    assert_eq!(h.eval("String(window.sessionMark)"), "mark-reloaded");
+    assert_eq!(h.eval("String(history.state.step)"), "2");
+    assert_eq!(h.eval("String(location.hash)"), "#two");
+
+    h.back();
+    h.wait_title("page-push");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/push"),
+        3,
+        "reload must move the entry to a new document group so sibling pushState entries are cross-document"
+    );
+    assert_eq!(h.eval("String(location.hash)"), "#one");
+    assert_eq!(h.eval("String(history.state.step)"), "1");
+    assert_eq!(h.eval("String(window.sessionMark)"), "mark-1");
+}
+
+#[test]
+fn sibling_pushstate_restore_fires_popstate_hashchange_before_pageshow() {
+    let fixture = Fixture::start();
+    let url_push = format!("{}/push", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_push);
+    h.wait_title("page-push");
+    h.settle();
+    h.eval("window.lifeEvents=[]; window.sessionMark='kept';");
+    h.settle();
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.eval("history.go(-2);");
+    h.wait_title("page-push");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/push"),
+        1,
+        "cached sibling pushState restore must be local"
+    );
+    assert_eq!(
+        h.eval("window.lifeEvents.join('|')"),
+        "hide:true|pop:1:#one:4|hash:two->one|show:true"
+    );
+    assert_eq!(h.eval("String(location.hash)"), "#one");
+    assert_eq!(h.eval("String(history.state.step)"), "1");
+    assert_eq!(h.eval("String(history.length)"), "4");
+    assert_eq!(h.eval("String(window.sessionMark)"), "kept");
+}
+
+#[test]
+fn post_document_is_not_cached_on_back() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_post = format!("{}/post", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    h.send_post(&url_post, "x=1");
+    h.wait_title("page-post");
+    h.settle();
+    assert_eq!(fixture.hits("/post"), 1);
+    h.eval("window.sessionMark='post-changed';");
+    h.settle();
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    assert_eq!(fixture.hits("/post"), 1);
+    h.back();
+    h.wait_title("page-post");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/post"),
+        2,
+        "a POST document must not be page-cached; Back reloads it over GET"
+    );
+    assert_eq!(h.eval("String(window.sessionMark)"), "post-fresh");
+    assert_eq!(fixture.hits("/post"), 2);
+}
+
+#[test]
+fn data_and_about_schemes_are_never_parked() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+
+    // data: navigation: data itself is not cached, the http page leaving it is.
+    let data_page = data_url("<!doctype html><title>page-data</title>");
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    h.eval("window.sessionMark='kept-a';");
+    h.settle();
+    h.navigate(&data_page);
+    h.wait_title("page-data");
+    h.settle();
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.back();
+    h.wait_title("page-data");
+    h.settle();
+    h.back();
+    h.wait_title("page-a");
+    h.settle();
+    assert_eq!(
+        h.eval("String(window.sessionMark)"),
+        "kept-a",
+        "http pages around a data: document may still use the cache"
+    );
+    drop(h);
+
+    // about:blank is opaque and never cached.
+    let mut h = Harness::open("about:blank");
+    h.settle();
+    h.navigate(&url_a);
+    h.wait_title("page-a");
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        0,
+        "about:blank must not be parked"
+    );
+    drop(h);
+
+    // about:* internal page is never cached; the http page before it is.
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    h.navigate("about:home");
+    h.pump_until(|app| app.cur_tab().doc().is_some() && !app.cur_tab().is_loading());
+    h.settle();
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        1,
+        "only page-a may be cached; about:* must not be parked"
+    );
+    drop(h);
+}
+
+#[test]
+fn view_source_and_javascript_are_never_parked() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let url_c = format!("{}/c", fixture.base);
+
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    h.navigate(&format!("view-source:{url_b}"));
+    h.pump_until(|app| fixture.hits("/b") == 1 && !app.cur_tab().is_loading());
+    h.navigate(&url_c);
+    h.wait_title("page-c");
+    h.back();
+    h.pump_until(|app| fixture.hits("/b") == 2 && !app.cur_tab().is_loading());
+    drop(h);
+
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    let initial_gen = h.app.cur_tab().nav_generation;
+    h.eval("window.sessionMark='js-base';");
+    h.navigate("javascript:window.sessionMark=42");
+    h.settle();
+    assert_eq!(h.eval("String(window.sessionMark)"), "42");
+    assert_eq!(h.app.cur_tab().nav_generation, initial_gen);
+}
+
+#[test]
+fn in_flight_fetch_blocks_page_cache() {
+    let fixture = Fixture::start();
+    let url_busy = format!("{}/fetchbusy", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_busy);
+    h.wait_title("page-fetchbusy");
+    h.pump_until(|app| {
+        fixture.hits("/slow") == 1
+            && app
+                .cur_tab()
+                .js
+                .as_ref()
+                .is_some_and(|js| js.has_pending_requests())
+    });
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        0,
+        "a document with in-flight fetch must not be parked"
+    );
+    h.back();
+    h.wait_title("page-fetchbusy");
+    h.settle();
+    assert_eq!(fixture.hits("/fetchbusy"), 2);
+    assert_eq!(h.eval("String(window.sessionMark)"), "fetch-fresh");
+}
+
+#[test]
+fn iframe_document_is_not_cached_and_normal_lifecycle_is_not_persisted() {
+    let fixture = Fixture::start();
+    let url_iframe = format!("{}/iframe", fixture.base);
+    let url_a = format!("{}/a", fixture.base);
+    let mut h = Harness::open(&url_iframe);
+    h.wait_title("page-iframe");
+    h.settle();
+    h.navigate(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        0,
+        "a document with child frames must not be parked"
+    );
+    assert_eq!(
+        h.eval("String(localStorage.getItem('lifeShared'))"),
+        "show:false:true:true;hide:false:true:true;",
+        "a non-cached document gets trusted pageshow(false) and pagehide(false)"
+    );
+    h.back();
+    h.wait_title("page-iframe");
+    h.settle();
+    assert_eq!(fixture.hits("/iframe"), 2);
+}
+
+#[test]
+fn pagehide_handler_that_adds_fetch_prevents_cache_and_reports_false() {
+    let fixture = Fixture::start();
+    let url_refuse = format!("{}/refuse", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_refuse);
+    h.wait_title("page-refuse");
+    h.settle();
+    h.eval("window.sessionMark='refuse-changed';");
+    h.settle();
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(
+        h.eval("String(localStorage.getItem('refuseLog'))"),
+        "true:true,false:true",
+        "refused admission must explicitly notify the page with pagehide(false)"
+    );
+    h.back();
+    h.wait_title("page-refuse");
+    h.settle();
+    assert_eq!(fixture.hits("/refuse"), 2);
+    assert_eq!(h.eval("String(window.sessionMark)"), "refuse-fresh");
+    assert_eq!(
+        h.eval("String(localStorage.getItem('refuseFetches'))"),
+        "1",
+        "only the persisted=true pagehide may start the fetch; the refusal notification must not"
+    );
+}
+
+#[test]
+fn page_cache_freezes_performance_clock_and_keeps_wall_time_consistent() {
+    let fixture = Fixture::start();
+    let url_clock = format!("{}/clock", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_clock);
+    h.wait_title("page-clock");
+    h.settle();
+    let before = parse_clock(&h.eval("window.__clock().join('|')"));
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    let until = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < until {
+        h.tick();
+        thread::sleep(Duration::from_millis(3));
+    }
+    h.back();
+    h.wait_title("page-clock");
+    let after = parse_clock(&h.eval("window.__clock().join('|')"));
+    assert!(
+        after[1] - before[1] >= 250.0,
+        "wall clock must advance while parked: {before:?} -> {after:?}"
+    );
+    assert!(
+        (after[2] - before[2]).abs() < 250.0,
+        "performance.now must stay frozen while parked: {} -> {}",
+        before[2],
+        after[2]
+    );
+    let before_skew = before[1] - before[0];
+    let after_skew = after[1] - after[0];
+    assert!(
+        (after_skew - before_skew).abs() < 150.0,
+        "timeOrigin + performance.now must keep tracking Date.now: {before_skew} -> {after_skew}"
+    );
+}
+
+#[test]
+fn edited_field_survives_restore_and_composition_blocks_cache() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    // Trusted click focuses the input; typing marks edited_field.
+    h.click_page(30., 12.);
+    h.settle();
+    assert_eq!(
+        h.eval("String(document.activeElement && document.activeElement.id)"),
+        "field"
+    );
+    let active = h.app.active_tab;
+    assert!(h.app.tabs[active].handle_char_input('X'));
+    h.settle();
+    assert!(
+        h.eval("document.getElementById('field').value")
+            .contains('X')
+    );
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.back();
+    h.wait_title("page-a");
+    h.settle();
+    assert_eq!(
+        h.eval("String(document.activeElement && document.activeElement.id)"),
+        "field"
+    );
+    let active = h.app.active_tab;
+    assert!(h.app.tabs[active].handle_char_input('Y'));
+    h.click_page(500., 500.);
+    h.settle();
+    assert!(
+        h.eval("window.changes.join(',')").contains("changed"),
+        "edited_field restore must keep blur change notification"
+    );
+
+    // Start an IME composition on the contenteditable and navigate away:
+    // the page must not be parked.
+    h.click_page(30., 32.);
+    h.settle();
+    assert_eq!(
+        h.eval("String(document.activeElement && document.activeElement.id)"),
+        "edit"
+    );
+    assert!(h.app.tabs[h.app.active_tab].composition_start("x"));
+    h.settle();
+    let hits = fixture.hits("/a");
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        0,
+        "active IME composition must block cache admission"
+    );
+    h.back();
+    h.wait_title("page-a");
+    h.settle();
+    assert_eq!(fixture.hits("/a"), hits + 1);
+    assert_eq!(h.eval("String(window.sessionMark)"), "undefined");
+}
+
+#[test]
+fn cached_page_gets_resize_event_after_viewport_change() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    h.eval("window.resizeCount=0; window.addEventListener('resize', ()=>window.resizeCount++);");
+    h.settle();
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.window = PlatformWindow::new_headless(WindowConfig {
+        width: 820,
+        height: 640,
+        ..Default::default()
+    });
+    h.app.handle_event(
+        WindowEvent::Resized {
+            width: 820,
+            height: 640,
+            dpi_scale: 1.0,
+        },
+        &mut h.window,
+    );
+    h.settle();
+    let resized_width = h.app.cur_tab().viewport_w;
+    assert!(
+        resized_width < 900.0,
+        "resize did not reach active tab: {resized_width}"
+    );
+    h.back();
+    h.wait_title("page-a");
+    h.settle();
+    assert!(
+        h.eval("String(window.resizeCount)") != "0",
+        "restored page must get a DOM resize event matching normal setters"
+    );
+}
+
+#[test]
+fn thread_renderer_reload_and_bypass_clear_whole_cache() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let url_c = format!("{}/c", fixture.base);
+    let mut h = Harness::open_desktop(&url_a);
+    h.pump_until(|app| app.cur_tab().title == "page-a" && !app.cur_tab().is_loading());
+    h.settle();
+    h.navigate(&url_b);
+    h.pump_until(|app| {
+        app.cur_tab().title == "page-b"
+            && !app.cur_tab().is_loading()
+            && app.cur_tab().can_go_back()
+    });
+    h.settle();
+    h.navigate(&url_c);
+    h.pump_until(|app| app.cur_tab().title == "page-c" && !app.cur_tab().is_loading());
+    h.settle();
+    assert_eq!(fixture.hits("/a"), 1);
+    assert_eq!(fixture.hits("/b"), 1);
+    assert_eq!(fixture.hits("/c"), 1);
+
+    // Back restores B from cache, then reload must clear both A and C snapshots.
+    h.back();
+    h.pump_until(|app| app.cur_tab().title == "page-b" && !app.cur_tab().is_loading());
+    h.settle();
+    assert_eq!(fixture.hits("/b"), 1);
+    h.reload();
+    h.pump_until(|app| {
+        fixture.hits("/b") == 2
+            && app.cur_tab().title == "page-b"
+            && !app.cur_tab().is_loading()
+            && app.cur_tab().can_go_back()
+    });
+    h.settle();
+    h.back();
+    h.pump_until(|app| {
+        fixture.hits("/a") == 2 && app.cur_tab().title == "page-a" && !app.cur_tab().is_loading()
+    });
+    h.settle();
+    assert_eq!(
+        fixture.hits("/a"),
+        2,
+        "reload must clear sibling snapshots in renderer cache"
+    );
+
+    h.reload_bypass_cache();
+    h.pump_until(|app| {
+        fixture.hits("/a") == 3
+            && app.cur_tab().title == "page-a"
+            && !app.cur_tab().is_loading()
+            && app.cur_tab().can_go_forward()
+    });
+    h.settle();
+    h.settle();
+    h.forward();
+    h.pump_until(|app| {
+        fixture.hits("/b") == 3 && app.cur_tab().title == "page-b" && !app.cur_tab().is_loading()
+    });
+    assert_eq!(
+        fixture.hits("/b"),
+        3,
+        "bypass reload must also clear renderer cache"
+    );
+}
+
+#[test]
+fn queued_timeline_observer_work_blocks_cache() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    h.eval(
+        "window.__po = new PerformanceObserver(() => {}); \
+         window.__po.observe({entryTypes:['mark']}); \
+         performance.mark('queued');",
+    );
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        0,
+        "queued PerformanceObserver delivery must block cache admission"
+    );
+    h.back();
+    h.wait_title("page-a");
+    h.settle();
+    assert_eq!(fixture.hits("/a"), 2);
+}
+
+#[test]
+fn js_enabled_toggle_while_parked_refuses_restore() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    h.eval("window.sessionMark='enabled';");
+    h.settle();
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    let active = h.app.active_tab;
+    h.app.tabs[active].js_enabled = false;
+    h.settle();
+    h.back();
+    h.wait_title("page-a");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/a"),
+        2,
+        "a snapshot created with scripting enabled must not be restored after js_enabled was toggled"
+    );
+}
+
+#[test]
+fn manual_scroll_restoration_is_respected_after_restore() {
+    let fixture = Fixture::start();
+    let url_push = format!("{}/push", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_push);
+    h.wait_title("page-push");
+    h.settle();
+    h.scroll_by(300.0);
+    assert!(
+        h.app.cur_tab().scroll_y > 100.0,
+        "fixture page did not scroll"
+    );
+    h.eval("history.scrollRestoration = 'manual'; window.manual = history.scrollRestoration;");
+    h.settle();
+    let snapshot_scroll = h.app.cur_tab().scroll_y;
+    h.eval("window.sessionMark='manual-kept';");
+    h.settle();
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.eval("history.go(-2);");
+    h.wait_title("page-push");
+    h.settle();
+    assert_eq!(h.eval("String(window.manual)"), "manual");
+    assert_eq!(h.eval("String(window.sessionMark)"), "manual-kept");
+    assert_eq!(h.eval("String(location.hash)"), "#one");
+    // The sibling history entry #one was saved at scroll 0; the snapshot was
+    // parked at `snapshot_scroll`. With manual restoration the engine must
+    // neither apply the entry's saved 0 nor override with the parked value.
+    let restored = h.app.cur_tab().scroll_y;
+    assert!(
+        (restored - snapshot_scroll).abs() < 2.0,
+        "manual scrollRestoration must keep the parked scroll {snapshot_scroll}, got {restored}"
+    );
+    h.settle();
+    assert_eq!(h.eval("String(window.sessionMark)"), "manual-kept");
 }

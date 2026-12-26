@@ -3,6 +3,12 @@
 
 /// Call before opening any profile, files or windows in a desktop binary.
 /// The same executable hosts the restricted child on Windows.
+///
+/// On Windows this enables the process-per-document renderer: every
+/// document lives in a restricted child process, so `Tab::bfcache` is not
+/// used. Address-bar navigation and reload replace the child without
+/// dispatching `pagehide`; full page-cache lifecycle support for that
+/// renderer is a separate task.
 pub fn initialize_desktop(){
     #[cfg(windows)]
     worker::process::enter();
@@ -952,6 +958,15 @@ pub struct Tab {
     pub nav_generation: u64,
     /// Next never-reused document generation after a page-cache restore.
     pub(super) next_document_generation: u64,
+    /// HTTP method of the request that loaded the committed document.
+    pub(super) document_method: String,
+    /// HTTP method of the navigation request being installed right now.
+    navigation_method: String,
+    /// Document generation for which pagehide was already dispatched.
+    pub(super) pagehide_emitted_gen: Option<u64>,
+    /// True when the current document was restored from the in-process page
+    /// cache (distinct from HTTP cache provenance in `loaded_from_cache`).
+    restored_from_bfcache: bool,
     pub(super) doc_committed_gen: Option<u64>,
     pub(super) synced_parent_doc_gen: Option<u64>,
     fetch_generation: u64,
@@ -1552,6 +1567,10 @@ impl Tab {
             queue: startup::Downloads::default(),
             nav_generation: 0,
             next_document_generation: 0,
+            document_method: String::from("GET"),
+            navigation_method: String::from("GET"),
+            pagehide_emitted_gen: None,
+            restored_from_bfcache: false,
             doc_committed_gen: None,
             synced_parent_doc_gen: None,
             fetch_generation: 0,
@@ -2725,6 +2744,23 @@ impl Tab {
         }
 
         #[cfg(windows)]
+        if self.frames.context.is_none()
+            && self
+                .http
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.document != 0)
+        {
+            // A script-initiated cross-document navigation inside a process
+            // renderer replaces the child process on handoff. Notify the
+            // current document that this unload is not persisted before the
+            // host kills its process. Address-bar navigation and reload are
+            // intercepted by the host and replace the child without this
+            // event (documented limitation in `tab::bfcache`).
+            self.emit_pagehide(false);
+        }
+
+        #[cfg(windows)]
         if self.frames.context.is_none() && let Some(renderer) = &self.http.renderer {
             if renderer.document != 0 {
                 req.referrer_policy.get_or_insert(self.http.referrer_policy);
@@ -2743,6 +2779,7 @@ impl Tab {
             self.http.set_document_id(self.nav_generation.wrapping_add(1));
         }
 
+        self.navigation_method = req.method.clone();
         if !from_history { self.save_history_scroll(); }
 
         if !from_history {
@@ -2751,6 +2788,13 @@ impl Tab {
                 .get(self.history_idx)
                 .map_or(self.nav_generation, |entry| entry.document);
             let same_url = self.history.get(self.history_idx) == Some(&url);
+            // Reload / hard reload (including commands forwarded to the
+            // worker-thread renderer) drops the whole tab page cache.
+            if same_url
+                && (req.cache_mode != ferrum_net::CacheMode::Default || req.bypass_cache)
+            {
+                self.clear_page_cache();
+            }
             let can_park = !self.frames.is_visual_mirror
                 && self.frames.context.is_none()
                 && self.js.is_some()
@@ -2767,7 +2811,15 @@ impl Tab {
             }
         }
 
+        // Normal (non-cached) document replacement notifies the outgoing
+        // document with pagehide(persisted=false). A parked document already
+        // received pagehide(true) and its JS runtime is gone.
+        if self.js.is_some() {
+            self.emit_pagehide(false);
+        }
         storage.flush_local_storage();
+        self.pagehide_emitted_gen = None;
+        self.restored_from_bfcache = false;
 
         self.nav_generation = self.allocate_nav_generation();
         self.doc_committed_gen = None;
@@ -3710,6 +3762,13 @@ impl Tab {
     ) {
         self.font_set = fonts::FontSet::default();
         self.redirect_entry(&final_url);
+        self.document_method = self.navigation_method.clone();
+        let document_method = self.document_method.clone();
+        if let Some(entry) = self.entries.get_mut(self.history_idx) {
+            entry.method = document_method;
+        }
+        self.pagehide_emitted_gen = None;
+        self.restored_from_bfcache = false;
         self.url = final_url.clone();
         let mut csp=csp;
         if let Some(head)=doc.head() {
@@ -9117,6 +9176,7 @@ impl Tab {
                 );
             });
             js.navigation_event("loadEventEnd");
+            js.dispatch_page_transition_event("pageshow", false);
             ran_any = true;
         }
 
