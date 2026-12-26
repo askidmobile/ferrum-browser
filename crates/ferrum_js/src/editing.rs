@@ -838,6 +838,14 @@ fn text_control_delete(
         return false;
     };
     let mut range = el.selection_range();
+    // Revalidate after `beforeinput`: a handler may have collapsed or changed
+    // the selection. A collapsed cut has nothing selected to remove and must
+    // not expand backward into a character that was never copied (the
+    // previous `self.edit` path left it untouched). Backspace/Delete use
+    // `allow_collapsed_backward` and are allowed to delete one character.
+    if range.is_empty() && !allow_collapsed_backward {
+        return false;
+    }
     if range.is_empty() {
         let prev = el.input_value[..range.start]
             .chars()
@@ -1379,6 +1387,20 @@ fn consume_write_grant(rt: &mut JsRuntime, grant: ClipboardWriteGrant) {
     }
 }
 
+/// Revalidates a write grant captured before event dispatch. A `copy`/`cut`
+/// handler may spend transient activation (`requestFullscreen`, popups) or
+/// otherwise invalidate the shortcut; a consumed grant must not authorize the
+/// clipboard IPC write that follows the handler.
+fn write_grant_still_valid(rt: &JsRuntime, grant: ClipboardWriteGrant) -> bool {
+    if !clipboard_available(rt) || !rt.clipboard_allowed(true) {
+        return false;
+    }
+    match grant {
+        ClipboardWriteGrant::Shortcut => crate::web_apis::clipboard::Shortcut::authorizes(rt, true),
+        ClipboardWriteGrant::Transient => rt.fullscreen.transient(),
+    }
+}
+
 fn read_clipboard_ipc(rt: &JsRuntime) -> Option<String> {
     let renderer = rt.http_client.renderer.as_ref()?;
     renderer
@@ -1441,6 +1463,13 @@ fn command_copy_inner(
     if result.plain.len() > MAX_CLIPBOARD_TEXT || result.plain.contains('\0') {
         return false;
     }
+    // Revalidate the captured grant after the event handlers ran and before
+    // touching the clipboard IPC. A `copy`/`cut` handler may have spent
+    // transient activation (`requestFullscreen`, popup) or invalidated the
+    // shortcut; a grant consumed by the handler must not authorize this write.
+    if !write_grant_still_valid(rt, grant) {
+        return false;
+    }
     // Write first. A cut only removes the selection once the clipboard write
     // actually succeeded, so a failed write (or a selection with no text,
     // such as an `<img>`) never destroys content.
@@ -1481,9 +1510,11 @@ fn command_paste(rt: &mut JsRuntime) -> bool {
 }
 
 fn command_paste_inner(rt: &mut JsRuntime) -> bool {
-    // Spend the read grant before the IPC read and `paste` dispatch so a
-    // handler cannot issue a second read. Reads are shortcut-only; transient
-    // activation is not consumed by a read.
+    // Spend the read grant before the IPC read so a handler cannot use it to
+    // read again. Reads are shortcut-only; transient activation is not
+    // consumed by a read. The read happens before any page handler, so a
+    // handler spending the grant cannot authorize a later clipboard IPC for
+    // this command.
     crate::web_apis::clipboard::Shortcut::consume(rt, false);
     let Some(text) = read_clipboard_ipc(rt) else {
         return false;

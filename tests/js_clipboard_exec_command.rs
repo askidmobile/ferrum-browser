@@ -1115,6 +1115,84 @@ fn exec_command_write_consumes_transient_activation() {
 }
 
 #[test]
+fn clipboard_handler_spending_transient_activation_blocks_later_write() {
+    let mut rt = runtime(
+        r#"<!doctype html><body><input id="field" value="abcdef"></body>"#,
+    );
+    let writes = install_clipboard_peer(&mut rt, Some(String::new()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.copyActivationAfter = null;
+        window.cutActivationAfter = null;
+        field.addEventListener('copy', e => {
+            document.body.requestFullscreen();
+            copyActivationAfter = navigator.userActivation.isActive;
+        }, { once: true });
+        field.addEventListener('cut', e => {
+            document.body.requestFullscreen();
+            cutActivationAfter = navigator.userActivation.isActive;
+        }, { once: true });
+        "#,
+    );
+
+    // `execCommand('copy')` is authorized only by transient activation; its
+    // handler spends that activation via requestFullscreen(). The write must
+    // not use the already-consumed grant.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "false");
+    assert_eq!(eval(&mut rt, "copyActivationAfter"), "false");
+    assert!(writes.lock().unwrap().is_empty());
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+
+    // Same for cut: the handler spends activation after the copy event was
+    // dispatched, so neither the IPC write nor the deletion may happen.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "cutActivationAfter"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert!(writes.lock().unwrap().is_empty());
+
+    // A fresh gesture still authorizes its own one-shot write.
+    eval(&mut rt, "field.focus(); field.setSelectionRange(0, 3);");
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "true");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    // A trusted shortcut is not spent by a handler consuming transient
+    // activation: the captured Shortcut grant stays valid and the write is
+    // still performed with the shortcut grant.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.trustedCopy = null;
+        field.addEventListener('copy', e => {
+            document.body.requestFullscreen();
+        }, { once: true });
+        document.addEventListener('keydown', e => {
+            if (e.ctrlKey && e.key === 'c') {
+                trustedCopy = document.execCommand('copy');
+            }
+        }, { once: true });
+        "#,
+    );
+    rt.note_user_input();
+    trusted_keydown(&mut rt, "c", 67);
+    assert_eq!(eval(&mut rt, "trustedCopy"), "true");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+}
+
+#[test]
 fn exec_command_clipboard_grants_follow_direction_and_mixed_shortcuts() {
     let mut rt = runtime(
         r#"<!doctype html><body>
@@ -1350,6 +1428,27 @@ fn exec_command_cut_reports_false_when_default_deletion_is_canceled_or_moved() {
     assert_eq!(writes.lock().unwrap().len(), 2);
     assert_eq!(writes.lock().unwrap().last().unwrap().as_deref(), Some("abc"));
 
+    // beforeinput handler collapses the selection to a nonzero offset without
+    // canceling the event: the copied text is `abc`, so the default cut must
+    // not expand the collapsed caret backward and delete `d`.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') field.setSelectionRange(4, 4);
+        }, { once: true });
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(eval(&mut rt, "field.selectionStart + ':' + field.selectionEnd"), "4:4");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(writes.lock().unwrap().last().unwrap().as_deref(), Some("abc"));
+
     // Contenteditable selection with canceled beforeinput keeps content and
     // reports false after the write.
     eval(
@@ -1370,7 +1469,7 @@ fn exec_command_cut_reports_false_when_default_deletion_is_canceled_or_moved() {
         eval(&mut rt, "getSelection().toString()"),
         "Hello"
     );
-    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(writes.lock().unwrap().len(), 4);
 
     // The same contract holds for a trusted Ctrl+X shortcut: the successful
     // write spends the shortcut grant even though the canceled deletion makes
@@ -1399,7 +1498,7 @@ fn exec_command_cut_reports_false_when_default_deletion_is_canceled_or_moved() {
     assert_eq!(eval(&mut rt, "trustedCut"), "false");
     assert_eq!(eval(&mut rt, "trustedRetry"), "false");
     assert_eq!(eval(&mut rt, "field.value"), "abcdef");
-    assert_eq!(writes.lock().unwrap().len(), 4);
+    assert_eq!(writes.lock().unwrap().len(), 5);
     assert_eq!(
         writes.lock().unwrap().last().unwrap().as_deref(),
         Some("abc")
@@ -1895,6 +1994,36 @@ fn keyboard_cut_focused_text_control_reports_write_and_cancel_failures() {
     assert_eq!(page.eval("field.value"), "abcdef");
     assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "0:3");
     assert_eq!(*writes.lock().unwrap(), vec![Some("abc".to_owned())]);
+
+    // A `beforeinput` handler that collapses the selection to a nonzero
+    // offset without canceling must not let Ctrl+X delete the character
+    // before the new caret (the copied text was `abc`, not `d`).
+    page.eval(
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') field.setSelectionRange(4, 4);
+        }, { once: true });
+        "#,
+    );
+    let handled = page.app.cur_tab_mut().handle_key_down(
+        Key::Char('x'),
+        "KeyX",
+        88,
+        ctrl,
+        false,
+        &mut storage,
+    );
+    assert!(!handled, "collapsed selection after beforeinput must report Ctrl+X unhandled");
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "4:4");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
 }
 
 #[test]
