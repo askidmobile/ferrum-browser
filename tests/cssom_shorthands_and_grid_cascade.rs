@@ -194,7 +194,10 @@ fn computed_outline_color_resolves_alpha_currentcolor_inherit_and_initial() {
     );
     assert_eq!(
         result,
-        "rgba(10, 20, 30, 0.502)|rgba(10, 20, 30, 0.502)|rgba(200, 100, 50, 0.251)|rgba(200, 100, 50, 0.251)|rgb(4, 5, 6)|rgb(7, 8, 9)"
+        // `outline-color: inherit` from a parent `currentColor` keeps the
+        // `currentcolor` keyword and resolves against each child's own color.
+        // `outline: inherit` from an explicit parent color copies that color.
+        "rgba(10, 20, 30, 0.502)|rgb(9, 8, 7)|rgba(200, 100, 50, 0.251)|rgba(200, 100, 50, 0.251)|rgb(4, 5, 6)|rgb(7, 8, 9)"
     );
 }
 
