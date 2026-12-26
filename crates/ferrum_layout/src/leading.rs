@@ -48,13 +48,22 @@ fn resolve_style(
                     .or_insert_with(|| {
                         fonts.normal_line_height(family, st.font_size, st.font_weight, st.italic)
                     });
-                *last = Some(LastFace {
-                    family: st.font_family.clone(),
-                    size_bits,
-                    weight: st.font_weight,
-                    italic: st.italic,
-                    height,
-                });
+                if let Some(face) = last.as_mut() {
+                    face.family.clear();
+                    face.family.push_str(&st.font_family);
+                    face.size_bits = size_bits;
+                    face.weight = st.font_weight;
+                    face.italic = st.italic;
+                    face.height = height;
+                } else {
+                    *last = Some(LastFace {
+                        family: st.font_family.clone(),
+                        size_bits,
+                        weight: st.font_weight,
+                        italic: st.italic,
+                        height,
+                    });
+                }
                 height
             }
         };
@@ -200,6 +209,130 @@ mod tests {
         assert_eq!(
             fline.line_height,
             fonts.normal_line_height(&fline.font_family, 20., fline.font_weight, fline.italic)
+        );
+    }
+
+    #[test]
+    fn last_face_memo_matches_family_weight_italic_and_size() {
+        let doc = parse_html(
+            "<div id=a style='font-size:16px'>a</div>\
+             <div id=b style='font-size:18px'>b</div>\
+             <div id=c style='font-size:16px;font-weight:700'>c</div>\
+             <div id=d style='font-size:16px;font-style:italic'>d</div>\
+             <div id=e style='font-size:16px;font-family:serif'>e</div>",
+        );
+        let vp = MediaViewport {
+            width: 640.,
+            height: 480.,
+            ..Default::default()
+        };
+        let mut styles = compute_styles(&doc, &[], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        // Expected heights come from a fresh memo for every node: a stale
+        // single-entry memo (wrong family/size/weight/italic) would differ.
+        let expected: HashMap<ferrum_html::NodeId, f32> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|id| {
+                let nid = doc.get_element_by_id(id).unwrap();
+                let st = &styles[&nid];
+                (
+                    nid,
+                    fonts.normal_line_height(
+                        &st.font_family,
+                        st.font_size,
+                        st.font_weight,
+                        st.italic,
+                    ),
+                )
+            })
+            .collect();
+        resolve_line_heights(&mut styles, &mut fonts);
+        for (nid, height) in expected {
+            assert_eq!(
+                styles[&nid].line_height, height,
+                "memo reused a face across a different font tuple for {nid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_resolution_keeps_fresh_node_list_and_updates_cached_styles() {
+        let doc = parse_html("<div id=a>a</div><div id=b>b</div><div id=c>c</div>");
+        let vp = MediaViewport {
+            width: 640.,
+            height: 480.,
+            ..Default::default()
+        };
+        let mut cache = ferrum_css::style::StyleCache::default();
+        let mut styles = cache.compute(&doc, &[], vp, &InteractionState::default());
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let c = doc.get_element_by_id("c").unwrap();
+        for id in [a, b, c] {
+            assert!(
+                styles[&id].has_normal_line_height(),
+                "fixture node must use normal line-height"
+            );
+        }
+        let mut fonts = FontSystem::new();
+        resolve_line_heights_cached(&mut cache, &mut styles, &mut fonts);
+        // The adopted snapshot must expose the exact fresh-node list on the
+        // incremental path (a Vec clone/move must not empty it).
+        let fresh = cache.fresh_nodes().to_vec();
+        assert!(fresh.contains(&a) && fresh.contains(&b) && fresh.contains(&c));
+        let height_a = styles[&a].line_height;
+        let height_b = styles[&b].line_height;
+        assert!(height_a > 0.0 && height_b > 0.0);
+        // Re-resolve only the fresh nodes against a changed style map (as the
+        // incremental cascade does) and adopt it again: the cache must keep
+        // the fresh list and write the new heights back.
+        let mut next = styles.clone();
+        next.get_mut(&a).unwrap().font_size = 40.0;
+        next.get_mut(&a).unwrap().line_height = 0.0;
+        resolve_line_heights_for(&mut next, &mut fonts, cache.fresh_nodes());
+        assert!(next[&a].line_height > height_a);
+        assert_eq!(next[&b].line_height, height_b);
+        let epoch = fonts.metrics_epoch();
+        cache.adopt_resolved_line_heights(&next, epoch, false);
+        assert_eq!(cache.fresh_nodes(), fresh.as_slice());
+        assert_eq!(cache.line_height_epoch(), Some(epoch));
+        // A different font metrics epoch must re-resolve every node and adopt
+        // the whole map, while keeping the cached fresh list intact.
+        let mut fonts2 = FontSystem::new();
+        assert_ne!(fonts2.metrics_epoch(), epoch);
+        let mut all = next.clone();
+        for id in [a, b, c] {
+            all.get_mut(&id).unwrap().line_height = 0.0;
+        }
+        resolve_line_heights(&mut all, &mut fonts2);
+        let epoch2 = fonts2.metrics_epoch();
+        cache.adopt_resolved_line_heights(&all, epoch2, true);
+        assert_eq!(cache.line_height_epoch(), Some(epoch2));
+        assert_eq!(cache.fresh_nodes(), fresh.as_slice());
+        // The next cached resolution with a newer metrics epoch must resolve
+        // every node again and adopt the whole map (not only fresh nodes).
+        let mut fonts3 = FontSystem::new();
+        let epoch3 = fonts3.metrics_epoch();
+        assert_ne!(epoch3, epoch2);
+        resolve_line_heights_cached(&mut cache, &mut all, &mut fonts3);
+        assert_eq!(cache.line_height_epoch(), Some(epoch3));
+        assert_eq!(cache.fresh_nodes(), fresh.as_slice());
+        for nid in [a, b, c] {
+            let st = &all[&nid];
+            let expected = fonts3.normal_line_height(
+                &st.font_family,
+                st.font_size,
+                st.font_weight,
+                st.italic,
+            );
+            assert_eq!(
+                st.line_height, expected,
+                "new metrics epoch must re-resolve the node's normal line height"
+            );
+        }
+        assert!(
+            all.values().all(|st| st.line_height > 0.0),
+            "every adopted node keeps a resolved positive height"
         );
     }
 }

@@ -1,6 +1,6 @@
 //! Synchronous layout reads share the stylesheet cache and layout code used
 //! by the painter. Invalidation is tied to the document mutation generation.
-use super::{BoxMetrics, View};
+use super::{BoxMetrics, PendingPaintProvenance, View};
 use crate::JsRuntime;
 use ferrum_css::{ComputedStyle, InteractionState, MediaViewport, Stylesheet, parse_stylesheet};
 use ferrum_html::{Document, NodeId, NodeKind};
@@ -16,30 +16,37 @@ use std::time::{Duration, Instant};
 
 /// Identifies the DOM/viewport state that produced the cached stylesheet list.
 /// Class/style attribute toggles bump only the dirty/visual generations, so
-/// repeated passes on such mutations still reuse the collected list.
-#[derive(Clone, PartialEq, Eq)]
+/// repeated passes on such mutations still reuse the collected list. All
+/// fields are small `Copy` values: a lookup allocates nothing. `external` is
+/// guarded by `external_revision`, so a Vec replacement (even one reusing
+/// sheet pointers after free/realloc, ABA) always invalidates the cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct SheetCacheKey {
     epoch: u64,
     layout_generation: u64,
     viewport: (u32, u32, bool, bool),
     scripting: bool,
     shadow: bool,
-    csp: Option<String>,
-    external: Vec<(usize, usize)>,
+    external_revision: u64,
+    external_len: usize,
 }
 
 struct SheetCache {
     key: SheetCacheKey,
-    sheets: Vec<Rc<Stylesheet>>,
+    /// Owned copy of the CSP source compared by content on lookup; avoids
+    /// cloning the policy string on every hit.
+    csp: Option<String>,
+    sheets: Rc<[Rc<Stylesheet>]>,
 }
 
 #[derive(Default)]
 pub struct StyleSources {
-    pub inline: HashMap<NodeId, (String, Rc<Stylesheet>)>,
-    pub external: Vec<(usize, Rc<Stylesheet>)>,
+    inline: HashMap<NodeId, (String, Rc<Stylesheet>)>,
+    external: Vec<(usize, Rc<Stylesheet>)>,
     pub interaction: InteractionState,
     adopted: HashMap<(NodeId, Option<NodeId>), (String, Rc<Stylesheet>)>,
     cache: Option<SheetCache>,
+    external_revision: u64,
 }
 
 // A large stylesheet is usually a single text node. Borrow it while validating
@@ -67,6 +74,36 @@ impl StyleSources {
         });
         self.cache = None;
     }
+    /// Replacement stylesheets already parsed by the network layer (mirroring
+    /// a child document or syncing loaded links). Only a real pointer/order
+    /// change bumps the revision and invalidates the collected-sheet cache.
+    pub fn set_external(&mut self, sheets: &[(usize, Rc<Stylesheet>)]) {
+        let unchanged = self.external.len() == sheets.len()
+            && self
+                .external
+                .iter()
+                .zip(sheets)
+                .all(|((ao, as_), (bo, bs))| ao == bo && Rc::ptr_eq(as_, bs));
+        if unchanged {
+            return;
+        }
+        self.external.clear();
+        self.external.extend(sheets.iter().cloned());
+        self.external_revision = self.external_revision.wrapping_add(1).max(1);
+        self.cache = None;
+    }
+    pub fn push_external(&mut self, order: usize, sheet: Rc<Stylesheet>) {
+        self.external.push((order, sheet));
+        self.external_revision = self.external_revision.wrapping_add(1).max(1);
+        self.cache = None;
+    }
+    pub fn set_inline(&mut self, inline: HashMap<NodeId, (String, Rc<Stylesheet>)>) {
+        self.inline = inline;
+        self.cache = None;
+    }
+    pub fn external(&self) -> &[(usize, Rc<Stylesheet>)] {
+        &self.external
+    }
     pub fn active(el: &ferrum_html::ElementData, viewport: MediaViewport) -> bool {
         el.get_attr("disabled").is_none()
             && el.get_attr("type").is_none_or(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("text/css"))
@@ -81,7 +118,7 @@ impl StyleSources {
         scripting: bool,
         csp: Option<&ferrum_net::CspPolicy>,
     ) -> Vec<Rc<Stylesheet>> {
-        self.collect_at(doc, scripting, csp, MediaViewport::default())
+        self.collect_at(doc, scripting, csp, MediaViewport::default()).to_vec()
     }
 
     pub fn collect_at(
@@ -90,29 +127,27 @@ impl StyleSources {
         scripting: bool,
         csp: Option<&ferrum_net::CspPolicy>,
         viewport: MediaViewport,
-    ) -> Vec<Rc<Stylesheet>> {
-        let key = SheetCacheKey {
-            epoch: doc.epoch.get(),
-            layout_generation: doc.layout_generation,
-            viewport: (
-                viewport.width.to_bits(),
-                viewport.height.to_bits(),
-                viewport.dark_mode,
-                viewport.reduced_motion,
-            ),
-            scripting,
-            shadow: doc.has_shadow_trees(),
-            csp: csp.map(|p| p.raw.clone()),
-            external: self
-                .external
-                .iter()
-                .map(|(order, sheet)| (*order, Rc::as_ptr(sheet) as usize))
-                .collect(),
-        };
-        if let Some(cache) = &self.cache
-            && cache.key == key
-        {
-            return cache.sheets.clone();
+    ) -> Rc<[Rc<Stylesheet>]> {
+        let viewport_key = (
+            viewport.width.to_bits(),
+            viewport.height.to_bits(),
+            viewport.dark_mode,
+            viewport.reduced_motion,
+        );
+        let shadow = doc.has_shadow_trees();
+        if let Some(cache) = &self.cache {
+            let key = cache.key;
+            if key.epoch == doc.epoch.get()
+                && key.layout_generation == doc.layout_generation
+                && key.viewport == viewport_key
+                && key.scripting == scripting
+                && key.shadow == shadow
+                && key.external_revision == self.external_revision
+                && key.external_len == self.external.len()
+                && cache.csp.as_deref() == csp.map(|p| p.raw.as_str())
+            {
+                return Rc::clone(&cache.sheets);
+            }
         }
         let mut fetched: HashMap<(NodeId, &str), &Rc<Stylesheet>> = HashMap::new();
         for (_, sheet) in &self.external {
@@ -202,11 +237,23 @@ impl StyleSources {
             self.adopted.insert(key, (source, Rc::clone(&sheet)));
             combined_sheets.push(sheet);
         }
+        let ui = (self.external_revision, self.external.len());
+        let key = SheetCacheKey {
+            epoch: doc.epoch.get(),
+            layout_generation: doc.layout_generation,
+            viewport: viewport_key,
+            scripting,
+            shadow,
+            external_revision: ui.0,
+            external_len: ui.1,
+        };
+        let sheets: Rc<[Rc<Stylesheet>]> = Rc::from(combined_sheets);
         self.cache = Some(SheetCache {
             key,
-            sheets: combined_sheets.clone(),
+            csp: csp.map(|p| p.raw.clone()),
+            sheets: Rc::clone(&sheets),
         });
-        combined_sheets
+        sheets
     }
 }
 fn style_stage_detail(rendering: bool, styled: usize) -> String {
@@ -540,6 +587,40 @@ fn paint_debug() -> bool {
     *ONCE.get_or_init(|| std::env::var_os("FERRUM_PAINT_DEBUG").is_some())
 }
 
+fn layout_tree_identity(tree: &LayoutTree) -> usize {
+    tree as *const LayoutTree as usize
+}
+
+fn pending_paint_provenance(doc: &Document, tree: &LayoutTree) -> PendingPaintProvenance {
+    PendingPaintProvenance {
+        doc_epoch: doc.epoch.get(),
+        layout_generation: doc.layout_generation,
+        root: ferrum_layout::layout_root_dom(doc),
+        tree_epoch: tree.epoch(),
+        tree_ptr: layout_tree_identity(tree),
+    }
+}
+
+/// A deferred paint patch may only be applied to the exact document/layout
+/// tree generation it was computed for. Returns `false` when the document
+/// arena, layout generation, root or tree identity/epoch moved since then;
+/// callers must then drop the patches and recompute style/layout.
+fn pending_paint_matches(
+    doc: &Document,
+    tree: &LayoutTree,
+    provenance: Option<PendingPaintProvenance>,
+) -> bool {
+    let Some(p) = provenance else {
+        return false;
+    };
+    p.doc_epoch == doc.epoch.get()
+        && p.layout_generation == doc.layout_generation
+        && p.root == ferrum_layout::layout_root_dom(doc)
+        && p.tree_epoch == tree.epoch()
+        && p.tree_ptr == layout_tree_identity(tree)
+        && tree.root_matches_document(doc)
+}
+
 impl JsRuntime {
     /// Computes the paint-only style patch set and updated layout inputs for
     /// `styles`. Returns `Err(reason)` when any part of the pass needs layout.
@@ -762,23 +843,44 @@ impl JsRuntime {
 
     /// Applies deferred paint-only style patches to the host's retained tree.
     /// The host must already own the only handle to `layout`; the view handle
-    /// is released while patching and restored afterwards.
-    pub fn flush_pending_paint_styles(&mut self, layout: &mut Option<Rc<LayoutTree>>) {
+    /// is released while patching and restored afterwards. Returns `false`
+    /// when the patches were missing, structurally stale, or had no tree to
+    /// target; the caller must then force a fresh style/layout pass.
+    pub fn flush_pending_paint_styles(&mut self, layout: &mut Option<Rc<LayoutTree>>) -> bool {
         let pending = std::mem::take(&mut self.view.pending_paint_styles);
+        let provenance = self.view.pending_paint_provenance.take();
         if pending.is_empty() {
-            return;
+            return false;
+        }
+        let Some(tree) = layout.as_ref() else {
+            self.view.paint_only_prepared = false;
+            self.view.invalidate();
+            return false;
+        };
+        if !pending_paint_matches(&self.doc, tree, provenance) {
+            // Deferred patches belong to another document/layout generation
+            // or tree; never apply them pruned (or at all). Drop them, detach
+            // the retained tree from this view and make the host recompute
+            // style/layout from the live document.
+            self.view.paint_only_prepared = false;
+            self.view.layout = None;
+            self.view.layout_styles = std::rc::Weak::new();
+            self.view.invalidate();
+            return false;
         }
         self.view.layout = None;
         if let Some(tree) = layout.as_mut() {
             Rc::make_mut(tree).update_paint_styles_pruned(&self.doc, &pending);
             self.view.layout = Some(Rc::clone(tree));
         }
+        true
     }
 
     /// Drops deferred paint-only patches when no retained tree can adopt them
     /// (the next full build reads the fresh cascade map directly).
     pub fn clear_pending_paint_styles(&mut self) {
         self.view.pending_paint_styles.clear();
+        self.view.pending_paint_provenance = None;
         self.view.paint_only_prepared = false;
     }
 
@@ -1131,7 +1233,7 @@ impl JsRuntime {
                 .iter()
                 .map(|(&m, &l)| (l, m))
                 .collect();
-            sources.external = saved_ext
+            let remapped: Vec<(usize, Rc<Stylesheet>)> = saved_ext
                 .iter()
                 .filter_map(|(order, sheet)| {
                     let (live_nid, href) = sheet.owner.as_ref()?;
@@ -1144,6 +1246,7 @@ impl JsRuntime {
                     Some((*order, Rc::new(copy)))
                 })
                 .collect();
+            sources.set_external(&remapped);
         }
         let sheets = sources.collect_at(
             &mirror.doc,
@@ -1587,6 +1690,12 @@ impl JsRuntime {
                                 .as_ref()
                                 .is_some_and(|pf| pf.same_layout_inputs(&fp))
                             && prev.len() == styles.len()
+                            && (rt.view.pending_paint_styles.is_empty()
+                                || pending_paint_matches(
+                                    &rt.doc,
+                                    tree,
+                                    rt.view.pending_paint_provenance,
+                                ))
                         {
                             let scan_started = Instant::now();
                             let use_fresh = !rt.view.cascade.has_motion()
@@ -1656,6 +1765,12 @@ impl JsRuntime {
                                     scan_elapsed.as_secs_f64() * 1000.0
                                 );
                             }
+                            let provenance = pending_paint_provenance(&rt.doc, tree);
+                            let pending_fresh = pending_paint_matches(
+                                &rt.doc,
+                                tree,
+                                rt.view.pending_paint_provenance,
+                            );
                             if paint_only
                                 && !changed.is_empty()
                                 && !tree.affects_typographic_pseudo_runs(&changed)
@@ -1665,6 +1780,7 @@ impl JsRuntime {
                                 // the host adopts this snapshot, where it owns
                                 // the only handle and updates in place.
                                 rt.view.pending_paint_styles.extend(changed);
+                                rt.view.pending_paint_provenance = Some(provenance);
                                 rt.view.capture_epoch = rt.view.capture_epoch.wrapping_add(1).max(1);
                                 rt.view.styles = std::mem::take(&mut styles);
                                 rt.view.layout_styles = Rc::downgrade(&rt.view.styles);
@@ -1690,7 +1806,7 @@ impl JsRuntime {
                                 rt.view.pending_style_layout = false;
                                 rt.view.prepared = true;
                                 rt.view.paint_only_prepared =
-                                    !rt.view.pending_paint_styles.is_empty();
+                                    !rt.view.pending_paint_styles.is_empty() && pending_fresh;
                                 rt.view.layout_cost += started.elapsed();
                                 return Some("no-op");
                             }
@@ -1708,7 +1824,21 @@ impl JsRuntime {
                 // update runs before the answer is served, guided by DOM
                 // subtree stamps.
                 let pending_paint = std::mem::take(&mut rt.view.pending_paint_styles);
+                let pending_provenance = rt.view.pending_paint_provenance.take();
                 rt.view.paint_only_prepared = false;
+                // A deferred patch is only valid for the exact tree/document
+                // snapshot it was computed against. On mismatch drop both the
+                // patches and the retained tree so the full rebuild below
+                // re-applies every style from the live cascade.
+                let pending_stale = !pending_paint.is_empty()
+                    && rt.view.layout.as_ref().is_none_or(|tree| {
+                        !pending_paint_matches(&rt.doc, tree, pending_provenance)
+                    });
+                if pending_stale {
+                    rt.view.layout = None;
+                    rt.view.layout_styles = std::rc::Weak::new();
+                    rt.view.invalidate();
+                }
                 let mut incremental: Option<Rc<LayoutTree>> = None;
                 if let Some(mut rc) = rt.view.layout.take() {
                     if !pending_paint.is_empty() {
@@ -3022,6 +3152,333 @@ mod tests {
             rt.view.styles[&child].color,
             ferrum_css::CssColor::rgb(200, 10, 10)
         );
+    }
+
+    #[test]
+    fn style_sources_cache_reuses_and_invalidates_for_css_text_cssom_adopted_and_media() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<html><head><style id="s">#a { color: rgb(1, 2, 3); }</style></head><body><div id="a">x</div></body></html>"#,
+            ),
+            Url::parse("https://css.example/").unwrap(),
+            HttpClient::new(),
+        );
+        let vp = MediaViewport {
+            width: 400.,
+            height: 300.,
+            dark_mode: false,
+            reduced_motion: false,
+        };
+        let first = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        let second = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(Rc::ptr_eq(&first, &second), "unchanged inputs must hit the cache");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].rules.len(), 1);
+
+        // Style text edit bumps layout_generation.
+        let style = rt.doc.get_element_by_id("s").unwrap();
+        rt.doc.set_text_content(style, "#a { color: rgb(4, 5, 6); width: 7px; }");
+        let third = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&first, &third));
+        assert_eq!(third[0].rules.len(), 1);
+        assert_eq!(third[0].rules[0].declarations.len(), 2);
+
+        // innerHTML of the head replaces the stylesheet nodes.
+        let head = rt.doc.head().unwrap();
+        rt.doc.set_inner_html(head, r#"<style>#a { height: 3px; }</style>"#);
+        let fourth = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&third, &fourth));
+        assert_eq!(fourth.len(), 1);
+        assert_eq!(fourth[0].rules.len(), 1);
+
+        // CSSOM insertRule / deleteRule / replaceSync.
+        rt.eval_script("document.styleSheets[0].insertRule('#a { margin: 1px; }', 0)")
+            .unwrap();
+        let fifth = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&fourth, &fifth));
+        assert_eq!(fifth[0].rules.len(), 2);
+        rt.eval_script("document.styleSheets[0].deleteRule(0)").unwrap();
+        let sixth = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&fifth, &sixth));
+        assert_eq!(sixth[0].rules.len(), 1);
+        rt.eval_script("document.styleSheets[0].replaceSync('#a { padding: 2px; }')")
+            .unwrap();
+        let seventh = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&sixth, &seventh));
+        assert_eq!(seventh[0].rules.len(), 1);
+
+        // Constructable adopted stylesheet changes the collected list.
+        rt.eval_script(
+            "var adopted = new CSSStyleSheet(); adopted.replaceSync('#a { opacity: 0.5; }'); \
+             document.adoptedStyleSheets = [adopted];",
+        )
+        .unwrap();
+        let eighth = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&seventh, &eighth));
+        assert_eq!(eighth.len(), 2);
+        // Editing the same adopted sheet text invalidates too.
+        rt.eval_script("document.adoptedStyleSheets[0].replaceSync('#a { opacity: 0.75; }')")
+            .unwrap();
+        let adopted_edited = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&eighth, &adopted_edited));
+        assert_eq!(adopted_edited.len(), 2);
+
+        // Viewport/dark/reduced-motion are part of the cache key.
+        let dark = rt.view.sources.collect_at(
+            &rt.doc,
+            true,
+            None,
+            MediaViewport {
+                dark_mode: true,
+                ..vp
+            },
+        );
+        assert!(!Rc::ptr_eq(&adopted_edited, &dark));
+        let motion = rt.view.sources.collect_at(
+            &rt.doc,
+            true,
+            None,
+            MediaViewport {
+                reduced_motion: true,
+                ..vp
+            },
+        );
+        assert!(!Rc::ptr_eq(&dark, &motion));
+        let narrow = rt.view.sources.collect_at(
+            &rt.doc,
+            true,
+            None,
+            MediaViewport {
+                width: 200.,
+                ..vp
+            },
+        );
+        assert!(!Rc::ptr_eq(&motion, &narrow));
+
+        // CSP: same raw text (new instance) is a cache hit without string
+        // cloning; a different policy invalidates and filters inline sheets.
+        let csp_allow = ferrum_net::CspPolicy::parse("style-src 'unsafe-inline'");
+        let allowed = rt.view.sources.collect_at(&rt.doc, true, Some(&csp_allow), vp);
+        let same_csp = ferrum_net::CspPolicy::parse("style-src 'unsafe-inline'");
+        let allowed_again = rt.view.sources.collect_at(&rt.doc, true, Some(&same_csp), vp);
+        assert!(
+            Rc::ptr_eq(&allowed, &allowed_again),
+            "equal CSP raw text must hit the cache"
+        );
+        assert_eq!(allowed.len(), 2);
+        let csp_block = ferrum_net::CspPolicy::parse("style-src 'none'");
+        let blocked = rt.view.sources.collect_at(&rt.doc, true, Some(&csp_block), vp);
+        assert!(!Rc::ptr_eq(&allowed, &blocked));
+        assert_eq!(blocked.len(), 1, "inline <style> blocked; adopted sheet remains");
+
+        // Shadow tree presence is part of the key and clears the inline cache.
+        let host = rt.doc.get_element_by_id("a").unwrap();
+        rt.doc
+            .attach_shadow(ferrum_html::ShadowRoot {
+                host,
+                closed: false,
+                declarative: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+            })
+            .expect("shadow root");
+        let with_shadow = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&adopted_edited, &with_shadow));
+
+        // forget_nodes (arena GC) drops the cache; next collect rebuilds it.
+        let before_forget = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        rt.view
+            .sources
+            .forget_nodes(&std::collections::HashSet::from([host]));
+        let after_forget = rt.view.sources.collect_at(&rt.doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&before_forget, &after_forget));
+    }
+
+    #[test]
+    fn style_sources_cache_tracks_links_imports_external_revision_and_documents() {
+        let mut doc = parse_html(
+            r#"<html><head>
+                <style id="s">@import url("imp.css"); #a { color: rgb(1, 2, 3); }</style>
+                <link id="l1" rel="stylesheet" href="a.css">
+                <link id="l2" rel="stylesheet" href="b.css">
+            </head><body><div id="a">x</div></body></html>"#,
+        );
+        let style = doc.get_element_by_id("s").unwrap();
+        let l1 = doc.get_element_by_id("l1").unwrap();
+        let l2 = doc.get_element_by_id("l2").unwrap();
+        let mut sheet_a = parse_stylesheet("#a { width: 1px; }");
+        sheet_a.owner = Some((l1, "a.css".into()));
+        let mut sheet_b = parse_stylesheet("#a { height: 2px; }");
+        sheet_b.owner = Some((l2, "b.css".into()));
+        let mut sheet_import = parse_stylesheet("#a { margin: 3px; }");
+        sheet_import.owner = Some((style, "imp.css".into()));
+        let a = Rc::new(sheet_a);
+        let b = Rc::new(sheet_b);
+        let import = Rc::new(sheet_import);
+        let mut sources = StyleSources::default();
+        let vp = MediaViewport::default();
+        sources.set_external(&[(1, Rc::clone(&a)), (2, Rc::clone(&b)), (3, Rc::clone(&import))]);
+        let first = sources.collect_at(&doc, true, None, vp);
+        // @import + style + link l1 + link l2.
+        assert_eq!(first.len(), 4);
+        assert!(Rc::ptr_eq(&first, &sources.collect_at(&doc, true, None, vp)));
+
+        // Reordering external stylesheets changes the revision and misses.
+        let ext: Vec<_> = sources.external().to_vec();
+        let mut swapped = ext.clone();
+        swapped.swap(0, 1);
+        sources.set_external(&swapped);
+        let reordered = sources.collect_at(&doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&first, &reordered));
+        // Same revision content hits again.
+        assert!(Rc::ptr_eq(&reordered, &sources.collect_at(&doc, true, None, vp)));
+        // ABA guard: replacing with a fresh pointer at the same slot/order
+        // misses even if it was re-set to the old slice afterwards.
+        let fresh = Rc::new(parse_stylesheet("#a { background: red; }"));
+        sources.set_external(&[(1, fresh), (2, Rc::clone(&b)), (3, Rc::clone(&import))]);
+        let replaced = sources.collect_at(&doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&reordered, &replaced));
+        sources.set_external(&ext);
+        let restored = sources.collect_at(&doc, true, None, vp);
+        assert!(!Rc::ptr_eq(&replaced, &restored));
+
+        // Link disabled/media/href/order/add attributes bump layout_generation
+        // and recompute the list.
+        doc.set_attribute(l1, "disabled", "");
+        let disabled = sources.collect_at(&doc, true, None, vp);
+        assert_eq!(disabled.len(), 3);
+        doc.remove_attribute(l1, "disabled");
+        doc.set_attribute(l2, "media", "(prefers-color-scheme: dark)");
+        let light = sources.collect_at(&doc, true, None, vp);
+        assert_eq!(light.len(), 3);
+        let dark_vp = MediaViewport {
+            dark_mode: true,
+            ..vp
+        };
+        let dark = sources.collect_at(&doc, true, None, dark_vp);
+        assert_eq!(dark.len(), 4);
+        assert!(!Rc::ptr_eq(&light, &dark));
+        doc.set_attribute(l2, "media", "");
+        doc.set_attribute(l2, "href", "missing.css");
+        let missing = sources.collect_at(&doc, true, None, vp);
+        assert_eq!(missing.len(), 3);
+        doc.set_attribute(l2, "href", "b.css");
+
+        // @import media gate depends on the viewport too.
+        doc.set_text_content(
+            style,
+            r#"@import url("imp.css") (prefers-color-scheme: dark); #a { color: rgb(1, 2, 3); }"#,
+        );
+        let import_light = sources.collect_at(&doc, true, None, vp);
+        let import_dark = sources.collect_at(&doc, true, None, dark_vp);
+        assert_eq!(import_dark.len(), import_light.len() + 1);
+
+        // Link insertion + external push.
+        let head = doc.head().unwrap();
+        let l3 = doc.create_element(
+            "link",
+            ferrum_html::Namespace::Html,
+            vec![
+                ("rel".to_string(), "stylesheet".to_string()),
+                ("href".to_string(), "c.css".to_string()),
+            ],
+        );
+        doc.append_child(head, l3);
+        let mut sheet_c = parse_stylesheet("#a { padding: 4px; }");
+        sheet_c.owner = Some((l3, "c.css".into()));
+        sources.push_external(4, Rc::new(sheet_c));
+        let added = sources.collect_at(&doc, true, None, dark_vp);
+        assert_eq!(added.len(), import_dark.len() + 1);
+
+        // Adopted stylesheet list/text changes invalidate.
+        let adopted = doc.create_element("style", ferrum_html::Namespace::Html, vec![]);
+        doc.set_text_content(adopted, "#a { opacity: 0.25; }");
+        doc.set_adopted_stylesheets(doc.root(), vec![adopted]);
+        let with_adopted = sources.collect_at(&doc, true, None, dark_vp);
+        assert_eq!(with_adopted.len(), added.len() + 1);
+        assert!(!Rc::ptr_eq(&added, &with_adopted));
+
+        // A different Document has a fresh arena epoch and must miss even with
+        // identical style text (navigation / new runtime document).
+        let doc2 = parse_html(
+            r#"<html><head><style>#a { padding: 4px; }</style></head><body></body></html>"#,
+        );
+        let other_doc = sources.collect_at(&doc2, true, None, vp);
+        assert!(!Rc::ptr_eq(&with_adopted, &other_doc));
+    }
+
+    #[test]
+    fn stale_pending_paint_patches_are_dropped_before_pruning() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>.hot { color: rgb(200, 10, 10); }</style><body><div id="c">x</div></body>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        let c = rt.doc.get_element_by_id("c").unwrap();
+        rt.doc.set_attribute(c, "class", "hot");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        assert!(rt.view.pending_paint_styles.contains_key(&c));
+        let provenance = rt
+            .view
+            .pending_paint_provenance
+            .expect("pending provenance recorded");
+        assert_eq!(provenance.doc_epoch, rt.doc.epoch.get());
+        assert_eq!(provenance.layout_generation, rt.doc.layout_generation);
+        assert_eq!(provenance.root, ferrum_layout::layout_root_dom(&rt.doc));
+
+        // A structurally newer document invalidates the deferred patch: the
+        // host flush must refuse it instead of pruning onto a stale tree.
+        rt.doc.set_attribute(c, "data-x", "1");
+        let mut layout = rt.view.layout.clone();
+        assert!(
+            !rt.flush_pending_paint_styles(&mut layout),
+            "stale pending patches must be rejected"
+        );
+        assert!(rt.view.pending_paint_styles.is_empty());
+        assert!(rt.view.layout.is_none(), "stale tree detached from the view");
+        assert!(!rt.view.is_valid());
+        // A fresh reflow rebuilds from the live cascade and applies the colour.
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        fn find_layout_node(
+            node: &LayoutNode,
+            id: NodeId,
+        ) -> Option<&LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find_layout_node(child, id))
+        }
+        let tree = rt.view.layout.as_ref().expect("rebuilt tree");
+        assert_eq!(
+            find_layout_node(tree.root(), c).unwrap().style.color,
+            ferrum_css::CssColor::rgb(200, 10, 10)
+        );
+
+        // Same document/generation but a different tree identity must also be
+        // refused (tree epoch/pointer provenance).
+        rt.doc.set_attribute(c, "class", "");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        rt.doc.set_attribute(c, "class", "hot");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        assert!(rt.view.pending_paint_styles.contains_key(&c));
+        let foreign = Rc::new((**rt.view.layout.as_ref().unwrap()).clone());
+        let mut foreign_host = Some(foreign);
+        assert!(
+            !rt.flush_pending_paint_styles(&mut foreign_host),
+            "pending patches prepared for another tree must be rejected"
+        );
+        assert!(rt.view.pending_paint_styles.is_empty());
+        assert!(rt.view.layout.is_none());
     }
 
 }

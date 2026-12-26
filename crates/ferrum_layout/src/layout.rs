@@ -409,6 +409,16 @@ pub fn build_layout_tree(ctx: LayoutContext<'_>) -> LayoutTree {
     build_with_cache(ctx, None, None, HashSet::new(), true, true)
 }
 
+/// Root DOM node a layout pass lays out: the fullscreen top layer, the
+/// document element, or the document root for fragment-only documents.
+pub fn layout_root_dom(doc: &Document) -> NodeId {
+    doc.fullscreen
+        .last()
+        .copied()
+        .or_else(|| doc.document_element())
+        .unwrap_or_else(|| doc.root())
+}
+
 /// Inputs that must be identical between two passes for the second one to
 /// update the first tree incrementally. Compare with the tree's stored
 /// [`LayoutTree::fingerprint`].
@@ -862,6 +872,12 @@ impl LayoutTree {
     /// crate-private so every tree change reaches `invalidate_placements`.
     pub fn root(&self) -> &LayoutNode {
         &self.root
+    }
+
+    /// Whether this tree's root box belongs to the document's current layout
+    /// root (guards deferred paint patches against stale trees/roots).
+    pub fn root_matches_document(&self, doc: &Document) -> bool {
+        self.root.dom_node == Some(layout_root_dom(doc))
     }
 
     /// A new wheel impulse may move this surface without a hit test only if
@@ -1474,8 +1490,9 @@ impl LayoutTree {
     /// changed box when the changed set is small: every box touched by a
     /// changed style is either the changed DOM node itself or one of its DOM
     /// ancestors (a text run lives on the nearest block box, which is such an
-    /// ancestor). Shadow trees keep the flat-parent chain ambiguous and always
-    /// take the full walk.
+    /// ancestor). Shadow trees, `display: contents` flattening, changed ids
+    /// missing from the document snapshot and chains deeper than 512 nodes
+    /// keep the flat-parent assumption unsafe and fall back to the full walk.
     pub fn update_paint_styles_pruned(
         &mut self,
         doc: &Document,
@@ -1484,28 +1501,47 @@ impl LayoutTree {
         if changed.is_empty() {
             return;
         }
-        let prune = (changed.len().saturating_mul(8) < self.dom_to_index.len()
-            && !doc.has_shadow_trees())
-        .then(|| {
-            let mut set: HashSet<NodeId> =
-                HashSet::with_capacity(changed.len().saturating_mul(4).max(8));
-            for &id in changed.keys() {
-                let mut cur = Some(id);
-                let mut depth = 0usize;
-                while let Some(node) = cur {
-                    if !set.insert(node) {
-                        break;
-                    }
-                    depth += 1;
-                    if depth > 512 {
-                        break;
-                    }
-                    cur = doc.nodes.get(node.0).and_then(|n| n.parent);
-                }
-            }
-            set
-        });
+        let prune = self.paint_style_prune_set(doc, changed);
         self.update_paint_styles_inner(changed, prune.as_ref());
+    }
+
+    /// Returns the DOM nodes whose layout boxes may need paint-style patches
+    /// for `changed`, or `None` when the pruned walk is unsafe and the caller
+    /// must perform the full tree walk. Exposed crate-wide so tests can assert
+    /// that pruning actually engages (and falls back) for each tree shape.
+    pub(crate) fn paint_style_prune_set(
+        &self,
+        doc: &Document,
+        changed: &HashMap<NodeId, ComputedStyle>,
+    ) -> Option<HashSet<NodeId>> {
+        let flat_unsafe = doc.has_shadow_trees()
+            || changed.values().any(|style| style.display == Display::Contents);
+        if flat_unsafe
+            || self.root.dom_node != Some(layout_root_dom(doc))
+            || changed.len().saturating_mul(8) >= self.dom_to_index.len()
+        {
+            return None;
+        }
+        let mut set: HashSet<NodeId> =
+            HashSet::with_capacity(changed.len().saturating_mul(4).max(8));
+        for &id in changed.keys() {
+            if !doc.is_alive(id) {
+                return None;
+            }
+            let mut cur = Some(id);
+            let mut depth = 0usize;
+            while let Some(node) = cur {
+                if !set.insert(node) {
+                    break;
+                }
+                depth += 1;
+                if depth > 512 {
+                    return None;
+                }
+                cur = doc.nodes.get(node.0).and_then(|n| n.parent);
+            }
+        }
+        Some(set)
     }
 
     fn update_paint_styles_inner(

@@ -2715,13 +2715,15 @@ impl Tab {
         }
     }
 
-    pub(super) fn set_dark_mode(&mut self, dark_mode: bool) {
+    pub(crate) fn set_dark_mode(&mut self, dark_mode: bool) {
         let changed = self.dark_mode != dark_mode;
         self.dark_mode = dark_mode;
         if changed {
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
-            self.last_link_scan_gen = u64::MAX;
+            // A theme flip rewrites `<picture><source media>` / `<link media>`
+            // selection without a layout-generation bump.
+            self.reset_scan_caches();
             self.video_only_nodes.clear();
             self.bump_paint_epoch();
             self.needs_repaint = true;
@@ -2766,8 +2768,7 @@ impl Tab {
             self.needs_style_and_layout = true;
             // Media-query driven `<link media>` / `<source media>` discovery
             // must re-run when the motion preference flips.
-            self.last_link_scan_gen = u64::MAX;
-            self.last_eager_image_scan = (u64::MAX, 0, 0, 0);
+            self.reset_scan_caches();
             self.video_only_nodes.clear();
             self.bump_paint_epoch();
             self.needs_repaint = true;
@@ -5040,7 +5041,7 @@ fn sync_mirror_stylesheets_recursive(
         changed |= js.sync_mirror_stylesheets(
             child.mirror_realm,
             &child.mirror_to_live,
-            &mirror_js.view.sources.external,
+            mirror_js.view.sources.external(),
             mirror_loading,
         );
     }
@@ -5174,7 +5175,7 @@ fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) -> bo
                 layout,
                 Rc::clone(&child.tab.styles),
                 Rc::clone(&child.tab.svg_sprites),
-                &mirror_js.view.sources.external,
+                mirror_js.view.sources.external(),
                 mirror_loading,
             );
         }
