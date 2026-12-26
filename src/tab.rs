@@ -1003,10 +1003,6 @@ pub struct Tab {
     /// (inserted, replaced or cleared entries). Incremental layout compares
     /// it against the fingerprint of the previous pass.
     pub(super) images_layout_revision: u64,
-    /// Media viewport and zoom used by the last responsive image selection.
-    /// A changed value must re-run selection for every active `<img>` before
-    /// style/layout.
-    pub(super) images_selected_viewport: Option<(MediaViewport, u32)>,
     fetched_bg_urls: HashSet<String>,
     fetched_css_urls: HashSet<(NodeId,String)>,
     fetched_img_urls: HashSet<String>,
@@ -1602,7 +1598,6 @@ impl Tab {
             styles: Rc::default(),
             images: HashMap::new(),
             images_layout_revision: 0,
-            images_selected_viewport: None,
             fetched_bg_urls: HashSet::new(),
             fetched_css_urls: HashSet::new(),
             fetched_img_urls: HashSet::new(),
@@ -3826,7 +3821,6 @@ impl Tab {
         self.fetched_img_urls.clear();
         self.svg_sprites = Default::default();
         self.image_queue = Default::default();
-        self.images_selected_viewport = None;
         // Only a visible top-level renderer guarantees a presentation loop.
         // Offscreen documents and child realms may never paint on their own.
         self.queue.begin(self.page_visible);
@@ -4714,8 +4708,6 @@ impl Tab {
         image_nodes.sort_unstable();
         image_nodes.dedup();
         self.select_images(image_nodes);
-        let selected_vp = self.current_image_selection_viewport();
-        self.images_selected_viewport = selected_vp;
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
             let mut req = HttpRequest::subresource_get(img_url, &final_url);
@@ -8074,7 +8066,6 @@ impl Tab {
         // viewport (resize/zoom/theme/motion) or document epoch changed, so
         // responsive `<picture><source media>` picks happen before layout.
         self.scan_eager_images();
-        self.select_responsive_images_for_viewport();
         let Some(js) = &mut self.js else {
             return;
         };
