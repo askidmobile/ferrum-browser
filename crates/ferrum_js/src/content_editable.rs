@@ -495,6 +495,21 @@ fn detach_node(rt: &mut JsRuntime, node: NodeId) {
         return;
     }
     crate::frames::live::detach_in_mirror(rt, node);
+    detach_node_local(rt, node);
+}
+
+/// Detaches a node locally without touching its mirror; used after a
+/// single-turn mirror helper already applied the same removal.
+fn detach_node_local(rt: &mut JsRuntime, node: NodeId) {
+    if rt
+        .doc
+        .nodes
+        .get(node.0)
+        .and_then(|n| n.parent)
+        .is_none()
+    {
+        return;
+    }
     notify_dom_pre_remove(rt, node);
     rt.doc.detach(node);
     rt.dom_mutated = true;
@@ -1359,9 +1374,13 @@ fn remap_ranges_merge(
     to: NodeId,
     base: usize,
     from_len: usize,
+    boundary: Option<(NodeId, usize)>,
 ) {
     let mut changed = Vec::new();
     for (idx, r) in rt.ranges.iter_mut().enumerate() {
+        if r.released {
+            continue;
+        }
         let mut moved = false;
         if r.start_container == from {
             r.start_container = to;
@@ -1372,6 +1391,18 @@ fn remap_ranges_merge(
             r.end_container = to;
             r.end_offset = base + r.end_offset.min(from_len);
             moved = true;
+        }
+        if let Some((parent, index)) = boundary {
+            if r.start_container == parent && r.start_offset == index {
+                r.start_container = to;
+                r.start_offset = base;
+                moved = true;
+            }
+            if r.end_container == parent && r.end_offset == index {
+                r.end_container = to;
+                r.end_offset = base;
+                moved = true;
+            }
         }
         if moved {
             changed.push(idx);
@@ -1411,7 +1442,7 @@ fn merge_text_children(rt: &mut JsRuntime, host: NodeId, parent: NodeId, point: 
             } else {
                 (parent, i)
             };
-            remap_ranges_merge(rt, child, map_node, map_off, 0);
+            remap_ranges_merge(rt, child, map_node, map_off, 0, None);
             if point.node == child {
                 *point = Point {
                     node: map_node,
@@ -1434,8 +1465,13 @@ fn merge_text_children(rt: &mut JsRuntime, host: NodeId, parent: NodeId, point: 
         };
         let next_data = text_owned(rt, next).unwrap_or_default();
         let next_len = utf16_len(&next_data);
-        let _ = replace_data_with_mirror(rt, child, len, 0, &next_data);
-        remap_ranges_merge(rt, next, child, len, next_len);
+        // Append locally first, then hand the mirrored child document the
+        // append, range remap and removal in a single turn.
+        let _ = crate::character_data::replace_data_raw(rt, child, len, 0, &next_data, false);
+        let mirrored = crate::frames::live::merge_text_in_mirror(rt, child, next, &next_data);
+        // The boundary before the removed Text node (index i + 1) moves to the
+        // end of the surviving node (`len`), matching `Node.normalize()`.
+        remap_ranges_merge(rt, next, child, len, next_len, Some((parent, i + 1)));
         if point.node == next {
             *point = Point {
                 node: child,
@@ -1444,7 +1480,11 @@ fn merge_text_children(rt: &mut JsRuntime, host: NodeId, parent: NodeId, point: 
         } else if point.node == parent && point.offset > i + 1 {
             point.offset -= 1;
         }
-        detach_node(rt, next);
+        if mirrored {
+            detach_node_local(rt, next);
+        } else {
+            detach_node(rt, next);
+        }
         rt.dom_mutated = true;
     }
 }

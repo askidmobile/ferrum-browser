@@ -146,7 +146,6 @@ enum Job {
     Callback(ObjId),
     CallbackValue(ObjId, JsVal),
     Mutations,
-    SelectionChange,
 }
 
 
@@ -338,9 +337,16 @@ pub struct JsRuntime {
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
+    /// Released slots in `ranges` available for reuse by new live ranges.
+    pub(crate) free_ranges: Vec<usize>,
+    /// Live JS `Range` wrapper object ids per range slot. A slot with any
+    /// wrapper must not be mutated in place or reused while script can observe
+    /// it, and the sweep remaps the live wrappers directly without walking the
+    /// whole heap.
+    pub(crate) range_wrappers: FxHashMap<usize, Vec<ObjId>>,
     pub(crate) selections: Vec<crate::selection::SelectionState>,
+    /// Documents with a queued `selectionchange` task (one event per task).
     pub(crate) pending_selectionchange: Vec<NodeId>,
-    pub(crate) selectionchange_queued: bool,
     pub(crate) canvas_contexts: FxHashMap<NodeId, (ObjId, &'static str)>,
     pub(crate) canvas_updates: crate::web_apis::bitmap::CanvasUpdates,
     pub canvas2d_map: HashMap<NodeId, Canvas2dContext>,
@@ -502,6 +508,10 @@ pub struct JsRuntime {
     /// last sweep (bounded by RETAINED_FREE_SLOTS); included in the
     /// accounting `other_bytes` until the next sweep recomputes it.
     retained_free_prop_bytes: u64,
+    /// Heap-accounting accumulator reused across stop-the-world collections.
+    /// Keeping the accumulator keeps its FxHashSet of accounted string
+    /// pointers allocated instead of building a fresh SipHash set per GC.
+    gc_heap_acc: perf::HeapAccountAcc,
     rng_state: u64,
     ident_cache: IdentCache,
     /// Annex B.3.3 eligibility per block-level FunctionDeclaration AST.
@@ -852,9 +862,10 @@ impl JsRuntime {
             node_iterators: Vec::new(),
             tree_walkers: Vec::new(),
             ranges: Vec::new(),
+            free_ranges: Vec::new(),
+            range_wrappers: fx_hash_map(),
             selections: Vec::new(),
             pending_selectionchange: Vec::new(),
-            selectionchange_queued: false,
             canvas_contexts: fx_hash_map(),
             canvas_updates: Default::default(),
             canvas2d_map: HashMap::new(),
@@ -979,6 +990,7 @@ impl JsRuntime {
             gc_last_live: 0,
             gc_stats: GcStats::default(),
             retained_free_prop_bytes: 0,
+            gc_heap_acc: perf::HeapAccountAcc::default(),
             ident_cache: IdentCache::new(),
             annex_b_functions: HashMap::new(),
             dom_version: 0,
@@ -1871,11 +1883,16 @@ impl JsRuntime {
         self.gc_stats
     }
 
-    /// Exact current heap accounting (objects, pages/slots, out-of-line
-    /// properties/strings/arrays/envs, deferred queue, owned workers).
-    /// Walks only occupied slots; callers that need it periodically (the
-    /// Performance panel, telemetry probes) should cache between polls.
+    /// Current heap accounting: objects, pages/slots, out-of-line
+    /// properties/strings/arrays/envs and the deferred queue are scanned
+    /// exactly for this runtime's own heap. Dedicated workers contribute the
+    /// last snapshot they published; this call requests a refresh from each
+    /// live worker without blocking on a busy one, so their totals can lag
+    /// until the worker's next turn. Walks only occupied slots; callers that
+    /// need it periodically (the Performance panel, telemetry probes) should
+    /// cache between polls.
     pub fn heap_memory_stats(&self) -> perf::HeapMemoryStats {
+        self.workers.request_heap_refresh();
         let arena = self.heap.stats();
         let mut acc = perf::HeapAccountAcc::default();
         let mut live_objects = 0usize;
@@ -1890,12 +1907,14 @@ impl JsRuntime {
                 perf::account_env(env, &mut acc);
             }
         }
+        let scratch_bytes = self.gc_heap_acc.retained_bytes();
         self.finish_heap_memory_stats(
             arena,
             live_objects,
             live_envs,
-            acc,
+            &mut acc,
             self.retained_free_prop_bytes,
+            scratch_bytes,
         )
     }
 
@@ -1904,8 +1923,9 @@ impl JsRuntime {
         arena: HeapArenaStats,
         live_objects: usize,
         live_envs: usize,
-        mut acc: perf::HeapAccountAcc,
+        acc: &mut perf::HeapAccountAcc,
         retained_free_prop_bytes: u64,
+        scratch_bytes: u64,
     ) -> perf::HeapMemoryStats {
         // Buffers retained by swept-free environments live in the env slot
         // pool, not in reachable bindings.
@@ -1921,7 +1941,10 @@ impl JsRuntime {
                 + self.retained_scopes.capacity() * std::mem::size_of::<bool>()
                 + self.free_envs.capacity() * std::mem::size_of::<usize>()) as u64,
         );
-        acc.other_bytes = acc.other_bytes.saturating_add(retained_free_prop_bytes);
+        acc.other_bytes = acc
+            .other_bytes
+            .saturating_add(retained_free_prop_bytes)
+            .saturating_add(scratch_bytes);
         for &id in self.buffer_objects.values() {
             if let Some(obj) = self.heap.get(id.0)
                 && obj.alive
@@ -2423,6 +2446,7 @@ impl JsRuntime {
                     visit(target);
                 }
             }
+            ObjectKind::LayoutObserver(observer) => observer.trace_nodes(&mut visit),
             ObjectKind::CssRuleList(node)
             | ObjectKind::CssStyleSheet(node)
             | ObjectKind::Canvas2D(node)
@@ -2472,7 +2496,11 @@ impl JsRuntime {
     fn collect_garbage_inner(&mut self, automatic: bool) {
         let gc_start = Instant::now();
         let sample = ferrum_media::trace_start().map(|_| (Instant::now(), self.gc_live_counts()));
-        let mut heap_acc = perf::HeapAccountAcc::default();
+        // Reuse the accumulator (and its FxHashSet of accounted string
+        // pointers) across stop-the-world cycles so GC does not build a
+        // fresh SipHash table every collection.
+        let mut heap_acc = std::mem::take(&mut self.gc_heap_acc);
+        heap_acc.reset();
         if !automatic {
             // Explicit collection retains its synchronous release guarantee.
             self.gc_reclaim = reclaim::Queue::default();
@@ -2781,7 +2809,7 @@ impl JsRuntime {
                     }
                     continue;
                 },
-                Job::Mutations|Job::SelectionChange=>continue,
+                Job::Mutations=>continue,
             };
             if let Some(h) = mt.handler {
                 mark_obj(h, &mut obj_marked, &mut obj_work);
@@ -3213,8 +3241,19 @@ impl JsRuntime {
         self.events.rebuild_listened_nodes(&self.node_listeners);
         self.custom.sweep_realms(&realm_marked);
         self.modules.sweep_realms(&realm_marked);
-        self.realms.sweep(&realm_marked, &mut self.doc, &mut self.open_doc_buffers);
-        crate::selection::sweep(self, &obj_marked);
+        let mut dropped_realm_docs = Vec::new();
+        self.realms.sweep(
+            &realm_marked,
+            &mut self.doc,
+            &mut self.open_doc_buffers,
+            &mut dropped_realm_docs,
+        );
+        // Release selections (and owned range slots) of discarded realms
+        // before the range sweep so their document roots are not pinned.
+        for doc_root in dropped_realm_docs {
+            crate::selection::discard_document(self, doc_root);
+        }
+        crate::selection::sweep(self, &obj_marked, &dom_live);
         self.events.sweep(&obj_marked);
         self.trusted.sweep(&obj_marked);
         self.classes.sweep(&obj_marked);
@@ -3369,13 +3408,21 @@ impl JsRuntime {
 
         let pause_us = gc_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.retained_free_prop_bytes = retained_free_prop_bytes;
+        heap_acc.shrink_seen_strings();
+        let scratch_bytes = heap_acc.retained_bytes();
         let last_memory = self.finish_heap_memory_stats(
             self.heap.stats(),
             live_objs,
             live_envs,
-            heap_acc,
+            &mut heap_acc,
             retained_free_prop_bytes,
+            scratch_bytes,
         );
+        self.gc_heap_acc = heap_acc;
+        self.invalidate_heap_stats_cache();
+        // A collection publishes fresh own-heap numbers; ask workers for
+        // their post-GC snapshot too so the next accounting read converges.
+        self.workers.request_heap_refresh();
         self.gc_stats = GcStats {
             collections: self.gc_stats.collections + 1,
             last_pause_us: pause_us,
@@ -3417,7 +3464,7 @@ impl JsRuntime {
 
     /// Collects DOM node references held by runtime tables after the JS heap
     /// sweep. Detached subtrees containing any of these nodes stay alive.
-    fn collect_live_dom_nodes(&self, live: &mut std::collections::HashSet<NodeId>) {
+    pub(crate) fn collect_live_dom_nodes(&self, live: &mut std::collections::HashSet<NodeId>) {
         live.extend(self.dom_wrappers.keys().copied());
         live.extend(self.node_listeners.keys().map(|(node, _)| *node));
         live.extend(self.attribute_maps.keys().copied());
@@ -3436,11 +3483,21 @@ impl JsRuntime {
             live.insert(state.current_node);
         }
         for state in &self.ranges {
+            if state.released {
+                continue;
+            }
             live.insert(state.start_container);
             live.insert(state.end_container);
         }
         for state in &self.selections {
-            if let Some(doc_root) = state.doc_root {
+            if let Some(doc_root) = state.doc_root
+                && crate::selection::doc_root_is_live(self, doc_root, live)
+            {
+                live.insert(doc_root);
+            }
+        }
+        for &doc_root in &self.pending_selectionchange {
+            if crate::selection::doc_root_is_live(self, doc_root, live) {
                 live.insert(doc_root);
             }
         }
@@ -3500,17 +3557,12 @@ impl JsRuntime {
             };
         }
         self.modules.pinned_nodes(live);
-        // Keep every Element (and its subtree) alive while any layout observer
-        // is registered. Text/comment detached roots can still be reclaimed.
-        if !self.view.observers.active.is_empty() {
-            live.extend(
-                self.doc
-                    .nodes
-                    .iter()
-                    .filter(|node| matches!(node.kind, ferrum_html::NodeKind::Element(_)))
-                    .map(|node| node.id),
-            );
-        }
+        // Observer-referenced nodes were already traced during the mark phase:
+        // `trace_dom_nodes` visits every marked `LayoutObserver`'s targets,
+        // pending entries and intersection root, and `trace_dom_tree` records
+        // their detached trees in `dom_live`. Tracing active observers again
+        // here would also pin nodes of an observer that the mark phase proved
+        // unreachable.
     }
 
     /// Clears per-node caches and runtime tables for slots freed by the DOM
@@ -3543,6 +3595,8 @@ impl JsRuntime {
         self.events
             .pending_scroll
             .retain(|(_, node)| node.is_none_or(|node| !set.contains(&node)));
+        self.pending_selectionchange
+            .retain(|doc_root| !set.contains(doc_root));
         self.events.listened_nodes.retain(|node| !set.contains(node));
         self.events
             .attr_handlers
@@ -4666,12 +4720,48 @@ impl JsRuntime {
                 self.maybe_collect_garbage();
             }
         }
+        // Deliver queued `selectionchange` tasks only after the tick's
+        // microtask checkpoint, so Promise jobs and mutation observers started
+        // by the same user action run before the event, and at most once per
+        // tick: changes made by a listener queue a task for the next tick.
+        if !presentation_only {
+            ran_any |= self.deliver_selectionchange();
+        }
         if !presentation_only && self.gc_reclaim.busy()
             && previous_gc == self.gc_last_time && self.now_ms() < frame_cap
         {
             self.reclaim_slice(true);
         }
         ran_any
+    }
+
+    /// Delivers one queued `selectionchange` task for this tick: drains any
+    /// microtasks queued by the preceding work so they run first, delivers at
+    /// most one document, then lets its listener's own microtasks settle before
+    /// the tick returns. Later ticks handle remaining documents and any changes
+    /// the listener made to the same document.
+    ///
+    /// No extra `yield_requested`/deadline check is needed after
+    /// `dispatch_task`: at most one document is delivered per tick, so if the
+    /// listener's microtasks exhaust the bounded checkpoint, `ran_any` is true
+    /// and the next tick delivers the remaining queued documents.
+    fn deliver_selectionchange(&mut self) -> bool {
+        if crate::interrupt::requested() || crate::interrupt::yield_requested() {
+            return false;
+        }
+        if self.agent_checkpoint_pending() || self.has_pending_microtasks() {
+            self.drain_microtasks_reclaiming();
+            if self.agent_checkpoint_pending() || crate::interrupt::requested() {
+                return false;
+            }
+        }
+        if !crate::selection::dispatch_task(self) {
+            return false;
+        }
+        if !self.agent_checkpoint_pending() && !crate::interrupt::requested() {
+            self.drain_microtasks_reclaiming();
+        }
+        true
     }
 
     fn tick_timers_and_raf_inner(&mut self) -> bool {
@@ -4703,6 +4793,7 @@ impl JsRuntime {
                 self.maybe_collect_garbage();
             }
         }
+        ran_any |= self.deliver_selectionchange();
         // Drain retired buffers outside the original GC pause; wholly dead
         // arena pages are large and must keep draining even across GC ticks.
         if previous_gc == self.gc_last_time || self.gc_reclaim.has_pending_chunks() {
@@ -4732,6 +4823,8 @@ impl JsRuntime {
                 }
             }};
         }
+        // `selectionchange` is delivered once after this tick's microtask
+        // checkpoint in `deliver_selectionchange`, never before it.
         dispatch!(crate::observers::deliver_after_frame(self));
         dispatch!(crate::realms::tick(self));
         dispatch!(crate::web_apis::gamepad::tick(self));
@@ -4869,6 +4962,7 @@ impl JsRuntime {
 
     fn has_non_timer_active_work(&self) -> bool {
         !self.reads.is_empty()
+            || !self.pending_selectionchange.is_empty()
             || self.gc_reclaim.busy()
             || !self.cleanups.is_empty()
             || self.scheduling.busy()
@@ -4948,14 +5042,12 @@ impl JsRuntime {
         if self.doc.mutations.schedule() { self.microtasks.push_back(Job::Mutations); }
     }
 
+    /// Schedules a `selectionchange` task for `doc_root` (Selection API:
+    /// one queued task per document, coalescing later changes in the same
+    /// task). Tasks are delivered by the host task loop, not as microtasks.
     pub(crate) fn queue_selectionchange(&mut self, doc_root: NodeId) {
         if !self.pending_selectionchange.contains(&doc_root) {
             self.pending_selectionchange.push(doc_root);
-        }
-        if !self.selectionchange_queued {
-            self.selectionchange_queued = true;
-            self.microtasks.push_back(Job::SelectionChange);
-            self.mark_pending_microtasks();
         }
     }
 
@@ -5025,6 +5117,11 @@ impl JsRuntime {
         !self.microtasks.is_empty()
             || self.doc.mutations.busy()
             || crate::frames::live::any_child_microtasks_pending(self)
+    }
+
+    /// `true` while a `selectionchange` task is queued for any document.
+    pub fn has_pending_selectionchange(&self) -> bool {
+        !self.pending_selectionchange.is_empty()
     }
 
     /// Drains pending microtasks at a verified top-level boundary where no
@@ -5236,12 +5333,6 @@ impl JsRuntime {
                     *ran_any = true;
                     self.granted_catch_grace = false;
                     crate::mutations::notify(self);
-                }
-                Some(Job::SelectionChange) => {
-                    *jobs_left -= 1;
-                    *ran_any = true;
-                    self.granted_catch_grace = false;
-                    crate::selection::dispatch_pending(self);
                 }
                 None => {
                     // A slotchange listener can enqueue promises or cause

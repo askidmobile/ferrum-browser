@@ -562,7 +562,7 @@ pub struct Stylesheet {
     pub keyframes: Vec<crate::motion::Keyframes>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MediaViewport {
     pub width: f32,
     pub height: f32,

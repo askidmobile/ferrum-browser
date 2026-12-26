@@ -79,7 +79,21 @@ struct DomTarget {
     doc_root: NodeId,
     host: NodeId,
     plaintext: bool,
-    range_idx: usize,
+}
+
+impl DomTarget {
+    /// Resolves the live range slot backing this document's selection on every
+    /// access. The slot index is never cached across native editing steps:
+    /// dispatching `beforeinput`/`input` events can run script callbacks and a
+    /// GC sweep compacts `JsRuntime::ranges`, remapping slot indices.
+    fn range_index(&self, rt: &JsRuntime) -> Option<usize> {
+        crate::selection::document_range_index(rt, self.doc_root)
+    }
+
+    fn range(&self, rt: &JsRuntime) -> Option<(usize, RangeState)> {
+        let idx = self.range_index(rt)?;
+        Some((idx, rt.ranges.get(idx)?.clone()))
+    }
 }
 
 enum ActiveEdit {
@@ -203,14 +217,13 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         return el.can_edit().then_some(ActiveEdit::Text(f));
     }
     for doc in candidate_doc_roots(rt) {
-        if let Some((range_idx, range)) = selection_for_root(rt, doc)
+        if let Some((_range_idx, range)) = selection_for_root(rt, doc)
             && let Some((host, plaintext)) = editing_target_for_selection(rt, &range)
         {
             return Some(ActiveEdit::Dom(DomTarget {
                 doc_root: doc,
                 host,
                 plaintext,
-                range_idx,
             }));
         }
     }
@@ -222,13 +235,12 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
     {
         let doc_root = document_root_for_node(rt, host);
         let len = node_length(&rt.doc, host);
-        let range_idx =
+        let _ =
             crate::selection::set_document_range(rt, doc_root, host, len, host, len, false)?;
         return Some(ActiveEdit::Dom(DomTarget {
             doc_root,
             host,
             plaintext,
-            range_idx,
         }));
     }
     let doc_root = rt.current_doc_root();
@@ -237,13 +249,12 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
             .or_else(|| rt.doc.element_children(doc_root).into_iter().next())
     {
         let len = node_length(&rt.doc, host);
-        let range_idx =
+        let _ =
             crate::selection::set_document_range(rt, doc_root, host, len, host, len, false)?;
         return Some(ActiveEdit::Dom(DomTarget {
             doc_root,
             host,
             plaintext: false,
-            range_idx,
         }));
     }
     None
@@ -506,7 +517,7 @@ fn delete_range_in_dom(rt: &mut JsRuntime, range_idx: usize) -> bool {
 }
 
 fn insert_text_in_dom(rt: &mut JsRuntime, target: &DomTarget, text: &str) -> bool {
-    let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((range_idx, r)) = target.range(rt) else {
         return false;
     };
     if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
@@ -541,7 +552,7 @@ fn insert_text_in_dom(rt: &mut JsRuntime, target: &DomTarget, text: &str) -> boo
         rt.doc.nodes[text_node.0].owner_doc = owner;
         let old_len = rt.doc.children(r.start_container).len();
         let pos = r.start_offset.min(old_len);
-        if insert_node_at_range(rt, target.range_idx, text_node).is_err() {
+        if insert_node_at_range(rt, range_idx, text_node).is_err() {
             return false;
         }
         let _ = crate::selection::set_document_range(
@@ -562,21 +573,24 @@ fn insert_text_in_dom(rt: &mut JsRuntime, target: &DomTarget, text: &str) -> boo
 }
 
 fn insert_break_in_dom(rt: &mut JsRuntime, target: &DomTarget) -> bool {
-    let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((range_idx, r)) = target.range(rt) else {
         return false;
     };
     if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
         return false;
     }
     if !(r.start_container == r.end_container && r.start_offset == r.end_offset)
-        && !delete_range_in_dom(rt, target.range_idx)
+        && !delete_range_in_dom(rt, range_idx)
     {
         return false;
     }
+    let Some(range_idx) = target.range_index(rt) else {
+        return false;
+    };
     let owner = rt.doc.nodes.get(target.host.0).map(|n| n.owner_doc).unwrap_or_else(|| rt.current_doc_root());
     let br = rt.doc.create_element("br", Namespace::Html, Vec::new());
     rt.doc.nodes[br.0].owner_doc = owner;
-    if insert_node_at_range(rt, target.range_idx, br).is_err() {
+    if insert_node_at_range(rt, range_idx, br).is_err() {
         return false;
     }
     if let Some(parent) = rt.doc.nodes.get(br.0).and_then(|n| n.parent) {
@@ -627,7 +641,7 @@ fn split_block_tail(
     split_root: NodeId,
     new_block: NodeId,
 ) -> bool {
-    let Some(start) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((_range_idx, start)) = target.range(rt) else {
         return false;
     };
     if !rt.doc.contains(start.start_container) || !rt.doc.contains(split_root) {
@@ -644,19 +658,21 @@ fn split_block_tail(
     .is_some_and(|cmp| cmp >= 0);
     let mut tail = Vec::new();
     if !at_end {
-        let temp_idx = rt.ranges.len();
-        rt.ranges.push(RangeState {
-            start_container: start.start_container,
-            start_offset: start.start_offset,
-            end_container: split_root,
-            end_offset: end_len,
-        });
+        let temp_idx = dom_traversal_range::alloc_range(
+            rt,
+            RangeState::new(start.start_container, start.start_offset, split_root, end_len),
+        );
         let fragment = match clone_range_fragment(rt, temp_idx) {
             Ok(fragment) => fragment,
-            Err(_) => return false,
+            Err(_) => {
+                dom_traversal_range::release_range(rt, temp_idx);
+                return false;
+            }
         };
         tail = rt.doc.children(fragment);
-        if delete_range_contents(rt, temp_idx).is_err() {
+        let deleted = delete_range_contents(rt, temp_idx).is_ok();
+        dom_traversal_range::release_range(rt, temp_idx);
+        if !deleted {
             return false;
         }
     }
@@ -708,18 +724,18 @@ fn split_block_tail(
 }
 
 fn insert_paragraph_in_dom(rt: &mut JsRuntime, target: &DomTarget) -> bool {
-    let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((range_idx, r)) = target.range(rt) else {
         return false;
     };
     if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
         return false;
     }
     if !(r.start_container == r.end_container && r.start_offset == r.end_offset)
-        && !delete_range_in_dom(rt, target.range_idx)
+        && !delete_range_in_dom(rt, range_idx)
     {
         return false;
     }
-    let Some(caret) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((_range_idx, caret)) = target.range(rt) else {
         return false;
     };
     let Some(block) = nearest_block_below_host(rt, caret.start_container, target.host) else {
@@ -914,7 +930,7 @@ fn dom_delete_command(rt: &mut JsRuntime, target: &DomTarget, input_type: &str, 
     let ActiveEdit::Dom(target) = fresh else {
         return false;
     };
-    let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((range_idx, r)) = target.range(rt) else {
         return false;
     };
     if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
@@ -922,7 +938,7 @@ fn dom_delete_command(rt: &mut JsRuntime, target: &DomTarget, input_type: &str, 
     }
     let collapsed = r.start_container == r.end_container && r.start_offset == r.end_offset;
     let changed = if !collapsed {
-        delete_range_in_dom(rt, target.range_idx)
+        delete_range_in_dom(rt, range_idx)
     } else {
         match previous_char_before(rt, target.host, r.start_container, r.start_offset) {
             Some((node, start, count)) => {
@@ -982,11 +998,12 @@ fn dom_insert_command(
     };
     let changed = match kind {
         InsertKind::Text => {
-            let r = rt.ranges.get(target.range_idx).cloned();
-            let Some(r) = r else { return false; };
+            let Some((range_idx, r)) = target.range(rt) else {
+                return false;
+            };
             let has_selection = !(r.start_container == r.end_container
                 && r.start_offset == r.end_offset);
-            if has_selection && !delete_range_in_dom(rt, target.range_idx) {
+            if has_selection && !delete_range_in_dom(rt, range_idx) {
                 return false;
             }
             if text.is_empty() {
@@ -997,11 +1014,12 @@ fn dom_insert_command(
         }
         InsertKind::LineBreak => {
             if target.plaintext {
-                let r = rt.ranges.get(target.range_idx).cloned();
-                let Some(r) = r else { return false; };
+                let Some((range_idx, r)) = target.range(rt) else {
+                    return false;
+                };
                 let has_selection = !(r.start_container == r.end_container
                     && r.start_offset == r.end_offset);
-                if has_selection && !delete_range_in_dom(rt, target.range_idx) {
+                if has_selection && !delete_range_in_dom(rt, range_idx) {
                     return false;
                 }
                 insert_text_in_dom(rt, &target, "\n")
@@ -1011,11 +1029,12 @@ fn dom_insert_command(
         }
         InsertKind::Paragraph => {
             if target.plaintext {
-                let r = rt.ranges.get(target.range_idx).cloned();
-                let Some(r) = r else { return false; };
+                let Some((range_idx, r)) = target.range(rt) else {
+                    return false;
+                };
                 let has_selection = !(r.start_container == r.end_container
                     && r.start_offset == r.end_offset);
-                if has_selection && !delete_range_in_dom(rt, target.range_idx) {
+                if has_selection && !delete_range_in_dom(rt, range_idx) {
                     return false;
                 }
                 insert_text_in_dom(rt, &target, "\n")
@@ -1185,7 +1204,7 @@ pub fn clipboard_default_cut(rt: &mut JsRuntime) -> bool {
             text_control_delete(rt, node, "deleteByCut", Some(dt), false)
         }
         ActiveEdit::Dom(target) => {
-            let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+            let Some((_range_idx, r)) = target.range(rt) else {
                 return false;
             };
             if r.start_container == r.end_container && r.start_offset == r.end_offset {
@@ -1202,16 +1221,19 @@ pub fn clipboard_default_cut(rt: &mut JsRuntime) -> bool {
             let ActiveEdit::Dom(fresh) = fresh else {
                 return false;
             };
-            let Some(r) = rt.ranges.get(fresh.range_idx).cloned() else {
+            let Some(r) = fresh.range(rt).map(|(_, range)| range) else {
                 return false;
             };
             if r.start_container == r.end_container && r.start_offset == r.end_offset {
                 return false;
             }
-            if !delete_range_in_dom(rt, fresh.range_idx) {
+            let Some(range_idx) = fresh.range_index(rt) else {
+                return false;
+            };
+            if !delete_range_in_dom(rt, range_idx) {
                 return false;
             }
-            if let Some(after) = rt.ranges.get(fresh.range_idx).cloned() {
+            if let Some((_after_idx, after)) = fresh.range(rt) {
                 if rt.doc.contains(after.start_container) && rt.doc.contains(after.end_container) {
                     let _ = crate::selection::set_document_range(
                         rt,
@@ -1266,11 +1288,11 @@ pub fn clipboard_default_paste(
             let ActiveEdit::Dom(target) = fresh else {
                 return false;
             };
-            let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+            let Some((range_idx, r)) = target.range(rt) else {
                 return false;
             };
             if !(r.start_container == r.end_container && r.start_offset == r.end_offset)
-                && !delete_range_in_dom(rt, target.range_idx)
+                && !delete_range_in_dom(rt, range_idx)
             {
                 return false;
             }
