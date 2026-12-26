@@ -638,7 +638,7 @@ fn measure_pipe(rounds: usize, out: &mut String) -> f64 {
         let (ms, total) = measure(rounds, || {
             pipe_transfer(&blob).expect("anonymous pipe transfer")
         });
-        let moved_mib = total as f64 / 1_048_576.0;
+        let moved_mib = total.1 as f64 / 1_048_576.0;
         let speed = moved_mib / (ms / 1000.0);
         if mib == 1 {
             one_mib_speed = speed;
