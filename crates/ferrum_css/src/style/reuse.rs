@@ -2476,22 +2476,12 @@ const STALE_RELATION_EVAL_LIMIT: usize = 16;
 /// scans conservatively report stale instead of walking an unbounded list.
 const STALE_SIBLING_SCAN_LIMIT: usize = 256;
 
-/// ASCII case-insensitive substring test without allocating a lowercased copy.
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    let bytes = haystack.as_bytes();
-    bytes.len() >= needle_lower.len()
-        && bytes
-            .windows(needle_lower.len())
-            .any(|window| window.eq_ignore_ascii_case(needle_lower))
-}
-
 /// Inline `sibling-index()` / `sibling-count()` values resolve from the live
 /// sibling index even when the element's own attributes are unchanged, so such
 /// elements must recompute on every reuse pass.
 fn positional_inline_style(el: &ElementData) -> bool {
-    const INDEX: &[u8] = b"sibling-index";
-    const COUNT: &[u8] = b"sibling-count";
+    const INDEX: &str = "sibling-index";
+    const COUNT: &str = "sibling-count";
     let positional = |s: &str| contains_ascii_ci(s, INDEX) || contains_ascii_ci(s, COUNT);
     if el
         .cssom_style
