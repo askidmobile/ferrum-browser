@@ -2042,7 +2042,7 @@ impl ColdCloneCtx {
             }
             Build::ExprSome => {
                 let expr = pop_expr(outs);
-                outs.push(Out::ExprOpt(Some(Box::new(expr))));
+                outs.push(Out::ExprOpt(Some(expr)));
             }
             Build::StmtSome => {
                 let stmt = pop_stmt(outs);
@@ -2477,7 +2477,7 @@ enum Out {
     ArrayElem(ArrayElem),
     PropDef(PropDef),
     PropKey(PropKey),
-    ExprOpt(Option<Box<JsExpr>>),
+    ExprOpt(Option<JsExpr>),
     StmtOpt(Option<JsStmt>),
     PatOpt(Option<Box<BindingPattern>>),
     StmtList(Vec<JsStmt>),
@@ -2493,7 +2493,7 @@ fn pop_expr(outs: &mut Vec<Out>) -> JsExpr {
     }
 }
 
-fn pop_expr_opt(outs: &mut Vec<Out>) -> Option<Box<JsExpr>> {
+fn pop_expr_opt(outs: &mut Vec<Out>) -> Option<JsExpr> {
     match outs.pop() {
         Some(Out::ExprOpt(expr)) => expr,
         _ => unreachable!("cold clone optional expression result"),
