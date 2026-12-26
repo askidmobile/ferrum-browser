@@ -387,6 +387,57 @@ fn namespace_attr_updates_requeue_image_selection() {
 }
 
 #[test]
+fn image_queue_marks_ancestor_chains_deeper_than_1024() {
+    let mut doc = parse_html("<body></body>");
+    let body = doc.body().unwrap();
+    let _ = doc.take_pending_images();
+
+    // Build a detached chain top-down well past the old 1024-ancestor cutoff.
+    let mut root = doc.create_element("div", Namespace::Html, vec![]);
+    let mut cur = root;
+    for _ in 0..1200 {
+        let child = doc.create_element("div", Namespace::Html, vec![]);
+        doc.append_child(cur, child);
+        cur = child;
+    }
+    let img = doc.create_element("img", Namespace::Html, vec![]);
+    doc.append_child(cur, img);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "detached chain must not queue images");
+
+    // The sticky flag must reach every ancestor, not stop at 1024 levels.
+    assert!(
+        doc.nodes[root.0].img_subtree,
+        "top ancestor must know its subtree contains an <img>"
+    );
+    assert!(!doc.nodes[body.0].img_subtree);
+
+    // Attaching the whole detached chain queues the image exactly once and
+    // does not fall back to a full arena scan (no overflow).
+    doc.append_child(body, root);
+    let (pending, overflow) = doc.take_pending_images();
+    assert!(
+        !overflow,
+        "deep chain must be found incrementally, not via overflow fallback"
+    );
+    assert_eq!(pending, vec![img]);
+
+    // Attaching a deep chain that has no image stays O(1) rejected.
+    let mut plain = doc.create_element("div", Namespace::Html, vec![]);
+    let mut cur = plain;
+    for _ in 0..1200 {
+        let child = doc.create_element("div", Namespace::Html, vec![]);
+        doc.append_child(cur, child);
+        cur = child;
+    }
+    let _ = doc.take_pending_images();
+    doc.append_child(body, plain);
+    let (pending, overflow) = doc.take_pending_images();
+    assert!(pending.is_empty() && !overflow);
+    assert!(!doc.nodes[plain.0].img_subtree);
+}
+
+#[test]
 fn stale_ids_are_rejected_by_structural_mutations_without_corruption() {
     let mut doc = parse_html("<body><div id=live><b></b></div></body>");
     let body = doc.body().unwrap();
