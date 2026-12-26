@@ -949,20 +949,41 @@ fn contenteditable_in_mirrored_iframe_focuses_and_edits_live_realm() {
 
     // Up/Down in the mirrored realm reset an active composition; the later
     // Down restores the remembered X goal instead of collapsing it to zero.
+    // The composition inserts one 'a' at offset 4, so the caret sits at offset
+    // 5; Up must remember that post-insertion X goal for Down to return to 5.
     p.eval(
-        "(() => { const w=document.getElementById('f').contentWindow, d=w.document, ed=d.getElementById('ed'); ed.innerHTML='aa<br>aaaaaaaaaa<br>aa'; w.getSelection().collapse(ed.childNodes[2], 5); w.log.length=0; })()",
+        "(() => { const w=document.getElementById('f').contentWindow, d=w.document, ed=d.getElementById('ed'); ed.innerHTML='aa<br>aaaaaaaaaa<br>aa'; w.getSelection().collapse(ed.childNodes[2], 4); w.log.length=0; })()",
     );
     p.tick();
     assert!(p.app.cur_tab_mut().composition_start(""));
     p.tick();
-    assert!(p.app.cur_tab_mut().composition_update("あ"));
+    assert!(p.app.cur_tab_mut().composition_update("a"));
     p.tick();
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.getSelection().anchorOffset"),
+        "5"
+    );
     p.key(Key::Up, 38, Modifiers::default(), None);
     p.tick();
     let mlog = p.eval("document.getElementById('f').contentWindow.log.join('|')");
-    assert!(mlog.contains("ce:あ"), "mirror Up must emit compositionend: {mlog}");
-    assert!(!p.app.cur_tab_mut().composition_update("い"));
+    assert!(mlog.contains("ce:a"), "mirror Up must emit compositionend: {mlog}");
+    assert!(!p.app.cur_tab_mut().composition_update("b"));
     p.key(Key::Down, 40, Modifiers::default(), None);
+    p.tick();
+    assert_eq!(
+        p.eval("(() => { const s=document.getElementById('f').contentWindow.getSelection(); return [s.anchorNode === document.getElementById('f').contentDocument.getElementById('ed').childNodes[2], s.anchorOffset].join(':'); })()"),
+        "true:5"
+    );
+    // Down from the short last line clamps at offset 2; a further Down/Up
+    // round-trip still restores the original X goal (5) rather than the
+    // clamped position, confirming goal_x was not overwritten by zero.
+    p.key(Key::Down, 40, Modifiers::default(), None);
+    p.tick();
+    assert_eq!(
+        p.eval("(() => { const s=document.getElementById('f').contentWindow.getSelection(); return [s.anchorNode === document.getElementById('f').contentDocument.getElementById('ed').childNodes[4], s.anchorOffset].join(':'); })()"),
+        "true:2"
+    );
+    p.key(Key::Up, 38, Modifiers::default(), None);
     p.tick();
     assert_eq!(
         p.eval("(() => { const s=document.getElementById('f').contentWindow.getSelection(); return [s.anchorNode === document.getElementById('f').contentDocument.getElementById('ed').childNodes[2], s.anchorOffset].join(':'); })()"),
@@ -2102,8 +2123,9 @@ fn contenteditable_regressions_shift_enter_nbsp_range_and_floor() {
         "ed.innerHTML='<p id=p><b>abcd</b>ef</p>'; ed.focus(); var b=document.querySelector('#p b').firstChild; var p=document.getElementById('p'); window.r=document.createRange(); r.setStart(b,3); r.setEnd(p,2); window.getSelection().collapse(b,2)",
     );
     p.key(Key::Enter, 13, Modifiers::default(), None);
-    assert_eq!(p.eval("ed.children[0].innerHTML"), "<b>ab</b>ef");
-    assert_eq!(p.eval("ed.children[1].innerHTML"), "<b>cd</b>");
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(p.eval("ed.children[0].innerHTML"), "<b>ab</b>");
+    assert_eq!(p.eval("ed.children[1].innerHTML"), "<b>cd</b>ef");
     assert_eq!(p.eval("r.collapsed"), "true");
     assert_eq!(
         p.eval("var rt=r; [rt.comparePoint(rt.startContainer, rt.startOffset), rt.comparePoint(rt.endContainer, rt.endOffset), rt.toString()].join(':')"),
