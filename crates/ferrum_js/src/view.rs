@@ -4,10 +4,10 @@ mod refresh;
 use crate::value::{JsVal, ObjId};
 use crate::vm::JsRuntime;
 use crate::web_apis::{unwrap_dom_node, wrap_dom_node};
-use ferrum_css::{ComputedStyle, Position, Stylesheet};
+use ferrum_css::{ComputedStyle, Position};
 use ferrum_html::NodeId;
 pub use refresh::StyleSources;
-use refresh::StyleSheetCacheKey;
+use refresh::StyleSheetsCache;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -61,8 +61,10 @@ pub struct View {
     positioned_measurements: u8,
     overflow_measurements: u8,
     /// Cached stylesheet list for repeated style-only reads within one DOM
-    /// generation (the `collect_at` walk is O(document)).
-    sheets_cache: Option<(StyleSheetCacheKey, Vec<Rc<Stylesheet>>)>,
+    /// generation (the `collect_at` walk is O(document)). The cache stores the
+    /// exact external stylesheet list (pointers + order) and compares it by
+    /// elements instead of a wrapping hash.
+    sheets_cache: Option<StyleSheetsCache>,
     pub(crate) observers: crate::observers::Observations,
     pub layout: Option<Rc<ferrum_layout::LayoutTree>>,
     projected: std::cell::RefCell<Option<Projection>>,
@@ -170,6 +172,30 @@ impl View {
         self.pending_style_layout_ancestors.clear();
         self.pending_style_layout_all = false;
         self.sheets_cache = None;
+    }
+
+    /// Invalidate the style snapshot when hover/active/focus interaction state
+    /// changed without a DOM mutation. Layout generations are dropped too so
+    /// geometry reads cannot reuse a layout built with the old interaction.
+    pub fn invalidate_interaction_styles(&mut self) {
+        self.style_generation = None;
+        self.visual_generation = None;
+        self.fallback_styles.clear();
+        self.fallback_key = None;
+        self.prepared = false;
+        self.paint_only_prepared = false;
+    }
+
+    /// Mark the script-side style/layout snapshot as synchronized after
+    /// `apply_hover_styles` patched the retained tree in place.
+    pub fn mark_interaction_styles_synced(
+        &mut self,
+        visual_generation: u64,
+        layout_generation: u64,
+    ) {
+        self.style_generation = Some(visual_generation);
+        self.visual_generation = Some(visual_generation);
+        self.layout_generation = Some(layout_generation);
     }
 
     pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {

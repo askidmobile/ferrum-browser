@@ -1228,6 +1228,7 @@ impl Document {
         // mutation too (mirrors the tree-mutation counter walk above).
         let mut cur = Some(node);
         let mut steps = 0usize;
+        let limit = self.nodes.len().saturating_add(8);
         loop {
             let mut chain_root = cur;
             while let Some(id) = cur {
@@ -1237,7 +1238,13 @@ impl Document {
                     break;
                 }
                 steps += 1;
-                if steps > 512 {
+                if steps > limit {
+                    // A malformed parent cycle: still stamp the tree root so
+                    // callers cannot observe a stale document counter.
+                    let root = self.tree_root_id(node);
+                    if let Some(n) = self.nodes.get_mut(root.0) {
+                        n.subtree_mutation = stamp;
+                    }
                     return touches_doc;
                 }
                 cur = self.nodes[id.0].parent;

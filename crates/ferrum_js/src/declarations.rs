@@ -94,6 +94,7 @@ const RESOLVED: &[&str] = &[
     "object-position",
     "opacity",
     "order",
+    "outline-color",
     "overflow",
     "overflow-x",
     "overflow-y",
