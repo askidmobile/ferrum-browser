@@ -869,6 +869,7 @@ fn contenteditable_in_mirrored_iframe_focuses_and_edits_live_realm() {
                 'ed.addEventListener("beforeinput", e => log.push("b:" + e.inputType + ":" + e.data + ":" + e.isTrusted));' +
                 'ed.addEventListener("input", e => log.push("i:" + e.inputType + ":" + e.data + ":" + e.isTrusted));' +
                 'document.addEventListener("selectionchange", () => log.push("sel:" + window.getSelection().anchorOffset));' +
+                'ed.addEventListener("compositionend", e => log.push("ce:" + e.data));' +
                 '<\/script></body>';
             </script></body>"##;
         response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
@@ -939,6 +940,28 @@ fn contenteditable_in_mirrored_iframe_focuses_and_edits_live_realm() {
         p.eval("(() => { const s=document.getElementById('f').contentWindow.getSelection(); return [s.anchorNode === document.getElementById('f').contentDocument.getElementById('ed').childNodes[0], s.anchorOffset].join(':'); })()"),
         "true:2"
     );
+    p.key(Key::Down, 40, Modifiers::default(), None);
+    p.tick();
+    assert_eq!(
+        p.eval("(() => { const s=document.getElementById('f').contentWindow.getSelection(); return [s.anchorNode === document.getElementById('f').contentDocument.getElementById('ed').childNodes[2], s.anchorOffset].join(':'); })()"),
+        "true:5"
+    );
+
+    // Up/Down in the mirrored realm reset an active composition; the later
+    // Down restores the remembered X goal instead of collapsing it to zero.
+    p.eval(
+        "(() => { const w=document.getElementById('f').contentWindow, d=w.document, ed=d.getElementById('ed'); ed.innerHTML='aa<br>aaaaaaaaaa<br>aa'; w.getSelection().collapse(ed.childNodes[2], 5); w.log.length=0; })()",
+    );
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_update("あ"));
+    p.tick();
+    p.key(Key::Up, 38, Modifiers::default(), None);
+    p.tick();
+    let mlog = p.eval("document.getElementById('f').contentWindow.log.join('|')");
+    assert!(mlog.contains("ce:あ"), "mirror Up must emit compositionend: {mlog}");
+    assert!(!p.app.cur_tab_mut().composition_update("い"));
     p.key(Key::Down, 40, Modifiers::default(), None);
     p.tick();
     assert_eq!(
@@ -2014,4 +2037,85 @@ fn contenteditable_list_merge_and_non_merge_and_empty_blocks() {
     assert_eq!(p.eval("ed.children[0].id"), "a");
     assert_eq!(p.eval("ed.children[0].querySelectorAll('br').length"), "2");
     assert_eq!(p.eval("ed.children[0].textContent"), "cd");
+}
+
+#[test]
+fn contenteditable_regressions_shift_enter_nbsp_range_and_floor() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:180px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Shift+Enter at the end of text before an inline element must place the
+    // caret/placeholder directly after <br>, not at the end of the parent.
+    p.eval(
+        "ed.innerHTML='<p id=p>a<b>b</b></p>'; ed.focus(); window.getSelection().collapse(document.getElementById('p').firstChild,1)",
+    );
+    p.key(
+        Key::Enter,
+        13,
+        Modifiers { shift: true, ..Default::default() },
+        None,
+    );
+    assert_eq!(p.eval("document.getElementById('p').innerHTML"), "a<br><b>b</b>");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode.parentNode===document.getElementById('p'), s.anchorOffset].join(':')"),
+        "true:0"
+    );
+    p.type_text("X");
+    assert_eq!(p.eval("document.getElementById('p').innerHTML"), "a<br>X<b>b</b>");
+    assert!(p.eval("var s=window.getSelection(); s.anchorNode.textContent").starts_with("X"));
+
+    // Element-point caret between text and inline element.
+    p.eval(
+        "ed.innerHTML='<p id=p>a<b>b</b></p>'; ed.focus(); window.getSelection().collapse(document.getElementById('p'),1)",
+    );
+    p.key(
+        Key::Enter,
+        13,
+        Modifiers { shift: true, ..Default::default() },
+        None,
+    );
+    assert_eq!(p.eval("document.getElementById('p').innerHTML"), "a<br><b>b</b>");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode.parentNode===document.getElementById('p'), s.anchorOffset].join(':')"),
+        "true:0"
+    );
+    p.type_text("Y");
+    assert_eq!(p.eval("document.getElementById('p').innerHTML"), "a<br>Y<b>b</b>");
+
+    // NBSP-only block is visible content: Backspace merges the next block into
+    // it instead of treating it as an empty block and discarding the NBSP.
+    p.eval(
+        "ed.innerHTML='<div id=a>&nbsp;</div><div id=b>cd</div>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "1");
+    assert_eq!(p.eval("document.getElementById('a').textContent.charCodeAt(0)"), "160");
+    assert_eq!(p.eval("document.getElementById('a').textContent.length"), "3");
+    assert_eq!(p.eval("document.getElementById('a').textContent.slice(1)"), "cd");
+
+    // A Range whose endpoints cross the moved subtree boundary must not become
+    // inverted after splitting <b> inside a paragraph.
+    p.eval(
+        "ed.innerHTML='<p id=p><b>abcd</b>ef</p>'; ed.focus(); var b=document.querySelector('#p b').firstChild; var p=document.getElementById('p'); window.r=document.createRange(); r.setStart(b,3); r.setEnd(p,2); window.getSelection().collapse(b,2)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children[0].innerHTML"), "<b>ab</b>ef");
+    assert_eq!(p.eval("ed.children[1].innerHTML"), "<b>cd</b>");
+    assert_eq!(p.eval("r.collapsed"), "true");
+    assert_eq!(
+        p.eval("var rt=r; [rt.comparePoint(rt.startContainer, rt.startOffset), rt.comparePoint(rt.endContainer, rt.endOffset), rt.toString()].join(':')"),
+        "0:0:"
+    );
+
+    // A foreign empty Text anchor after a user <br> survives typing intact.
+    p.eval(
+        "ed.innerHTML='<div id=d>x<br></div>'; var d=document.getElementById('d'); var foreign=document.createTextNode(''); d.appendChild(foreign); window.foreign=foreign; ed.focus(); window.getSelection().collapse(foreign,0)",
+    );
+    p.type_text("Q");
+    assert_eq!(p.eval("foreign.data"), "");
+    assert_eq!(p.eval("foreign.parentNode===document.getElementById('d')"), "true");
+    assert_eq!(p.eval("document.getElementById('d').innerHTML"), "x<br>Q");
 }

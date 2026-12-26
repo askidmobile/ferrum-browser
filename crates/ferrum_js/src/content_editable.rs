@@ -116,11 +116,15 @@ fn is_br(rt: &JsRuntime, node: NodeId) -> bool {
         .is_some_and(|el| el.tag_name == "br")
 }
 
-/// Empty Text node created by our own line-break/Enter edit as a caret anchor
-/// directly after a trailing `<br>`. Unlike foreign empty Text anchors this
-/// node may receive the next typed character.
+/// Empty `Text` node created by this engine as a caret anchor directly after
+/// a line-break `<br>`. Placeholders are tracked explicitly by `NodeId` in
+/// `JsRuntime::caret_placeholders`, so a foreign empty anchor sitting after a
+/// user `<br>` is never rewritten by typing.
 fn is_caret_placeholder(rt: &JsRuntime, node: NodeId) -> bool {
     if !kind_is_text(rt, node) || text_len(rt, node) != 0 {
+        return false;
+    }
+    if !rt.caret_placeholders.contains(&node) {
         return false;
     }
     let Some(parent) = parent_of(rt, node) else {
@@ -143,9 +147,19 @@ fn is_caret_placeholder(rt: &JsRuntime, node: NodeId) -> bool {
     })
 }
 
-fn append_caret_placeholder(rt: &mut JsRuntime, parent: NodeId) -> NodeId {
+/// Inserts an empty caret Text immediately after `br` (not at the end of
+/// `parent`, where following inline content would swallow the caret) and
+/// records it as our own placeholder.
+fn insert_caret_placeholder(rt: &mut JsRuntime, parent: NodeId, br: NodeId) -> NodeId {
+    if rt.caret_placeholders.len() > 256 {
+        let doc = &rt.doc;
+        let placeholders = &mut rt.caret_placeholders;
+        placeholders.retain(|id| doc.contains(*id));
+    }
     let placeholder = make_text(rt, "");
-    insert_node_at(rt, parent, placeholder, None);
+    let before = rt.doc.nodes.get(br.0).and_then(|n| n.next_sibling);
+    insert_node_at(rt, parent, placeholder, before);
+    rt.caret_placeholders.insert(placeholder);
     placeholder
 }
 
@@ -613,6 +627,7 @@ fn detach_node(rt: &mut JsRuntime, node: NodeId) {
     {
         return;
     }
+    rt.caret_placeholders.remove(&node);
     crate::frames::live::detach_in_mirror(rt, node);
     notify_dom_pre_remove(rt, node);
     rt.doc.detach(node);
@@ -665,6 +680,12 @@ fn node_in_subtree(rt: &JsRuntime, root: NodeId, node: NodeId) -> bool {
 /// Moves an attached node while keeping live Range endpoints that were inside
 /// its subtree attached to the same nodes/offsets instead of collapsing them
 /// to the old parent offset during the pre-remove hook.
+///
+/// A Range whose endpoints straddle the moved subtree boundary would otherwise
+/// become inverted when only the in-subtree endpoint is restored (for example
+/// start inside moved `<b>` and end in the old parent's next offset). Only
+/// endpoints of fully contained Ranges are preserved; a straddling Range is
+/// normalized to the move destination point after insertion.
 fn move_node_preserving_ranges(
     rt: &mut JsRuntime,
     node: NodeId,
@@ -675,37 +696,71 @@ fn move_node_preserving_ranges(
         return false;
     }
     let attached = parent_of(rt, node).is_some();
-    let mut saved: Vec<(usize, Option<(NodeId, usize)>, Option<(NodeId, usize)>)> = Vec::new();
+    // (range idx, both endpoints inside?, original start, original end)
+    let mut saved: Vec<(
+        usize,
+        bool,
+        Option<(NodeId, usize)>,
+        Option<(NodeId, usize)>,
+    )> = Vec::new();
     if attached {
         for (idx, r) in rt.ranges.iter().enumerate() {
-            let start = node_in_subtree(rt, node, r.start_container)
-                .then_some((r.start_container, r.start_offset));
-            let end = node_in_subtree(rt, node, r.end_container)
-                .then_some((r.end_container, r.end_offset));
-            if start.is_some() || end.is_some() {
-                saved.push((idx, start, end));
+            let start_inside = node_in_subtree(rt, node, r.start_container);
+            let end_inside = node_in_subtree(rt, node, r.end_container);
+            if start_inside || end_inside {
+                saved.push((
+                    idx,
+                    start_inside && end_inside,
+                    start_inside.then_some((r.start_container, r.start_offset)),
+                    end_inside.then_some((r.end_container, r.end_offset)),
+                ));
             }
         }
         detach_node(rt, node);
     }
     insert_node_at(rt, new_parent, node, before);
+    let fallback_index = rt
+        .doc
+        .children(new_parent)
+        .iter()
+        .position(|&c| c == node)
+        .unwrap_or(rt.doc.children(new_parent).len());
+    let fallback = (
+        new_parent,
+        fallback_index.min(rt.doc.children(new_parent).len()),
+    );
     let mut changed = Vec::new();
-    for (idx, start, end) in saved {
+    for (idx, both, start, end) in saved {
         if let Some(r) = rt.ranges.get_mut(idx) {
             let mut moved = false;
-            if let Some((container, offset)) = start
-                && (r.start_container != container || r.start_offset != offset)
-            {
-                r.start_container = container;
-                r.start_offset = offset;
-                moved = true;
-            }
-            if let Some((container, offset)) = end
-                && (r.end_container != container || r.end_offset != offset)
-            {
-                r.end_container = container;
-                r.end_offset = offset;
-                moved = true;
+            if both {
+                if let Some((container, offset)) = start
+                    && (r.start_container != container || r.start_offset != offset)
+                {
+                    r.start_container = container;
+                    r.start_offset = offset;
+                    moved = true;
+                }
+                if let Some((container, offset)) = end
+                    && (r.end_container != container || r.end_offset != offset)
+                {
+                    r.end_container = container;
+                    r.end_offset = offset;
+                    moved = true;
+                }
+            } else {
+                // Straddling Range: collapse to the move destination instead
+                // of leaving start > end.
+                if r.start_container != fallback.0 || r.start_offset != fallback.1 {
+                    r.start_container = fallback.0;
+                    r.start_offset = fallback.1;
+                    moved = true;
+                }
+                if r.end_container != fallback.0 || r.end_offset != fallback.1 {
+                    r.end_container = fallback.0;
+                    r.end_offset = fallback.1;
+                    moved = true;
+                }
             }
             if moved {
                 changed.push(idx);
@@ -714,6 +769,28 @@ fn move_node_preserving_ranges(
     }
     for idx in changed {
         selection::notify_range_changed(rt, idx);
+    }
+    // Defensive normalization for any other path that may have produced an
+    // inverted Range around this move (prefer a collapsed range at start).
+    let mut clamped = Vec::new();
+    for (idx, r) in rt.ranges.iter_mut().enumerate() {
+        if let Some(cmp) = compare_points(
+            &rt.doc,
+            r.start_container,
+            r.start_offset,
+            r.end_container,
+            r.end_offset,
+        ) && cmp > 0
+        {
+            r.end_container = r.start_container;
+            r.end_offset = r.start_offset;
+            clamped.push(idx);
+        }
+    }
+    for idx in clamped {
+        if !changed.contains(&idx) {
+            selection::notify_range_changed(rt, idx);
+        }
     }
     true
 }
@@ -772,9 +849,10 @@ fn insert_text_at(rt: &mut JsRuntime, host: NodeId, point: Point, text: &str) ->
         return Some(point);
     }
     if kind_is_text(rt, point.node) {
-        if text_len(rt, point.node) == 0 && !is_caret_placeholder(rt, point.node) {
-            // Never mutate a pre-existing empty Text anchor: insert a fresh
-            // sibling text node and keep the anchor intact for its owner.
+        if text_len(rt, point.node) == 0 {
+            // Never mutate an existing empty Text node (framework anchor or
+            // our own caret placeholder): insert a fresh text sibling and
+            // keep the anchor/placeholder empty for its owner.
             let parent = parent_of(rt, point.node)?;
             let fresh = make_text(rt, text);
             insert_node_at(rt, parent, fresh, Some(point.node));
@@ -800,7 +878,7 @@ fn insert_text_at(rt: &mut JsRuntime, host: NodeId, point: Point, text: &str) ->
         let off = point.offset.min(children.len());
         if off < children.len()
             && kind_is_text(rt, children[off])
-            && (text_len(rt, children[off]) > 0 || is_caret_placeholder(rt, children[off]))
+            && text_len(rt, children[off]) > 0
             && position_editable(rt, host, children[off])
         {
             let target = children[off];
@@ -1232,7 +1310,7 @@ fn adjacent_block_sibling(
             Some(NodeKind::Comment(_)) | Some(NodeKind::Doctype(_)) | None => {
                 cur = sibling(id);
             }
-            Some(NodeKind::Text(t)) if t.trim().is_empty() => {
+            Some(NodeKind::Text(t)) if is_collapsible_whitespace(t) => {
                 cur = sibling(id);
             }
             Some(NodeKind::Element(el)) => {
@@ -1551,7 +1629,6 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
         let parent = parent_of(rt, point.node).unwrap_or(host);
         if off == 0 {
             // Insert the break before the text without emptying or deleting it.
-            let old_idx = child_index(rt, parent, point.node).unwrap_or(0);
             let br = make_br(rt);
             insert_node_at(rt, parent, br, Some(point.node));
             if len > 0 {
@@ -1566,9 +1643,10 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
                     offset: 0,
                 });
             }
+            let placeholder = insert_caret_placeholder(rt, parent, br);
             return Some(Point {
-                node: parent,
-                offset: (old_idx + 1).min(rt.doc.children(parent).len()),
+                node: placeholder,
+                offset: 0,
             });
         }
         let br = make_br(rt);
@@ -1579,7 +1657,7 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
             // when possible, otherwise create our own caret placeholder.
             if let Some(next) = next
                 && kind_is_text(rt, next)
-                && (text_len(rt, next) > 0 || is_caret_placeholder(rt, next))
+                && text_len(rt, next) > 0
                 && position_editable(rt, host, next)
             {
                 return Some(Point {
@@ -1587,7 +1665,7 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
                     offset: 0,
                 });
             }
-            let placeholder = append_caret_placeholder(rt, parent);
+            let placeholder = insert_caret_placeholder(rt, parent, br);
             return Some(Point {
                 node: placeholder,
                 offset: 0,
@@ -1622,7 +1700,7 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
         let after = rt.doc.nodes.get(br.0).and_then(|n| n.next_sibling);
         if let Some(next) = after
             && kind_is_text(rt, next)
-            && (text_len(rt, next) > 0 || is_caret_placeholder(rt, next))
+            && text_len(rt, next) > 0
             && position_editable(rt, host, next)
         {
             return Some(Point {
@@ -1630,7 +1708,7 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
                 offset: 0,
             });
         }
-        let placeholder = append_caret_placeholder(rt, point.node);
+        let placeholder = insert_caret_placeholder(rt, point.node, br);
         Some(Point {
             node: placeholder,
             offset: 0,
@@ -1861,6 +1939,28 @@ fn move_children_after(
     }
 }
 
+/// HTML-collapsible whitespace only. U+00A0 (NBSP) and other non-ASCII spacing
+/// characters are visible content and must not make a block look empty.
+fn is_collapsible_whitespace(s: &str) -> bool {
+    s.chars()
+        .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
+}
+
+/// True when `child` is visible content for trailing-placeholder checks:
+/// comments, ASCII-whitespace-only Text (including empty anchors) and
+/// invisible subtrees are not content.
+fn is_visible_block_content(rt: &JsRuntime, child: NodeId) -> bool {
+    if is_invisible_subtree(rt, child) {
+        return false;
+    }
+    match rt.doc.nodes.get(child.0).map(|n| &n.kind) {
+        Some(NodeKind::Comment(_)) | Some(NodeKind::Doctype(_)) => false,
+        Some(NodeKind::Text(t)) => !is_collapsible_whitespace(t),
+        Some(NodeKind::Element(_)) => true,
+        _ => false,
+    }
+}
+
 fn block_is_visually_empty(rt: &JsRuntime, block: NodeId) -> bool {
     let mut stack = vec![block];
     let mut br_count = 0usize;
@@ -1870,16 +1970,18 @@ fn block_is_visually_empty(rt: &JsRuntime, block: NodeId) -> bool {
         for (idx, child) in kids.iter().copied().enumerate() {
             match rt.doc.nodes.get(child.0).map(|n| &n.kind) {
                 Some(NodeKind::Text(t)) if utf16_len(t) == 0 => {}
-                Some(NodeKind::Text(t)) if t.trim().is_empty() => {}
+                Some(NodeKind::Text(t)) if is_collapsible_whitespace(t) => {}
                 Some(NodeKind::Text(_)) => return false,
                 Some(NodeKind::Comment(_)) | Some(NodeKind::Doctype(_)) => {}
                 Some(NodeKind::Element(_)) if is_invisible_subtree(rt, child) => {}
                 Some(NodeKind::Element(el)) if el.tag_name == "br" => {
                     // Only a single trailing placeholder break keeps a block
-                    // empty; multiple breaks or a break before content are
-                    // real lines.
+                    // empty; comments, empty/whitespace Text anchors and
+                    // invisible subtrees after it are not visible content.
                     br_count += 1;
-                    if br_count > 1 || idx + 1 != kids.len() {
+                    if br_count > 1
+                        || kids[idx + 1..].iter().any(|&c| is_visible_block_content(rt, c))
+                    {
                         return false;
                     }
                 }
@@ -1972,10 +2074,16 @@ fn nearest_list_container(rt: &JsRuntime, host: NodeId, node: NodeId) -> Option<
 /// If items follow the empty item, the list is split into two lists with the
 /// paragraph between them; an empty list container is removed.
 fn has_list_material(rt: &JsRuntime, nodes: &[NodeId]) -> bool {
-    nodes.iter().any(|&c| match rt.doc.nodes.get(c.0).map(|n| &n.kind) {
-        Some(NodeKind::Element(_)) => true,
-        Some(NodeKind::Text(t)) => !t.trim().is_empty(),
-        _ => false,
+    nodes.iter().any(|&c| {
+        if is_invisible_subtree(rt, c) {
+            return false;
+        }
+        match rt.doc.nodes.get(c.0).map(|n| &n.kind) {
+            Some(NodeKind::Element(el)) if el.tag_name == "br" => false,
+            Some(NodeKind::Element(_)) => true,
+            Some(NodeKind::Text(t)) => !is_collapsible_whitespace(t),
+            _ => false,
+        }
     })
 }
 
@@ -2699,7 +2807,10 @@ fn apply_dom_edit_with_range(
             };
             if insert.is_empty() {
                 if !had_selection {
-                    return false;
+                    // Preserve the historical no-op contract for
+                    // execCommand('insertText') with empty data: report
+                    // success so input:insertText is still dispatched.
+                    return kind == "insertText";
                 }
                 let point = normalize_text_at(rt, host, point, &emptied);
                 set_caret_collapsed(rt, host, point);
@@ -3850,7 +3961,6 @@ pub fn composition_cancel(rt: &mut JsRuntime, host: NodeId) -> bool {
     emit_composition_end(rt, host, "");
     true
 }
-
 
 /// Returns the page-space caret rect for the focused editing host when its
 /// selection is collapsed inside editable content (including empty lines).

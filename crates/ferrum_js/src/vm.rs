@@ -442,6 +442,10 @@ pub struct JsRuntime {
     pub(crate) contenteditable_goal_x: Option<(NodeId, f32)>,
     /// Active IME composition session anchored in an editing host.
     pub(crate) composition: Option<crate::content_editable::CompositionState>,
+    /// Empty Text nodes created by our own line-break/Enter edits as caret
+    /// placeholders. Tracked explicitly so foreign empty Text anchors are
+    /// never mutated by typing.
+    pub(crate) caret_placeholders: std::collections::HashSet<NodeId>,
     pub dark_mode: bool,
     pub reduced_motion: bool,
     /// When `true`, the embedder (`Tab` / `View` IPC) owns `reduced_motion` and
@@ -943,6 +947,7 @@ impl JsRuntime {
             focus_changed: false,
             contenteditable_goal_x: None,
             composition: None,
+            caret_placeholders: std::collections::HashSet::new(),
             dark_mode: false,
             reduced_motion: false,
             reduced_motion_managed: false,

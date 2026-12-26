@@ -9,7 +9,7 @@ use crate::clipboard_events::{
     dispatch_event, get_data_raw, is_modified, new_transfer, seed_text, text_transfer,
 };
 use crate::dom_traversal_range::{
-    self, RangeState, clone_range_fragment, compare_points, delete_range_contents,
+    RangeState, clone_range_fragment, compare_points, delete_range_contents,
     insert_node_at_range, node_length, range_to_string,
 };
 use crate::value::{JsString, JsVal, ObjId};
@@ -19,7 +19,6 @@ use ferrum_html::{Namespace, NodeId, NodeKind};
 use ferrum_platform::ipc::Service;
 
 const MAX_CLIPBOARD_TEXT: usize = 4 * 1024 * 1024;
-
 
 #[derive(Debug, Clone)]
 pub struct ClipboardCopyResult {
@@ -43,7 +42,6 @@ pub struct ClipboardPasteResult {
 struct DomTarget {
     doc_root: NodeId,
     host: NodeId,
-    plaintext: bool,
     range_idx: usize,
 }
 
@@ -169,12 +167,11 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
     }
     for doc in candidate_doc_roots(rt) {
         if let Some((range_idx, range)) = selection_for_root(rt, doc)
-            && let Some((host, plaintext)) = editing_target_for_selection(rt, &range)
+            && let Some((host, _)) = editing_target_for_selection(rt, &range)
         {
             return Some(ActiveEdit::Dom(DomTarget {
                 doc_root: doc,
                 host,
-                plaintext,
                 range_idx,
             }));
         }
@@ -183,7 +180,7 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         return None;
     }
     if let Some(f) = focused_node(rt)
-        && let Some((host, plaintext)) = editing_host(rt, f)
+        && let Some((host, _)) = editing_host(rt, f)
     {
         let doc_root = document_root_for_node(rt, host);
         let len = node_length(&rt.doc, host);
@@ -192,7 +189,6 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         return Some(ActiveEdit::Dom(DomTarget {
             doc_root,
             host,
-            plaintext,
             range_idx,
         }));
     }
@@ -207,7 +203,6 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         return Some(ActiveEdit::Dom(DomTarget {
             doc_root,
             host,
-            plaintext: false,
             range_idx,
         }));
     }
@@ -756,7 +751,6 @@ fn dom_insert_command(
         InsertKind::Text => Some(text),
         InsertKind::LineBreak | InsertKind::Paragraph => None,
     };
-    let _ = target.plaintext;
     crate::content_editable::reset_composition(rt);
     if dispatch_before_input(rt, target.host, input_type, event_data, dt) {
         return false;
