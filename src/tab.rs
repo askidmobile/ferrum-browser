@@ -2123,25 +2123,40 @@ impl Tab {
     }
 
     fn scan_eager_images(&mut self) {
-        let (new_imgs, has_changed) = {
-            let Some(js) = self.js.as_ref() else {
+        let (mut new_imgs, has_changed) = {
+            let Some(js) = self.js.as_mut() else {
                 return;
             };
-            let mut imgs = Vec::new();
-            for node in &js.doc.nodes {
-                let nid = node.id;
-                let Some(el) = js.doc.as_element(nid) else {
-                    continue;
-                };
-                if el.tag_name == "img" && js.doc.composed_root(nid) == js.doc.root() {
-                    imgs.push(nid);
+            // The arena hands over only the `<img>` elements created since the
+            // last drain (full `NodeId`s, so a reused slot arrives with its new
+            // generation). A whole-arena pass is only the safety net for a
+            // bounded-queue overflow.
+            let (pending, overflow) = js.doc.take_pending_images();
+            let root = js.doc.root();
+            let mut imgs: Vec<NodeId> = pending
+                .into_iter()
+                .filter(|&nid| js.doc.composed_root(nid) == root)
+                .collect();
+            if overflow {
+                for node in &js.doc.nodes {
+                    let nid = node.id;
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img")
+                        && js.doc.composed_root(nid) == root
+                    {
+                        imgs.push(nid);
+                    }
                 }
             }
             (imgs, js.has_changed_images())
         };
-        if !new_imgs.is_empty() || has_changed {
-            self.select_images(new_imgs);
+        if new_imgs.is_empty() && !has_changed {
+            return;
         }
+        // Attribute-driven changes are appended by `select_images` itself.
+        // Deduplicate so an image updated in the same tick is selected once.
+        new_imgs.sort_unstable();
+        new_imgs.dedup();
+        self.select_images(new_imgs);
     }
 
     pub fn doc(&self) -> Option<&Document> {

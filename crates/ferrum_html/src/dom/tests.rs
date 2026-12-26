@@ -196,3 +196,135 @@ fn bogus_comments_preserve_exact_child_order_in_templates_inner_html_and_subdocu
     assert_eq!(doc.as_element(sub_kids[2]).unwrap().tag_name, "div");
     assert!(matches!(&doc.nodes[sub_kids[3].0].kind, NodeKind::Comment(s) if s == "bar"));
 }
+
+#[test]
+fn image_queue_tracks_attachments_attributes_and_reused_slots() {
+    let mut doc = parse_html("<body><picture id=p><source srcset=/a></picture></body>");
+    let body = doc.body().unwrap();
+    let _ = doc.take_pending_images();
+
+    // A detached image is queued when it connects, not when allocated.
+    let img = doc.create_element("img", Namespace::Html, vec![]);
+    let detached_img = doc.create_element("img", Namespace::Html, vec![]);
+    let (pending, overflow) = doc.take_pending_images();
+    assert!(pending.is_empty() && !overflow);
+    doc.append_child(body, detached_img);
+    let (pending, overflow) = doc.take_pending_images();
+    assert_eq!(pending, vec![detached_img]);
+    assert!(!overflow);
+
+    // Inserting a subtree queues every image inside it.
+    let wrapper = doc.create_element("div", Namespace::Html, vec![]);
+    let nested = doc.create_element("img", Namespace::Html, vec![]);
+    doc.append_child(wrapper, nested);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "detached subtree must not queue on build-up");
+    doc.append_child(body, wrapper);
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![nested]);
+
+    // Attribute updates on img and on its picture source queue the image.
+    doc.set_attribute(img, "src", "/x.png");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![img]);
+    doc.remove_attribute(img, "src");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![img]);
+    let p = doc.get_element_by_id("p").unwrap();
+    let src = doc.children(p)[0];
+    doc.set_attribute(src, "srcset", "/b.png 2x");
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "picture has no img child yet");
+    let child_img = doc.create_element("img", Namespace::Html, vec![]);
+    doc.append_child(p, child_img);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.contains(&child_img), "attached picture img queued");
+    doc.set_attribute(src, "media", "(min-width:1px)");
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.contains(&child_img), "source change requeues picture img");
+
+    // Slot reuse: freeing an old image and allocating a new one at the same
+    // slot reports the new generation, never the stale id.
+    let stale = doc.create_element("img", Namespace::Html, vec![]);
+    let stale_slot = stale.slot();
+    let _ = doc.take_pending_images();
+    assert_eq!(doc.free_subtree(stale), vec![stale]);
+    let fresh = doc.create_element("img", Namespace::Html, vec![]);
+    assert_eq!(fresh.slot(), stale_slot);
+    assert_ne!(fresh, stale);
+    doc.append_child(body, fresh);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.contains(&fresh));
+    assert!(!pending.contains(&stale));
+    assert!(doc.contains(fresh));
+    assert!(!doc.contains(stale));
+
+    // Overflow asks the host for one full arena pass.
+    for _ in 0..=PENDING_IMAGE_CAP {
+        let extra = doc.create_element("img", Namespace::Html, vec![]);
+        doc.append_child(body, extra);
+    }
+    let (_, overflow) = doc.take_pending_images();
+    assert!(overflow);
+    let (_, overflow) = doc.take_pending_images();
+    assert!(!overflow, "overflow flag resets after one drain");
+}
+
+#[test]
+fn node_id_encoding_order_and_number_roundtrip_are_unchanged_by_hash_mixing() {
+    let id = NodeId::from_slot(7, 3);
+    assert_eq!(id.slot(), 7);
+    assert_eq!(id.generation(), 3);
+    assert_eq!(
+        id.0,
+        ((7usize & NODE_ID_MASK) << NODE_ID_HALF_BITS) | 3
+    );
+    // Ordering still follows the packed token (slot-major for equal generations).
+    assert!(NodeId::from_slot(2, 1) > NodeId::from_slot(1, 1));
+    assert_eq!(
+        NodeId::from_slot(2, 1),
+        NodeId((2usize << NODE_ID_HALF_BITS) | 1)
+    );
+    // JavaScript stores NodeId.0 as an exact f64; that round-trip is intact.
+    let roundtrip = id.0 as f64 as usize;
+    assert_eq!(NodeId(roundtrip), id);
+}
+
+#[test]
+fn stale_id_writes_are_discarded_and_cannot_link_live_nodes() {
+    let mut doc = parse_html("<body><div id=live></div></body>");
+    let body = doc.body().unwrap();
+    let live = doc.get_element_by_id("live").unwrap();
+    let old = doc.create_text("old");
+    let old_slot = old.slot();
+    assert_eq!(doc.free_subtree(old), vec![old]);
+
+    // Writes through a stale handle land in a throwaway tombstone sink; the
+    // immutable dead view never sees them and live nodes stay untouched.
+    doc.nodes[old.0].parent = Some(body);
+    doc.nodes[old.0].next_sibling = Some(live);
+    doc.nodes[old.0].first_child = Some(live);
+    doc.nodes[old.0].owner_doc = live;
+    assert_eq!(doc.nodes[old.0].parent, None);
+    assert_eq!(doc.nodes[old.0].next_sibling, None);
+    assert_eq!(doc.nodes[old.0].first_child, None);
+    assert_eq!(doc.nodes[old.0].owner_doc, NodeId::ROOT);
+    // An unrelated stale token must not observe those writes either.
+    assert_eq!(doc.nodes[usize::MAX].parent, None);
+    assert_eq!(doc.nodes[usize::MAX].first_child, None);
+    assert_eq!(doc.nodes[usize::MAX].next_sibling, None);
+    assert_eq!(doc.nodes[live.0].prev_sibling, None);
+    assert_eq!(doc.nodes[live.0].next_sibling, None);
+    assert_eq!(doc.nodes[body.0].first_child, Some(live));
+
+    // Reusing the slot starts from a clean node; the stale id cannot touch it.
+    let fresh = doc.create_text("fresh");
+    assert_eq!(fresh.slot(), old_slot);
+    assert_ne!(fresh, old);
+    assert!(doc.get(old).is_none());
+    assert_eq!(doc.nodes[fresh.0].parent, None);
+    assert_eq!(doc.nodes[fresh.0].first_child, None);
+    doc.nodes[old.0].first_child = Some(fresh);
+    assert_eq!(doc.nodes[fresh.0].first_child, None);
+    assert_eq!(doc.nodes[old.0].first_child, None);
+}

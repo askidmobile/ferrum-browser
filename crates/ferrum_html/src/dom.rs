@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,8 +36,33 @@ mod tests;
 /// half the arena slot, so a slot reused after collection never matches an
 /// older handle. Both halves fit in a single `usize` (and in an exact IEEE-754
 /// double through the existing JavaScript/wire numeric round-trips).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
+
+/// Mixes the packed slot/generation token before it reaches the hasher.
+///
+/// The arena packs `slot << 26 | generation`, and nearly every live node uses
+/// generation 1, so the low 26 bits of `NodeId.0` are identical for all of
+/// them. Multiply-only hashers such as `FxHasher` are bijective modulo 2^k on
+/// the low k bits, which collapses every table keyed by `NodeId` into a single
+/// probe chain. A SplitMix64-style finalizer brings the slot bits down into
+/// every output bit while remaining a deterministic function of `NodeId.0`
+/// (so it stays consistent with `Eq`).
+#[inline]
+fn mix_node_id(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+impl std::hash::Hash for NodeId {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(mix_node_id(self.0 as u64));
+    }
+}
 
 const NODE_ID_HALF_BITS: u32 = if usize::BITS > 52 { 26 } else { usize::BITS / 2 };
 const NODE_ID_MASK: usize = (1usize << NODE_ID_HALF_BITS) - 1;
@@ -72,7 +97,14 @@ impl NodeId {
 #[derive(Debug, Clone)]
 pub struct NodeArena {
     slots: Vec<NodeSlot>,
+    /// Read-only tombstone returned by `Index` for stale tokens. It is never
+    /// mutated, so a stale read can never observe links written elsewhere.
     dead: Node,
+    /// Write sink for `IndexMut` on stale tokens. It is reset before every
+    /// such access and never exposed through `Index`, so writes through a
+    /// stale id are discarded instead of mutating shared state or linking live
+    /// nodes together.
+    scratch: Node,
     live: usize,
 }
 
@@ -123,6 +155,7 @@ impl NodeArena {
                 node: root,
             }],
             dead: dead_node(),
+            scratch: dead_node(),
             live: 1,
         }
     }
@@ -237,7 +270,11 @@ impl std::ops::IndexMut<usize> for NodeArena {
         if valid {
             &mut self.slots[id.slot()].node
         } else {
-            &mut self.dead
+            // Stale writes are dropped: restore the canonical tombstone before
+            // handing out the sink so no previous stale write can leak into
+            // this access or reach live nodes through a shared `dead` node.
+            self.scratch = dead_node();
+            &mut self.scratch
         }
     }
 }
@@ -972,6 +1009,22 @@ pub struct Document {
     pub pi_targets: HashMap<NodeId, String>,
     /// One-based line and UTF-16 column immediately after a script start tag.
     pub script_positions: HashMap<NodeId, (u32, u32)>,
+    /// `<img>` elements allocated since the host last drained this queue.
+    /// Entries are full `NodeId`s, so a reused slot arrives with its new
+    /// generation and is never confused with the node that previously owned
+    /// the slot.
+    pending_images: Vec<NodeId>,
+    /// Set when `pending_images` reached its cap; the host then does one
+    /// whole-arena pass to pick up images the bounded queue could not hold.
+    pending_images_overflow: bool,
+}
+
+/// Cap for `Document::pending_images`; keeps detached-probe churn bounded.
+const PENDING_IMAGE_CAP: usize = 4096;
+
+#[inline]
+fn attr_named_any(name: &str, names: &[&str]) -> bool {
+    names.iter().any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 impl Default for Document {
@@ -1025,6 +1078,8 @@ impl Document {
             cdata_nodes: Default::default(),
             pi_targets: HashMap::new(),
             script_positions: HashMap::new(),
+            pending_images: Vec::new(),
+            pending_images_overflow: false,
         }
     }
 
@@ -1361,6 +1416,139 @@ impl Document {
         id
     }
 
+    /// Drains the `<img>` elements allocated since the previous call.
+    /// Returns `(ids, overflow)`: `overflow` asks the host to fall back to one
+    /// whole-arena pass because the bounded queue could not hold every new
+    /// image. Reused slots appear as new ids with their fresh generation.
+    pub fn take_pending_images(&mut self) -> (Vec<NodeId>, bool) {
+        let ids = std::mem::take(&mut self.pending_images);
+        let overflow = std::mem::take(&mut self.pending_images_overflow);
+        (ids, overflow)
+    }
+
+    fn note_image_candidate(&mut self, id: NodeId) {
+        if self.pending_images.len() < PENDING_IMAGE_CAP {
+            self.pending_images.push(id);
+        } else {
+            self.pending_images_overflow = true;
+        }
+    }
+
+    /// Queues every `<img>` in the shadow-including subtree rooted at `root`
+    /// once that subtree is attached to this document. Detached build-ups are
+    /// re-examined here when they later connect; deleted slots are ignored by
+    /// generation when the host drains the queue.
+    fn note_attached_images(&mut self, root: NodeId) {
+        let Some(node) = self.nodes.get(root.0) else {
+            return;
+        };
+        let root_is_img = matches!(&node.kind, NodeKind::Element(el) if el.tag_name == "img");
+        let has_children = node.first_child.is_some() || self.shadow_root(root).is_some();
+        // O(1) reject for the overwhelming majority of appends (text, divs,
+        // parser leaves built while detached, ...).
+        if !root_is_img && !has_children {
+            return;
+        }
+        // Reject detached build-up (parser fragments, template contents, DOM
+        // assembled before insertion) before walking anything.
+        if self.composed_root(root) != self.root() {
+            return;
+        }
+        if !has_children {
+            self.note_image_candidate(root);
+            return;
+        }
+        for id in self.subtree_images(root) {
+            self.note_image_candidate(id);
+        }
+    }
+
+    fn subtree_images(&self, root: NodeId) -> Vec<NodeId> {
+        let Some(node) = self.nodes.get(root.0) else {
+            return Vec::new();
+        };
+        let root_is_img = matches!(&node.kind, NodeKind::Element(el) if el.tag_name == "img");
+        let shadow = self.shadow_root(root);
+        if !root_is_img && node.first_child.is_none() && shadow.is_none() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        if root_is_img {
+            found.push(root);
+        }
+        let mut stack = Vec::new();
+        if let Some(shadow) = shadow {
+            stack.push(shadow);
+        }
+        let mut child = node.first_child;
+        while let Some(cid) = child {
+            stack.push(cid);
+            child = self.nodes.get(cid.0).and_then(|n| n.next_sibling);
+        }
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(id.0) else {
+                continue;
+            };
+            if matches!(&n.kind, NodeKind::Element(el) if el.tag_name == "img") {
+                found.push(id);
+            }
+            let mut c = n.first_child;
+            while let Some(cid) = c {
+                stack.push(cid);
+                c = self.nodes.get(cid.0).and_then(|x| x.next_sibling);
+            }
+            if let Some(shadow) = self.shadow_root(id) {
+                stack.push(shadow);
+            }
+        }
+        found
+    }
+
+    /// Re-queues the `<img>` children of a `<picture>` whose source list
+    /// changed through a structural mutation.
+    fn note_picture_candidates(&mut self, parent: NodeId) {
+        if !self
+            .as_element(parent)
+            .is_some_and(|el| el.tag_name == "picture")
+        {
+            return;
+        }
+        let kids = self.children(parent);
+        let mut found = Vec::new();
+        for kid in kids {
+            if self
+                .as_element(kid)
+                .is_some_and(|el| el.tag_name == "img")
+            {
+                found.push(kid);
+            }
+        }
+        for id in found {
+            self.note_image_candidate(id);
+        }
+    }
+
+    /// Queues image work for attribute updates that affect source selection:
+    /// `<img>` src/srcset/sizes/loading/crossorigin and `<source>` entries of
+    /// a `<picture>` (srcset/sizes/media/type).
+    fn note_image_attr_change(&mut self, node: NodeId, name: &str) {
+        let (is_img, is_source) = match self.as_element(node) {
+            Some(el) if el.tag_name == "img" => (true, false),
+            Some(el) if el.tag_name == "source" => (false, true),
+            _ => return,
+        };
+        if is_img {
+            if attr_named_any(name, &["src", "srcset", "sizes", "loading", "crossorigin"]) {
+                self.note_image_candidate(node);
+            }
+        } else if is_source
+            && attr_named_any(name, &["srcset", "sizes", "media", "type"])
+            && let Some(parent) = self.nodes.get(node.0).and_then(|n| n.parent)
+        {
+            self.note_picture_candidates(parent);
+        }
+    }
+
     /// Frees a detached subtree whose nodes are no longer reachable from
     /// script or runtime tables. The main root and attached nodes are
     /// rejected; detached child documents may be reclaimed with their tree.
@@ -1416,6 +1604,7 @@ impl Document {
         self.pi_targets.retain(|id, _| !freed.contains(id));
         self.script_positions.retain(|id, _| !freed.contains(id));
         self.tree_mutations.retain(|id, _| !freed.contains(id));
+        self.pending_images.retain(|id| !freed.contains(id));
         if let Some(table) = &mut self.id_index {
             table.retain(|_, entry| !freed.contains(&entry.first));
         }
@@ -1606,6 +1795,7 @@ impl Document {
             let subtree = self.including_shadow(child);
             self.modal_dialogs.retain(|id| !subtree.contains(id));
         }
+        self.note_picture_candidates(parent_id);
         self.mark_tree_dirty_for(parent_id);
     }
 
@@ -1647,6 +1837,8 @@ impl Document {
         self.child_record(parent, child, true);
         self.id_index_attached(child, true);
         self.mark_tree_dirty_for(parent);
+        self.note_attached_images(child);
+        self.note_picture_candidates(parent);
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
@@ -1696,6 +1888,8 @@ impl Document {
         self.child_record(parent, new_child, true);
         self.id_index_attached(new_child, false);
         self.mark_tree_dirty_for(parent);
+        self.note_attached_images(new_child);
+        self.note_picture_candidates(parent);
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
@@ -2309,6 +2503,7 @@ impl Document {
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
+        self.note_image_attr_change(node, &canonical);
     }
 
     pub fn remove_attribute(&mut self, node: NodeId, name: &str) {
@@ -2368,6 +2563,7 @@ impl Document {
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
+        self.note_image_attr_change(node, &canonical);
     }
 
     pub fn set_cssom_style(
@@ -2494,6 +2690,9 @@ impl Document {
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
+        if ns.is_none() {
+            self.note_image_attr_change(node, local);
+        }
         stored_qname
     }
 
@@ -2554,6 +2753,9 @@ impl Document {
             self.id_generation = self.dirty_generation;
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
+        }
+        if ns.is_none() {
+            self.note_image_attr_change(node, local_name);
         }
         Some((old_qname, old_val))
     }

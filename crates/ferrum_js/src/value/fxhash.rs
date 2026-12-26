@@ -124,7 +124,8 @@ pub fn fx_hash_set_with_capacity<K>(cap: usize) -> FxHashSet<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::hash::Hasher;
+    use ferrum_html::NodeId;
+    use std::hash::{Hash, Hasher};
 
     #[test]
     fn mix_address_spreads_aligned_pointer_keys() {
@@ -159,5 +160,91 @@ mod tests {
                 .collect();
             assert_eq!(unique.len(), 4096, "mix must stay injective on 64-bit");
         }
+    }
+
+    fn buckets_for(
+        keys: impl Iterator<Item = NodeId>,
+        masks: &[usize],
+    ) -> Vec<Vec<u32>> {
+        let mut counts: Vec<Vec<u32>> = masks.iter().map(|m| vec![0u32; *m]).collect();
+        for id in keys {
+            let mut h = FxHasher::default();
+            id.hash(&mut h);
+            let hash = h.finish() as usize;
+            for (counts, mask) in counts.iter_mut().zip(masks) {
+                counts[hash & (*mask - 1)] += 1;
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn node_id_fx_hash_is_uniform_across_slots_and_generations() {
+        const N: usize = 50_000;
+        // Fresh arena nodes share generation 1; the old derived Hash only
+        // wrote the raw `slot << 26 | 1` token, so a multiply-only hasher
+        // collapsed all of them onto one low-bit bucket.
+        let counts = buckets_for(
+            (1..=N).map(|slot| NodeId::from_slot(slot, 1)),
+            &[1024, 16],
+        );
+        for (counts, mask) in counts.iter().zip([1024usize, 16usize]) {
+            let occupied = counts.iter().filter(|&&count| count > 0).count();
+            let max = counts.iter().copied().max().unwrap_or(0);
+            assert!(
+                occupied * 4 >= mask * 3,
+                "NodeId hashes only reach {occupied}/{mask} low-bit buckets"
+            );
+            let mean = N / mask;
+            assert!(
+                max <= mean * 8,
+                "NodeId hash bucket overloaded: max {max} vs mean {mean} ({mask} buckets)"
+            );
+        }
+
+        // Slot reuse produces different generations for the same slot; they
+        // must not collide with the previous generation either.
+        let mut hashes = Vec::new();
+        for generation in 1..=16 {
+            let mut h = FxHasher::default();
+            NodeId::from_slot(7, generation).hash(&mut h);
+            hashes.push(h.finish());
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 16, "generation must reach the hash");
+    }
+
+    #[test]
+    fn node_id_fx_hash_map_handles_50k_inserts_and_lookups() {
+        const N: usize = 50_000;
+        let ids: Vec<NodeId> = (1..=N).map(|slot| NodeId::from_slot(slot, 1)).collect();
+        let start = std::time::Instant::now();
+        let mut map: FxHashMap<NodeId, u32> = fx_hash_map_with_capacity(N);
+        for (index, &id) in ids.iter().enumerate() {
+            map.insert(id, index as u32);
+        }
+        assert_eq!(map.len(), N);
+        for (index, &id) in ids.iter().enumerate() {
+            assert_eq!(map.get(&id), Some(&(index as u32)));
+        }
+        // Composite keys such as `(NodeId, &'static str)` (dom_collections) and
+        // `(NodeId, String)` (node_listeners) hash the same promoted NodeId.
+        let mut composite: FxHashMap<(NodeId, &'static str), u32> =
+            fx_hash_map_with_capacity(N);
+        for (index, &id) in ids.iter().enumerate() {
+            composite.insert((id, "event"), index as u32);
+        }
+        for (index, &id) in ids.iter().enumerate() {
+            assert_eq!(composite.get(&(id, "event")), Some(&(index as u32)));
+        }
+        let elapsed = start.elapsed();
+        // Generous cap: the uniform distribution above is the deterministic
+        // guard against the old quadratic probe chain; this only catches a
+        // catastrophic regression in a debug test build.
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "50k NodeId inserts/lookups took {elapsed:?}"
+        );
     }
 }

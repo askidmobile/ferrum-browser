@@ -4895,8 +4895,12 @@ pub(crate) fn install_document_prototype_methods(
 }
 
 fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
+    // Associate the implementation with its document's DOM wrapper rather than
+    // a bare number so GC traces the edge `implementation -> document` and a
+    // detached sub-document cannot be finalized while its implementation lives.
+    let assoc_ref = wrap_dom_node(rt, assoc_doc);
     let impl_obj = rt.alloc_plain_obj();
-    rt.set_hidden(impl_obj, "@@doc", JsVal::Number(assoc_doc.0 as f64));
+    rt.set_hidden(impl_obj, "@@doc", assoc_ref);
     rt.set_native_method(impl_obj, "hasFeature", |_, _, _| Ok(JsVal::Bool(true)));
     rt.set_native_method(impl_obj, "createDocumentType", |rt, this, args| {
         if args.len() < 3 {
@@ -4905,10 +4909,7 @@ fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
         let owner_doc = match this {
             JsVal::Object(o) => rt
                 .get_hidden(o, "@@doc")
-                .and_then(|v| match v {
-                    JsVal::Number(n) if n >= 0.0 => Some(NodeId(n as usize)),
-                    _ => None,
-                })
+                .and_then(|v| unwrap_dom_node(rt, &v))
                 .filter(|&d| rt.doc.contains(d))
                 .unwrap_or_else(|| rt.current_doc_root()),
             _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
