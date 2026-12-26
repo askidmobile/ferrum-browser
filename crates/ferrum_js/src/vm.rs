@@ -9757,11 +9757,18 @@ impl JsRuntime {
         // `fn.call(thisArg, ...args)` is the dominant form in libraries such
         // as jQuery. Forward the small argument list directly instead of
         // parking it in `free_args` and taking another trampoline round trip.
-        if let ObjectKind::Function(JsFunction::Forward(Forward::Call)) =
-            &self.heap[id.0].kind
+        // This duplicates the `Forward::Call` branch of `forward_call`
+        // (keep both in sync) without allocating the trampoline frame: the
+        // same caller-relative call depth is kept and `check_budget` runs
+        // before the target, but the profiler does not see a separate span
+        // for the forwarding call itself.
+        if self.heap[id.0].realm == self.realms.current
+            && let ObjectKind::Function(JsFunction::Forward(Forward::Call)) =
+                &self.heap[id.0].kind
             && let JsVal::Object(target) = receiver
             && self.is_callable(target)
         {
+            self.check_budget()?;
             let this_arg = vals.first().cloned().unwrap_or(JsVal::Undefined);
             let rest = vals.get(1..).unwrap_or(&[]);
             return self.call_function(target, this_arg, rest);

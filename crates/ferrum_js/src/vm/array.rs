@@ -364,7 +364,7 @@ fn move_items(
 /// Append to a dense intrinsic array in place when no own descriptor or
 /// prototype link can observe or intercept the new indices. Returns `None`
 /// for any exotic shape and preserves the generic property path.
-fn dense_push(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal], n: usize) -> Option<ValueResult> {
+fn dense_push(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal], n: usize) -> Option<JsVal> {
     let JsVal::Object(id) = this else {
         return None;
     };
@@ -388,9 +388,10 @@ fn dense_push(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal], n: usize) -> Opt
         {
             return None;
         }
-        // Inherited accessors and non-writable data properties intercept or
-        // reject the new index. Writable data properties are shadowed by the
-        // own element, exactly like the generic set path.
+        // OrdinarySet inspects the prototype chain only up to the first own
+        // property: an inherited accessor or non-writable data property
+        // intercepts or rejects the new index, while a writable data property
+        // is shadowed by the own element created on the receiver.
         let proto = o.proto();
         for i in n..end {
             let key = i.to_string();
@@ -401,10 +402,11 @@ fn dense_push(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal], n: usize) -> Opt
                 if !matches!(p.kind, ObjectKind::Ordinary | ObjectKind::Array(_)) {
                     return None;
                 }
-                if let Some(slot) = rt.own_slot(pid, &key)
-                    && (slot.accessor || !slot.writable)
-                {
-                    return None;
+                if let Some(slot) = rt.own_slot(pid, &key) {
+                    if slot.accessor || !slot.writable {
+                        return None;
+                    }
+                    break;
                 }
                 depth += 1;
                 if depth > 256 {
@@ -421,7 +423,7 @@ fn dense_push(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal], n: usize) -> Opt
     for value in args {
         items.push_value(value.clone());
     }
-    Some(Ok(JsVal::Number(end as f64)))
+    Some(JsVal::Number(end as f64))
 }
 fn push(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let this = receiver(rt, this)?;
@@ -430,8 +432,8 @@ fn push(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     if end > 9_007_199_254_740_991 {
         return Err(rt.throw_str("TypeError: array is too long"));
     }
-    if let Some(result) = dense_push(rt, &this, args, n) {
-        return result;
+    if let Some(length) = dense_push(rt, &this, args, n) {
+        return Ok(length);
     }
     for (i, v) in args.iter().enumerate() {
         write(rt, &this, n + i, Some(v.clone()))?;

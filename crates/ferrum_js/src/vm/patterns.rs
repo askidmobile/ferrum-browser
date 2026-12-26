@@ -238,7 +238,9 @@ pub(super) fn is_regex(rt: &mut JsRuntime, v: &JsVal) -> Result<bool, JsVal> {
         return Ok(false);
     };
     // Intrinsic RegExp with the untouched built-in @@match hook is a regexp
-    // without reading through the full property dispatch path.
+    // without reading through the full property dispatch path. Function
+    // pointer identity (`fn_addr_eq`) distinguishes the intrinsic hook from
+    // a user replacement.
     let obj = &rt.heap[id.0];
     if matches!(obj.kind, ObjectKind::Regex { .. })
         && obj.proto() == Some(rt.regexp_proto)
@@ -489,6 +491,8 @@ fn builtin_flags(rt: &JsRuntime, this: &JsVal) -> Option<JsString> {
                 (expected, 2u16 << i)
             }
         };
+        // Native entry point identity (`fn_addr_eq`) catches replaced
+        // prototype accessors while allowing accessor pairs to be shared.
         let is_builtin = slot.accessor
             && slot.getter().is_some_and(|getter| {
                 matches!(
