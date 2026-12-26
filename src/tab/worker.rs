@@ -3653,7 +3653,21 @@ impl Tab {
         if let Some(c) = &self.worker {
             c.configure(|v| v.dark = dark);
         }
-        self.dark_mode = dark;
+        if self.dark_mode == dark {
+            return;
+        }
+        if self.worker.is_some() {
+            // The worker owns layout and media-query discovery for this tab;
+            // record the theme and drop any host-side scan keys so a later
+            // in-process pass (if the worker goes away) cannot reuse them.
+            self.dark_mode = dark;
+            self.reset_scan_caches();
+            return;
+        }
+        // In-process tabs follow the same invalidation as `set_dark_mode`:
+        // media-query driven `<picture><source media>` / `<link media>`
+        // discovery must rerun and child frames must follow the theme.
+        self.set_dark_mode(dark);
     }
     pub(crate) fn change_reduced_motion(&mut self, reduced: bool) {
         if let Some(c) = &self.worker {

@@ -1457,8 +1457,12 @@ impl Document {
     /// through shadow-root host links. Template contents are inert: the
     /// template element itself never gets flagged so its images never render
     /// or enter the queue until adopted. Stops at an already-flagged ancestor.
+    /// The walk is bounded by the arena size (plus one for a host link) so a
+    /// malformed parent cycle cannot spin, while valid ancestor chains deeper
+    /// than any fixed cutoff are still fully marked.
     fn mark_img_subtree(&mut self, mut node: NodeId) {
         let mut steps = 0usize;
+        let limit = self.nodes.slot_len().saturating_add(1);
         loop {
             if matches!(
                 self.nodes.get(node.0).map(|n| &n.kind),
@@ -1474,7 +1478,7 @@ impl Document {
             }
             n.img_subtree = true;
             steps += 1;
-            if steps > 1024 {
+            if steps >= limit {
                 return;
             }
             let next = self
