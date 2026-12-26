@@ -121,6 +121,15 @@ fn detach_node(rt: &mut JsRuntime, node: NodeId) {
         return;
     }
     crate::frames::live::detach_in_mirror(rt, node);
+    detach_node_local(rt, node);
+}
+
+/// Detaches `node` from the local document only. Used when the mirror already
+/// handled the same removal inside the single-turn merge helper.
+fn detach_node_local(rt: &mut JsRuntime, node: NodeId) {
+    if rt.doc.nodes[node.0].parent.is_none() {
+        return;
+    }
     notify_dom_pre_remove(rt, node);
     rt.doc.detach(node);
     rt.dom_mutated = true;
@@ -237,10 +246,9 @@ fn adjust_live_ranges_for_split(
     node_index: usize,
     offset: usize,
 ) {
-    let released = &rt.free_ranges;
     let mut changed = Vec::new();
     for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
-        if released.contains(&range_idx) {
+        if r.released {
             continue;
         }
         let mut moved = false;
@@ -279,10 +287,9 @@ fn adjust_live_ranges_for_normalize(
     node_index: usize,
     previous_len: usize,
 ) {
-    let released = &rt.free_ranges;
     let mut changed = Vec::new();
     for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
-        if released.contains(&range_idx) {
+        if r.released {
             continue;
         }
         let mut moved = false;
@@ -370,11 +377,20 @@ fn normalize(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
         let data = node_data(rt, node);
         // 1. Append node's data to the *previous* Text node (keep the first
         //    node of a run). This queues the characterData record first.
-        replace_data_with_mirror(rt, previous, previous_len, 0, &data)?;
-        // 2. Move live range boundaries per DOM Standard before removal.
+        replace_data_raw(rt, previous, previous_len, 0, &data, false)?;
+        // 2. Mirrored child documents get the same merge (append + range remap
+        //    + removal) in one turn, so their live ranges move to the surviving
+        //    Text node instead of collapsing to the parent boundary. Outside a
+        //    mirror this is a no-op.
+        let mirrored = crate::frames::live::merge_text_in_mirror(rt, previous, node, &data);
+        // 3. Move live range boundaries per DOM Standard before removal.
         adjust_live_ranges_for_normalize(rt, node, previous, parent, node_index, previous_len);
-        // 3. Remove the merged node (queues the childList record).
-        detach_node(rt, node);
+        // 4. Remove the merged node (queues the childList record).
+        if mirrored {
+            detach_node_local(rt, node);
+        } else {
+            detach_node(rt, node);
+        }
         changed = true;
     }
     if changed {

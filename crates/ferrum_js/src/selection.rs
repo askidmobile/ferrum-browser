@@ -226,22 +226,17 @@ fn set_range(
     let reusable = old.filter(|&ri| owns && !exposed && ri < rt.ranges.len());
     let new_idx = match reusable {
         Some(ri) => {
-            rt.ranges[ri] = RangeState {
+            rt.ranges[ri] = RangeState::new(
                 start_container,
                 start_offset,
                 end_container,
                 end_offset,
-            };
+            );
             ri
         }
         None => alloc_range(
             rt,
-            RangeState {
-                start_container,
-                start_offset,
-                end_container,
-                end_offset,
-            },
+            RangeState::new(start_container, start_offset, end_container, end_offset),
         ),
     };
     if old != Some(new_idx) {
@@ -777,10 +772,12 @@ pub(crate) fn notify_range_changed(rt: &mut JsRuntime, range_idx: usize) {
     }
 }
 
-/// Fires queued `selectionchange` events (one task per document) from the
-/// host task loop. A listener that changes the selection while an event is
-/// being dispatched queues that document again for a later task, never
-/// recursing into the current dispatch.
+/// Fires one queued `selectionchange` event (one document per task) from the
+/// host task loop. The document is removed from the queue right before its
+/// event is dispatched — clearing the per-document "scheduled" flag — so a
+/// listener that changes that same selection queues a *later* task instead of
+/// recursing, while changes in a document still waiting in the tail coalesce
+/// into its already-queued event rather than producing a second one.
 pub(crate) fn dispatch_task(rt: &mut JsRuntime) -> bool {
     if rt.pending_selectionchange.is_empty()
         || rt.call_depth != 0
@@ -788,43 +785,61 @@ pub(crate) fn dispatch_task(rt: &mut JsRuntime) -> bool {
     {
         return false;
     }
-    let docs = std::mem::take(&mut rt.pending_selectionchange);
-    let mut fired = false;
-    for (i, doc_root) in docs.iter().copied().enumerate() {
-        if crate::interrupt::requested()
-            || (fired && crate::interrupt::yield_requested())
-        {
-            let mut rest = docs[i..].to_vec();
-            for doc_root in rt.pending_selectionchange.drain(..) {
-                if !rest.contains(&doc_root) {
-                    rest.push(doc_root);
-                }
-            }
-            rt.pending_selectionchange = rest;
-            break;
-        }
-        if !rt
+    let mut doc_root = None;
+    while !rt.pending_selectionchange.is_empty() {
+        let candidate = rt.pending_selectionchange.remove(0);
+        if rt
             .doc
             .nodes
-            .get(doc_root.0)
+            .get(candidate.0)
             .is_some_and(|n| matches!(n.kind, NodeKind::Document))
         {
+            doc_root = Some(candidate);
+            break;
+        }
+    }
+    let Some(doc_root) = doc_root else {
+        return false;
+    };
+    dispatch_dom_event(
+        rt,
+        Some(doc_root),
+        DomEventInit {
+            event_type: String::from("selectionchange"),
+            bubbles: false,
+            cancelable: false,
+            synthetic: false,
+            ..Default::default()
+        },
+    );
+    true
+}
+
+/// Drops selection state owned by a document whose realm or mirrored frame is
+/// torn down. Without this the `SelectionState.doc_root` (and an owned range
+/// slot) keep pinning the detached document root in `collect_live_dom_nodes`
+/// and leak the range slot.
+pub(crate) fn discard_document(rt: &mut JsRuntime, doc_root: NodeId) {
+    rt.pending_selectionchange.retain(|doc| *doc != doc_root);
+    let mut released = Vec::new();
+    for idx in 0..rt.selections.len() {
+        if rt.selections[idx].doc_root != Some(doc_root) {
             continue;
         }
-        dispatch_dom_event(
-            rt,
-            Some(doc_root),
-            DomEventInit {
-                event_type: String::from("selectionchange"),
-                bubbles: false,
-                cancelable: false,
-                synthetic: false,
-                ..Default::default()
-            },
-        );
-        fired = true;
+        let owns = rt.selections[idx].owns_range;
+        if let Some(ri) = rt.selections[idx].range_idx
+            && owns
+        {
+            released.push(ri);
+        }
+        clear_range_hidden(rt, idx);
+        rt.selections[idx] = SelectionState::empty(None);
     }
-    fired
+    for ri in released {
+        if !rt.selections.iter().any(|s| s.range_idx == Some(ri)) {
+            release_range(rt, ri);
+        }
+    }
 }
 
 /// Snapshot of the live selection range for `doc_root`, if it has one.
@@ -876,6 +891,10 @@ pub(crate) fn set_document_range(
 /// live ranges/selections that reference arena slots reclaimed by GC, and
 /// releases range slots no live `Range` wrapper or selection references so
 /// they can be reused.
+///
+/// The sweep is O(live ranges), not O(heap): live `Range` wrappers are tracked
+/// per slot in `JsRuntime::range_wrappers` (object ids collected from the
+/// mark phase's `marked` bitset), so no heap walk is needed to remap them.
 pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
     for st in &mut rt.selections {
         let wrapper_alive = st
@@ -890,6 +909,11 @@ pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
         }
     }
     if rt.ranges.is_empty() {
+        for st in &mut rt.selections {
+            st.range_idx = None;
+            st.owns_range = false;
+            st.backward = false;
+        }
         rt.free_ranges.clear();
         rt.range_wrappers.clear();
         return;
@@ -901,13 +925,17 @@ pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
     let stale: Vec<bool> = rt
         .ranges
         .iter()
-        .map(|r| !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container))
+        .map(|r| {
+            r.released
+                || !rt.doc.contains(r.start_container)
+                || !rt.doc.contains(r.end_container)
+        })
         .collect();
     let mut detached_selections = Vec::new();
     for (idx, st) in rt.selections.iter_mut().enumerate() {
         if st
             .range_idx
-            .is_some_and(|ri| stale.get(ri).copied().unwrap_or(false))
+            .is_some_and(|ri| stale.get(ri).copied().unwrap_or(true))
         {
             st.range_idx = None;
             st.owns_range = false;
@@ -927,16 +955,26 @@ pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
     // `getRangeAt` exposed them) are dropped and the remaining slots are
     // compacted so later mutations only walk live ranges.
     let mut owned = vec![false; rt.ranges.len()];
-    let mut live_wrappers: FxHashMap<usize, u32> = fx_hash_map();
-    rt.heap.for_each_live(|slot, obj| {
-        if marked.get(slot).copied().unwrap_or(false)
-            && let ObjectKind::DomRange(ri) = &obj.kind
-            && let Some(flag) = owned.get_mut(*ri)
-        {
-            *flag = true;
-            *live_wrappers.entry(*ri).or_insert(0) += 1;
+    let wrappers = std::mem::take(&mut rt.range_wrappers);
+    let mut live_wrappers: FxHashMap<usize, Vec<ObjId>> = fx_hash_map();
+    let mut wrapper_objects: Vec<(ObjId, usize)> = Vec::new();
+    for (old_idx, ids) in wrappers {
+        if old_idx >= rt.ranges.len() {
+            continue;
         }
-    });
+        let kept: Vec<ObjId> = ids
+            .into_iter()
+            .filter(|oid| marked.get(oid.0).copied().unwrap_or(false))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        owned[old_idx] = true;
+        for &oid in &kept {
+            wrapper_objects.push((oid, old_idx));
+        }
+        live_wrappers.insert(old_idx, kept);
+    }
     for st in &rt.selections {
         if let Some(ri) = st.range_idx
             && let Some(flag) = owned.get_mut(ri)
@@ -952,22 +990,24 @@ pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
         }
         remap[old_idx] = Some(compacted.len());
         if stale[old_idx] {
-            compacted.push(RangeState {
-                start_container: NodeId::ROOT,
-                start_offset: 0,
-                end_container: NodeId::ROOT,
-                end_offset: 0,
-            });
+            compacted.push(RangeState::new(
+                NodeId::ROOT,
+                0,
+                NodeId::ROOT,
+                0,
+            ));
         } else {
-            compacted.push(rt.ranges[old_idx].clone());
+            let mut state = rt.ranges[old_idx].clone();
+            state.released = false;
+            compacted.push(state);
         }
     }
     rt.ranges = compacted;
     rt.free_ranges.clear();
     rt.range_wrappers.clear();
-    for (old_idx, count) in live_wrappers {
+    for (old_idx, ids) in live_wrappers {
         if let Some(Some(new_idx)) = remap.get(old_idx).copied() {
-            rt.range_wrappers.insert(new_idx, count);
+            rt.range_wrappers.insert(new_idx, ids);
         }
     }
     for st in &mut rt.selections {
@@ -980,12 +1020,69 @@ pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
         }
     }
     // Rewrite indices stored in live `Range` wrappers to the compacted slots.
-    // Unmarked wrappers are recycled in the same GC pass and may be skipped.
-    for obj in rt.heap.iter_mut() {
-        if let ObjectKind::DomRange(old_idx) = &obj.kind
-            && let Some(Some(new_idx)) = remap.get(*old_idx).copied()
+    // Unmarked wrappers are recycled in the same GC pass and were dropped above.
+    for (oid, old_idx) in wrapper_objects {
+        if let Some(Some(new_idx)) = remap.get(old_idx).copied()
+            && let ObjectKind::DomRange(idx) = &mut rt.heap[oid.0].kind
         {
-            obj.kind = ObjectKind::DomRange(new_idx);
+            *idx = new_idx;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+
+    #[test]
+    fn iframe_teardown_discards_host_created_selection_state() {
+        let mut rt = JsRuntime::new(
+            parse_html("<!doctype html><html><body><iframe id='f'></iframe></body></html>"),
+            Url::parse("https://example.test/app/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.connect_initial_blank_iframes();
+        let frame = rt.doc.get_element_by_id("f").unwrap();
+        let doc_root = *rt.iframe_docs.get(&frame).unwrap();
+        let body = rt
+            .doc
+            .descendant_ids(doc_root)
+            .find(|&n| {
+                rt.doc
+                    .as_element(n)
+                    .is_some_and(|e| e.tag_name == "body")
+            })
+            .expect("blank iframe body");
+        let text = rt.doc.create_text("hello");
+        rt.doc.append_child(body, text);
+        // Host-created selection: state exists without any JS `Selection`
+        // wrapper object, so wrapper-based cleanup cannot notice it died.
+        let range_idx =
+            set_document_range(&mut rt, doc_root, text, 1, text, 4, false).expect("range");
+        assert!(rt
+            .selections
+            .iter()
+            .any(|s| s.doc_root == Some(doc_root) && s.wrapper.is_none()));
+        assert!(rt.pending_selectionchange.contains(&doc_root));
+        assert!(!rt.ranges[range_idx].released);
+
+        crate::dom_traversal_range::notify_dom_pre_remove(&mut rt, frame);
+        rt.doc.detach(frame);
+        assert!(
+            !rt.selections
+                .iter()
+                .any(|s| s.doc_root == Some(doc_root)),
+            "selection state for the discarded realm must be removed"
+        );
+        assert!(!rt.pending_selectionchange.contains(&doc_root));
+        assert!(rt.ranges.get(range_idx).is_none_or(|r| r.released));
+
+        rt.collect_garbage();
+        assert!(
+            !rt.doc.contains(doc_root),
+            "selection state must not pin the discarded document root"
+        );
     }
 }

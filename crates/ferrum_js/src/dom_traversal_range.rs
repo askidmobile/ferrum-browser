@@ -34,24 +34,45 @@ pub struct RangeState {
     pub start_offset: usize,
     pub end_container: NodeId,
     pub end_offset: usize,
+    /// True when this slot is on `JsRuntime::free_ranges` and holds no live
+    /// range. Hot mutation hooks check the flag instead of scanning the
+    /// free list.
+    pub released: bool,
 }
 
 impl RangeState {
-    /// Storage written into a released slot. `JsRuntime::free_ranges` tracks
-    /// which slots are free; this value only keeps the DOM arena collection
-    /// from pinning nodes through a dead range.
+    #[inline]
+    pub fn new(
+        start_container: NodeId,
+        start_offset: usize,
+        end_container: NodeId,
+        end_offset: usize,
+    ) -> Self {
+        Self {
+            start_container,
+            start_offset,
+            end_container,
+            end_offset,
+            released: false,
+        }
+    }
+
+    /// Storage written into a released slot. `released` is authoritative;
+    /// the rest only keeps the DOM arena collection from pinning nodes.
     pub(crate) const RELEASED: Self = Self {
         start_container: NodeId::ROOT,
         start_offset: 0,
         end_container: NodeId::ROOT,
         end_offset: 0,
+        released: true,
     };
 }
 
 /// Reserves a slot in `JsRuntime::ranges`, reusing a released one when any.
+/// Stale free-list entries above the trimmed length are skipped in O(1).
 pub(crate) fn alloc_range(rt: &mut JsRuntime, state: RangeState) -> usize {
     while let Some(idx) = rt.free_ranges.pop() {
-        if idx < rt.ranges.len() {
+        if idx < rt.ranges.len() && rt.ranges[idx].released {
             rt.ranges[idx] = state;
             return idx;
         }
@@ -65,28 +86,22 @@ pub(crate) fn alloc_range(rt: &mut JsRuntime, state: RangeState) -> usize {
 /// value is observable and must neither change underneath script nor be
 /// handed to another range.
 pub(crate) fn range_slot_exposed(rt: &JsRuntime, idx: usize) -> bool {
-    rt.range_wrappers.get(&idx).copied().unwrap_or(0) > 0
+    rt.range_wrappers.get(&idx).is_some_and(|ids| !ids.is_empty())
 }
 
 /// Releases an unused range slot so later ranges can reuse it instead of
 /// growing `JsRuntime::ranges` without bound.
 pub(crate) fn release_range(rt: &mut JsRuntime, idx: usize) {
-    if idx >= rt.ranges.len()
-        || rt.free_ranges.contains(&idx)
-        || range_slot_exposed(rt, idx)
-    {
+    if idx >= rt.ranges.len() || rt.ranges[idx].released || range_slot_exposed(rt, idx) {
         return;
     }
     rt.ranges[idx] = RangeState::RELEASED;
     rt.free_ranges.push(idx);
     // Drop trailing released slots so the vector only spans live ranges.
-    while !rt.ranges.is_empty() {
-        let last = rt.ranges.len() - 1;
-        if !rt.free_ranges.contains(&last) {
-            break;
-        }
+    // Their free-list entries stay as lazy holes that `alloc_range` skips
+    // whenever the index is no longer inside `ranges`.
+    while rt.ranges.last().is_some_and(|r| r.released) {
         rt.ranges.pop();
-        rt.free_ranges.retain(|&slot| slot != last);
     }
 }
 
@@ -286,10 +301,9 @@ pub fn notify_dom_pre_remove(rt: &mut JsRuntime, node: NodeId) {
     }
 
     // 2. WHATWG DOM §5.5 Live Range pre-removing steps
-    let released = &rt.free_ranges;
     let mut changed = Vec::new();
     for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
-        if released.contains(&range_idx) {
+        if r.released {
             continue;
         }
         let mut moved = false;
@@ -324,10 +338,9 @@ pub fn notify_dom_pre_remove(rt: &mut JsRuntime, node: NodeId) {
 
 /// Live DOM pre-insert hook: adjusts range offsets when inserting a node at `idx` in `parent`.
 pub fn notify_dom_post_insert(rt: &mut JsRuntime, parent: NodeId, idx: usize) {
-    let released = &rt.free_ranges;
     let mut changed = Vec::new();
     for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
-        if released.contains(&range_idx) {
+        if r.released {
             continue;
         }
         let mut moved = false;
@@ -362,10 +375,9 @@ pub fn notify_character_data_replace(
         return;
     }
     let end = offset.saturating_add(count);
-    let released = &rt.free_ranges;
     let mut changed = Vec::new();
     for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
-        if released.contains(&range_idx) {
+        if r.released {
             continue;
         }
         let mut moved = false;
@@ -776,19 +788,14 @@ fn tw_next_node(rt: &mut JsRuntime, idx: usize) -> Result<JsVal, JsVal> {
 // ============================================================================
 
 pub fn create_range(rt: &mut JsRuntime, doc_node: NodeId) -> JsVal {
-    let idx = alloc_range(rt, RangeState {
-        start_container: doc_node,
-        start_offset: 0,
-        end_container: doc_node,
-        end_offset: 0,
-    });
+    let idx = alloc_range(rt, RangeState::new(doc_node, 0, doc_node, 0));
     wrap_range(rt, idx)
 }
 
 fn wrap_range(rt: &mut JsRuntime, idx: usize) -> JsVal {
     let proto = rt.dom_interfaces["Range"];
     let produced = rt.alloc_obj(Some(proto), ObjectKind::DomRange(idx));
-    *rt.range_wrappers.entry(idx).or_insert(0) += 1;
+    rt.range_wrappers.entry(idx).or_default().push(produced);
     JsVal::Object(produced)
 }
 
@@ -904,12 +911,7 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
             return Err(throw_dom_exception(rt, 24, "INVALID_NODE_TYPE_ERR"));
         };
         let before = rt.ranges[idx].clone();
-        rt.ranges[idx] = RangeState {
-            start_container: p,
-            start_offset: ci,
-            end_container: p,
-            end_offset: ci + 1,
-        };
+        rt.ranges[idx] = RangeState::new(p, ci, p, ci + 1);
         if rt.ranges[idx] != before {
             crate::selection::notify_range_changed(rt, idx);
         }
@@ -925,12 +927,7 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         }
         let len = node_length(&rt.doc, node);
         let before = rt.ranges[idx].clone();
-        rt.ranges[idx] = RangeState {
-            start_container: node,
-            start_offset: 0,
-            end_container: node,
-            end_offset: len,
-        };
+        rt.ranges[idx] = RangeState::new(node, 0, node, len);
         if rt.ranges[idx] != before {
             crate::selection::notify_range_changed(rt, idx);
         }
@@ -1474,12 +1471,7 @@ fn range_surround_contents(rt: &mut JsRuntime, idx: usize, new_parent: NodeId) -
         crate::web_apis::process_connected_nodes(rt, c);
     }
     if let Some((p, ci)) = child_index_in_parent(&rt.doc, new_parent) {
-        rt.ranges[idx] = RangeState {
-            start_container: p,
-            start_offset: ci,
-            end_container: p,
-            end_offset: ci + 1,
-        };
+        rt.ranges[idx] = RangeState::new(p, ci, p, ci + 1);
     }
     Ok(())
 }
@@ -1697,12 +1689,10 @@ fn range_clone_or_extract(
                 let fp_clone = rt.doc.clone_node(fp, false);
                 rt.doc.append_child(frag, fp_clone);
                 let fp_len = node_length(&rt.doc, fp);
-                let sub_idx = alloc_range(rt, RangeState {
-                    start_container: original_start,
-                    start_offset: original_start_off,
-                    end_container: fp,
-                    end_offset: fp_len,
-                });
+                let sub_idx = alloc_range(
+                    rt,
+                    RangeState::new(original_start, original_start_off, fp, fp_len),
+                );
                 let sub_frag = range_clone_or_extract(rt, sub_idx, extract);
                 release_range(rt, sub_idx);
                 let sub_frag = sub_frag?;
@@ -1761,12 +1751,10 @@ fn range_clone_or_extract(
             _ => {
                 let lp_clone = rt.doc.clone_node(lp, false);
                 rt.doc.append_child(frag, lp_clone);
-                let sub_idx = alloc_range(rt, RangeState {
-                    start_container: lp,
-                    start_offset: 0,
-                    end_container: original_end,
-                    end_offset: original_end_off,
-                });
+                let sub_idx = alloc_range(
+                    rt,
+                    RangeState::new(lp, 0, original_end, original_end_off),
+                );
                 let sub_frag = range_clone_or_extract(rt, sub_idx, extract);
                 release_range(rt, sub_idx);
                 let sub_frag = sub_frag?;
@@ -1778,12 +1766,7 @@ fn range_clone_or_extract(
     }
 
     if extract {
-        rt.ranges[idx] = RangeState {
-            start_container: new_node,
-            start_offset: new_off,
-            end_container: new_node,
-            end_offset: new_off,
-        };
+        rt.ranges[idx] = RangeState::new(new_node, new_off, new_node, new_off);
         rt.dom_mutated = true;
     }
 

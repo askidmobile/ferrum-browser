@@ -339,9 +339,11 @@ pub struct JsRuntime {
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
     /// Released slots in `ranges` available for reuse by new live ranges.
     pub(crate) free_ranges: Vec<usize>,
-    /// Live JS `Range` wrapper count per range slot. A slot with any wrapper
-    /// must not be mutated in place or reused while script can observe it.
-    pub(crate) range_wrappers: FxHashMap<usize, u32>,
+    /// Live JS `Range` wrapper object ids per range slot. A slot with any
+    /// wrapper must not be mutated in place or reused while script can observe
+    /// it, and the sweep remaps the live wrappers directly without walking the
+    /// whole heap.
+    pub(crate) range_wrappers: FxHashMap<usize, Vec<ObjId>>,
     pub(crate) selections: Vec<crate::selection::SelectionState>,
     /// Documents with a queued `selectionchange` task (one event per task).
     pub(crate) pending_selectionchange: Vec<NodeId>,
@@ -3238,7 +3240,18 @@ impl JsRuntime {
         self.events.rebuild_listened_nodes(&self.node_listeners);
         self.custom.sweep_realms(&realm_marked);
         self.modules.sweep_realms(&realm_marked);
-        self.realms.sweep(&realm_marked, &mut self.doc, &mut self.open_doc_buffers);
+        let mut dropped_realm_docs = Vec::new();
+        self.realms.sweep(
+            &realm_marked,
+            &mut self.doc,
+            &mut self.open_doc_buffers,
+            &mut dropped_realm_docs,
+        );
+        // Release selections (and owned range slots) of discarded realms
+        // before the range sweep so their document roots are not pinned.
+        for doc_root in dropped_realm_docs {
+            crate::selection::discard_document(self, doc_root);
+        }
         crate::selection::sweep(self, &obj_marked);
         self.events.sweep(&obj_marked);
         self.trusted.sweep(&obj_marked);
@@ -3469,6 +3482,9 @@ impl JsRuntime {
             live.insert(state.current_node);
         }
         for state in &self.ranges {
+            if state.released {
+                continue;
+            }
             live.insert(state.start_container);
             live.insert(state.end_container);
         }
@@ -4568,9 +4584,6 @@ impl JsRuntime {
             }
             // 1. Coalesced `scroll` events and active video/audio presentation first.
             dispatch!(self.flush_scroll_events());
-            if !presentation_only {
-                dispatch!(crate::selection::dispatch_task(self));
-            }
             if !crate::interrupt::yield_requested() {
                 dispatch!(crate::web_apis::codecs::tick(self));
             }
@@ -4705,12 +4718,43 @@ impl JsRuntime {
                 self.maybe_collect_garbage();
             }
         }
+        // Deliver queued `selectionchange` tasks only after the tick's
+        // microtask checkpoint, so Promise jobs and mutation observers started
+        // by the same user action run before the event, and at most once per
+        // tick: changes made by a listener queue a task for the next tick.
+        if !presentation_only {
+            ran_any |= self.deliver_selectionchange();
+        }
         if !presentation_only && self.gc_reclaim.busy()
             && previous_gc == self.gc_last_time && self.now_ms() < frame_cap
         {
             self.reclaim_slice(true);
         }
         ran_any
+    }
+
+    /// Delivers one queued `selectionchange` task for this tick: drains any
+    /// microtasks queued by the preceding work so they run first, delivers at
+    /// most one document, then lets its listener's own microtasks settle before
+    /// the tick returns. Later ticks handle remaining documents and any changes
+    /// the listener made to the same document.
+    fn deliver_selectionchange(&mut self) -> bool {
+        if crate::interrupt::requested() || crate::interrupt::yield_requested() {
+            return false;
+        }
+        if self.agent_checkpoint_pending() || self.has_pending_microtasks() {
+            self.drain_microtasks_reclaiming();
+            if self.agent_checkpoint_pending() || crate::interrupt::requested() {
+                return false;
+            }
+        }
+        if !crate::selection::dispatch_task(self) {
+            return false;
+        }
+        if !self.agent_checkpoint_pending() && !crate::interrupt::requested() {
+            self.drain_microtasks_reclaiming();
+        }
+        true
     }
 
     fn tick_timers_and_raf_inner(&mut self) -> bool {
@@ -4742,6 +4786,7 @@ impl JsRuntime {
                 self.maybe_collect_garbage();
             }
         }
+        ran_any |= self.deliver_selectionchange();
         // Drain retired buffers outside the original GC pause; wholly dead
         // arena pages are large and must keep draining even across GC ticks.
         if previous_gc == self.gc_last_time || self.gc_reclaim.has_pending_chunks() {
@@ -4771,9 +4816,8 @@ impl JsRuntime {
                 }
             }};
         }
-        // A `selectionchange` task queued by the previous task runs before
-        // this turn's frame work, like other queued user-interaction tasks.
-        dispatch!(crate::selection::dispatch_task(self));
+        // `selectionchange` is delivered once after this tick's microtask
+        // checkpoint in `deliver_selectionchange`, never before it.
         dispatch!(crate::observers::deliver_after_frame(self));
         dispatch!(crate::realms::tick(self));
         dispatch!(crate::web_apis::gamepad::tick(self));
