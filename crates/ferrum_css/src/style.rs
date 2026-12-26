@@ -2388,7 +2388,7 @@ fn compute_node<'a, 'b>(
     // UA rules apply in all trees. Author rules stay in their tree, with
     // explicit, separately indexed paths for hosts, slots and named parts.
     // Encapsulation precedes specificity (and reverses for !important).
-    let mut apply = |rules: &[&IndexedRule], selector_node, host, projected, normal, important| {
+    let apply = |matched, rules: &[&IndexedRule], selector_node, host, projected, normal, important| {
         for ir in rules {
             if !filter.permits(ir.filter) {continue;}
             let rule = &sheets[ir.sheet as usize].rules[ir.rule as usize];
@@ -2427,7 +2427,7 @@ fn compute_node<'a, 'b>(
     if let Some(tree)=rule_index.for_tree(scope) {
         tree.local.collect_candidates(el,cand_buf);
     }
-    apply(cand_buf,node,host,None,3,7);
+    apply(&mut matched, cand_buf, node, host, None, 3, 7);
 
     // Quirks mode: Blink's quirks stylesheet has `table { text-align: start; }`
     // so `body { text-align: center }` is not inherited by table cells on
@@ -2455,7 +2455,7 @@ fn compute_node<'a, 'b>(
             && let Some(tree) = rule_index.shadows.get(&id) {
             cand_buf.clear();
             cand_buf.extend(&tree.host);
-            apply(cand_buf,node,Some(node),None,2,9);
+            apply(&mut matched, cand_buf, node, Some(node), None, 2, 9);
         }
         if let Some(parent)=doc.nodes[node.0].parent
             && let Some(root) = doc.shadow_root(parent)
@@ -2464,7 +2464,7 @@ fn compute_node<'a, 'b>(
             && let Some(slot_el) = doc.as_element(slot) {
             cand_buf.clear();
             tree.slots.collect_candidates(slot_el,cand_buf);
-            apply(cand_buf,slot,Some(parent),Some(node),2,9);
+            apply(&mut matched, cand_buf, slot, Some(parent), Some(node), 2, 9);
         }
         if el.get_attr("part").is_some() && let Some(host)=host
             && let Some(host_el)=doc.as_element(host) {
@@ -2473,7 +2473,7 @@ fn compute_node<'a, 'b>(
                 cand_buf.clear();
                 tree.parts.collect_candidates(host_el,cand_buf);
                 let outer_host=outer.and_then(|root|doc.shadow(root)).map(|s|s.host);
-                apply(cand_buf,host,outer_host,Some(node),5,6);
+                apply(&mut matched, cand_buf, host, outer_host, Some(node), 5, 6);
             }
         }
     }
