@@ -37,6 +37,20 @@ impl SelectionState {
             wrapper: None,
         }
     }
+
+    /// A detached slot whose JS `Selection` wrapper may still be reachable.
+    /// The wrapper stays attached to the slot so `ensure_slot` never hands
+    /// the index to another document until GC collects it, and `selection_index`
+    /// verifies the receiver wrapper before resolving any state.
+    fn detached(wrapper: Option<ObjId>) -> Self {
+        Self {
+            doc_root: None,
+            range_idx: None,
+            owns_range: false,
+            backward: false,
+            wrapper,
+        }
+    }
 }
 
 fn node_exists(rt: &JsRuntime, node: NodeId) -> bool {
@@ -82,10 +96,12 @@ fn selection_index(rt: &JsRuntime, this: &JsVal) -> Option<usize> {
     let ObjectKind::Selection(idx) = rt.heap.get(oid.0)?.kind else {
         return None;
     };
-    rt.selections
-        .get(idx)
-        .is_some_and(|s| s.doc_root.is_some())
-        .then_some(idx)
+    let st = rt.selections.get(idx)?;
+    // Verify the receiver wrapper still owns this slot. A surviving wrapper
+    // from a discarded document must not resolve to a slot that was later
+    // reused for another document; a detached tombstone (`doc_root: None`)
+    // keeps the wrapper bound and behaves as an empty selection.
+    (st.wrapper == Some(oid)).then_some(idx)
 }
 
 fn require_selection(rt: &mut JsRuntime, this: &JsVal) -> Result<usize, JsVal> {
@@ -106,7 +122,15 @@ fn ensure_slot(rt: &mut JsRuntime, doc_root: NodeId) -> usize {
     {
         return idx;
     }
-    if let Some(idx) = rt.selections.iter().position(|s| s.doc_root.is_none()) {
+    // Never reuse a slot that still carries a live (detached) wrapper: the
+    // old `ObjectKind::Selection(idx)` must remain bound to its tombstone
+    // until GC collects the wrapper and sweep clears it. If a host reset the
+    // slot while its wrapper was still alive, detach that wrapper first.
+    if let Some(idx) = rt
+        .selections
+        .iter()
+        .position(|s| s.doc_root.is_none() && s.wrapper.is_none())
+    {
         rt.selections[idx] = SelectionState::empty(Some(doc_root));
         return idx;
     }
@@ -859,7 +883,13 @@ pub(crate) fn discard_document(rt: &mut JsRuntime, doc_root: NodeId) {
             released.push(ri);
         }
         clear_range_hidden(rt, idx);
-        rt.selections[idx] = SelectionState::empty(None);
+        // Keep the wrapper id as a tombstone while the JS object is alive so
+        // `ensure_slot` cannot reuse this index for another document and a
+        // held old `Selection` cannot observe the new document's selection.
+        let wrapper = rt.selections[idx]
+            .wrapper
+            .filter(|oid| rt.heap.get(oid.0).is_some_and(|o| o.alive));
+        rt.selections[idx] = SelectionState::detached(wrapper);
     }
     for ri in released {
         if !rt.selections.iter().any(|s| s.range_idx == Some(ri)) {
@@ -961,7 +991,8 @@ pub(crate) fn sweep(
         } else if let Some(doc_root) = st.doc_root
             && !rt.doc.contains(doc_root)
         {
-            *st = SelectionState::empty(None);
+            let wrapper = if wrapper_alive { st.wrapper } else { None };
+            *st = SelectionState::detached(wrapper);
         }
     }
     if rt.ranges.is_empty() {
@@ -1237,11 +1268,70 @@ mod tests {
             !rt.selections
                 .iter()
                 .any(|s| s.doc_root == Some(doc_root)),
-            "GC must drop selection state with an unreachable detached doc_root"
+                "GC must drop selection state with an unreachable detached doc_root"
         );
         assert!(
             !rt.doc.contains(doc_root),
             "detached document root must be reclaimed after selection cleanup"
+        );
+    }
+
+    #[test]
+    fn held_selection_of_removed_iframe_does_not_alias_new_document_selection() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                "<!doctype html><html><body><div id='main'>main text</div>\
+                 <iframe id='f'></iframe></body></html>",
+            ),
+            Url::parse("https://example.test/app/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.connect_initial_blank_iframes();
+        let out = rt
+            .eval_script(
+                r#"
+                (() => {
+                    const out = [];
+                    const f = document.getElementById('f');
+                    const w = f.contentWindow;
+                    const d = f.contentDocument;
+                    const oldSel = w.getSelection();
+                    const oldText = w.eval(
+                        "window.__t = document.createTextNode('child');" +
+                        "document.body.appendChild(window.__t);" +
+                        "window.__t");
+                    oldSel.setBaseAndExtent(oldText, 1, oldText, 4);
+                    window.__oldSel = oldSel;
+                    window.__oldText = oldText;
+                    out.push(oldSel.toString(), oldSel.rangeCount,
+                        oldSel.anchorNode === oldText, oldSel.focusOffset);
+                    f.remove();
+                    out.push(window.__oldSel.anchorNode === null,
+                        window.__oldSel.focusNode === null,
+                        window.__oldSel.anchorOffset,
+                        window.__oldSel.focusOffset,
+                        window.__oldSel.rangeCount,
+                        window.__oldSel.isCollapsed,
+                        window.__oldSel.type,
+                        window.__oldSel.toString());
+                    const mainText = document.getElementById('main').firstChild;
+                    const newSel = window.getSelection();
+                    newSel.setBaseAndExtent(mainText, 0, mainText, 4);
+                    // A detached Selection wrapper is an empty selection and
+                    // must not mutate (or observe) the new document's slot.
+                    try { window.__oldSel.setBaseAndExtent(mainText, 0, mainText, 2); }
+                    catch (e) {}
+                    out.push(newSel.anchorNode === mainText,
+                        newSel.anchorOffset, newSel.focusOffset, newSel.toString());
+                    return out.join('|');
+                })();
+                "#,
+            )
+            .unwrap_or_else(|e| panic!("JS error: {e}"));
+        let text = rt.val_to_string(&out);
+        assert_eq!(
+            text,
+            "hil|1|true|4|true|true|0|0|0|true|None||true|0|4|main"
         );
     }
 }
