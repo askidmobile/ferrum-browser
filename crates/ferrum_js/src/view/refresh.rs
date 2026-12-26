@@ -3592,24 +3592,29 @@ mod tests {
         assert_eq!(rt.val_to_string(&before), "300|240|-240");
         // Style-only shrink of the absolute child must clamp scrollTop even
         // when the following read targets an unchanged flow sibling.
+        rt.eval_script(
+            r#"
+            var abs = document.getElementById('abs');
+            abs.classList.add('short');
+            getComputedStyle(abs).color;
+            "#,
+        )
+        .unwrap();
+        assert!(
+            rt.view.pending_style_layout_all,
+            "an absolute change inside a scroll container is not isolated"
+        );
         let after = rt
             .eval_script(
                 r#"
                 var sc = document.getElementById('scroller');
-                var abs = document.getElementById('abs');
                 var sib = document.getElementById('sibling');
-                abs.classList.add('short');
-                getComputedStyle(abs).color;
                 [Math.round(sc.scrollHeight), Math.round(sc.scrollTop),
                  Math.round(sib.getBoundingClientRect().top)].join('|')
                 "#,
             )
             .unwrap();
         assert_eq!(rt.val_to_string(&after), "120|60|-60");
-        assert!(
-            rt.view.pending_style_layout_all,
-            "an absolute change inside a scroll container is not isolated"
-        );
         assert_eq!(rt.view.pending_measurements, 2);
         assert_eq!(rt.view.pending_style_measurements, STYLE_MEASUREMENT_BUDGET);
         assert_eq!(
