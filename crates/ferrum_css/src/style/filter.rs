@@ -101,6 +101,31 @@ impl RelationBits {
         }
         self.0[word] |= 1u64 << (idx & 63);
     }
+
+    /// True when the first `bits` outcomes of two relation sets agree. An
+    /// append-only sheet keeps existing relations as a prefix of the rebuilt
+    /// list, so comparing the prefix detects a DOM flip that happened before
+    /// the reindex replaced cached relation bits.
+    pub(super) fn same_prefix(&self, other: &Self, bits: usize) -> bool {
+        let full = bits / 64;
+        for i in 0..full {
+            let a = self.0.get(i).copied().unwrap_or(0);
+            let b = other.0.get(i).copied().unwrap_or(0);
+            if a != b {
+                return false;
+            }
+        }
+        let rem = bits % 64;
+        if rem != 0 {
+            let mask = (1u64 << rem) - 1;
+            let a = self.0.get(full).copied().unwrap_or(0) & mask;
+            let b = other.0.get(full).copied().unwrap_or(0) & mask;
+            if a != b {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub(super) const MAX_RELATIONAL: usize = 512;

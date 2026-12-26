@@ -281,10 +281,22 @@ impl SiblingIndex {
                     idx.visit_complex(sel, false);
                 }
                 let mut declares_positional = false;
+                let mut declares_positional_custom = false;
                 for decl in &rule.declarations {
                     if idx.note_positional_declaration(&decl.property, &decl.value) {
                         declares_positional = true;
+                        if decl.property.starts_with("--") {
+                            declares_positional_custom = true;
+                        }
                     }
+                }
+                if declares_positional_custom {
+                    // Inherited custom properties propagate `sibling-index()` /
+                    // `sibling-count()` to descendants whose own declarations
+                    // only reference `var(--...)`. The declaring rule's
+                    // subject filter cannot describe those consumers, so keep
+                    // positional invalidation conservative.
+                    idx.positional_universal = true;
                 }
                 if declares_positional {
                     for sel in &rule.selectors {
@@ -1065,10 +1077,27 @@ impl StyleCache {
                     && self.index.relational.len() != old_relational_len
                     && self.index.relational.len() <= MAX_RELATIONAL
                 {
+                    let mut flipped: Vec<NodeId> = Vec::new();
                     for (&id, entry) in self.nodes.entries.iter_mut() {
-                        if doc.as_element(id).is_some() {
-                            entry.relations =
-                                Relation::evaluate(&self.index.relational, doc, id, interaction);
+                        if doc.as_element(id).is_none() {
+                            continue;
+                        }
+                        let next =
+                            Relation::evaluate(&self.index.relational, doc, id, interaction);
+                        // A DOM mutation may have flipped an existing `:has()`
+                        // relation between the last pass and this append.
+                        // `prepare` compares live bits against these cached
+                        // bits, so mark the entry before overwriting them:
+                        // the flip is then resolved by recomputation even when
+                        // the element does not match an added selector.
+                        if !entry.relations.same_prefix(&next, old_relational_len) {
+                            flipped.push(id);
+                        }
+                        entry.relations = next;
+                    }
+                    for id in flipped {
+                        if let Some(entry) = self.nodes.entries.get_mut(&id) {
+                            entry.sheet_changed = true;
                         }
                     }
                 }
@@ -3018,12 +3047,16 @@ impl Elements {
     fn take_fresh_nodes(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.fresh_nodes)
     }
-    pub(super) fn known_no_svg(&self, id: NodeId) -> bool {
-        self.dom_unchanged
-            && self
-                .entries
-                .get(&id)
-                .is_some_and(|e| e.svg_descendants == Some(false))
+    pub(super) fn known_no_svg(&self, id: NodeId, doc: &Document) -> bool {
+        if !self.dom_unchanged {
+            return false;
+        }
+        let Some(entry) = self.entries.get(&id) else {
+            return false;
+        };
+        // A hidden subtree whose mutation stamp changed may have gained an
+        // SVG resource: never trust the cached no-SVG marker then.
+        entry.svg_descendants == Some(false) && entry.stamp == doc.subtree_mutation(id)
     }
     pub(super) fn set_has_svg(&mut self, id: NodeId, has_svg: bool) {
         if let Some(e) = self.entries.get_mut(&id) {
@@ -3278,6 +3311,15 @@ impl Elements {
             if !hidden_before && e.svg_descendants == Some(false) {
                 e.svg_descendants = None;
             }
+            let rescan_hidden_svg =
+                hidden_before && subtree_mutated && e.svg_descendants == Some(false);
+            if rescan_hidden_svg {
+                // A hidden subtree that had no SVG descendants may have gained
+                // an SVG resource while `display: none` stayed in place. Drop
+                // the cached marker so the scan below finds it instead of
+                // pruning the changed subtree.
+                e.svg_descendants = None;
+            }
             let skip_children = !changed
                 && !dirty_containers.contains(&node)
                 && hidden_before
@@ -3292,10 +3334,12 @@ impl Elements {
                 e.order_shape = OrderShape::Same;
             } else {
                 scratch.clear();
-                if hidden_before && e.svg_descendants == Some(true) {
+                if hidden_before && e.svg_descendants != Some(false) {
                     // A hidden subtree keeps only SVG-resource paths styled;
                     // mirror the full pass so ordinary siblings never create
-                    // style-less Entries that miss `summary.count`.
+                    // style-less Entries that miss `summary.count`. `None`
+                    // above means the cached no-SVG result was invalidated by
+                    // a subtree mutation and must be rescanned.
                     let mut svg_paths = HashSet::new();
                     let found = super::mark_svg_paths(doc, node, &mut svg_paths);
                     e.svg_descendants = Some(found);
@@ -3347,8 +3391,10 @@ impl Elements {
                 e.children_populated = true;
             }
             e.seen = true;
-            e.own_changed =
-                changed || e.sheet_changed || (!shadow_affected && e.style.is_none());
+            e.own_changed = changed
+                || e.sheet_changed
+                || rescan_hidden_svg
+                || (!shadow_affected && e.style.is_none());
             e.subtree_changed = e.own_changed
                 || e.order_changed
                 || (subtree_mutated && !relational.is_empty() && (skip_children || hidden_before));
@@ -8340,5 +8386,109 @@ mod tests {
         let restored = cache.compute(&doc, &sheets, vp, &state);
         assert_exact(&doc, &sheets, vp, &state, &restored, "append-has restore mutation");
         assert_eq!(restored[&box_id].color, crate::CssColor::rgb(10, 10, 10));
+    }
+
+    /// `sibling-index()` declared in an inherited custom property must
+    /// invalidate its consumers even when they do not match the declaring
+    /// rule's selector.
+    #[test]
+    fn inherited_positional_custom_property_invalidates_consumers() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><ul id=list><i id=a></i></ul></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "#list { --row: sibling-index(); }\
+             i { grid-row-start: var(--row); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let list = doc.get_element_by_id("list").unwrap();
+        let a = doc.get_element_by_id("a").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "inherited positional init");
+        assert_eq!(initial[&a].grid_row.start, crate::GridLine::Line(1, None));
+
+        let mid = doc.create_element("i", Namespace::Html, vec![]);
+        doc.insert_before(list, mid, Some(a));
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "inherited positional insert");
+        assert_eq!(
+            after[&a].grid_row.start,
+            crate::GridLine::Line(2, None),
+            "consumer of the inherited custom property must track its new sibling index"
+        );
+        assert_eq!(after[&mid].grid_row.start, crate::GridLine::Line(1, None));
+    }
+
+    /// A DOM mutation that flips an existing `:has()` relation and an appended
+    /// sheet in the same compute must not lose the flip when reindex refreshes
+    /// cached relation bits.
+    #[test]
+    fn appended_sheet_keeps_pending_relation_flip() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='card' class='card'><span id='flag' class='flag'></span></div>\
+             <div id='never' class='never'>n</div></body></html>",
+        );
+        let s1 = Rc::new(parse_stylesheet(".card:has(.active) { color: rgb(200, 5, 5); }"));
+        let mut sheets = vec![Rc::clone(&s1)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let card = doc.get_element_by_id("card").unwrap();
+        let flag = doc.get_element_by_id("flag").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "pending relation init");
+        assert_ne!(initial[&card].color, crate::CssColor::rgb(200, 5, 5));
+
+        doc.set_attribute(flag, "class", "flag active");
+        sheets.push(Rc::new(parse_stylesheet(
+            ".never:has(.nothing) { width: 20px; }",
+        )));
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "relation flip + appended sheet");
+        assert_eq!(
+            after[&card].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "relation flip from the DOM must survive the append reindex"
+        );
+    }
+
+    /// A pruned `display: none` container that gains an SVG resource through a
+    /// subtree mutation must drop its cached no-SVG marker and be rescanned.
+    #[test]
+    fn hidden_no_svg_container_rescans_after_svg_insertion() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='hide' style='display:none'><span id='text'>hello</span></div>\
+             </body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "body:has(.never) { color: rgb(200, 5, 5); }\
+             path { fill: rgb(9, 8, 7); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let hide = doc.get_element_by_id("hide").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "hidden no-svg init");
+        assert_eq!(cache.nodes.entries[&hide].svg_descendants, Some(false));
+
+        let svg = doc.create_element("svg", Namespace::Svg, vec![]);
+        let path = doc.create_element("path", Namespace::Svg, vec![]);
+        doc.append_child(svg, path);
+        doc.append_child(hide, svg);
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "hidden svg insertion");
+        assert!(
+            after.contains_key(&path),
+            "inserted SVG resource path must be styled by the full cascade"
+        );
+        assert_eq!(cache.nodes.entries[&hide].svg_descendants, Some(true));
+        assert_eq!(cache.nodes.entries.len(), after.len());
     }
 }
