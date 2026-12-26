@@ -1135,3 +1135,128 @@ fn numeric_loop_gap_writes_promote_to_values_with_holes() {
     assert_eq!(eval(&mut rt, "1 in gapBuilt"), "false");
     assert_eq!(eval(&mut rt, "2 in gapBuilt"), "true");
 }
+
+#[test]
+fn move_items_sealed_and_frozen_skip_the_fast_path() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        function attempt(op) {
+          try { op(); return "no-throw"; }
+          catch (e) { return e instanceof TypeError ? "TypeError" : e.name; }
+        }
+        globalThis.sealedSplice = Object.seal([1, 2, 3]);
+        globalThis.sealedSpliceError = attempt(() => { sealedSplice.splice(0, 1); });
+
+        globalThis.sealedShift = Object.seal([1, 2, 3]);
+        globalThis.sealedShiftError = attempt(() => { sealedShift.shift(); });
+
+        globalThis.sealedUnshift = Object.seal([1, 2, 3]);
+        globalThis.sealedUnshiftError = attempt(() => { sealedUnshift.unshift(9); });
+
+        globalThis.frozenSplice = Object.freeze([1, 2, 3]);
+        globalThis.frozenSpliceError = attempt(() => { frozenSplice.splice(0, 1); });
+
+        globalThis.frozenShift = Object.freeze([1, 2, 3]);
+        globalThis.frozenShiftError = attempt(() => { frozenShift.shift(); });
+
+        globalThis.frozenUnshift = Object.freeze([1, 2, 3]);
+        globalThis.frozenUnshiftError = attempt(() => { frozenUnshift.unshift(9); });
+        "#,
+    )
+    .unwrap();
+
+    // Sealed and frozen arrays reject moves through ordinary property
+    // attributes; the fast path must not splice or shift their payload
+    // directly. Sealed splice/shift mutate the prefix before the trailing
+    // delete fails, matching ordinary [[Set]]/[[Delete]] behavior.
+    let out = eval(
+        &mut rt,
+        r#"
+        [
+          Object.isSealed(sealedSplice), sealedSplice.length,
+          sealedSplice.join(","), Object.keys(sealedSplice).join(""),
+          sealedSpliceError,
+          Object.isSealed(sealedShift), sealedShift.length,
+          sealedShift.join(","), sealedShiftError,
+          Object.isSealed(sealedUnshift), sealedUnshift.length,
+          sealedUnshift.join(","), sealedUnshiftError,
+          Object.isFrozen(frozenSplice), frozenSplice.length,
+          frozenSplice.join(","), 0 in frozenSplice, frozenSpliceError,
+          frozenShift.length, frozenShift.join(","), frozenShiftError,
+          frozenUnshift.length, frozenUnshift.join(","), frozenUnshiftError
+        ].join("|")
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "true|3|2,3,3|012|TypeError|",
+            "true|3|2,3,3|TypeError|",
+            "true|3|1,2,3|TypeError|",
+            "true|3|1,2,3|true|TypeError|",
+            "3|1,2,3|TypeError|",
+            "3|1,2,3|TypeError"
+        )
+    );
+    for name in ["sealedSplice", "sealedShift", "sealedUnshift", "frozenSplice"] {
+        let id = array_id(&mut rt, name);
+        assert!(
+            is_numeric_payload(&rt, id),
+            "{name} must keep its compact numeric payload after a rejected move"
+        );
+    }
+}
+
+#[test]
+fn fill_charges_step_budget_before_taking_fast_paths() {
+    use ferrum_js::JsVal;
+    let mut rt = runtime();
+    rt.eval_script(
+        "globalThis.budgetTarget = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];",
+    )
+    .unwrap();
+    let expr = ferrum_js::parser::parse_single_expr("budgetTarget.fill(0)").unwrap();
+    // `eval_expr` charges the call site (1), the `budgetTarget` lookup (1)
+    // and the argument literal (1); `fill` must charge one step for each of
+    // the 16 written elements on its fast path.
+    rt.step_budget = 100;
+    let value = rt
+        .eval_expr(&expr, rt.global_env, &JsVal::Undefined)
+        .unwrap();
+    let JsVal::Object(id) = value else {
+        panic!("expected an array");
+    };
+    assert_eq!(
+        rt.step_budget, 81,
+        "fill must charge one step per written element"
+    );
+    assert!(matches!(
+        payload(&rt, id),
+        ArrayPayload::Numbers(values) if values.len() == 16 && values.iter().all(|&n| n == 0.0)
+    ));
+
+    // A budget too small for the whole range makes the generic loop stop
+    // partway with RangeError; the fast paths must not pre-fill silently.
+    rt.eval_script(
+        "globalThis.budgetTarget = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];",
+    )
+    .unwrap();
+    rt.step_budget = 5;
+    let outcome = rt.eval_expr(&expr, rt.global_env, &JsVal::Undefined);
+    assert!(
+        matches!(outcome, Err(ref e) if rt.format_console_val(e, 0).contains("RangeError")),
+        "short budget must fail: {outcome:?}"
+    );
+    assert_eq!(rt.step_budget, 0, "budget is exhausted by the failed fill");
+    let id = array_id(&mut rt, "budgetTarget");
+    match payload(&rt, id) {
+        ArrayPayload::Numbers(values) => {
+            assert_eq!(values.len(), 16);
+            assert_eq!(values[0], 0.0, "first element was written before exhaustion");
+            assert_eq!(values[1], 0.0, "second element was written before exhaustion");
+            assert_eq!(values[2], 3.0, "the loop must stop once the budget is spent");
+        }
+        other => panic!("budget fallback must keep compact numeric payload, got {other:?}"),
+    }
+}

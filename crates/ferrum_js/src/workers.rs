@@ -24,6 +24,10 @@ const MAX_WORKERS: usize = 16;
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 const MAX_QUEUE: usize = 64 * 1024 * 1024;
 const MAX_TASKS: usize = 1024;
+/// Upper bound on seqlock read attempts. A live writer finishes within two
+/// relaxed stores, so this only triggers for a writer that aborted between
+/// the odd marker and the final store (for example a panic during publish).
+const READ_PAIR_MAX_RETRIES: u32 = 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 type ResultValue = Result<JsVal, JsVal>;
 
@@ -100,13 +104,19 @@ impl WorkerHeapStats {
     /// Stores one coherent `(objects, bytes)` snapshot. The seqlock writer
     /// runs on the worker thread and on `Scope::drop`; in both cases the
     /// snapshot is only written once no reader needs the old one (only the
-    /// worker published, and death is marked before clearing). `version.swap`
-    /// publishes the odd marker and the following `store` releases the pair
-    /// before the next read of `version`.
+    /// worker published, and death is marked before clearing).
+    ///
+    /// The release fence after the odd marker is what keeps the relaxed pair
+    /// stores from becoming visible before it: the `AcqRel` swap orders
+    /// itself, but a reader must never observe a stable even `version` with
+    /// half-updated fields. The final `Release` store then publishes the
+    /// complete pair. On x86-64 the fence is a no-op; on aarch64 it is
+    /// required (store-store reordering is otherwise permitted).
     #[inline]
     fn write_pair(&self, objects: u64, bytes: u64) {
         let version = self.version.load(Ordering::Relaxed);
         self.version.swap(version.wrapping_add(1), Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
         self.objects.store(objects, Ordering::Relaxed);
         self.bytes.store(bytes, Ordering::Relaxed);
         self.version.store(version.wrapping_add(2), Ordering::Release);
@@ -114,10 +124,14 @@ impl WorkerHeapStats {
 
     /// Returns the last published pair, or `None` once the worker is dead.
     /// Retries instead of returning a torn pair when a publish is in flight;
-    /// the writer only performs two stores while the version is odd.
+    /// the writer only performs two stores while the version is odd. The retry
+    /// budget is bounded so a writer that aborted between the marker stores
+    /// (leaving the version odd forever) cannot spin the owner indefinitely;
+    /// after it runs out the caller simply keeps the previous totals.
     #[inline]
     fn read_pair(&self) -> Option<(u64, u64)> {
         let mut spins = 0u32;
+        let mut retries = 0u32;
         loop {
             if self.dead.load(Ordering::Acquire) {
                 return None;
@@ -134,6 +148,10 @@ impl WorkerHeapStats {
                 {
                     return Some((objects, bytes));
                 }
+            }
+            retries = retries.wrapping_add(1);
+            if retries >= READ_PAIR_MAX_RETRIES {
+                return None;
             }
             spins = spins.wrapping_add(1);
             if spins < 64 {

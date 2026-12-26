@@ -400,9 +400,12 @@ pub struct HeapMemoryStats {
     pub deferred_buffers: usize,
     pub deferred_pages: usize,
     /// Last heap totals published by dedicated workers owned by this runtime.
-    /// These are a snapshot requested on demand when [`JsRuntime::heap_memory_stats`]
-    /// or [`JsRuntime::approx_heap_stats`] runs; a busy worker can lag behind
-    /// the owning runtime's exact own-heap scan until its next turn.
+    /// A refresh is requested on demand when [`JsRuntime::heap_memory_stats`]
+    /// runs directly or when the Performance panel refreshes its own cached
+    /// snapshot (a cache hit in [`JsRuntime::approx_heap_stats`] does not ask
+    /// workers again), so worker totals can lag behind the owning runtime's
+    /// exact own-heap scan by a few hundred milliseconds or until a busy
+    /// worker's next turn.
     pub worker_objects: usize,
     pub worker_bytes: u64,
     /// Total accounted payload bytes: own components + deferred queue +

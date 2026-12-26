@@ -1901,16 +1901,14 @@ impl JsRuntime {
             }
         }
         let scratch_bytes = self.gc_heap_acc.retained_bytes();
-        let stats = self.finish_heap_memory_stats(
+        self.finish_heap_memory_stats(
             arena,
             live_objects,
             live_envs,
             &mut acc,
             self.retained_free_prop_bytes,
             scratch_bytes,
-        );
-        acc.shrink_seen_strings();
-        stats
+        )
     }
 
     pub(crate) fn finish_heap_memory_stats(
