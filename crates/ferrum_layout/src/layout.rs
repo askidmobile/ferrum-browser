@@ -655,6 +655,7 @@ fn build_with_cache(
     let modal_dialogs = ctx.doc.modal_dialogs.clone();
     let prev_epoch = update.as_deref().map(|t| t.epoch);
     let is_update = update.is_some();
+    let epoch_wrap = is_update && prev_epoch == Some(u64::MAX);
     let layout_epoch = if is_update {
         prev_epoch.unwrap_or(0).wrapping_add(1).max(1)
     } else {
@@ -666,7 +667,9 @@ fn build_with_cache(
     // delta chain from that epoch.
     let (chain_base, chain_bounds_full, chain_updated, mut chain_pruned) =
         match update.as_deref() {
-            Some(prev) if prev.capture_acknowledged() => (None, false, Vec::new(), Vec::new()),
+            // An epoch wrap is not monotonic for `fresh_epoch > base_epoch`, so
+            // the next capture must start a fresh full-bounds chain.
+            Some(prev) if prev.capture_acknowledged() || epoch_wrap => (None, true, Vec::new(), Vec::new()),
             Some(prev) => (
                 prev.capture_delta_base,
                 prev.capture_bounds_full,

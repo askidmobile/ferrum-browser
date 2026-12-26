@@ -2349,9 +2349,9 @@ mod tests {
         rt.doc.set_attribute(outer, "style", "container-type:inline-size;width:400px");
         rt.flush_for_observers();
         let tree = rt.view.layout.as_ref().unwrap();
-        // Outer resize -> #left/#right resize (epoch+1), #right's container
-        // feedback -> #leaf resize (epoch+2), leaving #left untouched in the
-        // last pass even though its metrics changed in the first one.
+        // Outer resize -> container feedback resizes #left/#right on one of
+        // the middle passes and #leaf on the final pass; #left is reused in
+        // the last pass even though its metrics changed after the snapshot.
         assert!(
             tree.epoch() >= epoch0 + 3,
             "expected more than two container rounds, got epoch {} from {epoch0}",
