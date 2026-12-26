@@ -22,6 +22,55 @@ fn eval_str(rt: &mut JsRuntime, script: &str) -> String {
 }
 
 #[test]
+fn get_computed_style_tracks_nested_where_blockification_inherit_and_rem() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          .card:where(.dark, .dark *) { background-color: rgb(10, 20, 30); }
+          p:lang(ru) { color: rgb(200, 10, 20); }
+          .box { display: block; }
+          .row { display: flex; }
+          .item { display: inline; }
+          .fill { background-color: rgb(1, 2, 3); }
+          .hot { background-color: rgb(9, 8, 7); }
+          .child-inherit { background-color: inherit; }
+          .fixed { font-size: 12px; }
+          .rem { width: 2rem; }
+          html.big { font-size: 20px; }
+        </style></head><body>
+          <div id="card" class="card">card</div>
+          <div id="row" class="box"><span id="item" class="item">item</span></div>
+          <div id="paint" class="fill"><span id="ci" class="child-inherit">child</span></div>
+          <p id="p" lang="en">text</p>
+          <div class="fixed"><span id="rem" class="rem">rem</span></div>
+        </body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const byId = id => document.getElementById(id);
+        const cs = id => getComputedStyle(byId(id));
+        const out = [];
+        out.push(cs('item').display);
+        byId('row').classList.add('row');
+        out.push(cs('item').display);
+        byId('paint').classList.add('hot');
+        out.push(cs('ci').backgroundColor);
+        document.documentElement.classList.add('big');
+        out.push(cs('rem').width);
+        document.documentElement.classList.add('dark');
+        out.push(cs('card').backgroundColor);
+        document.documentElement.lang = 'ru';
+        out.push(cs('p').color);
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "inline|block|rgb(9, 8, 7)|40px|rgb(10, 20, 30)|rgb(200, 10, 20)"
+    );
+}
+
+#[test]
 fn css_color_supports_matches_computed_styles_and_keeps_valid_fallbacks() {
     let mut rt = make_rt(
         r#"<!doctype html>

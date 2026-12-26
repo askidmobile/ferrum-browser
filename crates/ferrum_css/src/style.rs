@@ -902,6 +902,12 @@ pub struct StyleData {
     /// `revert-layer` (or an unresolved inline override): the result may or may
     /// not depend on the inherited color, so the delta must recompute.
     pub color_ambiguous: bool,
+    /// True when a declaration explicitly inherits a non-inherited property
+    /// (`background-color: inherit`, `background: inherit`, `all: inherit`).
+    /// Such a value tracks the parent's non-inherited computed style, so the
+    /// delta must recompute when its parent's style changes even if every
+    /// inherited property is unchanged.
+    pub(crate) parent_dependent: bool,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
     pub vector: Option<std::sync::Arc<VectorStyle>>,
@@ -1214,6 +1220,7 @@ impl Default for StyleData {
             object_fit: ObjectFit::Fill,
             object_position: [LengthVal::Percent(50.),LengthVal::Percent(50.)],
             custom_props: Default::default(),
+            parent_dependent: false,
             var_deps: None,
         }
     }
