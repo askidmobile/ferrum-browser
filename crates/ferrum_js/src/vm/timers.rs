@@ -68,6 +68,12 @@ fn callback(rt: &mut JsRuntime, a: &[JsVal]) -> Result<ObjId, JsVal> {
 impl JsRuntime {
     pub(crate) fn discard_realm_tasks(&mut self, realm: u16) {
         self.timers.retain(|_, task| task.realm != realm);
+        if let Some(doc_root) = self.realms.meta(realm).map(|m| m.document_root) {
+            // Drop host-created selection state for the discarded document
+            // (even when its `Selection` wrapper was never materialized) so
+            // `doc_root`/its owned range slot no longer pin the removed node.
+            crate::selection::discard_document(self, doc_root);
+        }
         self.raf_queue
             .retain(|id, _| self.scheduling.raf_realm(*id) != realm);
         self.scheduling.discard_realm(realm);
