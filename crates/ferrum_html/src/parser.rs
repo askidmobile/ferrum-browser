@@ -230,6 +230,10 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
     for child in fragment_roots(&mut doc, source, context_ns) {
         doc.append_from_parser(doc.root(), child);
     }
+    // Callers adopt these roots into another document, which re-queues their
+    // images on connection. Dropping the transient queue here keeps fragment
+    // parsing from filling a bounded queue on a document that is never painted.
+    let _ = doc.take_pending_images();
     doc
 }
 

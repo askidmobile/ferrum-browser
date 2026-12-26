@@ -3529,9 +3529,11 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
     rt.frames.name_updates.remove(&id);
     if let Some(sub) = rt.iframe_docs.remove(&id)
         && let Some(old_mirror) = rt.frames.mirrors.remove(&sub)
-        && let Some(mirror_realm) = old_mirror.realm
     {
-        rt.discard_realm_tasks(mirror_realm);
+        if let Some(mirror_realm) = old_mirror.realm {
+            rt.discard_realm_tasks(mirror_realm);
+        }
+        crate::selection::discard_document(rt, sub);
     }
     rt.frames.pending_child_ops.retain(|(n, _)| *n != id);
     rt.frames.restricted.remove(&id);
@@ -3556,9 +3558,11 @@ pub fn set_document_with_base(
 ) {
     if let Some(sub) = rt.iframe_docs.remove(&id)
         && let Some(old_mirror) = rt.frames.mirrors.remove(&sub)
-        && let Some(mirror_realm) = old_mirror.realm
     {
-        rt.discard_realm_tasks(mirror_realm);
+        if let Some(mirror_realm) = old_mirror.realm {
+            rt.discard_realm_tasks(mirror_realm);
+        }
+        crate::selection::discard_document(rt, sub);
     }
     if let Some(&win) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         clear_child_proxy_target(rt, win);

@@ -146,6 +146,39 @@ pub struct Observer {
 }
 
 impl Observer {
+    /// Visits every DOM node this observer keeps observable: its targets, the
+    /// `IntersectionObserver` root, and the endpoints of queued entries. The
+    /// GC uses this from `JsRuntime::trace_dom_nodes` for every marked
+    /// `LayoutObserver` instead of pinning every element while an observer
+    /// exists. A disconnected observer has neither targets nor pending
+    /// entries, so nothing is visited.
+    pub(crate) fn trace_nodes(&self, mut visit: impl FnMut(NodeId)) {
+        if self.targets.is_empty()
+            && self.pending.is_empty()
+            && self
+                .intersection
+                .as_ref()
+                .is_none_or(|info| info.root.is_none())
+        {
+            // Disconnected/unobserved observer: nothing observable to pin.
+            return;
+        }
+        if let Some(info) = &self.intersection
+            && let Some(root) = &info.root
+        {
+            visit(*root);
+        }
+        for target in &self.targets {
+            visit(target.node);
+        }
+        for entry in &self.pending {
+            match entry {
+                Entry::Resize(node, _, _) => visit(*node),
+                Entry::Intersection { node, .. } => visit(*node),
+            }
+        }
+    }
+
     #[inline]
     /// Returns `true` when this observer observes `ancestor` itself, any
     /// descendant of `ancestor` (including across shadow/slot trees), or uses
@@ -245,12 +278,38 @@ fn observe(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsV
 }
 fn remove(rt: &mut JsRuntime, this: JsVal, target: Option<NodeId>) -> Result<JsVal, JsVal> {
     let id = receiver(rt, &this)?;
+    let mut idle = false;
+    let mut no_pending = false;
     if let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind {
-        o.targets
-            .retain(|t| target.is_some() && Some(t.node) != target);
-        if o.targets.is_empty() {
-            rt.view.observers.active.retain(|&n| n != id);
+        match target {
+            None => {
+                // disconnect(): forget every observation, queued delivery and
+                // already-sampled entry so GC can reclaim the old targets.
+                o.targets.clear();
+                o.pending.clear();
+                o.queued = false;
+            }
+            Some(node) => {
+                o.targets.retain(|t| t.node != node);
+                o.pending.retain(|entry| match entry {
+                    Entry::Resize(n, _, _) | Entry::Intersection { node: n, .. } => *n != node,
+                });
+            }
         }
+        if o.targets.is_empty() {
+            o.pending.clear();
+            o.queued = false;
+            idle = true;
+        } else if o.pending.is_empty() {
+            o.queued = false;
+        }
+        no_pending = o.pending.is_empty();
+    }
+    if idle {
+        rt.view.observers.active.retain(|&n| n != id);
+    }
+    if idle || no_pending {
+        rt.view.observers.delivery.retain(|&n| n != id);
     }
     Ok(JsVal::Undefined)
 }
@@ -777,11 +836,16 @@ pub(crate) fn deliver_after_frame(rt: &mut JsRuntime) -> bool {
             break;
         };
         let realm = rt.heap[id.0].realm;
+        let active = rt.view.observers.active.contains(&id);
         let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind else {
             continue;
         };
         o.queued = false;
-        if o.pending.is_empty() {
+        if !active || o.pending.is_empty() {
+            // disconnect()/unobserve() after sampling must not deliver.
+            if !active {
+                o.pending.clear();
+            }
             continue;
         } // takeRecords() may have consumed the batch.
         let callback = o.callback;
@@ -1299,5 +1363,102 @@ mod tests {
             all == "a,b" || all == "b,a",
             "deferred observer callbacks must both run later, got [{all}]"
         );
+    }
+
+    #[test]
+    fn disconnect_drops_pending_entries_and_delivery_without_running_callbacks() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html("<body style=\"margin:0\"></body>"),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        publish_layout(&mut rt);
+        rt.use_post_frame_intersections();
+        let target = rt
+            .doc
+            .create_element("div", ferrum_html::Namespace::Html, vec![]);
+        let wrapper = wrap_dom_node(&mut rt, target);
+        rt.set_global("pendingTarget", wrapper);
+        rt.eval_script(
+            r#"
+            window.__runs = 0;
+            globalThis.__io = new IntersectionObserver(() => { window.__runs++; });
+            __io.observe(pendingTarget);
+            pendingTarget = null;
+            "#,
+        )
+        .unwrap();
+        // Sampling records an entry for the detached target and queues the
+        // post-frame delivery without invoking the callback yet.
+        let _ = tick(&mut rt);
+        assert_eq!(rt.view.observers.active.len(), 1);
+        assert_eq!(rt.view.observers.delivery.len(), 1);
+        let observer_id = rt.view.observers.active[0];
+        match &rt.heap[observer_id.0].kind {
+            ObjectKind::LayoutObserver(o) => {
+                assert!(
+                    !o.pending.is_empty(),
+                    "the sampled batch must be stored on the observer"
+                );
+            }
+            _ => panic!("observer object has wrong kind"),
+        }
+        // The sampled pending entry pins the target while the observer is live.
+        rt.collect_garbage();
+        assert!(rt.doc.contains(target));
+        // disconnect clears targets, pending entries and delivery atomically.
+        rt.eval_script("__io.disconnect(); __io = null;").unwrap();
+        assert!(rt.view.observers.active.is_empty());
+        assert!(rt.view.observers.delivery.is_empty());
+        assert!(!deliver_after_frame(&mut rt));
+        let runs = rt.eval_script("window.__runs").unwrap();
+        assert_eq!(
+            rt.val_to_string(&runs),
+            "0",
+            "disconnect must prevent delivery of already-sampled entries"
+        );
+        rt.collect_garbage();
+        assert!(
+            !rt.doc.contains(target),
+            "disconnect must release pending entries so GC can reclaim the target"
+        );
+    }
+
+    #[test]
+    fn unobserve_drops_only_that_targets_pending_entries() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body style="margin:0">
+                <div id="a" style="width:40px;height:10px"></div>
+                <div id="b" style="width:40px;height:10px"></div>
+                </body>"#,
+            ),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        publish_layout(&mut rt);
+        rt.use_post_frame_intersections();
+        rt.eval_script(
+            r#"
+            window.__seen = [];
+            globalThis.__io = new IntersectionObserver(es => {
+                for (const e of es) window.__seen.push(e.target.id);
+            });
+            __io.observe(document.getElementById('a'));
+            __io.observe(document.getElementById('b'));
+            "#,
+        )
+        .unwrap();
+        let _ = tick(&mut rt);
+        // Both targets were sampled into the pending batch; unobserve(a) must
+        // drop a's already-recorded entry before the queued delivery runs.
+        rt.eval_script("__io.unobserve(document.getElementById('a'));")
+            .unwrap();
+        assert!(deliver_after_frame(&mut rt));
+        let seen_val = rt.eval_script("window.__seen.join(',')").unwrap();
+        let seen = rt.val_to_string(&seen_val);
+        assert_eq!(seen, "b", "only the still-observed target may deliver");
     }
 }
