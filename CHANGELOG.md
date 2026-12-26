@@ -14,6 +14,14 @@
 - `docs/NETWORKING_AND_SECURITY.md`: раздел «Кэш обработанных ресурсов» с лимитами, ключами, изоляцией и ограничениями.
 - Тесты: `tests/resource_cache_reuse.rs` (повторное использование между вкладками одного профиля и разными runtime, изоляция сессий/popup/iframe, SHA-256 и Vary/304/credentials/`no-store`, `clear_origin`/`clear_scope`, inline-скрипты, байтовый бюджет, `@import`, отклонение слишком большого изображения); документально зафиксировано ограничение Windows AppContainer (каждый документ — новый процесс, кэш между процессами не переносится).
 
+### Ускорение горячих путей страничного JS: RegExp, `Array.prototype.push` и `Function.prototype.call` (T-015)
+
+- `crates/ferrum_js/src/vm/patterns.rs`: встроенный RegExp читает `flags`, `exec`, `lastIndex` и `@@match` без полного Get/Set, когда прототип не переопределён (`builtin_flags`, `is_regex`, `uses_builtin_exec`, `read_index`/`write_index`); переопределения через `RegExp.prototype` и пользовательские объекты идут общим путём.
+- `crates/ferrum_js/src/vm/array.rs`: `dense_push` дописывает плотные массивы без общего `Set` и строковых ключей, останавливая проверку цепочки прототипов на первом собственном свойстве (как OrdinarySet: унаследованный accessor или non-writable data property отклоняет/перехватывает запись, writable — перекрывается собственным элементом).
+- `crates/ferrum_js/src/vm.rs`: `Function.prototype.call` для `Forward::Call` в том же realm вызывает цель напрямую без `free_args` и trampoline-кадра, сохраняя `check_budget`.
+- `crates/ferrum_js/src/vm/numeric_fn.rs`: `try_call` отсеивает нечисловые аргументы и неверную арность до обращения к heap, не расходуя warmup и не компилируя план.
+- Тесты: `crates/ferrum_js/tests/js_fast_paths.rs` (10 регрессий: переопределения `RegExp.prototype.exec`/`flags`/`lastIndex`/`@@match`, прокси/дырки/frozen-протокол `push`, `call` с realm/бюджетом/конструктором, warmup numeric-функций); зелёные `cargo check --workspace --locked`, `ferrum_js --lib` (354 passed), `js_fast_paths`, `js_compact_arrays`, `js_gc_memory`.
+
 ### Исправление: композиторные анимации стартуют с фазы зафиксированного кадра (T-009a/T-027)
 
 - `crates/ferrum_js/src/animations.rs` (`JsRuntime::compositor_animations`, `State::sample_time_ms`): композиторный снимок CSS/WAAPI-треков использует отметку времени последнего сэмплирования стилей кадра, а не момент захвата, поэтому локальный реплей не опережает зафиксированные пиксели прокручиваемой страницы. Правка входила в PR #149 (T-009a) под типом `test(...)`; продуктовый код не переписывался.
