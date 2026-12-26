@@ -1599,7 +1599,13 @@ impl Document {
             return;
         }
         let mut cur = Some(from);
+        let mut steps = 0usize;
+        let limit = self.nodes.len().saturating_add(1);
         while let Some(id) = cur {
+            steps += 1;
+            if steps > limit {
+                break;
+            }
             cur = self.nodes.get(id.0).and_then(|n| n.next_sibling);
             if self.as_element(id).is_some_and(|el| el.tag_name == "img") {
                 self.note_image_candidate(id);
@@ -2074,6 +2080,23 @@ impl Document {
             // Never spin on a stale or self-inconsistent child link: drop the
             // bad link so the parent is usable again.
             if !self.contains(child) {
+                // Walk whatever is still reachable from the parent and
+                // detach the live children so no node is left with a stale
+                // `parent` pointer outside the child list.
+                let mut cur = Some(child);
+                let mut steps = 0usize;
+                let limit = self.nodes.slot_len().saturating_add(1);
+                while let Some(id) = cur {
+                    steps += 1;
+                    if steps > limit {
+                        break;
+                    }
+                    let next = self.nodes.get(id.0).and_then(|n| n.next_sibling);
+                    if self.contains(id) {
+                        self.detach(id);
+                    }
+                    cur = next;
+                }
                 if let Some(n) = self.nodes.get_mut(parent.0) {
                     n.first_child = None;
                     n.last_child = None;

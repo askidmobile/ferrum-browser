@@ -153,7 +153,13 @@ impl Observer {
     /// exists. A disconnected observer has neither targets nor pending
     /// entries, so nothing is visited.
     pub(crate) fn trace_nodes(&self, mut visit: impl FnMut(NodeId)) {
-        if self.targets.is_empty() && self.pending.is_empty() {
+        if self.targets.is_empty()
+            && self.pending.is_empty()
+            && self
+                .intersection
+                .as_ref()
+                .is_none_or(|info| info.root.is_none())
+        {
             // Disconnected/unobserved observer: nothing observable to pin.
             return;
         }
