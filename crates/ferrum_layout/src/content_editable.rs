@@ -2103,7 +2103,7 @@ mod tests {
             });
             let host = doc.get_element_by_id("ed").unwrap();
             let text_node = doc.children(host).into_iter().next().unwrap();
-            let caret_at = |offset: usize| {
+            let mut caret_at = |offset: usize| {
                 content_editable_caret_rect_at(
                     &tree,
                     &mut fonts,
@@ -2291,7 +2291,7 @@ mod tests {
         });
         let host = doc.get_element_by_id("ed").unwrap();
         let text = doc.children(host).into_iter().next().unwrap();
-        let caret_at = |offset: usize| {
+        let mut caret_at = |offset: usize| {
             content_editable_caret_rect_at(&tree, &mut fonts, &doc, host, text, offset, 1.0)
                 .unwrap_or_else(|| panic!("caret at {offset}"))
         };
