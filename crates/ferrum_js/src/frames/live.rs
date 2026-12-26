@@ -1488,7 +1488,9 @@ pub(crate) fn merge_text_in_mirror(
         return false;
     }
     let sub = rt.doc.nodes[previous_local.0].owner_doc;
-    let Some(remote_previous) = rt
+    // Only a guard: `invoke` below resolves the same remote node for
+    // `previous_local` and passes it to the closure.
+    let Some(_) = rt
         .frames
         .mirrors
         .get(&sub)
