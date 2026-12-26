@@ -3465,8 +3465,12 @@ mod tests {
                 .deep.hot { color: rgb(200, 10, 10); }
             </style><div id="root"></div>"#,
         );
+        // The style cascade stops descending at depth 512, so #target sits at
+        // exactly that depth and still receives `.deep`. The ancestor chain to
+        // the Document root is longer than the old 512-step stamp cap, so this
+        // also verifies that the mutation stamp reaches the root.
         let mut cur = doc.get_element_by_id("root").unwrap();
-        for _ in 0..520 {
+        for _ in 0..509 {
             let el = doc.create_element(
                 "div",
                 ferrum_html::Namespace::Html,
@@ -3602,6 +3606,10 @@ mod tests {
             Url::parse("https://layout.example/").unwrap(),
             HttpClient::new(),
         );
+        // Keep the media-query inputs deterministic: `JsRuntime::new` seeds
+        // `reduced_motion` from the host OS, which must not affect this test.
+        rt.initialize_reduced_motion(false);
+        rt.dark_mode = false;
         rt.flush_layout();
         rt.view.invalidate();
         rt.view.begin_tick();
@@ -3649,12 +3657,17 @@ mod tests {
         rt.eval_script("document.adoptedStyleSheets = [];").unwrap();
         assert_eq!(color(&mut rt), "rgb(9, 8, 7)");
 
-        // Dark/reduced-motion viewport inputs invalidate the cache key even
-        // when the document generation is unchanged.
+        // Dark viewport input invalidates the cache key even when the
+        // document generation is unchanged.
         rt.dark_mode = true;
         force_style(&mut rt);
         assert_eq!(color(&mut rt), "rgb(11, 12, 13)");
         rt.dark_mode = false;
+        force_style(&mut rt);
+        assert_eq!(color(&mut rt), "rgb(9, 8, 7)");
+
+        // A reduced-motion switch likewise invalidates the cached sheets and
+        // activates the `prefers-reduced-motion: reduce` sheet.
         rt.reduced_motion = true;
         force_style(&mut rt);
         assert_eq!(color(&mut rt), "rgb(21, 22, 23)");
