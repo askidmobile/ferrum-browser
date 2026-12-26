@@ -2897,12 +2897,10 @@ impl Document {
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
-        if ns.is_none() {
-            // `get_attr` used for image source selection is namespace-agnostic;
-            // a namespaced src/srcset override can still change the chosen
-            // source, so the hook runs for both forms.
-            self.note_image_attr_change(node, local);
-        }
+        // `get_attr` used for image source selection is namespace-agnostic;
+        // a namespaced src/srcset override can still change the chosen
+        // source, so the hook runs for both forms.
+        self.note_image_attr_change(node, local);
         stored_qname
     }
 
