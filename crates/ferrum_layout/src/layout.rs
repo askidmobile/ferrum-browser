@@ -669,7 +669,8 @@ fn build_with_cache(
         match update.as_deref() {
             // An epoch wrap is not monotonic for `fresh_epoch > base_epoch`, so
             // the next capture must start a fresh full-bounds chain.
-            Some(prev) if prev.capture_acknowledged() || epoch_wrap => (None, true, Vec::new(), Vec::new()),
+            Some(_) if epoch_wrap => (None, true, Vec::new(), Vec::new()),
+            Some(prev) if prev.capture_acknowledged() => (None, false, Vec::new(), Vec::new()),
             Some(prev) => (
                 prev.capture_delta_base,
                 prev.capture_bounds_full,
