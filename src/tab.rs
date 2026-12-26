@@ -12183,8 +12183,11 @@ impl Tab {
                 );
                 if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
                     let editable_host = if captured.is_none() {
-                        hit.as_ref()
-                            .and_then(|h| ferrum_js::content_editable::editing_host(js, h.node))
+                        hit.as_ref().and_then(|h| {
+                            ferrum_js::content_editable::editing_host(js, h.node).or_else(|| {
+                                ferrum_js::content_editable::enclosing_editing_host(js, h.node)
+                            })
+                        })
                     } else {
                         None
                     };

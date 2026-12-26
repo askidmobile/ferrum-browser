@@ -8,7 +8,8 @@
 
 use crate::character_data::replace_data_with_mirror;
 use crate::dom_traversal_range::{
-    compare_points, notify_dom_post_insert, notify_dom_pre_remove, utf16_slice,
+    RangeState, compare_points, notify_dom_post_insert, notify_dom_pre_remove, range_to_string,
+    utf16_slice,
 };
 use crate::selection;
 use crate::vm::JsRuntime;
@@ -115,6 +116,39 @@ fn is_br(rt: &JsRuntime, node: NodeId) -> bool {
         .is_some_and(|el| el.tag_name == "br")
 }
 
+/// Empty Text node created by our own line-break/Enter edit as a caret anchor
+/// directly after a trailing `<br>`. Unlike foreign empty Text anchors this
+/// node may receive the next typed character.
+fn is_caret_placeholder(rt: &JsRuntime, node: NodeId) -> bool {
+    if !kind_is_text(rt, node) || text_len(rt, node) != 0 {
+        return false;
+    }
+    let Some(parent) = parent_of(rt, node) else {
+        return false;
+    };
+    if rt
+        .doc
+        .nodes
+        .get(node.0)
+        .and_then(|n| n.next_sibling)
+        .is_some()
+    {
+        return false;
+    }
+    rt.doc.nodes.get(node.0).and_then(|n| n.prev_sibling).is_some_and(|prev| {
+        is_br(rt, prev)
+            && rt.doc.as_element(parent).is_some_and(|el| {
+                el.tag_name != "br" && is_content_editable(rt, parent)
+            })
+    })
+}
+
+fn append_caret_placeholder(rt: &mut JsRuntime, parent: NodeId) -> NodeId {
+    let placeholder = make_text(rt, "");
+    insert_node_at(rt, parent, placeholder, None);
+    placeholder
+}
+
 fn is_form_control_tag(tag: &str) -> bool {
     matches!(tag, "input" | "textarea" | "select" | "button")
 }
@@ -143,15 +177,29 @@ fn is_invisible_subtree(rt: &JsRuntime, node: NodeId) -> bool {
     })
 }
 
-/// Void/replaced elements rendered as a single glyph. `br` is handled
-/// separately because it is a line break, not content.
+/// Replaced/rendered elements treated as one editing unit. Non-rendered
+/// metadata elements (`source`, `track`, `param`, `area`, `base`, `link`,
+/// `meta`, `col`) and `wbr` are excluded; `picture` is a container around its
+/// rendered `<img>`. `br` is handled separately as a line break.
 fn is_void_replaced_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "audio" | "base" | "canvas" | "col" | "embed" | "frame" | "hr" | "iframe"
-            | "img" | "input" | "link" | "math" | "meta" | "meter" | "object" | "param"
-            | "picture" | "progress" | "select" | "source" | "svg" | "textarea" | "track"
-            | "video" | "wbr" | "button"
+        "img"
+            | "input"
+            | "button"
+            | "select"
+            | "textarea"
+            | "iframe"
+            | "canvas"
+            | "video"
+            | "audio"
+            | "object"
+            | "embed"
+            | "svg"
+            | "math"
+            | "hr"
+            | "meter"
+            | "progress"
     )
 }
 
@@ -171,19 +219,14 @@ fn is_atomic_element(rt: &JsRuntime, node: NodeId) -> bool {
     !is_content_editable(rt, node)
 }
 
-/// True when `node` is still attached to a `Document` tree.
+/// True when `node` is still attached to a `Document` tree, including through
+/// a shadow-root host link (`composed_root` walks shadow host chains).
 fn connected_to_document(rt: &JsRuntime, node: NodeId) -> bool {
-    let mut cur = Some(node);
-    for _ in 0..4096 {
-        let Some(id) = cur else { return false };
-        match rt.doc.nodes.get(id.0).map(|n| &n.kind) {
-            Some(NodeKind::Document) => return true,
-            None => return false,
-            _ => {}
-        }
-        cur = parent_of(rt, id);
-    }
-    false
+    let root = rt.doc.composed_root(node);
+    matches!(
+        rt.doc.nodes.get(root.0).map(|n| &n.kind),
+        Some(NodeKind::Document)
+    )
 }
 
 fn container_children(rt: &JsRuntime, node: NodeId) -> Option<Vec<NodeId>> {
@@ -277,11 +320,19 @@ pub fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     host
 }
 
-fn is_plaintext_only(rt: &JsRuntime, host: NodeId) -> bool {
-    rt.doc
-        .as_element(host)
-        .and_then(|el| el.get_attr("contenteditable"))
-        .is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"))
+/// Returns the nearest enclosing editing host, even when `node` itself is in a
+/// `contenteditable=false` island or a form control. Used to keep focus on the
+/// outer host instead of a `tabindex` wrapper.
+pub fn enclosing_editing_host(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
+    let mut cur = Some(node);
+    for _ in 0..4096 {
+        let id = cur?;
+        if is_editing_host(rt, id) {
+            return Some(id);
+        }
+        cur = parent_of(rt, id);
+    }
+    None
 }
 
 fn host_contains(rt: &JsRuntime, host: NodeId, node: NodeId) -> bool {
@@ -362,7 +413,8 @@ fn clamp_point(rt: &JsRuntime, p: Point) -> Point {
 fn first_text_in(rt: &JsRuntime, host: NodeId, root: NodeId) -> Option<NodeId> {
     for child in rt.doc.children(root) {
         if kind_is_text(rt, child) {
-            if position_editable(rt, host, child) {
+            // Empty Text nodes are framework anchors, not caret targets.
+            if text_len(rt, child) > 0 && position_editable(rt, host, child) {
                 return Some(child);
             }
             continue;
@@ -385,7 +437,8 @@ fn first_text_in(rt: &JsRuntime, host: NodeId, root: NodeId) -> Option<NodeId> {
 fn last_text_in(rt: &JsRuntime, host: NodeId, root: NodeId) -> Option<NodeId> {
     for child in rt.doc.children(root).into_iter().rev() {
         if kind_is_text(rt, child) {
-            if position_editable(rt, host, child) {
+            // Empty Text nodes are framework anchors, not caret targets.
+            if text_len(rt, child) > 0 && position_editable(rt, host, child) {
                 return Some(child);
             }
             continue;
@@ -597,6 +650,114 @@ fn insert_node_at(rt: &mut JsRuntime, parent: NodeId, new_node: NodeId, before: 
     rt.dom_mutated = true;
 }
 
+fn node_in_subtree(rt: &JsRuntime, root: NodeId, node: NodeId) -> bool {
+    let mut cur = Some(node);
+    for _ in 0..4096 {
+        let Some(id) = cur else { return false };
+        if id == root {
+            return true;
+        }
+        cur = parent_of(rt, id);
+    }
+    false
+}
+
+/// Moves an attached node while keeping live Range endpoints that were inside
+/// its subtree attached to the same nodes/offsets instead of collapsing them
+/// to the old parent offset during the pre-remove hook.
+fn move_node_preserving_ranges(
+    rt: &mut JsRuntime,
+    node: NodeId,
+    new_parent: NodeId,
+    before: Option<NodeId>,
+) -> bool {
+    if rt.doc.nodes.get(node.0).is_none() {
+        return false;
+    }
+    let attached = parent_of(rt, node).is_some();
+    let mut saved: Vec<(usize, Option<(NodeId, usize)>, Option<(NodeId, usize)>)> = Vec::new();
+    if attached {
+        for (idx, r) in rt.ranges.iter().enumerate() {
+            let start = node_in_subtree(rt, node, r.start_container)
+                .then_some((r.start_container, r.start_offset));
+            let end = node_in_subtree(rt, node, r.end_container)
+                .then_some((r.end_container, r.end_offset));
+            if start.is_some() || end.is_some() {
+                saved.push((idx, start, end));
+            }
+        }
+        detach_node(rt, node);
+    }
+    insert_node_at(rt, new_parent, node, before);
+    let mut changed = Vec::new();
+    for (idx, start, end) in saved {
+        if let Some(r) = rt.ranges.get_mut(idx) {
+            let mut moved = false;
+            if let Some((container, offset)) = start
+                && (r.start_container != container || r.start_offset != offset)
+            {
+                r.start_container = container;
+                r.start_offset = offset;
+                moved = true;
+            }
+            if let Some((container, offset)) = end
+                && (r.end_container != container || r.end_offset != offset)
+            {
+                r.end_container = container;
+                r.end_offset = offset;
+                moved = true;
+            }
+            if moved {
+                changed.push(idx);
+            }
+        }
+    }
+    for idx in changed {
+        selection::notify_range_changed(rt, idx);
+    }
+    true
+}
+
+/// Re-targets live Range endpoints inside a Text node being split by Enter:
+/// endpoints after `at` follow the tail into `right_text`.
+fn remap_ranges_split(
+    rt: &mut JsRuntime,
+    from_text: NodeId,
+    right_text: NodeId,
+    at: usize,
+    tail_len: usize,
+) {
+    let mut changed = Vec::new();
+    for (idx, r) in rt.ranges.iter_mut().enumerate() {
+        let mut moved = false;
+        if r.start_container == from_text {
+            if r.start_offset > at {
+                r.start_container = right_text;
+                r.start_offset = (r.start_offset - at).min(tail_len);
+                moved = true;
+            } else if r.start_offset == at
+                && r.end_container == from_text
+                && r.end_offset > at
+            {
+                r.start_container = right_text;
+                r.start_offset = 0;
+                moved = true;
+            }
+        }
+        if r.end_container == from_text && r.end_offset > at {
+            r.end_container = right_text;
+            r.end_offset = (r.end_offset - at).min(tail_len);
+            moved = true;
+        }
+        if moved {
+            changed.push(idx);
+        }
+    }
+    for idx in changed {
+        selection::notify_range_changed(rt, idx);
+    }
+}
+
 fn make_text(rt: &mut JsRuntime, text: &str) -> NodeId {
     rt.doc.create_text(text)
 }
@@ -611,6 +772,17 @@ fn insert_text_at(rt: &mut JsRuntime, host: NodeId, point: Point, text: &str) ->
         return Some(point);
     }
     if kind_is_text(rt, point.node) {
+        if text_len(rt, point.node) == 0 && !is_caret_placeholder(rt, point.node) {
+            // Never mutate a pre-existing empty Text anchor: insert a fresh
+            // sibling text node and keep the anchor intact for its owner.
+            let parent = parent_of(rt, point.node)?;
+            let fresh = make_text(rt, text);
+            insert_node_at(rt, parent, fresh, Some(point.node));
+            return Some(Point {
+                node: fresh,
+                offset: utf16_len(text),
+            });
+        }
         replace_data_with_mirror(rt, point.node, point.offset, 0, text).ok()?;
         rt.dom_mutated = true;
         return Some(Point {
@@ -628,6 +800,7 @@ fn insert_text_at(rt: &mut JsRuntime, host: NodeId, point: Point, text: &str) ->
         let off = point.offset.min(children.len());
         if off < children.len()
             && kind_is_text(rt, children[off])
+            && (text_len(rt, children[off]) > 0 || is_caret_placeholder(rt, children[off]))
             && position_editable(rt, host, children[off])
         {
             let target = children[off];
@@ -640,7 +813,10 @@ fn insert_text_at(rt: &mut JsRuntime, host: NodeId, point: Point, text: &str) ->
         }
         if off > 0 {
             let prev = children[off - 1];
-            if kind_is_text(rt, prev) && position_editable(rt, host, prev) {
+            if kind_is_text(rt, prev)
+                && text_len(rt, prev) > 0
+                && position_editable(rt, host, prev)
+            {
                 let len = text_len(rt, prev);
                 replace_data_with_mirror(rt, prev, len, 0, text).ok()?;
                 rt.dom_mutated = true;
@@ -1027,6 +1203,8 @@ fn mergeable_block_tag(tag: &str) -> bool {
             | "ul"
             | "ol"
             | "dl"
+            | "dt"
+            | "dd"
     )
 }
 
@@ -1144,7 +1322,7 @@ fn backspace_merge_blocks(
     cur_empty: bool,
 ) -> Point {
     if cur_empty {
-        let dest = if block_is_visually_empty(rt, host, prev_block) {
+        let dest = if block_is_visually_empty(rt, prev_block) {
             block_start_point(rt, host, prev_block)
         } else {
             block_end_point(rt, host, prev_block)
@@ -1152,10 +1330,12 @@ fn backspace_merge_blocks(
         detach_node(rt, block);
         return dest;
     }
-    if block_is_visually_empty(rt, host, prev_block) {
+    if block_is_visually_empty(rt, prev_block) {
         detach_node(rt, prev_block);
         return point;
     }
+    // Caret stays at the merge junction (end of the previous content), before
+    // the moved children of the block being removed.
     let caret = block_end_point(rt, host, prev_block);
     move_children_after(rt, block, None, prev_block);
     detach_node(rt, block);
@@ -1170,7 +1350,7 @@ fn forward_merge_blocks(
     point: Point,
     cur_empty: bool,
 ) -> Point {
-    if block_is_visually_empty(rt, host, next_block) {
+    if block_is_visually_empty(rt, next_block) {
         detach_node(rt, next_block);
         return point;
     }
@@ -1218,23 +1398,35 @@ fn delete_backward(
             return None;
         }
     }
-    if let Some(block) = block_of_point(rt, host, point) {
-        let empty = block_is_visually_empty(rt, host, block);
+    let block = block_or_host_of_point(rt, host, point);
+    if let Some(block) = block
+        && block != host
+    {
+        let empty = block_is_visually_empty(rt, block);
         let at_start = empty || !has_content_before(rt, host, block, point);
-        if at_start {
-            if let Some(prev_block) = adjacent_block_sibling(rt, host, block, false) {
-                if !block_is_mergeable(rt, block) || !block_is_mergeable(rt, prev_block) {
-                    return None;
-                }
-                return Some(backspace_merge_blocks(
-                    rt, host, block, prev_block, point, empty,
-                ));
+        if at_start
+            && let Some(prev_block) = adjacent_block_sibling(rt, host, block, false)
+        {
+            if !block_is_mergeable(rt, block) || !block_is_mergeable(rt, prev_block) {
+                return None;
             }
-            return None;
+            return Some(backspace_merge_blocks(
+                rt, host, block, prev_block, point, empty,
+            ));
         }
+        // No adjacent block sibling: fall through to leaf handling so atoms /
+        // void / islands at the boundary can still be removed. Character
+        // deletion from a leaf in another block is rejected below.
     }
     let prev = previous_leaf_of_point(rt, host, point)?;
     if kind_is_text(rt, prev) {
+        let prev_block = block_or_host_of_point(rt, host, Point {
+            node: prev,
+            offset: 0,
+        });
+        if prev_block != block {
+            return None;
+        }
         let text = text_owned(rt, prev)?;
         let len = utf16_len(&text);
         if len > 0 {
@@ -1290,23 +1482,34 @@ fn delete_forward(
             return None;
         }
     }
-    if let Some(block) = block_of_point(rt, host, point) {
-        let empty = block_is_visually_empty(rt, host, block);
+    let block = block_or_host_of_point(rt, host, point);
+    if let Some(block) = block
+        && block != host
+    {
+        let empty = block_is_visually_empty(rt, block);
         let at_end = empty || !has_content_after(rt, host, block, point);
-        if at_end {
-            if let Some(next_block) = adjacent_block_sibling(rt, host, block, true) {
-                if !block_is_mergeable(rt, block) || !block_is_mergeable(rt, next_block) {
-                    return None;
-                }
-                return Some(forward_merge_blocks(
-                    rt, host, block, next_block, point, empty,
-                ));
+        if at_end
+            && let Some(next_block) = adjacent_block_sibling(rt, host, block, true)
+        {
+            if !block_is_mergeable(rt, block) || !block_is_mergeable(rt, next_block) {
+                return None;
             }
-            return None;
+            return Some(forward_merge_blocks(
+                rt, host, block, next_block, point, empty,
+            ));
         }
+        // No adjacent block sibling: allow removing an atom/void boundary
+        // leaf; reject character deletion across different blocks below.
     }
     let next = next_leaf_of_point(rt, host, point)?;
     if kind_is_text(rt, next) {
+        let next_block = block_or_host_of_point(rt, host, Point {
+            node: next,
+            offset: 0,
+        });
+        if next_block != block {
+            return None;
+        }
         let text = text_owned(rt, next)?;
         let len = utf16_len(&text);
         if len > 0 {
@@ -1332,35 +1535,85 @@ fn delete_forward(
 }
 
 fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Point> {
+    let Some(container) = enclosing_block_or_host(rt, host, point.node) else {
+        return None;
+    };
+    if let Some(el) = rt.doc.as_element(container)
+        && enter_block_kind(&el.tag_name) == EnterBlockKind::Structural
+    {
+        // Never insert a `<br>` directly inside tr/table/tbody/ul/ol/dl.
+        return None;
+    }
     if kind_is_text(rt, point.node) {
         let data = text_owned(rt, point.node)?;
         let len = utf16_len(&data);
         let off = point.offset.min(len);
-        let right = utf16_slice(&data, off, len);
         let parent = parent_of(rt, point.node).unwrap_or(host);
         if off == 0 {
             // Insert the break before the text without emptying or deleting it.
+            let old_idx = child_index(rt, parent, point.node).unwrap_or(0);
             let br = make_br(rt);
             insert_node_at(rt, parent, br, Some(point.node));
+            if len > 0 {
+                return Some(Point {
+                    node: point.node,
+                    offset: 0,
+                });
+            }
+            if is_caret_placeholder(rt, point.node) {
+                return Some(Point {
+                    node: point.node,
+                    offset: 0,
+                });
+            }
             return Some(Point {
-                node: point.node,
-                offset: 0,
+                node: parent,
+                offset: (old_idx + 1).min(rt.doc.children(parent).len()),
             });
-        }
-        if off < len {
-            replace_data_with_mirror(rt, point.node, off, len - off, "").ok()?;
-            rt.dom_mutated = true;
         }
         let br = make_br(rt);
         let next = rt.doc.nodes.get(point.node.0).and_then(|n| n.next_sibling);
         insert_node_at(rt, parent, br, next);
+        if off >= len {
+            // Caret after the break: reuse an existing non-empty text sibling
+            // when possible, otherwise create our own caret placeholder.
+            if let Some(next) = next
+                && kind_is_text(rt, next)
+                && (text_len(rt, next) > 0 || is_caret_placeholder(rt, next))
+                && position_editable(rt, host, next)
+            {
+                return Some(Point {
+                    node: next,
+                    offset: 0,
+                });
+            }
+            let placeholder = append_caret_placeholder(rt, parent);
+            return Some(Point {
+                node: placeholder,
+                offset: 0,
+            });
+        }
+        let right = utf16_slice(&data, off, len);
+        let tail_len = utf16_len(&right);
         let right_node = make_text(rt, &right);
         insert_node_at(rt, parent, right_node, next);
+        remap_ranges_split(rt, point.node, right_node, off, tail_len);
+        replace_data_with_mirror(rt, point.node, off, len - off, "").ok()?;
+        rt.dom_mutated = true;
         Some(Point {
             node: right_node,
             offset: 0,
         })
     } else if kind_is_element(rt, point.node) {
+        if enter_block_kind(
+            rt.doc
+                .as_element(point.node)
+                .map(|el| el.tag_name.as_str())
+                .unwrap_or(""),
+        ) == EnterBlockKind::Structural
+        {
+            return None;
+        }
         let kids = rt.doc.children(point.node);
         let off = point.offset.min(kids.len());
         let before = kids.get(off).copied();
@@ -1369,6 +1622,7 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
         let after = rt.doc.nodes.get(br.0).and_then(|n| n.next_sibling);
         if let Some(next) = after
             && kind_is_text(rt, next)
+            && (text_len(rt, next) > 0 || is_caret_placeholder(rt, next))
             && position_editable(rt, host, next)
         {
             return Some(Point {
@@ -1376,15 +1630,33 @@ fn insert_break_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Poi
                 offset: 0,
             });
         }
-        let empty = make_text(rt, "");
-        insert_node_at(rt, point.node, empty, after);
+        let placeholder = append_caret_placeholder(rt, point.node);
         Some(Point {
-            node: empty,
+            node: placeholder,
             offset: 0,
         })
     } else {
         None
     }
+}
+
+/// Nearest block (or `host` itself) around `node`. Used to reject line breaks
+/// that would create invalid children of structural containers.
+fn enclosing_block_or_host(rt: &JsRuntime, host: NodeId, node: NodeId) -> Option<NodeId> {
+    let mut cur = Some(node);
+    for _ in 0..4096 {
+        let id = cur?;
+        if id == host {
+            return Some(host);
+        }
+        if let Some(el) = rt.doc.as_element(id)
+            && is_block_tag(&el.tag_name)
+        {
+            return Some(id);
+        }
+        cur = parent_of(rt, id);
+    }
+    Some(host)
 }
 
 fn is_block_tag(tag: &str) -> bool {
@@ -1411,6 +1683,18 @@ fn block_of_point(rt: &JsRuntime, host: NodeId, point: Point) -> Option<NodeId> 
             return Some(id);
         }
         cur = parent_of(rt, id);
+    }
+    None
+}
+
+/// Host itself when caret content sits directly in the host's inline flow;
+/// otherwise the nearest containing block.
+fn block_or_host_of_point(rt: &JsRuntime, host: NodeId, point: Point) -> Option<NodeId> {
+    if let Some(block) = block_of_point(rt, host, point) {
+        return Some(block);
+    }
+    if host_contains(rt, host, point.node) {
+        return Some(host);
     }
     None
 }
@@ -1572,25 +1856,35 @@ fn move_children_after(
     };
     while let Some(s) = sib {
         let next = rt.doc.nodes.get(s.0).and_then(|n| n.next_sibling);
-        detach_node(rt, s);
-        insert_node_at(rt, target, s, None);
+        move_node_preserving_ranges(rt, s, target, None);
         sib = next;
     }
 }
 
-fn block_is_visually_empty(rt: &JsRuntime, _host: NodeId, block: NodeId) -> bool {
+fn block_is_visually_empty(rt: &JsRuntime, block: NodeId) -> bool {
     let mut stack = vec![block];
+    let mut br_count = 0usize;
     for _ in 0..4096 {
         let Some(node) = stack.pop() else { break };
-        for child in rt.doc.children(node) {
+        let kids = rt.doc.children(node);
+        for (idx, child) in kids.iter().copied().enumerate() {
             match rt.doc.nodes.get(child.0).map(|n| &n.kind) {
                 Some(NodeKind::Text(t)) if utf16_len(t) == 0 => {}
+                Some(NodeKind::Text(t)) if t.trim().is_empty() => {}
                 Some(NodeKind::Text(_)) => return false,
-                Some(NodeKind::Comment(_)) => {}
-                Some(NodeKind::Element(el)) if el.tag_name == "br" => {}
+                Some(NodeKind::Comment(_)) | Some(NodeKind::Doctype(_)) => {}
+                Some(NodeKind::Element(_)) if is_invisible_subtree(rt, child) => {}
+                Some(NodeKind::Element(el)) if el.tag_name == "br" => {
+                    // Only a single trailing placeholder break keeps a block
+                    // empty; multiple breaks or a break before content are
+                    // real lines.
+                    br_count += 1;
+                    if br_count > 1 || idx + 1 != kids.len() {
+                        return false;
+                    }
+                }
                 Some(NodeKind::Element(_)) => {
-                    // Void/replaced elements and non-editable islands are visible content.
-                    if is_invisible_subtree(rt, child) || is_atomic_element(rt, child) {
+                    if is_atomic_element(rt, child) {
                         return false;
                     }
                     stack.push(child);
@@ -1602,17 +1896,20 @@ fn block_is_visually_empty(rt: &JsRuntime, _host: NodeId, block: NodeId) -> bool
     true
 }
 
-/// Tag copied by Enter when splitting a block. Only paragraph-like blocks are
-/// cloned; headings, list items, table cells, pre and structural containers
-/// use the default paragraph or an inline line break instead.
+/// How Enter splits the current block. Mirrors Chrome's model: p/div/li and
+/// definition/other block wrappers keep their own tag, headings create a
+/// default paragraph, table cells use an inline break, and structural
+/// containers never receive a blind `<br>` child.
 fn enter_block_kind(tag: &str) -> EnterBlockKind {
     match tag {
         "p" | "div" => EnterBlockKind::Paragraph,
         "li" => EnterBlockKind::ListItem,
+        "dt" | "dd" => EnterBlockKind::DefinitionItem,
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => EnterBlockKind::Heading,
         "td" | "th" | "caption" => EnterBlockKind::TableCell,
-        "tr" | "table" | "tbody" | "thead" | "tfoot" | "ul" | "ol" | "pre" => {
-            EnterBlockKind::Container
+        "pre" | "form" => EnterBlockKind::LineBreak,
+        "tr" | "table" | "tbody" | "thead" | "tfoot" | "ul" | "ol" | "dl" => {
+            EnterBlockKind::Structural
         }
         _ => EnterBlockKind::Other,
     }
@@ -1622,9 +1919,11 @@ fn enter_block_kind(tag: &str) -> EnterBlockKind {
 enum EnterBlockKind {
     Paragraph,
     ListItem,
+    DefinitionItem,
     Heading,
     TableCell,
-    Container,
+    LineBreak,
+    Structural,
     Other,
 }
 
@@ -1669,70 +1968,58 @@ fn nearest_list_container(rt: &JsRuntime, host: NodeId, node: NodeId) -> Option<
     None
 }
 
-fn item_is_visually_empty(rt: &JsRuntime, host: NodeId, item: NodeId) -> bool {
-    let mut stack = vec![item];
-    for _ in 0..4096 {
-        let Some(node) = stack.pop() else { break };
-        for child in rt.doc.children(node) {
-            if child == item {
-                continue;
-            }
-            match rt.doc.nodes.get(child.0).map(|n| &n.kind) {
-                Some(NodeKind::Text(t)) if utf16_len(t) == 0 => {}
-                Some(NodeKind::Text(_)) => return false,
-                Some(NodeKind::Comment(_)) => {}
-                Some(NodeKind::Element(el)) if el.tag_name == "br" => {}
-                Some(NodeKind::Element(_)) => {
-                    if is_invisible_subtree(rt, child) || is_atomic_element(rt, child) {
-                        return false;
-                    }
-                    stack.push(child);
-                }
-                _ => {}
-            }
-        }
-    }
-    true
+/// Escapes an empty `<li>`: removes the item and inserts a default paragraph.
+/// If items follow the empty item, the list is split into two lists with the
+/// paragraph between them; an empty list container is removed.
+fn has_list_material(rt: &JsRuntime, nodes: &[NodeId]) -> bool {
+    nodes.iter().any(|&c| match rt.doc.nodes.get(c.0).map(|n| &n.kind) {
+        Some(NodeKind::Element(_)) => true,
+        Some(NodeKind::Text(t)) => !t.trim().is_empty(),
+        _ => false,
+    })
 }
 
-/// Inserts a new block after `block` in its parent. When `paragraph_tag` is
-/// `Some`, the new block is an empty paragraph with a placeholder `<br>`;
-/// otherwise the split tail is moved into a new block of `tag` and no
-/// placeholder is added (used when content was moved into the new block).
-fn insert_block_after(
-    rt: &mut JsRuntime,
-    parent: NodeId,
-    after: NodeId,
-    tag: &str,
-    with_placeholder: bool,
-) -> NodeId {
-    let block = rt.doc.create_element(tag, Namespace::Html, Vec::new());
-    if with_placeholder {
-        let br = make_br(rt);
-        insert_node_at(rt, block, br, None);
-    }
-    let next = rt.doc.nodes.get(after.0).and_then(|n| n.next_sibling);
-    insert_node_at(rt, parent, block, next);
-    block
-}
-
-/// Escapes an empty `<li>`: the item is removed and a new paragraph is placed
-/// after the list (removing the list too when it becomes empty).
 fn exit_empty_list_item(rt: &mut JsRuntime, host: NodeId, item: NodeId) -> Option<Point> {
     let list = nearest_list_container(rt, host, item)?;
     let list_parent = parent_of(rt, list)?;
+    let kids = rt.doc.children(list);
+    let item_idx = kids.iter().position(|&c| c == item)?;
+    let following: Vec<NodeId> = kids[item_idx + 1..].to_vec();
+    let preceding_material = has_list_material(rt, &kids[..item_idx]);
+    let following_material = has_list_material(rt, &following);
+    let para_tag = default_paragraph_tag(rt);
+    let owner_doc = rt.doc.nodes.get(list.0).map(|n| n.owner_doc).unwrap_or(rt.doc.root());
+    if following_material {
+        let new_list = clone_inline_shallow(rt, list)?;
+        for child in following {
+            move_node_preserving_ranges(rt, child, new_list, None);
+        }
+        detach_node(rt, item);
+        let after_list = rt.doc.nodes.get(list.0).and_then(|n| n.next_sibling);
+        insert_node_at(rt, list_parent, new_list, after_list);
+        if !preceding_material {
+            detach_node(rt, list);
+        }
+        let new_block = create_block_with_owner_doc(rt, para_tag, owner_doc);
+        let br = make_br(rt);
+        insert_node_at(rt, new_block, br, None);
+        insert_node_at(rt, list_parent, new_block, Some(new_list));
+        return Some(Point {
+            node: new_block,
+            offset: 0,
+        });
+    }
     detach_node(rt, item);
-    let new_block = insert_block_after(rt, list_parent, list, default_paragraph_tag(rt), true);
-    let list_empty = rt.doc.children(list).iter().all(|&c| {
-        matches!(
-            rt.doc.nodes.get(c.0).map(|n| &n.kind),
-            Some(NodeKind::Text(t)) if t.trim().is_empty()
-        ) || matches!(
-            rt.doc.nodes.get(c.0).map(|n| &n.kind),
-            Some(NodeKind::Comment(_))
-        )
-    });
-    if list_empty {
+    let list_has_material = has_list_material(rt, &rt.doc.children(list));
+    let new_block = create_block_with_owner_doc(rt, para_tag, owner_doc);
+    let br = make_br(rt);
+    insert_node_at(rt, new_block, br, None);
+    if list_has_material {
+        let next = rt.doc.nodes.get(list.0).and_then(|n| n.next_sibling);
+        insert_node_at(rt, list_parent, new_block, next);
+    } else {
+        let next = rt.doc.nodes.get(list.0).and_then(|n| n.next_sibling);
+        insert_node_at(rt, list_parent, new_block, next);
         detach_node(rt, list);
     }
     Some(Point {
@@ -1741,98 +2028,224 @@ fn exit_empty_list_item(rt: &mut JsRuntime, host: NodeId, item: NodeId) -> Optio
     })
 }
 
+fn clone_inline_shallow(rt: &mut JsRuntime, node: NodeId) -> Option<NodeId> {
+    rt.doc.as_element(node)?;
+    let clone = rt.doc.clone_node(node, false);
+    let _ = rt.doc.remove_attribute(clone, "id");
+    if let Some(owner) = rt.doc.nodes.get(node.0).map(|n| n.owner_doc) {
+        rt.doc.nodes[clone.0].owner_doc = owner;
+    }
+    Some(clone)
+}
+
+fn create_block_with_owner(rt: &mut JsRuntime, tag: &str, block: NodeId) -> NodeId {
+    let node = rt.doc.create_element(tag, Namespace::Html, Vec::new());
+    if let Some(owner) = rt.doc.nodes.get(block.0).map(|n| n.owner_doc) {
+        rt.doc.nodes[node.0].owner_doc = owner;
+    }
+    node
+}
+
+fn create_block_with_owner_doc(rt: &mut JsRuntime, tag: &str, owner: NodeId) -> NodeId {
+    let node = rt.doc.create_element(tag, Namespace::Html, Vec::new());
+    rt.doc.nodes[node.0].owner_doc = owner;
+    node
+}
+
+fn attach_moved_node(rt: &mut JsRuntime, node: NodeId, parent: NodeId) {
+    if parent_of(rt, node).is_some() {
+        move_node_preserving_ranges(rt, node, parent, None);
+    } else {
+        insert_node_at(rt, parent, node, None);
+    }
+}
+
+/// Splits `block` at an arbitrary point inside its inline descendants. A Text
+/// node split in the middle keeps its left prefix and moves the right suffix
+/// (with live Ranges after the split offset) into the new block; inline
+/// ancestors (`<b>`, `<span>`, ...) are cloned shallowly without `id` so the
+/// tail keeps its formatting. `split_tag` is inserted right after `block`.
+fn split_block_at_point(
+    rt: &mut JsRuntime,
+    host: NodeId,
+    block: NodeId,
+    point: Point,
+    split_tag: &str,
+) -> Option<Point> {
+    if !host_contains(rt, host, block) || !host_contains(rt, block, point.node) {
+        return None;
+    }
+    let block_parent = parent_of(rt, block)?;
+    let new_block = create_block_with_owner(rt, split_tag, block);
+    let mut path_child: NodeId;
+    let mut child_kept: bool;
+    let mut tail_nodes: Vec<NodeId> = Vec::new();
+
+    if point.node == block {
+        let kids = rt.doc.children(block);
+        let off = point.offset.min(kids.len());
+        if off == 0 || off >= kids.len() {
+            return None;
+        }
+        let next = rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling);
+        insert_node_at(rt, block_parent, new_block, next);
+        for child in kids.into_iter().skip(off) {
+            move_node_preserving_ranges(rt, child, new_block, None);
+        }
+        if rt.doc.children(new_block).is_empty() {
+            let br = make_br(rt);
+            insert_node_at(rt, new_block, br, None);
+        }
+        return Some(Point {
+            node: new_block,
+            offset: 0,
+        });
+    }
+
+    if kind_is_text(rt, point.node) {
+        let text = text_owned(rt, point.node)?;
+        let len = utf16_len(&text);
+        let off = point.offset.min(len);
+        if off >= len {
+            path_child = point.node;
+            child_kept = true;
+        } else if off == 0 {
+            path_child = point.node;
+            child_kept = false;
+        } else {
+            let parent = parent_of(rt, point.node)?;
+            let right_data = utf16_slice(&text, off, len);
+            let tail_len = utf16_len(&right_data);
+            let right = make_text(rt, &right_data);
+            if let Some(owner) = rt.doc.nodes.get(point.node.0).map(|n| n.owner_doc) {
+                rt.doc.nodes[right.0].owner_doc = owner;
+            }
+            let next = rt.doc.nodes.get(point.node.0).and_then(|n| n.next_sibling);
+            insert_node_at(rt, parent, right, next);
+            remap_ranges_split(rt, point.node, right, off, tail_len);
+            replace_data_with_mirror(rt, point.node, off, len - off, "").ok()?;
+            rt.dom_mutated = true;
+            path_child = right;
+            child_kept = false;
+        }
+    } else if kind_is_element(rt, point.node) {
+        let kids = rt.doc.children(point.node);
+        let off = point.offset.min(kids.len());
+        if off == 0 {
+            path_child = point.node;
+            child_kept = false;
+        } else if off >= kids.len() {
+            path_child = point.node;
+            child_kept = true;
+        } else {
+            let clone = clone_inline_shallow(rt, point.node)?;
+            for child in kids.into_iter().skip(off) {
+                move_node_preserving_ranges(rt, child, clone, None);
+            }
+            path_child = point.node;
+            child_kept = true;
+            tail_nodes.push(clone);
+        }
+    } else {
+        return None;
+    }
+
+    let mut parent = parent_of(rt, path_child)?;
+    loop {
+        let kids = rt.doc.children(parent);
+        let idx_child = kids.iter().position(|&c| c == path_child)?;
+        let following: Vec<NodeId> = kids[idx_child + 1..].to_vec();
+        let level_tail: Vec<NodeId> = if child_kept {
+            let mut out = tail_nodes.clone();
+            out.extend(following);
+            out
+        } else {
+            let mut out = Vec::with_capacity(following.len() + 1);
+            out.push(path_child);
+            out.extend(following);
+            out
+        };
+        if parent == block {
+            for node in level_tail {
+                attach_moved_node(rt, node, new_block);
+            }
+            break;
+        }
+        let all_tail = !child_kept && idx_child == 0;
+        if all_tail {
+            path_child = parent;
+            child_kept = false;
+            tail_nodes.clear();
+            parent = parent_of(rt, path_child)?;
+            continue;
+        }
+        if level_tail.is_empty() {
+            path_child = parent;
+            child_kept = true;
+            tail_nodes.clear();
+            parent = parent_of(rt, path_child)?;
+            continue;
+        }
+        let clone = clone_inline_shallow(rt, parent)?;
+        for node in level_tail {
+            attach_moved_node(rt, node, clone);
+        }
+        path_child = parent;
+        child_kept = true;
+        tail_nodes = vec![clone];
+        parent = parent_of(rt, path_child)?;
+    }
+
+    let next = rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling);
+    insert_node_at(rt, block_parent, new_block, next);
+    if rt.doc.children(new_block).is_empty() {
+        let br = make_br(rt);
+        insert_node_at(rt, new_block, br, None);
+    }
+    Some(block_start_point(rt, host, new_block))
+}
+
 fn insert_paragraph_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Point> {
-    let block = block_of_point(rt, host, point)?;
+    let block = match block_of_point(rt, host, point) {
+        Some(block) => block,
+        // Host-level inline flow has no block to split; Enter is a line break.
+        None => return insert_break_at(rt, host, point),
+    };
     if block == host || !host_contains(rt, host, block) || !host_contains(rt, block, point.node) {
         return None;
     }
     let tag = rt.doc.as_element(block)?.tag_name.clone();
     let kind = enter_block_kind(&tag);
 
-    // Headings, table cells, list items and structural containers do not clone.
-    if kind == EnterBlockKind::TableCell || kind == EnterBlockKind::Container {
-        return None;
-    }
-    if kind == EnterBlockKind::Heading {
-        let start = block_start_point(rt, host, block);
-        let end = block_end_point(rt, host, block);
-        let cmp_start = compare_points(&rt.doc, point.node, point.offset, start.node, start.offset)?;
-        let cmp_end = compare_points(&rt.doc, point.node, point.offset, end.node, end.offset)?;
-        let at_start = cmp_start <= 0;
-        let at_end = cmp_end >= 0;
-        let parent = parent_of(rt, block)?;
-        let para_tag = default_paragraph_tag(rt);
-        if at_end || (at_start && block_is_visually_empty(rt, host, block)) {
-            let new_block = create_paragraph_block(rt, para_tag);
-            let next = rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling);
-            insert_node_at(rt, parent, new_block, next);
-            return Some(Point {
-                node: new_block,
-                offset: 0,
-            });
+    match kind {
+        EnterBlockKind::Structural => return None,
+        EnterBlockKind::TableCell | EnterBlockKind::LineBreak => {
+            return insert_break_at(rt, host, point);
         }
-        if at_start {
-            let new_block = create_paragraph_block(rt, para_tag);
-            insert_node_at(rt, parent, new_block, Some(block));
-            return Some(Point {
-                node: new_block,
-                offset: 0,
-            });
-        }
-        // Split inside the heading: tail moves to a new default paragraph.
-        if kind_is_text(rt, point.node) && parent_of(rt, point.node) == Some(block) {
-            let data = text_owned(rt, point.node)?;
-            let len = utf16_len(&data);
-            let off = point.offset.min(len);
-            if off == 0 || off >= len {
-                return None;
+        EnterBlockKind::ListItem => {
+            if nearest_list_item(rt, host, block) == Some(block)
+                && block_is_visually_empty(rt, block)
+            {
+                return exit_empty_list_item(rt, host, block);
             }
-            let right = utf16_slice(&data, off, len);
-            replace_data_with_mirror(rt, point.node, off, len - off, "").ok()?;
-            rt.dom_mutated = true;
-            let new_block = rt.doc.create_element(para_tag, Namespace::Html, Vec::new());
-            let right_node = make_text(rt, &right);
-            insert_node_at(rt, new_block, right_node, None);
-            move_children_after(rt, block, Some(point.node), new_block);
-            insert_node_at(rt, parent, new_block, rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling));
-            return Some(Point {
-                node: right_node,
-                offset: 0,
-            });
         }
-        return None;
-    }
-
-    if kind == EnterBlockKind::ListItem {
-        let item = nearest_list_item(rt, host, block);
-        // An empty `li` exits the list instead of creating another empty item.
-        if let Some(item) = item
-            && item == block
-            && item_is_visually_empty(rt, host, item)
-        {
-            return exit_empty_list_item(rt, host, item);
-        }
+        _ => {}
     }
 
     let split_tag = match kind {
-        EnterBlockKind::Paragraph => tag.as_str(),
-        EnterBlockKind::ListItem => tag.as_str(),
-        _ => default_paragraph_tag(rt),
+        EnterBlockKind::Heading => default_paragraph_tag(rt),
+        _ => tag.as_str(),
     };
     let start = block_start_point(rt, host, block);
     let end = block_end_point(rt, host, block);
-    let cmp_start = compare_points(
-        &rt.doc,
-        point.node,
-        point.offset,
-        start.node,
-        start.offset,
-    )?;
+    let cmp_start = compare_points(&rt.doc, point.node, point.offset, start.node, start.offset)?;
     let cmp_end = compare_points(&rt.doc, point.node, point.offset, end.node, end.offset)?;
     let at_start = cmp_start <= 0;
     let at_end = cmp_end >= 0;
+    let empty = block_is_visually_empty(rt, block);
     let parent = parent_of(rt, block)?;
-    if at_end || (at_start && block_is_visually_empty(rt, host, block)) {
+
+    if at_end || (at_start && empty) {
         let new_block = create_paragraph_block(rt, split_tag);
         let next = rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling);
         insert_node_at(rt, parent, new_block, next);
@@ -1849,44 +2262,7 @@ fn insert_paragraph_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option
             offset: 0,
         });
     }
-    if kind_is_text(rt, point.node) && parent_of(rt, point.node) == Some(block) {
-        let data = text_owned(rt, point.node)?;
-        let len = utf16_len(&data);
-        let off = point.offset.min(len);
-        if off == 0 || off >= len {
-            return None;
-        }
-        let right = utf16_slice(&data, off, len);
-        replace_data_with_mirror(rt, point.node, off, len - off, "").ok()?;
-        rt.dom_mutated = true;
-        let new_block = rt.doc.create_element(split_tag, Namespace::Html, Vec::new());
-        let right_node = make_text(rt, &right);
-        insert_node_at(rt, new_block, right_node, None);
-        move_children_after(rt, block, Some(point.node), new_block);
-        insert_node_at(rt, parent, new_block, rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling));
-        return Some(Point {
-            node: right_node,
-            offset: 0,
-        });
-    }
-    if kind_is_element(rt, point.node) && point.node == block {
-        let kids = rt.doc.children(block);
-        let off = point.offset.min(kids.len());
-        if off == 0 || off >= kids.len() {
-            return None;
-        }
-        let new_block = rt.doc.create_element(split_tag, Namespace::Html, Vec::new());
-        move_children_after(rt, block, off.checked_sub(1).and_then(|i| kids.get(i).copied()), new_block);
-        insert_node_at(rt, parent, new_block, rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling));
-        if let Some(text) = first_text_in(rt, host, new_block) {
-            return Some(Point { node: text, offset: 0 });
-        }
-        return Some(Point {
-            node: new_block,
-            offset: 0,
-        });
-    }
-    None
+    split_block_at_point(rt, host, block, point, split_tag)
 }
 
 fn remap_ranges_merge(
@@ -1918,9 +2294,11 @@ fn remap_ranges_merge(
     }
 }
 
-/// Merges `second` into `first` (both editable Text children of `parent`) and
-/// remaps live ranges and the caret. Only pairs adjacent to the edit caret are
-/// merged; unrelated text nodes (framework anchors) are left alone.
+/// Merges `second` into `first` (both non-empty editable Text children of
+/// `parent`) by appending its data and remapping live ranges/caret, then
+/// detaches `second`. Only immediate non-empty Text neighbours of the edit
+/// caret are merged; empty framework anchors and unrelated text nodes are left
+/// untouched, so this destructive merge is intentionally limited to `normalize_text_at`.
 fn merge_text_pair(
     rt: &mut JsRuntime,
     host: NodeId,
@@ -1961,9 +2339,15 @@ fn merge_text_pair(
     } else if point.node == parent
         && let (Some(fi), Some(si)) = (first_idx, second_idx)
         && si > fi
-        && point.offset > si
     {
-        point.offset = point.offset.saturating_sub(1);
+        if point.offset == si {
+            *point = Point {
+                node: first,
+                offset: first_len,
+            };
+        } else if point.offset > si {
+            point.offset = point.offset.saturating_sub(1);
+        }
     }
     detach_node(rt, second);
     true
@@ -2022,9 +2406,6 @@ fn normalize_text_at(
     mut point: Point,
     emptied: &[NodeId],
 ) -> Point {
-    if emptied.is_empty() && !kind_is_text(rt, point.node) {
-        return point;
-    }
     remove_emptied_text(rt, host, &mut point, emptied);
     let parent = if kind_is_text(rt, point.node) {
         parent_of(rt, point.node)
@@ -2054,8 +2435,15 @@ fn normalize_text_at(
             let _ = merge_text_pair(rt, host, parent, point.node, next, &mut point);
         }
     } else {
+        // Element point: merge immediate editable Text siblings around the
+        // offset only; comments and empty anchor Text nodes between them are
+        // never skipped or removed.
         let off = point.offset.min(kids.len());
-        if off > 0 && off < kids.len() {
+        if off > 0
+            && off < kids.len()
+            && kind_is_text(rt, kids[off - 1])
+            && kind_is_text(rt, kids[off])
+        {
             let _ = merge_text_pair(rt, host, parent, kids[off - 1], kids[off], &mut point);
         }
     }
@@ -2129,6 +2517,62 @@ fn space_needs_nbsp(rt: &JsRuntime, host: NodeId, point: Point) -> bool {
     before.is_none_or(whitespace) || after.is_none_or(whitespace)
 }
 
+/// Chrome-like temporary-NBSP rebalancing: when non-space text is inserted
+/// next to an NBSP that was only needed because the space sat at a boundary or
+/// next to another space, that NBSP turns back into U+0020 once it becomes an
+/// isolated interior space. Leading/trailing and consecutive spaces keep
+/// U+00A0 so they stay rendered.
+fn rebalance_temporary_nbsp(rt: &mut JsRuntime, caret: Point, insert: &str) {
+    if insert.is_empty() || !kind_is_text(rt, caret.node) {
+        return;
+    }
+    let Some(data) = text_owned(rt, caret.node) else {
+        return;
+    };
+    let end = caret.offset.min(utf16_len(&data));
+    let ins_len = utf16_len(insert);
+    if end < ins_len {
+        return;
+    }
+    let start = end - ins_len;
+    if utf16_slice(&data, start, end).as_str() != insert {
+        return;
+    }
+    let first = insert.chars().next();
+    let last = insert.chars().next_back();
+    let mut offsets = Vec::new();
+    if first.is_some_and(|c| !c.is_whitespace()) && start > 0 {
+        let byte = utf16_to_byte(&data, start);
+        let before = &data[..byte];
+        let prev_char = before.chars().next_back();
+        if prev_char == Some('\u{00A0}') {
+            let prev_byte = before.len() - '\u{00A0}'.len_utf8();
+            let before_nbsp = before[..prev_byte].chars().next_back();
+            if before_nbsp.is_some_and(|c| !c.is_whitespace()) {
+                offsets.push(start - 1);
+            }
+        }
+    }
+    if last.is_some_and(|c| !c.is_whitespace()) {
+        let byte = utf16_to_byte(&data, end);
+        let after = &data[byte..];
+        let mut chars = after.chars();
+        if chars.next() == Some('\u{00A0}') {
+            let next_after = chars.next();
+            if next_after.is_some_and(|c| !c.is_whitespace()) {
+                offsets.push(end);
+            }
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    for off in offsets.into_iter().rev() {
+        if replace_data_with_mirror(rt, caret.node, off, 1, " ").is_ok() {
+            rt.dom_mutated = true;
+        }
+    }
+}
+
 fn is_composition_input_type(kind: &str) -> bool {
     matches!(
         kind,
@@ -2136,19 +2580,105 @@ fn is_composition_input_type(kind: &str) -> bool {
     )
 }
 
-/// Clears an active composition session without touching the DOM. Called on
-/// focus changes, caret placement and ordinary edits so a later
-/// `composition_update` never selects and deletes unrelated text.
+/// Emits `compositionend` on `host` when the node still exists in the arena.
+/// Used by the single composition-session completion helper and explicit end.
+fn emit_composition_end(rt: &mut JsRuntime, host: NodeId, data: &str) {
+    if rt.doc.nodes.get(host.0).is_some() {
+        let _ = dispatch_composition_event(rt, host, "compositionend", data, false);
+    }
+}
+
+/// Completes an active composition session (if any) with a non-cancelable
+/// `compositionend` carrying the current composition data. Called on blur,
+/// click/place_caret, ordinary input, node loss and stale ranges so a session
+/// is never dropped silently.
 pub fn reset_composition(rt: &mut JsRuntime) {
-    rt.composition = None;
+    if let Some(state) = rt.composition.take() {
+        let data = state.data.clone();
+        emit_composition_end(rt, state.host, &data);
+    }
+}
+
+fn dispatch_beforeinput_event(
+    rt: &mut JsRuntime,
+    host: NodeId,
+    kind: &str,
+    data: Option<String>,
+    is_composing: bool,
+    cancelable: bool,
+) -> bool {
+    dispatch_dom_event(
+        rt,
+        Some(host),
+        DomEventInit {
+            event_type: "beforeinput".into(),
+            input_type: kind.into(),
+            data,
+            is_composing,
+            bubbles: true,
+            cancelable,
+            ..Default::default()
+        },
+    )
+}
+
+fn dispatch_input_event(
+    rt: &mut JsRuntime,
+    host: NodeId,
+    kind: &str,
+    data: Option<String>,
+    is_composing: bool,
+) {
+    let _ = dispatch_dom_event(
+        rt,
+        Some(host),
+        DomEventInit {
+            event_type: "input".into(),
+            input_type: kind.into(),
+            data,
+            is_composing,
+            bubbles: true,
+            cancelable: false,
+            ..Default::default()
+        },
+    );
+}
+
+fn mark_edited_dom(rt: &mut JsRuntime, host: NodeId) {
+    rt.doc.mark_tree_mutated(host);
+    rt.dom_mutated = true;
+    rt.view.invalidate();
 }
 
 fn apply_dom_edit(rt: &mut JsRuntime, host: NodeId, kind: &str, insert: &str, word: bool) -> bool {
+    apply_dom_edit_with_range(rt, host, kind, insert, word, None)
+}
+
+/// Core edit application. When `forced_range` is present the edit uses those
+/// recorded points instead of the live selection (composition updates and
+/// execCommand), so event handlers cannot redirect it to unrelated text.
+fn apply_dom_edit_with_range(
+    rt: &mut JsRuntime,
+    host: NodeId,
+    kind: &str,
+    insert: &str,
+    word: bool,
+    forced_range: Option<(Point, Point)>,
+) -> bool {
     rt.contenteditable_goal_x = None;
-    if !is_composition_input_type(kind) {
-        reset_composition(rt);
+    let (mut start, mut end) = match forced_range {
+        Some((s, e)) => (s, e),
+        None => selection_points_or_start(rt, host),
+    };
+    if !valid_point(rt, start)
+        || !valid_point(rt, end)
+        || !host_contains(rt, host, start.node)
+        || !host_contains(rt, host, end.node)
+        || !position_editable(rt, host, start.node)
+        || !position_editable(rt, host, end.node)
+    {
+        return false;
     }
-    let (mut start, mut end) = selection_points_or_start(rt, host);
     if let Some(cmp) = compare_points(&rt.doc, start.node, start.offset, end.node, end.offset)
         && cmp > 0
     {
@@ -2188,6 +2718,9 @@ fn apply_dom_edit(rt: &mut JsRuntime, host: NodeId, kind: &str, insert: &str, wo
             let Some(caret) = insert_text_at(rt, host, point, insert) else {
                 return had_selection;
             };
+            if kind == "insertText" {
+                rebalance_temporary_nbsp(rt, caret, insert);
+            }
             let caret = normalize_text_at(rt, host, caret, &emptied);
             set_caret_collapsed(rt, host, caret);
             true
@@ -2239,8 +2772,8 @@ fn apply_dom_edit(rt: &mut JsRuntime, host: NodeId, kind: &str, insert: &str, wo
             } else {
                 start
             };
-            let entry = if kind == "insertParagraph" && !is_plaintext_only(rt, host) {
-                insert_paragraph_at(rt, host, point).or_else(|| insert_break_at(rt, host, point))
+            let entry = if kind == "insertParagraph" {
+                insert_paragraph_at(rt, host, point)
             } else {
                 insert_break_at(rt, host, point)
             };
@@ -2260,6 +2793,21 @@ fn apply_dom_edit(rt: &mut JsRuntime, host: NodeId, kind: &str, insert: &str, wo
         }
         _ => false,
     }
+}
+
+/// Applies an editing command at an explicit Range without dispatching
+/// events. Used by `document.execCommand` so it shares Enter, NBSP and local
+/// Text normalization rules with native keyboard editing.
+pub(crate) fn apply_edit_range_command(
+    rt: &mut JsRuntime,
+    host: NodeId,
+    kind: &str,
+    insert: &str,
+    word: bool,
+    start: Point,
+    end: Point,
+) -> bool {
+    apply_dom_edit_with_range(rt, host, kind, insert, word, Some((start, end)))
 }
 
 /// Dispatches a trusted `beforeinput`, applies the edit when not cancelled and
@@ -2297,18 +2845,13 @@ fn apply_input_events(
         return false;
     }
     let cancelable = !is_composition_input_type(kind);
-    let canceled = dispatch_dom_event(
+    let canceled = dispatch_beforeinput_event(
         rt,
-        Some(host),
-        DomEventInit {
-            event_type: "beforeinput".into(),
-            input_type: kind.into(),
-            data: data.clone(),
-            is_composing,
-            bubbles: true,
-            cancelable,
-            ..Default::default()
-        },
+        host,
+        kind,
+        data.clone(),
+        is_composing,
+        cancelable,
     );
     if canceled {
         return false;
@@ -2332,22 +2875,8 @@ fn apply_input_events(
     }
     let changed = apply_dom_edit(rt, host, kind, insert, word);
     if changed {
-        rt.doc.mark_tree_mutated(host);
-        rt.dom_mutated = true;
-        rt.view.invalidate();
-        dispatch_dom_event(
-            rt,
-            Some(host),
-            DomEventInit {
-                event_type: "input".into(),
-                input_type: kind.into(),
-                data,
-                is_composing,
-                bubbles: true,
-                cancelable: false,
-                ..Default::default()
-            },
-        );
+        mark_edited_dom(rt, host);
+        dispatch_input_event(rt, host, kind, data, is_composing);
     }
     changed
 }
@@ -2618,6 +3147,7 @@ fn move_caret_vertical(
     layout: Option<&ferrum_layout::LayoutTree>,
     zoom: f32,
 ) {
+    reset_composition(rt);
     let down = key == Key::Down;
     let doc_root = rt.doc.tree_root(host);
     let (start, end) = selection_points_or_start(rt, host);
@@ -2646,22 +3176,21 @@ fn move_caret_vertical(
         .contenteditable_goal_x
         .filter(|&(h, _)| h == host)
         .map(|(_, x)| x);
-    let mut goal_x = stored_goal;
-    if goal_x.is_none()
-        && let Some(layout) = layout
-        && let Some(rect) = ferrum_layout::content_editable_caret_rect_at(
-            layout,
-            &mut rt.fonts,
-            &rt.doc,
-            host,
-            focus.node,
-            focus.offset,
-            zoom,
-        )
-    {
-        goal_x = Some(rect.x);
-    }
-    let goal_x = goal_x.unwrap_or(0.0);
+    let computed_goal = stored_goal.or_else(|| {
+        layout.and_then(|layout| {
+            ferrum_layout::content_editable_caret_rect_at(
+                layout,
+                &mut rt.fonts,
+                &rt.doc,
+                host,
+                focus.node,
+                focus.offset,
+                zoom,
+            )
+            .map(|rect| rect.x)
+        })
+    });
+    let goal_x = computed_goal.unwrap_or(0.0);
     let layout_target = layout.and_then(|layout| {
         ferrum_layout::content_editable_vertical_target(
             layout,
@@ -2680,7 +3209,9 @@ fn move_caret_vertical(
         None => dom_vertical_target(rt, host, focus, down),
     };
     let target = normalize_point(rt, host, target);
-    rt.contenteditable_goal_x = Some((host, goal_x));
+    if let Some(goal_x) = computed_goal {
+        rt.contenteditable_goal_x = Some((host, goal_x));
+    }
     if mods.shift {
         set_selection_directed(rt, host, anchor, target);
     } else {
@@ -2741,8 +3272,9 @@ pub fn handle_key_with_layout(
             true
         }
         Key::Enter if !mods.ctrl && !mods.alt => {
-            let plaintext = is_plaintext_only(rt, host);
-            let kind = if mods.shift || plaintext {
+            // Enter always reports/uses insertParagraph (including
+            // plaintext-only hosts); Shift+Enter is insertLineBreak.
+            let kind = if mods.shift {
                 "insertLineBreak"
             } else {
                 "insertParagraph"
@@ -2777,6 +3309,7 @@ fn move_caret_vertical_mirror(
     mods: Modifiers,
     zoom: f32,
 ) -> bool {
+    reset_composition(rt);
     let down = key == Key::Down;
     let doc_root = rt.doc.tree_root(host);
     let (start, end) = selection_points_or_start(rt, host);
@@ -2817,9 +3350,8 @@ fn move_caret_vertical_mirror(
         let Some(mnode) = live_to_mirror.get(&focus.node).copied() else {
             return false;
         };
-        let mut goal_x = stored_goal;
-        if goal_x.is_none()
-            && let Some(rect) = ferrum_layout::content_editable_caret_rect_at(
+        let computed_goal = stored_goal.or_else(|| {
+            ferrum_layout::content_editable_caret_rect_at(
                 layout.as_ref(),
                 &mut rt.fonts,
                 mirror_doc.as_ref(),
@@ -2828,10 +3360,9 @@ fn move_caret_vertical_mirror(
                 focus.offset,
                 zoom,
             )
-        {
-            goal_x = Some(rect.x);
-        }
-        let goal_x = goal_x.unwrap_or(0.0);
+            .map(|rect| rect.x)
+        });
+        let goal_x = computed_goal.unwrap_or(0.0);
         let Some((mirror_node, offset)) = ferrum_layout::content_editable_vertical_target(
             layout.as_ref(),
             &mut rt.fonts,
@@ -2851,11 +3382,13 @@ fn move_caret_vertical_mirror(
         (Point {
             node: live_node,
             offset,
-        }, goal_x)
+        }, computed_goal)
     };
-    let (target, goal_x) = mapped;
+    let (target, computed_goal) = mapped;
     let target = normalize_point(rt, host, target);
-    rt.contenteditable_goal_x = Some((host, goal_x));
+    if let Some(goal_x) = computed_goal {
+        rt.contenteditable_goal_x = Some((host, goal_x));
+    }
     if mods.shift {
         set_selection_directed(rt, host, anchor, target);
     } else {
@@ -2888,12 +3421,15 @@ pub fn handle_key_with_mirror_layout(
     handle_key_with_layout(rt, host, key, mods, repeat, None, zoom)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CompositionState {
     pub host: NodeId,
     pub start: Point,
     pub end: Point,
     pub data: String,
+    /// Text selected when composition started; used to validate a pending
+    /// selection-replacement range before the first update.
+    pub selected_text: String,
 }
 
 fn host_focused(rt: &JsRuntime, host: NodeId) -> bool {
@@ -2921,10 +3457,67 @@ fn dispatch_composition_event(
     )
 }
 
-/// Verifies that the recorded composition range still contains exactly the
-/// intermediate composition text inside the focused host. If the DOM or
-/// selection was changed elsewhere, callers drop the session instead of
-/// selecting a stale range and deleting unrelated text.
+fn range_text_between(rt: &JsRuntime, mut start: Point, mut end: Point) -> String {
+    if let Some(cmp) = compare_points(&rt.doc, start.node, start.offset, end.node, end.offset)
+        && cmp > 0
+    {
+        std::mem::swap(&mut start, &mut end);
+    }
+    let range = RangeState {
+        start_container: start.node,
+        start_offset: start.offset,
+        end_container: end.node,
+        end_offset: end.offset,
+    };
+    range_to_string(&rt.doc, &range)
+}
+
+fn composition_is_current(rt: &JsRuntime, state: &CompositionState) -> bool {
+    rt.composition.as_ref().is_some_and(|current| {
+        current.host == state.host
+            && current.start == state.start
+            && current.end == state.end
+            && current.data == state.data
+            && current.selected_text == state.selected_text
+    })
+}
+
+fn finish_composition_if_current(rt: &mut JsRuntime, expected: &CompositionState) -> bool {
+    if !composition_is_current(rt, expected) {
+        return false;
+    }
+    if let Some(state) = rt.composition.take() {
+        let data = state.data.clone();
+        emit_composition_end(rt, state.host, &data);
+        return true;
+    }
+    false
+}
+
+fn finish_composition_for_host(
+    rt: &mut JsRuntime,
+    host: NodeId,
+    data_override: Option<&str>,
+) -> bool {
+    let Some(state) = rt.composition.take() else {
+        return false;
+    };
+    if state.host != host {
+        rt.composition = Some(state);
+        return false;
+    }
+    let data = data_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| state.data.clone());
+    emit_composition_end(rt, host, &data);
+    true
+}
+
+/// Verifies that the recorded composition range still contains the expected
+/// text inside the focused host. Selection changes by event listeners are
+/// allowed because callers apply the recorded range explicitly; DOM changes
+/// that invalidate the range/contents make callers finish the session instead
+/// of deleting unrelated text.
 fn composition_state_valid(rt: &JsRuntime, host: NodeId, state: &CompositionState) -> bool {
     if state.host != host
         || !connected_to_document(rt, host)
@@ -2946,10 +3539,13 @@ fn composition_state_valid(rt: &JsRuntime, host: NodeId, state: &CompositionStat
     if state.start == state.end {
         return state.data.is_empty();
     }
-    if !kind_is_text(rt, state.start.node) {
-        return false;
+    if state.data.is_empty() {
+        return range_text_between(rt, state.start, state.end) == state.selected_text;
     }
-    if state.start.node != state.end.node || !kind_is_text(rt, state.start.node) {
+    if state.start.node != state.end.node
+        || !kind_is_text(rt, state.start.node)
+        || !kind_is_text(rt, state.end.node)
+    {
         return false;
     }
     let Some(text) = text_owned(rt, state.start.node) else {
@@ -2969,10 +3565,7 @@ fn composition_state_from_caret(
     data_len: usize,
 ) -> (Point, Point) {
     let end = normalize_point(rt, host, caret);
-    if data_len > 0
-        && kind_is_text(rt, end.node)
-        && end.offset >= data_len
-    {
+    if data_len > 0 && kind_is_text(rt, end.node) && end.offset >= data_len {
         let start = Point {
             node: end.node,
             offset: end.offset - data_len,
@@ -2983,44 +3576,50 @@ fn composition_state_from_caret(
     }
 }
 
-fn clear_composition_for_host(rt: &mut JsRuntime, host: NodeId) {
-    let matches_host = rt.composition.as_ref().is_some_and(|s| s.host == host);
-    if matches_host {
-        rt.composition = None;
-    }
-}
-
 /// Starts a trusted IME composition session on `host` and dispatches
 /// `compositionstart`. A previous session (including a repeated start on the
-/// same host) is finished with `compositionend` first. The host must be
-/// focused and editable.
+/// same host) is finished with `compositionend` first. The selected range's
+/// end is preserved so the first update replaces the whole selection, not only
+/// a collapsed caret. `compositionstart` is cancelable: `preventDefault()` does
+/// not create a session and does not emit `compositionend`.
 pub fn composition_start(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
     if !connected_to_document(rt, host) || !is_editing_host(rt, host) || !host_focused(rt, host) {
-        clear_composition_for_host(rt, host);
+        finish_composition_for_host(rt, host, None);
         return false;
     }
     if let Some(prev) = rt.composition.take() {
-        let _ = dispatch_composition_event(rt, prev.host, "compositionend", &prev.data, false);
+        emit_composition_end(rt, prev.host, &prev.data);
     }
     ensure_caret_in_host(rt, host);
-    let (start, _) = selection_points_or_start(rt, host);
-    rt.composition = Some(CompositionState {
+    let (start, end) = selection_points_or_start(rt, host);
+    let selected_text = range_text_between(rt, start, end);
+    let state = CompositionState {
         host,
         start,
-        end: start,
+        end,
         data: String::new(),
-    });
-    dispatch_composition_event(rt, host, "compositionstart", data, true);
-    true
+        selected_text,
+    };
+    rt.composition = Some(state.clone());
+    let canceled = dispatch_composition_event(rt, host, "compositionstart", data, true);
+    if canceled {
+        if composition_is_current(rt, &state) {
+            rt.composition = None;
+        }
+        return false;
+    }
+    rt.composition.as_ref().is_some_and(|s| s.host == host)
 }
 
-/// Updates the active composition text. Intermediate updates use the UI
-/// Events input type `insertCompositionText` (or `deleteCompositionText` when
-/// the composition becomes empty); both `beforeinput` for composition input
-/// types and `compositionupdate` are non-cancelable.
+/// Updates the active composition text. Event order follows the current UI
+/// Events pipeline: `beforeinput` (composition inputType, non-cancelable,
+/// isComposing=true) → `compositionupdate` (non-cancelable) → DOM edit →
+/// `input` (isComposing=true). The recorded composition range is revalidated
+/// after every handler and used explicitly for the edit, so listeners cannot
+/// redirect it to unrelated text. Returns false on stale/reset/error.
 pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
     if !connected_to_document(rt, host) || !is_editing_host(rt, host) || !host_focused(rt, host) {
-        clear_composition_for_host(rt, host);
+        finish_composition_for_host(rt, host, None);
         return false;
     }
     let Some(state) = rt
@@ -3032,10 +3631,9 @@ pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool 
         return false;
     };
     if !composition_state_valid(rt, host, &state) {
-        clear_composition_for_host(rt, host);
+        finish_composition_if_current(rt, &state);
         return false;
     }
-    dispatch_composition_event(rt, host, "compositionupdate", data, false);
     let has_old = state.start != state.end || !state.data.is_empty();
     let delete_kind = data.is_empty() && has_old;
     let kind = if delete_kind {
@@ -3050,106 +3648,209 @@ pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool 
         Some(data.to_owned())
     };
     set_selection_directed(rt, host, state.start, state.end);
-    let changed = apply_input_events(rt, host, kind, inserted, false, event_data, true);
-    if changed
-        && let Some(caret) = current_points(rt, host).map(|(s, _)| s)
-    {
-        let data_len = if delete_kind { 0 } else { utf16_len(data) };
-        let (start, end) = composition_state_from_caret(rt, host, caret, data_len);
-        if let Some(active) = rt.composition.as_mut().filter(|s| s.host == host) {
+    let canceled = dispatch_beforeinput_event(rt, host, kind, event_data.clone(), true, false);
+    if canceled {
+        return false;
+    }
+    if !composition_is_current(rt, &state) {
+        return false;
+    }
+    if !composition_state_valid(rt, host, &state) {
+        finish_composition_if_current(rt, &state);
+        return false;
+    }
+    let _ = dispatch_composition_event(rt, host, "compositionupdate", data, false);
+    if !composition_is_current(rt, &state) {
+        return false;
+    }
+    if !composition_state_valid(rt, host, &state) {
+        finish_composition_if_current(rt, &state);
+        return false;
+    }
+    let changed = apply_dom_edit_with_range(
+        rt,
+        host,
+        kind,
+        inserted,
+        false,
+        Some((state.start, state.end)),
+    );
+    if !changed {
+        return false;
+    }
+    mark_edited_dom(rt, host);
+    let Some(caret) = current_points(rt, host).map(|(s, _)| s) else {
+        finish_composition_if_current(rt, &state);
+        return false;
+    };
+    let data_len = if delete_kind { 0 } else { utf16_len(data) };
+    let (start, end) = composition_state_from_caret(rt, host, caret, data_len);
+    let updated = rt
+        .composition
+        .as_mut()
+        .filter(|s| {
+            s.host == host
+                && s.start == state.start
+                && s.end == state.end
+                && s.data == state.data
+                && s.selected_text == state.selected_text
+        })
+        .map(|active| {
             active.start = start;
             active.end = end;
             active.data = data.to_owned();
-        }
+            active.selected_text = String::new();
+        })
+        .is_some();
+    if !updated {
+        return false;
+    }
+    let Some(active) = rt.composition.as_ref().filter(|s| s.host == host).cloned() else {
+        return false;
+    };
+    dispatch_input_event(rt, host, kind, event_data, true);
+    if !composition_is_current(rt, &active) {
+        return false;
+    }
+    if !composition_state_valid(rt, host, &active) {
+        finish_composition_if_current(rt, &active);
+        return false;
     }
     true
 }
 
-/// Commits the active composition. A non-empty result is applied with
-/// `insertFromComposition` (replacing the intermediate range), an empty result
-/// removes it with `deleteCompositionText`; then `compositionend` is
-/// dispatched. `isComposing` is false for the commit input event.
+/// Commits the active composition. Chrome-like order for the commit pipeline:
+/// `beforeinput` (insertFromComposition/deleteCompositionText, isComposing=true,
+/// non-cancelable) → DOM edit → `input` (isComposing=true, non-cancelable) →
+/// `compositionend` (non-cancelable). Returns false on stale/error.
 pub fn composition_end(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
     if !connected_to_document(rt, host) || !is_editing_host(rt, host) || !host_focused(rt, host) {
-        clear_composition_for_host(rt, host);
+        finish_composition_for_host(rt, host, Some(data));
         return false;
     }
-    let Some(state) = rt.composition.take() else {
+    let Some(state) = rt
+        .composition
+        .as_ref()
+        .filter(|s| s.host == host)
+        .cloned()
+    else {
         return false;
     };
-    if state.host != host {
-        rt.composition = Some(state);
+    if !composition_state_valid(rt, host, &state) {
+        finish_composition_for_host(rt, host, Some(data));
+        return false;
+    }
+    let taken = rt.composition.take();
+    if !taken.as_ref().is_some_and(|s| s.host == host) {
+        rt.composition = taken;
+        return false;
+    }
+    let has_old = state.start != state.end || !state.data.is_empty();
+    let needs_change = data != state.data || (data.is_empty() && has_old);
+    if !needs_change {
+        set_caret_collapsed(rt, host, state.end);
+        emit_composition_end(rt, host, data);
+        return true;
+    }
+    let delete_kind = data.is_empty();
+    let kind = if delete_kind {
+        "deleteCompositionText"
+    } else {
+        "insertFromComposition"
+    };
+    let inserted = if delete_kind { "" } else { data };
+    let event_data = if delete_kind {
+        None
+    } else {
+        Some(data.to_owned())
+    };
+    set_selection_directed(rt, host, state.start, state.end);
+    let canceled = dispatch_beforeinput_event(rt, host, kind, event_data.clone(), true, false);
+    if canceled {
+        emit_composition_end(rt, host, data);
         return false;
     }
     if !composition_state_valid(rt, host, &state) {
-        let _ = dispatch_composition_event(rt, host, "compositionend", data, false);
-        return true;
+        emit_composition_end(rt, host, data);
+        return false;
     }
-    let has_old = state.start != state.end || !state.data.is_empty();
-    if has_old || !data.is_empty() {
-        set_selection_directed(rt, host, state.start, state.end);
-        if data.is_empty() {
-            if has_old {
-                let _ = apply_input_events(
-                    rt,
-                    host,
-                    "deleteCompositionText",
-                    "",
-                    false,
-                    None,
-                    false,
-                );
-            }
-        } else {
-            let _ = apply_input_events(
-                rt,
-                host,
-                "insertFromComposition",
-                data,
-                false,
-                Some(data.to_owned()),
-                false,
-            );
-        }
+    let changed = apply_dom_edit_with_range(
+        rt,
+        host,
+        kind,
+        inserted,
+        false,
+        Some((state.start, state.end)),
+    );
+    if !changed {
+        emit_composition_end(rt, host, data);
+        return false;
     }
-    dispatch_composition_event(rt, host, "compositionend", data, false);
+    mark_edited_dom(rt, host);
+    dispatch_input_event(rt, host, kind, event_data, true);
+    emit_composition_end(rt, host, data);
     true
 }
 
 /// Cancels an active composition: removes its intermediate text with
-/// `deleteCompositionText` and ends the session with an empty `data` payload.
+/// `deleteCompositionText`, dispatches the matching input event, and ends the
+/// session with an empty `data` payload. Returns false on stale/error.
 pub fn composition_cancel(rt: &mut JsRuntime, host: NodeId) -> bool {
     if !connected_to_document(rt, host) || !is_editing_host(rt, host) || !host_focused(rt, host) {
-        clear_composition_for_host(rt, host);
+        finish_composition_for_host(rt, host, Some(""));
         return false;
     }
-    let Some(state) = rt.composition.take() else {
+    let Some(state) = rt
+        .composition
+        .as_ref()
+        .filter(|s| s.host == host)
+        .cloned()
+    else {
         return false;
     };
-    if state.host != host {
-        rt.composition = Some(state);
+    if !composition_state_valid(rt, host, &state) {
+        finish_composition_for_host(rt, host, Some(""));
+        return false;
+    }
+    let taken = rt.composition.take();
+    if !taken.as_ref().is_some_and(|s| s.host == host) {
+        rt.composition = taken;
+        return false;
+    }
+    let has_old = state.start != state.end || !state.data.is_empty();
+    if !has_old {
+        emit_composition_end(rt, host, "");
+        return true;
+    }
+    set_selection_directed(rt, host, state.start, state.end);
+    let canceled =
+        dispatch_beforeinput_event(rt, host, "deleteCompositionText", None, true, false);
+    if canceled {
+        emit_composition_end(rt, host, "");
         return false;
     }
     if !composition_state_valid(rt, host, &state) {
-        let _ = dispatch_composition_event(rt, host, "compositionend", "", false);
-        return true;
+        emit_composition_end(rt, host, "");
+        return false;
     }
-    let has_old = state.start != state.end || !state.data.is_empty();
-    if has_old {
-        set_selection_directed(rt, host, state.start, state.end);
-        let _ = apply_input_events(
-            rt,
-            host,
-            "deleteCompositionText",
-            "",
-            false,
-            None,
-            true,
-        );
+    let changed = apply_dom_edit_with_range(
+        rt,
+        host,
+        "deleteCompositionText",
+        "",
+        false,
+        Some((state.start, state.end)),
+    );
+    if !changed {
+        emit_composition_end(rt, host, "");
+        return false;
     }
-    dispatch_composition_event(rt, host, "compositionend", "", false);
+    mark_edited_dom(rt, host);
+    dispatch_input_event(rt, host, "deleteCompositionText", None, true);
+    emit_composition_end(rt, host, "");
     true
 }
+
 
 /// Returns the page-space caret rect for the focused editing host when its
 /// selection is collapsed inside editable content (including empty lines).

@@ -778,14 +778,14 @@ fn contenteditable_composition_events_and_commit_text() {
         p.eval("log.join('|')"),
         [
             "cs::true:true:true:true",
-            "cu:に:true:true:false",
             "b:insertCompositionText:に:true:true:true:false",
+            "cu:に:true:true:false",
             "i:insertCompositionText:に:true:true:false",
-            "cu:日本:true:true:false",
             "b:insertCompositionText:日本:true:true:true:false",
+            "cu:日本:true:true:false",
             "i:insertCompositionText:日本:true:true:false",
-            "b:insertFromComposition:日本!:false:true:true:false",
-            "i:insertFromComposition:日本!:false:true:false",
+            "b:insertFromComposition:日本!:true:true:true:false",
+            "i:insertFromComposition:日本!:true:true:false",
             "ce:日本!:true:true:false",
         ]
         .join("|")
@@ -1018,21 +1018,16 @@ fn contenteditable_enter_respects_block_types_and_list_exit() {
         "cd:0"
     );
 
-    // Structural containers (ul/table/tr) are never cloned by Enter.
-    p.eval(
-        "ed.innerHTML='<ul id=u>abcd</ul>'; ed.focus(); window.getSelection().collapse(document.getElementById('u').firstChild,2)",
-    );
-    p.key(Key::Enter, 13, Modifiers::default(), None);
-    assert_eq!(p.eval("ed.querySelectorAll('ul').length"), "1");
-    assert_eq!(p.eval("document.getElementById('u').innerHTML"), "ab<br>cd");
-
+    // Structural containers (tr/table) are never given a blind `<br>` child
+    // and are not cloned; Enter is a no-op when the caret sits directly there.
     p.eval(
         "ed.innerHTML='<table><tbody><tr id=r><td>x</td></tr></tbody></table>'; ed.focus(); window.getSelection().collapse(document.getElementById('r'),0)",
     );
     p.key(Key::Enter, 13, Modifiers::default(), None);
     assert_eq!(p.eval("ed.querySelectorAll('table').length"), "1");
     assert_eq!(p.eval("ed.querySelectorAll('tr').length"), "1");
-    assert_eq!(p.eval("document.getElementById('r').children[0].tagName"), "BR");
+    assert_eq!(p.eval("document.getElementById('r').children.length"), "1");
+    assert_eq!(p.eval("document.getElementById('r').children[0].tagName"), "TD");
 
     // Non-empty list items split into list items; empty list items exit the list.
     p.eval(
@@ -1045,6 +1040,39 @@ fn contenteditable_enter_respects_block_types_and_list_exit() {
     assert_eq!(
         p.eval("var s=window.getSelection(); [s.anchorNode.data, s.anchorOffset].join(':')"),
         "cd:0"
+    );
+
+    // Empty middle item splits the list into two lists with a paragraph between.
+    p.eval(
+        "ed.innerHTML='<ul id=u><li id=a>a</li><li id=e><br></li><li id=b>b</li></ul>'; ed.focus(); window.getSelection().collapse(document.getElementById('e'),0)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('ul').length"), "2");
+    assert_eq!(p.eval("ed.querySelectorAll('li').length"), "2");
+    assert_eq!(p.eval("ed.children.length"), "3");
+    assert_eq!(
+        p.eval("ed.children[0].tagName + ':' + ed.children[0].querySelector('li').textContent + '|' + ed.children[1].tagName + '|' + ed.children[2].tagName + ':' + ed.children[2].querySelector('li').textContent"),
+        "UL:a|DIV|UL:b"
+    );
+    assert_eq!(p.eval("ed.children[1].innerHTML"), "<br>");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode===ed.children[1], s.anchorOffset].join(':')"),
+        "true:0"
+    );
+
+    // Empty first item before remaining items: list keeps its place after the paragraph.
+    p.eval(
+        "ed.innerHTML='<ul id=u><li id=e><br></li><li id=b>b</li></ul>'; ed.focus(); window.getSelection().collapse(document.getElementById('e'),0)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(
+        p.eval("ed.children[0].tagName + ':' + ed.children[0].innerHTML + '|' + ed.children[1].tagName + ':' + ed.children[1].querySelector('li').textContent"),
+        "DIV:<br>|UL:b"
+    );
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode===ed.children[0], s.anchorOffset].join(':')"),
+        "true:0"
     );
 
     p.eval(
@@ -1460,4 +1488,530 @@ fn contenteditable_composition_cancel_repeat_reset_and_cancelable() {
     assert!(!p.app.cur_tab_mut().composition_update("い"));
     p.tick();
     assert_eq!(p.eval("ed.textContent"), "keep");
+}
+
+#[test]
+fn contenteditable_enter_path_splits_inline_descendants() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:220px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Text boundary before an inline sibling.
+    p.eval(
+        "ed.innerHTML='<p id=p>hello <b>world</b></p>'; ed.focus(); window.getSelection().collapse(document.getElementById('p').firstChild,6)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(p.eval("ed.children[0].tagName + ':' + ed.children[0].innerHTML"), "P:hello ");
+    assert_eq!(p.eval("ed.children[1].tagName + ':' + ed.children[1].innerHTML"), "P:<b>world</b>");
+
+    // Caret strictly inside nested bold: split the text and clone inline wrapper.
+    p.eval(
+        "ed.innerHTML='<p id=p><b>abcd</b></p>'; ed.focus(); window.getSelection().collapse(document.querySelector('#p b').firstChild,2)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children[0].innerHTML"), "<b>ab</b>");
+    assert_eq!(p.eval("ed.children[1].tagName + ':' + ed.children[1].innerHTML"), "P:<b>cd</b>");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode.data, s.anchorOffset, s.anchorNode.parentNode.tagName].join(':')"),
+        "cd:0:B"
+    );
+
+    // Heading split keeps the heading on the left and uses a default div on the right.
+    p.eval(
+        "ed.innerHTML='<h1><b>ab</b></h1>'; ed.focus(); window.getSelection().collapse(document.querySelector('h1 b').firstChild,1)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children[0].tagName + ':' + ed.children[0].innerHTML"), "H1:<b>a</b>");
+    assert_eq!(p.eval("ed.children[1].tagName + ':' + ed.children[1].innerHTML"), "DIV:<b>b</b>");
+
+    // Inline boundary before bold: following sibling moves to the new paragraph.
+    p.eval(
+        "ed.innerHTML='<p>a<b>b</b></p>'; ed.focus(); window.getSelection().collapse(ed.firstChild.firstChild,1)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children[0].innerHTML"), "a");
+    assert_eq!(p.eval("ed.children[1].innerHTML"), "<b>b</b>");
+}
+
+#[test]
+fn contenteditable_enter_other_blocks_and_structural_noop() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:220px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Chrome-like: other block wrappers keep their tag when split.
+    p.eval(
+        "ed.innerHTML='<blockquote id=bq>ab</blockquote>'; ed.focus(); window.getSelection().collapse(document.getElementById('bq').firstChild,1)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(
+        p.eval("ed.children[0].tagName + ':' + ed.children[0].textContent + '|' + ed.children[1].tagName + ':' + ed.children[1].textContent"),
+        "BLOCKQUOTE:a|BLOCKQUOTE:b"
+    );
+
+    p.eval(
+        "ed.innerHTML='<section id=s>ab</section>'; ed.focus(); window.getSelection().collapse(document.getElementById('s').firstChild,1)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children[0].tagName + ':' + ed.children[1].tagName"), "SECTION:SECTION");
+
+    p.eval(
+        "ed.innerHTML='<figure id=f>ab</figure>'; ed.focus(); window.getSelection().collapse(document.getElementById('f').firstChild,1)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children[0].tagName + ':' + ed.children[1].tagName"), "FIGURE:FIGURE");
+
+    // dt/dd stay definition-list items inside dl (never become bare divs).
+    p.eval(
+        "ed.innerHTML='<dl><dt id=t>ab</dt><dd>entry</dd></dl>'; ed.focus(); window.getSelection().collapse(document.getElementById('t').firstChild,1)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('dl').length"), "1");
+    assert_eq!(p.eval("ed.querySelectorAll('div').length"), "0");
+    assert_eq!(p.eval("ed.querySelectorAll('dt').length"), "2");
+    assert_eq!(p.eval("ed.querySelectorAll('dd').length"), "1");
+
+    // Structural containers directly under the caret do not get invalid text/br children.
+    p.eval(
+        "ed.innerHTML='<ul id=u><li>a</li></ul>'; ed.focus(); window.getSelection().collapse(document.getElementById('u'),1)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("document.getElementById('u').children.length"), "1");
+    assert_eq!(p.eval("document.getElementById('u').children[0].tagName"), "LI");
+}
+
+#[test]
+fn contenteditable_block_boundary_atoms_and_mixed_inline_blocks() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:160px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Host-level inline text after a block: Backspace must not eat the previous block.
+    p.eval(
+        "ed.innerHTML='<div id=a>ab</div>cd'; ed.focus(); window.getSelection().collapse(ed.lastChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelector('div').textContent"), "ab");
+    assert_eq!(p.eval("ed.lastChild.data"), "cd");
+    assert_eq!(p.eval("ed.lastChild === ed.childNodes[1]"), "true");
+
+    // Backspace at a block start with an inline atomic sibling deletes the atom.
+    p.eval(
+        "ed.innerHTML='<img id=pic><div id=b>cd</div>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('img').length"), "0");
+    assert_eq!(p.eval("document.getElementById('b').textContent"), "cd");
+
+    // Delete at block end with an inline input sibling deletes that boundary leaf.
+    p.eval(
+        "ed.innerHTML='<div id=a>ab</div><input id=inp>'; ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,2)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('input').length"), "0");
+    assert_eq!(p.eval("document.getElementById('a').textContent"), "ab");
+
+    p.eval(
+        "ed.innerHTML='<div id=a>ab</div><br><div id=b>cd</div>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('br').length"), "0");
+    assert_eq!(p.eval("document.getElementById('b').textContent"), "cd");
+
+    p.eval(
+        "ed.innerHTML='<div id=a>ab</div><span contenteditable=false>island</span><div id=b>cd</div>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('span').length"), "0");
+    assert_eq!(p.eval("document.getElementById('a').textContent"), "ab");
+    assert_eq!(p.eval("document.getElementById('b').textContent"), "cd");
+
+    // Delete at end of a block followed by inline host text does not cross into the block.
+    p.eval(
+        "ed.innerHTML='<div id=a>ab</div>cd'; ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,2)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(p.eval("document.getElementById('a').textContent"), "ab");
+    assert_eq!(p.eval("ed.lastChild.data"), "cd");
+}
+
+#[test]
+fn contenteditable_nbsp_rebalances_when_typing_continues() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:360px;height:100px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Typing left-to-right: temporary trailing NBSP becomes a normal interior
+    // space once the next non-space character follows.
+    p.eval("ed.innerHTML=''; ed.focus(); window.getSelection().collapse(ed,0)");
+    p.type_text("a ");
+    assert_eq!(p.eval("ed.textContent"), "a\u{00A0}");
+    p.type_text("b");
+    assert_eq!(p.eval("ed.textContent"), "a b");
+    assert_eq!(p.eval("ed.firstChild.data.charCodeAt(1)"), "32");
+
+    // Two spaces stay two NBSPs so the collapse does not lose the second space.
+    p.eval("ed.innerHTML=''; ed.focus(); window.getSelection().collapse(ed,0)");
+    p.type_text("a  b");
+    assert_eq!(p.eval("ed.textContent"), "a\u{00A0}\u{00A0}b");
+
+    // Leading/trailing single spaces remain NBSP at line boundaries.
+    p.eval("ed.innerHTML=''; ed.focus(); window.getSelection().collapse(ed,0)");
+    p.type_text(" a");
+    assert_eq!(p.eval("ed.textContent"), "\u{00A0}a");
+    p.eval("ed.innerHTML=''; ed.focus(); window.getSelection().collapse(ed,0)");
+    p.type_text("a ");
+    assert_eq!(p.eval("ed.textContent"), "a\u{00A0}");
+}
+
+#[test]
+fn contenteditable_exec_command_insert_paragraph_parity() {
+    let html = r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:200px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#;
+    let mut native = Page::new(html);
+    let mut exec = Page::new(html);
+
+    let cases = [
+        ("<p><b>abcd</b></p>", "document.querySelector('p b').firstChild", 2),
+        ("<h1>abcd</h1>", "document.querySelector('h1').firstChild", 2),
+        ("<ul><li>abcd</li></ul>", "document.querySelector('li').firstChild", 2),
+        ("<table><tbody><tr><td>abcd</td><td>e</td></tr></tbody></table>", "document.querySelector('td').firstChild", 2),
+    ];
+    for (markup, node_expr, offset) in cases {
+        let setup = format!(
+            "ed.innerHTML='{markup}'; ed.focus(); var n={node_expr}; window.getSelection().collapse(n,{offset});"
+        );
+        native.eval(&setup);
+        exec.eval(&setup);
+        native.key(Key::Enter, 13, Modifiers::default(), None);
+        let ok = exec.eval("document.execCommand('insertParagraph')");
+        assert_eq!(ok, "true", "execCommand failed for {markup}");
+        native.tick();
+        exec.tick();
+        assert_eq!(
+            exec.eval("ed.innerHTML"),
+            native.eval("ed.innerHTML"),
+            "DOM mismatch for {markup}"
+        );
+        assert_eq!(
+            exec.eval("var s=window.getSelection(); [s.anchorNode.nodeName, s.anchorOffset].join(':')"),
+            native.eval("var s=window.getSelection(); [s.anchorNode.nodeName, s.anchorOffset].join(':')"),
+            "selection mismatch for {markup}"
+        );
+    }
+
+    // execCommand insertText shares NBSP rebalancing/local normalization.
+    let mut n2 = Page::new(html);
+    let mut e2 = Page::new(html);
+    n2.eval("ed.innerHTML=''; ed.focus(); window.getSelection().collapse(ed,0)");
+    e2.eval("ed.innerHTML=''; ed.focus(); window.getSelection().collapse(ed,0)");
+    n2.type_text("a b");
+    e2.eval("document.execCommand('insertText', false, 'a b')");
+    assert_eq!(e2.eval("ed.textContent"), n2.eval("ed.textContent"));
+    assert_eq!(e2.eval("ed.textContent"), "a b");
+}
+
+#[test]
+fn contenteditable_empty_text_anchors_and_island_normalization() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:360px;height:120px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Focus/caret never selects an empty Text anchor as first/last text.
+    p.eval(
+        "ed.innerHTML=''; var anchor=document.createTextNode(''); var t=document.createTextNode('hello'); ed.append(anchor,t); window.anchor=anchor; window.t=t; ed.focus()",
+    );
+    p.eval("ed.focus()");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode===t, s.anchorOffset].join(':')"),
+        "true:0"
+    );
+    p.type_text("X");
+    assert_eq!(p.eval("t.data"), "Xhello");
+    assert_eq!(p.eval("anchor.data"), "");
+    assert_eq!(p.eval("ed.childNodes.length"), "2");
+
+    // Caret explicitly inside an empty anchor, type then delete: the foreign
+    // anchor stays intact and the inserted character is removed.
+    p.eval(
+        "ed.innerHTML=''; var anchor=document.createTextNode(''); ed.append(anchor); window.anchor=anchor; ed.focus(); window.getSelection().collapse(anchor,0)",
+    );
+    p.type_text("a");
+    assert_eq!(p.eval("ed.textContent"), "a");
+    assert_eq!(p.eval("anchor.parentNode===ed && anchor.data===''"), "true");
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.textContent"), "");
+    assert_eq!(p.eval("anchor.parentNode===ed && anchor.data===''"), "true");
+    assert_eq!(p.eval("ed.childNodes.length"), "1");
+
+    // Backspace after a non-editable island turns an element-point caret into
+    // the boundary between the two surrounding editable texts, which merge.
+    p.eval(
+        "ed.innerHTML='a<span contenteditable=false>x</span>b'; ed.focus(); window.getSelection().collapse(ed,2)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.textContent"), "ab");
+    assert_eq!(p.eval("ed.querySelectorAll('span').length"), "0");
+    assert_eq!(p.eval("ed.childNodes.length"), "1");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode===ed.firstChild, s.anchorOffset].join(':')"),
+        "true:1"
+    );
+
+    // Foreign empty Text anchors survive edits and are never merged across.
+    p.eval(
+        "ed.innerHTML=''; var a=document.createTextNode('ab'), anchor=document.createTextNode(''), c=document.createTextNode('cd'); ed.append(a,anchor,c); window.anchor=anchor; window.c=c; ed.focus(); window.getSelection().collapse(a,2)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.childNodes.length"), "3");
+    assert_eq!(p.eval("anchor.data==='' && anchor.parentNode===ed"), "true");
+    assert_eq!(p.eval("ed.firstChild.data + '|' + ed.lastChild.data"), "a|cd");
+}
+
+#[test]
+fn contenteditable_focus_island_inside_tabindex_wrapper_and_plaintext_enter() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="wrap" tabindex="0" style="width:380px;height:80px">
+            <div id="ed" contenteditable="true" style="width:360px;height:70px;font-size:18px">a<span id="island" contenteditable="false" style="display:inline-block;width:80px;height:30px">X</span>b</div>
+        </div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // A contenteditable=false island inside a host inside a tabindex wrapper
+    // focuses the outer editing host, not the wrapper.
+    p.click_node("island", 0.5, 0.5);
+    assert_eq!(p.eval("document.activeElement.id"), "ed");
+    assert_eq!(p.eval("document.activeElement===document.getElementById('wrap')"), "false");
+    assert_eq!(p.eval("document.getElementById('island').isContentEditable"), "false");
+
+    // plaintext-only Enter still reports insertParagraph (not insertLineBreak).
+    let mut q = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="plaintext-only" style="width:300px;height:40px;font-size:16px"></div>
+        <script>
+            window.ed = document.getElementById('ed');
+            window.types = [];
+            ed.addEventListener('beforeinput', e => types.push(e.inputType));
+            ed.addEventListener('input', e => types.push(e.inputType));
+        </script></body>"#,
+    );
+    q.eval("ed.focus(); ed.textContent='ac'; window.getSelection().collapse(ed.firstChild,1)");
+    q.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(q.eval("types.join('|')"), "insertParagraph|insertParagraph");
+    assert_eq!(q.eval("ed.innerHTML"), "a<br>c");
+}
+
+#[test]
+fn contenteditable_enter_split_preserves_live_range() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:200px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Heading split with nested bold and live Range after split offset.
+    p.eval(
+        "ed.innerHTML='<p id=p><b>abcd</b></p>'; ed.focus(); var t=document.querySelector('#p b').firstChild; window.r=document.createRange(); r.setStart(t,3); r.setEnd(t,4); window.getSelection().collapse(t,2)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children[0].innerHTML"), "<b>ab</b>");
+    assert_eq!(p.eval("ed.children[1].innerHTML"), "<b>cd</b>");
+    assert_eq!(
+        p.eval("var rt=r; [rt.startContainer === ed.children[1].querySelector('b').firstChild, rt.startOffset, rt.endOffset, rt.toString()].join(':')"),
+        "true:1:2:d"
+    );
+}
+
+#[test]
+fn contenteditable_composition_selection_cancel_start_and_stale_handlers() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:360px;height:100px;font-size:18px">abcd</div>
+        <script>
+            window.ed = document.getElementById('ed');
+            window.log = [];
+            window.cancelStart = false;
+            window.redirectSelection = false;
+            window.mutateBeforeInput = false;
+            ed.addEventListener('compositionstart', e => {
+                log.push('cs:' + e.data + ':' + e.cancelable);
+                if (cancelStart) e.preventDefault();
+            });
+            ed.addEventListener('compositionupdate', e => log.push('cu:' + e.data + ':' + e.cancelable));
+            ed.addEventListener('compositionend', e => log.push('ce:' + e.data + ':' + e.cancelable));
+            ed.addEventListener('beforeinput', e => {
+                log.push('b:' + e.inputType + ':' + e.cancelable + ':' + e.isComposing);
+                if (e.inputType === 'insertCompositionText' && redirectSelection) {
+                    window.getSelection().collapse(ed.firstChild, 0);
+                }
+                if (e.inputType === 'insertCompositionText' && mutateBeforeInput) {
+                    mutateBeforeInput = false;
+                    ed.firstChild.data = 'Xい';
+                }
+            });
+            ed.addEventListener('input', e => log.push('i:' + e.inputType + ':' + e.cancelable + ':' + e.isComposing));
+        </script></body>"#,
+    );
+
+    // Selection at composition start is replaced by the first update (end is preserved).
+    p.eval("ed.focus(); var t=ed.firstChild; window.getSelection().setBaseAndExtent(t,1,t,3); log.length=0");
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_update("あ"));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "aあd");
+    assert_eq!(p.eval("window.getSelection().anchorOffset"), "2");
+    assert!(p.app.cur_tab_mut().composition_cancel());
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "ad");
+
+    // beforeinput changing selection only: the recorded composition range is used.
+    p.eval("ed.innerHTML='abcd'; ed.focus(); window.getSelection().collapse(ed.firstChild,2); window.redirectSelection=true; log.length=0");
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_update("あ"));
+    p.tick();
+    p.eval("redirectSelection=false");
+    assert_eq!(p.eval("ed.textContent"), "abあcd");
+    assert!(p.app.cur_tab_mut().composition_cancel());
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "abcd");
+
+    // compositionstart preventDefault does not start a session and emits no compositionend.
+    p.eval("ed.innerHTML='X'; ed.focus(); window.getSelection().collapse(ed.firstChild,1); cancelStart=true; log.length=0");
+    p.tick();
+    assert!(!p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    let log = p.eval("log.join('|')");
+    assert!(log.contains("cs::true"), "{log}");
+    assert!(!log.contains("ce:"), "{log}");
+    assert!(!p.app.cur_tab_mut().composition_update("あ"));
+    assert_eq!(p.eval("ed.textContent"), "X");
+    p.eval("cancelStart=false");
+
+    // Stale DOM changed in beforeinput: update returns false, emits compositionend,
+    // and does not delete/replace the foreign text.
+    p.eval("ed.innerHTML='X'; ed.focus(); window.getSelection().collapse(ed.firstChild,1); log.length=0");
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_update("あ"));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "Xあ");
+    p.eval("mutateBeforeInput=true");
+    assert!(!p.app.cur_tab_mut().composition_update("う"));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "Xい");
+    let log = p.eval("log.join('|')");
+    assert!(log.contains("ce:あ:false"), "{log}");
+
+    // Blur reset emits compositionend via the unified completion helper.
+    p.eval("ed.innerHTML='X'; ed.focus(); window.getSelection().collapse(ed.firstChild,1); log.length=0");
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_update("か"));
+    p.tick();
+    p.eval("ed.blur()");
+    p.tick();
+    let log = p.eval("log.join('|')");
+    assert!(log.contains("ce:か:false"), "{log}");
+    assert!(!p.app.cur_tab_mut().composition_update("き"));
+}
+
+#[test]
+fn contenteditable_up_down_resets_composition() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:320px;height:120px;font-size:18px;line-height:24px"><div id=a>aaa</div><div id=b>bbb</div></div>
+        <script>
+            window.ed = document.getElementById('ed');
+            window.log = [];
+            ed.addEventListener('compositionend', e => log.push('ce:' + e.data));
+        </script></body>"#,
+    );
+    p.eval("ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,1); log.length=0");
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_update("あ"));
+    p.tick();
+    p.key(Key::Down, 40, Modifiers::default(), None);
+    p.tick();
+    assert!(p.eval("log.join('|')").contains("ce:あ"));
+    assert!(!p.app.cur_tab_mut().composition_update("い"));
+}
+
+#[test]
+fn contenteditable_list_merge_and_non_merge_and_empty_blocks() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:180px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // Adjacent li items merge within one list (documented behavior).
+    p.eval(
+        "ed.innerHTML='<ul><li id=a>ab</li><li id=b>cd</li></ul>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('li').length"), "1");
+    assert_eq!(p.eval("ed.querySelector('li').textContent"), "abcd");
+    assert_eq!(p.eval("window.getSelection().anchorOffset"), "2");
+
+    // Separate lists and table cells/definition items do not merge.
+    p.eval(
+        "ed.innerHTML='<ul><li id=a>ab</li></ul><ul><li id=b>cd</li></ul>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('ul').length"), "2");
+    assert_eq!(p.eval("document.getElementById('a').textContent + document.getElementById('b').textContent"), "abcd");
+
+    p.eval(
+        "ed.innerHTML='<table><tbody><tr><td id=a>ab</td><td id=b>cd</td></tr></tbody></table>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('td').length"), "2");
+    assert_eq!(p.eval("document.getElementById('a').textContent + document.getElementById('b').textContent"), "abcd");
+
+    p.eval(
+        "ed.innerHTML='<dl><dt id=a>ab</dt><dt id=b>cd</dt></dl>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.querySelectorAll('dt').length"), "2");
+    assert_eq!(p.eval("document.getElementById('a').textContent + document.getElementById('b').textContent"), "abcd");
+
+    // A previous block that only holds an invisible script subtree is empty.
+    p.eval(
+        "ed.innerHTML='<div id=a><script></script></div><div id=b>cd</div>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "1");
+    assert_eq!(p.eval("ed.children[0].id + ':' + ed.children[0].textContent"), "b:cd");
+
+    // Two placeholder breaks mean a real blank line: previous block is not empty.
+    p.eval(
+        "ed.innerHTML='<div id=a><br><br></div><div id=b>cd</div>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "1");
+    assert_eq!(p.eval("ed.children[0].id"), "a");
+    assert_eq!(p.eval("ed.children[0].querySelectorAll('br').length"), "2");
+    assert_eq!(p.eval("ed.children[0].textContent"), "cd");
 }

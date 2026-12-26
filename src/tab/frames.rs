@@ -5972,13 +5972,14 @@ fn scroll_mirror_chain(
 
 fn resolve_live_focus_target(js: &JsRuntime, start: NodeId) -> Option<NodeId> {
     let doc = &js.doc;
-    let editing_host = ferrum_js::content_editable::editing_host(js, start);
+    let editing_host = ferrum_js::content_editable::editing_host(js, start)
+        .or_else(|| ferrum_js::content_editable::enclosing_editing_host(js, start));
     let mut cur = Some(start);
     while let Some(id) = cur {
         if editing_host == Some(id) {
-            // Inside an editing host the host wins over wrapper ancestors
-            // with tabindex (and over its own tabindex): clicking editable
-            // content must focus the editing host so a caret can be placed.
+            // Inside an editing host the host wins over wrapper ancestors with
+            // tabindex (and its own tabindex): clicking editable content or a
+            // non-editable island must focus the editing host, not the wrapper.
             return Some(id);
         }
         if let Some(el) = doc.as_element(id) {
