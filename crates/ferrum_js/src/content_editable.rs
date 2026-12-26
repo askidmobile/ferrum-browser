@@ -1358,8 +1358,12 @@ fn remap_ranges_merge(
     base: usize,
     from_len: usize,
 ) {
+    let released = &rt.free_ranges;
     let mut changed = Vec::new();
     for (idx, r) in rt.ranges.iter_mut().enumerate() {
+        if released.contains(&idx) {
+            continue;
+        }
         let mut moved = false;
         if r.start_container == from {
             r.start_container = to;

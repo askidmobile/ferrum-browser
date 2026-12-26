@@ -146,7 +146,6 @@ enum Job {
     Callback(ObjId),
     CallbackValue(ObjId, JsVal),
     Mutations,
-    SelectionChange,
 }
 
 
@@ -338,9 +337,14 @@ pub struct JsRuntime {
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
+    /// Released slots in `ranges` available for reuse by new live ranges.
+    pub(crate) free_ranges: Vec<usize>,
+    /// Live JS `Range` wrapper count per range slot. A slot with any wrapper
+    /// must not be mutated in place or reused while script can observe it.
+    pub(crate) range_wrappers: FxHashMap<usize, u32>,
     pub(crate) selections: Vec<crate::selection::SelectionState>,
+    /// Documents with a queued `selectionchange` task (one event per task).
     pub(crate) pending_selectionchange: Vec<NodeId>,
-    pub(crate) selectionchange_queued: bool,
     pub(crate) canvas_contexts: FxHashMap<NodeId, (ObjId, &'static str)>,
     pub(crate) canvas_updates: crate::web_apis::bitmap::CanvasUpdates,
     pub canvas2d_map: HashMap<NodeId, Canvas2dContext>,
@@ -856,9 +860,10 @@ impl JsRuntime {
             node_iterators: Vec::new(),
             tree_walkers: Vec::new(),
             ranges: Vec::new(),
+            free_ranges: Vec::new(),
+            range_wrappers: fx_hash_map(),
             selections: Vec::new(),
             pending_selectionchange: Vec::new(),
-            selectionchange_queued: false,
             canvas_contexts: fx_hash_map(),
             canvas_updates: Default::default(),
             canvas2d_map: HashMap::new(),
@@ -2801,7 +2806,7 @@ impl JsRuntime {
                     }
                     continue;
                 },
-                Job::Mutations|Job::SelectionChange=>continue,
+                Job::Mutations=>continue,
             };
             if let Some(h) = mt.handler {
                 mark_obj(h, &mut obj_marked, &mut obj_work);
@@ -3472,6 +3477,7 @@ impl JsRuntime {
                 live.insert(doc_root);
             }
         }
+        live.extend(self.pending_selectionchange.iter().copied());
         self.doc.mutations.trace_nodes(|node| {
             live.insert(node);
         });
@@ -3571,6 +3577,8 @@ impl JsRuntime {
         self.events
             .pending_scroll
             .retain(|(_, node)| node.is_none_or(|node| !set.contains(&node)));
+        self.pending_selectionchange
+            .retain(|doc_root| !set.contains(doc_root));
         self.events.listened_nodes.retain(|node| !set.contains(node));
         self.events
             .attr_handlers
@@ -4560,6 +4568,9 @@ impl JsRuntime {
             }
             // 1. Coalesced `scroll` events and active video/audio presentation first.
             dispatch!(self.flush_scroll_events());
+            if !presentation_only {
+                dispatch!(crate::selection::dispatch_task(self));
+            }
             if !crate::interrupt::yield_requested() {
                 dispatch!(crate::web_apis::codecs::tick(self));
             }
@@ -4760,6 +4771,9 @@ impl JsRuntime {
                 }
             }};
         }
+        // A `selectionchange` task queued by the previous task runs before
+        // this turn's frame work, like other queued user-interaction tasks.
+        dispatch!(crate::selection::dispatch_task(self));
         dispatch!(crate::observers::deliver_after_frame(self));
         dispatch!(crate::realms::tick(self));
         dispatch!(crate::web_apis::gamepad::tick(self));
@@ -4897,6 +4911,7 @@ impl JsRuntime {
 
     fn has_non_timer_active_work(&self) -> bool {
         !self.reads.is_empty()
+            || !self.pending_selectionchange.is_empty()
             || self.gc_reclaim.busy()
             || !self.cleanups.is_empty()
             || self.scheduling.busy()
@@ -4976,14 +4991,12 @@ impl JsRuntime {
         if self.doc.mutations.schedule() { self.microtasks.push_back(Job::Mutations); }
     }
 
+    /// Schedules a `selectionchange` task for `doc_root` (Selection API:
+    /// one queued task per document, coalescing later changes in the same
+    /// task). Tasks are delivered by the host task loop, not as microtasks.
     pub(crate) fn queue_selectionchange(&mut self, doc_root: NodeId) {
         if !self.pending_selectionchange.contains(&doc_root) {
             self.pending_selectionchange.push(doc_root);
-        }
-        if !self.selectionchange_queued {
-            self.selectionchange_queued = true;
-            self.microtasks.push_back(Job::SelectionChange);
-            self.mark_pending_microtasks();
         }
     }
 
@@ -5053,6 +5066,11 @@ impl JsRuntime {
         !self.microtasks.is_empty()
             || self.doc.mutations.busy()
             || crate::frames::live::any_child_microtasks_pending(self)
+    }
+
+    /// `true` while a `selectionchange` task is queued for any document.
+    pub fn has_pending_selectionchange(&self) -> bool {
+        !self.pending_selectionchange.is_empty()
     }
 
     /// Drains pending microtasks at a verified top-level boundary where no
@@ -5264,12 +5282,6 @@ impl JsRuntime {
                     *ran_any = true;
                     self.granted_catch_grace = false;
                     crate::mutations::notify(self);
-                }
-                Some(Job::SelectionChange) => {
-                    *jobs_left -= 1;
-                    *ran_any = true;
-                    self.granted_catch_grace = false;
-                    crate::selection::dispatch_pending(self);
                 }
                 None => {
                     // A slotchange listener can enqueue promises or cause

@@ -644,19 +644,26 @@ fn split_block_tail(
     .is_some_and(|cmp| cmp >= 0);
     let mut tail = Vec::new();
     if !at_end {
-        let temp_idx = rt.ranges.len();
-        rt.ranges.push(RangeState {
-            start_container: start.start_container,
-            start_offset: start.start_offset,
-            end_container: split_root,
-            end_offset: end_len,
-        });
+        let temp_idx = dom_traversal_range::alloc_range(
+            rt,
+            RangeState {
+                start_container: start.start_container,
+                start_offset: start.start_offset,
+                end_container: split_root,
+                end_offset: end_len,
+            },
+        );
         let fragment = match clone_range_fragment(rt, temp_idx) {
             Ok(fragment) => fragment,
-            Err(_) => return false,
+            Err(_) => {
+                dom_traversal_range::release_range(rt, temp_idx);
+                return false;
+            }
         };
         tail = rt.doc.children(fragment);
-        if delete_range_contents(rt, temp_idx).is_err() {
+        let deleted = delete_range_contents(rt, temp_idx).is_ok();
+        dom_traversal_range::release_range(rt, temp_idx);
+        if !deleted {
             return false;
         }
     }

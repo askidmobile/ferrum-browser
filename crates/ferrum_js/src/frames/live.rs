@@ -1469,8 +1469,9 @@ pub(crate) fn replace_data_in_mirror(
     });
 }
 
-/// Propagates a `Text` node split (`Range.prototype.insertNode` inside a mirrored `Text` node)
-/// into `dest_child.doc` and binds `(remote_right, right_local)` before inserting at the split.
+/// Propagates a `Text` node split (`Text.splitText` or `Range.prototype.insertNode`
+/// inside a mirrored `Text` node) into `dest_child.doc` and binds
+/// `(remote_right, right_local)` before inserting at the split.
 pub(crate) fn split_text_in_mirror(
     rt: &mut JsRuntime,
     text_local: NodeId,
@@ -1497,29 +1498,22 @@ pub(crate) fn split_text_in_mirror(
             NodeKind::Text(t) => crate::value::JsString::utf16_len_str(t),
             _ => 0,
         };
-        let _ = crate::character_data::replace_data_raw(
-            dest_child,
-            remote_text,
-            0,
-            old_len,
-            &left,
-            false,
-        );
+        let split_offset = crate::value::JsString::utf16_len_str(&left).min(old_len);
+        let count = old_len - split_offset;
         let owner = dest_child.doc.nodes[remote_text.0].owner_doc;
-        let is_cdata = dest_child.doc.is_cdata(remote_text);
-        let rr = if is_cdata {
-            dest_child.doc.create_cdata_section(&right)
-        } else {
-            dest_child.doc.create_text(&right)
-        };
+        // DOM Standard "split a Text node": create the new Text node, insert
+        // it after the original, adjust live ranges, then replace data.
+        let rr = dest_child.doc.create_text(&right);
         dest_child.doc.nodes[rr.0].owner_doc = owner;
         if let Some(remote_parent) = dest_child.doc.nodes[remote_text.0].parent {
             let remote_after = dest_child.doc.nodes[remote_text.0].next_sibling;
             let kids = dest_child.doc.children(remote_parent);
-            let index = kids
+            let node_index = kids
                 .iter()
-                .position(|&child| Some(child) == remote_after)
-                .unwrap_or(kids.len());
+                .position(|&child| child == remote_text)
+                .unwrap_or(0);
+            let index = node_index + 1;
+            dest_child.doc.mutations.begin_children(remote_parent);
             dest_child
                 .doc
                 .insert_before(remote_parent, rr, remote_after);
@@ -1528,7 +1522,48 @@ pub(crate) fn split_text_in_mirror(
                 remote_parent,
                 index,
             );
+            dest_child.doc.end_children(remote_parent);
+            let released = &dest_child.free_ranges;
+            let mut changed = Vec::new();
+            for (range_idx, r) in dest_child.ranges.iter_mut().enumerate() {
+                if released.contains(&range_idx) {
+                    continue;
+                }
+                let mut moved = false;
+                if r.start_container == remote_text && r.start_offset > split_offset {
+                    r.start_container = rr;
+                    r.start_offset -= split_offset;
+                    moved = true;
+                }
+                if r.end_container == remote_text && r.end_offset > split_offset {
+                    r.end_container = rr;
+                    r.end_offset -= split_offset;
+                    moved = true;
+                }
+                if r.start_container == remote_parent && r.start_offset == index {
+                    r.start_offset += 1;
+                    moved = true;
+                }
+                if r.end_container == remote_parent && r.end_offset == index {
+                    r.end_offset += 1;
+                    moved = true;
+                }
+                if moved {
+                    changed.push(range_idx);
+                }
+            }
+            for range_idx in changed {
+                crate::selection::notify_range_changed(dest_child, range_idx);
+            }
         }
+        let _ = crate::character_data::replace_data_raw(
+            dest_child,
+            remote_text,
+            split_offset,
+            count,
+            "",
+            false,
+        );
         dest_child.doc.mark_dirty();
         dest_child.dom_mutated = true;
         rr

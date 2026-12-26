@@ -231,7 +231,7 @@ fn selection_is_live_singleton_and_supports_range_api() {
 }
 
 #[test]
-fn selectionchange_is_trusted_queued_and_coalesced() {
+fn selectionchange_is_trusted_task_queued_and_coalesced() {
     let mut rt = page();
     eval(
         &mut rt,
@@ -248,12 +248,17 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
         window.__sel.collapse(p, 2);
         "#,
     );
-    // Microtask delivery happens at the next checkpoint; events were only queued.
+    // Selection API schedules selectionchange as a task, not a microtask:
+    // the microtask checkpoint must not deliver it, only a later task does.
     rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__events.length"), "0");
+    assert!(rt.has_pending_selectionchange());
+    assert!(rt.tick_timers_and_raf());
     assert_eq!(
         eval(&mut rt, "window.__events.join('|')"),
         "selectionchange:true:false:false:true"
     );
+    assert!(!rt.has_pending_selectionchange());
     eval(&mut rt, "window.__events.length = 0");
     eval(
         &mut rt,
@@ -265,6 +270,8 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
         "#,
     );
     rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__events.length"), "0");
+    rt.tick_timers_and_raf();
     assert_eq!(eval(&mut rt, "window.__events.length"), "1");
     eval(&mut rt, "window.__events.length = 0");
 
@@ -286,6 +293,8 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
         "2|5|ell|ZHello Q"
     );
     rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__events.length"), "0");
+    rt.tick_timers_and_raf();
     assert_eq!(eval(&mut rt, "window.__events.length"), "1");
     eval(&mut rt, "window.__events.length = 0");
 
@@ -301,7 +310,7 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
         })();
         "#,
     );
-    rt.drain_microtasks();
+    rt.tick_timers_and_raf();
     eval(
         &mut rt,
         r#"
@@ -313,6 +322,8 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
         "#,
     );
     rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__events.length"), "0");
+    rt.tick_timers_and_raf();
     assert_eq!(
         eval(
             &mut rt,
@@ -321,7 +332,7 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
         "1|true|1|true|"
     );
 
-    // A listener that changes the selection queues another event but never
+    // A listener that changes the selection queues another task but never
     // recurses synchronously into the current dispatch.
     eval(
         &mut rt,
@@ -341,6 +352,17 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
         "#,
     );
     rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__events.length"), "0");
+    rt.tick_timers_and_raf();
+    let first = eval(&mut rt, "window.__events.length");
+    assert!(
+        matches!(first.as_str(), "1" | "2"),
+        "expected one queued selectionchange task (or two if the ready-task drain continued), got {first}"
+    );
+    assert_eq!(eval(&mut rt, "window.__sel.anchorOffset"), "0");
+    assert_eq!(eval(&mut rt, "window.__sel.focusOffset"), "0");
+    assert_eq!(eval(&mut rt, "window.__sel.isCollapsed"), "true");
+    rt.tick_timers_and_raf();
     assert_eq!(
         eval(
             &mut rt,
@@ -363,6 +385,8 @@ fn selectionchange_is_trusted_queued_and_coalesced() {
         "#,
     );
     rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__events.length"), "0");
+    rt.tick_timers_and_raf();
     assert_eq!(
         eval(
             &mut rt,
@@ -682,12 +706,16 @@ fn split_text_and_normalize_update_live_structure_and_observers() {
         const range = document.createRange();
         range.setStart(text, 2);
         range.setEnd(text, 7);
+        const parentRange = document.createRange();
+        parentRange.setStart(p, 1);
+        parentRange.setEnd(p, 1);
         const right = text.splitText(5);
         out.push(text.data, right.data, right instanceof Text,
             right.previousSibling === text, text.nextSibling === right,
             p.childNodes.length, p.textContent,
             range.startContainer === text, range.startOffset,
-            range.endContainer === text, range.endOffset, range.toString());
+            range.endContainer === right, range.endOffset, range.toString(),
+            parentRange.startOffset, parentRange.endOffset);
         let names = [];
         try { text.splitText(100); } catch (e) { names.push(e.name); }
         try { text.splitText(); } catch (e) { names.push(e.name); }
@@ -711,10 +739,12 @@ fn split_text_and_normalize_update_live_structure_and_observers() {
         r2.setStart(y, 0);
         r2.setEnd(y, 1);
         div.normalize();
-        out.push(div.childNodes.length, div.firstChild === y, y.data,
-            x.parentNode === null,
-            r1.startContainer === div, r1.startOffset, r1.endOffset,
-            r2.startContainer === y, r2.startOffset, r2.endOffset, r2.toString());
+        // normalize merges into the *first* Text node and keeps live ranges
+        // attached to it.
+        out.push(div.childNodes.length, div.firstChild === x, x.data,
+            y.parentNode === null,
+            r1.startContainer === x, r1.startOffset, r1.endOffset,
+            r2.startContainer === x, r2.startOffset, r2.endOffset, r2.toString());
 
         const eHost = document.createElement('section');
         host.appendChild(eHost);
@@ -741,19 +771,20 @@ fn split_text_and_normalize_update_live_structure_and_observers() {
         obs.observe(nested, {childList: true, characterData: true,
             characterDataOldValue: true, subtree: true});
         nested.normalize();
-        out.push(span.childNodes.length, span.textContent, normalizedDocument === undefined);
+        out.push(span.childNodes.length, span.textContent,
+            span.firstChild === n1, normalizedDocument === undefined);
         out.join('|');
         "#
     );
     assert_eq!(
         out,
         [
-            "hello|world|true|true|true|2|helloworld|true|2|true|5|llo",
+            "hello|world|true|true|true|2|helloworld|true|2|true|2|llowo|2|2",
             "IndexSizeError,TypeError",
             "x|y|true|true",
-            "1|true|abcd|true|true|0|0|true|0|3|abc",
+            "1|true|abcd|true|true|1|2|true|2|3|c",
             "1|true|true|true|0|true",
-            "1|onetwo|true",
+            "1|onetwo|true|true",
         ]
         .join("|")
     );
@@ -761,17 +792,213 @@ fn split_text_and_normalize_update_live_structure_and_observers() {
     assert_eq!(
         eval(&mut rt, "window.__records.join('|')"),
         [
-            // splitText: replace characterData on original, insert right sibling
-            "characterData:#text:helloworld:0:0",
+            // splitText: insert new node first, then replace data on original
             "childList:P::1:0",
-            // normalize div: prepend x into y, remove x
-            "characterData:#text:cd:0:0",
+            "characterData:#text:helloworld:0:0",
+            // normalize div: append y into x, remove y
+            "characterData:#text:ab:0:0",
             "childList:DIV::0:1",
             // normalize eHost: remove empty text
             "childList:SECTION::0:1",
-            // nested normalize: merge n1 into n2, remove n1
-            "characterData:#text:two:0:0",
+            // nested normalize: merge n2 into n1, remove n2
+            "characterData:#text:one:0:0",
             "childList:SPAN::0:1",
+        ]
+        .join("|")
+    );
+}
+
+#[test]
+fn normalize_preserves_first_node_moves_ranges_and_skips_cdata_and_self() {
+    let mut rt = runtime("<!doctype html><html><body></body></html>");
+    let out = eval(
+        &mut rt,
+        r#"
+        const out = [];
+
+        // Ranges in a merged right-hand node move to the first node at
+        // previous_len + offset; ranges at (parent, node index) become
+        // (previous, previous_len).
+        const df = document.createDocumentFragment();
+        const t1 = document.createTextNode('Hello, world');
+        df.appendChild(t1);
+        t1.splitText(5);
+        const r = document.createRange();
+        r.selectNode(t1);
+        df.normalize();
+        out.push(df.childNodes.length, df.firstChild === t1, t1.data, r.toString());
+
+        const df2 = document.createDocumentFragment();
+        const s1 = document.createTextNode('Hello, world');
+        df2.appendChild(s1);
+        const s2 = s1.splitText(7);
+        const r2 = document.createRange();
+        r2.selectNode(s2);
+        df2.normalize();
+        out.push(df2.childNodes.length, df2.firstChild === s1, s1.data,
+            r2.startContainer === s1, r2.startOffset, r2.toString());
+
+        // A Text node's normalize() only processes its descendants, so it
+        // never removes itself.
+        const holder = document.createElement('div');
+        const loneEmpty = document.createTextNode('');
+        holder.appendChild(loneEmpty);
+        loneEmpty.normalize();
+        out.push(holder.childNodes.length, holder.firstChild === loneEmpty);
+        holder.normalize();
+        out.push(holder.childNodes.length);
+
+        // normalize() skips CDATASection nodes: they are neither merged with
+        // Text nor removed when empty.
+        const xml = new Document();
+        const root = xml.createElement('div');
+        const a = xml.createTextNode('a');
+        const c0 = xml.createCDATASection('');
+        const b = xml.createTextNode('b');
+        const c1 = xml.createCDATASection('x');
+        const empty = xml.createTextNode('');
+        const e = xml.createTextNode('e');
+        root.append(a, c0, b, c1, empty, e);
+        root.normalize();
+        out.push(root.childNodes.length, root.childNodes[0] === a,
+            root.childNodes[1] === c0, root.childNodes[2] === b,
+            root.childNodes[3] === c1, root.childNodes[4] === e,
+            a.data, c0.data, b.data, c1.data, e.data, empty.parentNode === null);
+
+        // Empty Text nodes are removed anywhere in the subtree, including
+        // between non-empty ones, without touching their neighbours' data.
+        const div = document.createElement('div');
+        const x = div.appendChild(document.createTextNode(''));
+        const y = div.appendChild(document.createTextNode('a'));
+        const z = div.appendChild(document.createTextNode(''));
+        div.normalize();
+        out.push(div.childNodes.length, div.firstChild === y, x.parentNode === null,
+            z.parentNode === null, y.data);
+
+        out.join('|');
+        "#
+    );
+    assert_eq!(
+        out,
+        [
+            "1|true|Hello, world|Hello",
+            "1|true|Hello, world|true|7|world",
+            "1|true",
+            "0",
+            "5|true|true|true|true|true|a||b|x|e|true",
+            "1|true|true|true|a",
+        ]
+        .join("|")
+    );
+}
+
+#[test]
+fn repeated_get_range_at_and_collapse_bounds_and_reclaims_range_slots() {
+    let mut rt = page();
+    let script = r#"
+        (() => {
+            const sel = window.getSelection();
+            const text = document.getElementById('p').firstChild;
+            for (let i = 0; i < 64; i++) {
+                sel.collapse(text, i % 5);
+                sel.getRangeAt(0);
+            }
+            return sel.rangeCount;
+        })();
+    "#;
+    assert_eq!(eval(&mut rt, script), "1");
+    let peak = rt.ranges.len();
+    rt.collect_garbage();
+    let after_gc = rt.ranges.len();
+    assert!(
+        after_gc <= 2,
+        "rt.ranges kept {after_gc} slots (peak {peak}) after GC"
+    );
+    for _ in 0..8 {
+        eval(&mut rt, script);
+        rt.collect_garbage();
+        assert!(
+            rt.ranges.len() <= 2,
+            "rt.ranges grew to {} after repeated collapse/getRangeAt cycles",
+            rt.ranges.len()
+        );
+    }
+    for range in &rt.ranges {
+        assert!(
+            rt.doc.contains(range.start_container) && rt.doc.contains(range.end_container),
+            "stale NodeId left in rt.ranges: {:?} -> {:?}",
+            range.start_container,
+            range.end_container
+        );
+    }
+    // A Range wrapper still held by script keeps its own live range across
+    // GC and selection changes.
+    eval(
+        &mut rt,
+        r#"
+        (() => {
+            const sel = window.getSelection();
+            const text = document.getElementById('p').firstChild;
+            sel.collapse(text, 1);
+            window.__held = sel.getRangeAt(0);
+            sel.collapse(text, 4);
+        })();
+        "#,
+    );
+    rt.collect_garbage();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => [
+                window.__held.startContainer === document.getElementById('p').firstChild,
+                window.__held.startOffset, window.__held.endOffset,
+                window.getSelection().anchorOffset,
+            ].join('|'))();
+            "#
+        ),
+        "true|1|1|4"
+    );
+}
+
+#[test]
+fn select_all_children_and_point_predicates_follow_spec() {
+    let mut rt = page();
+    let out = eval(
+        &mut rt,
+        r#"
+        const p = document.getElementById('p');
+        const text = p.firstChild;
+        const sel = window.getSelection();
+        const out = [];
+        sel.selectAllChildren(text);
+        out.push(sel.rangeCount, sel.anchorNode === text, sel.anchorOffset,
+            sel.focusNode === text, sel.focusOffset, sel.isCollapsed, sel.toString());
+        sel.selectAllChildren(p);
+        out.push(sel.anchorOffset, sel.focusOffset);
+        const r = document.createRange();
+        r.setStart(text, 1);
+        r.setEnd(text, 4);
+        const names = [];
+        try { r.isPointInRange(document.doctype, 0); } catch (e) { names.push(e.name); }
+        try { r.comparePoint(document.doctype, 100); } catch (e) { names.push(e.name); }
+        out.push(names.join(','));
+        const detached = document.createTextNode('x');
+        out.push(r.isPointInRange(detached, 100));
+        let cmp = '';
+        try { r.comparePoint(detached, 100); } catch (e) { cmp = e.name; }
+        out.push(cmp);
+        out.join('|');
+        "#
+    );
+    assert_eq!(
+        out,
+        [
+            "1|true|0|true|0|true|",
+            "0|3",
+            "InvalidNodeTypeError,InvalidNodeTypeError",
+            "false",
+            "WrongDocumentError",
         ]
         .join("|")
     );
@@ -900,6 +1127,8 @@ fn visual_editor_article_copy_contract_flow() {
         .join("|")
     );
     rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__changes"), "0");
+    rt.tick_timers_and_raf();
     assert_eq!(eval(&mut rt, "window.__changes"), "1");
 }
 
@@ -950,7 +1179,9 @@ fn selection_and_character_data_stay_isolated_between_realms() {
         ]
         .join("|")
     );
-    rt.drain_microtasks();
+    // Flush the selectionchange tasks queued by the setup script before
+    // attaching listeners for the child-document change below.
+    rt.tick_timers_and_raf();
     eval(
         &mut rt,
         r#"
@@ -964,6 +1195,8 @@ fn selection_and_character_data_stay_isolated_between_realms() {
         "#,
     );
     rt.drain_microtasks();
+    assert_eq!(eval(&mut rt, "window.__events.length"), "0");
+    rt.tick_timers_and_raf();
     assert_eq!(
         eval(
             &mut rt,

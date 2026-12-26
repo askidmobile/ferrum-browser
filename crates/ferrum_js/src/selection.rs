@@ -6,9 +6,10 @@
 //! character data changes.
 
 use crate::dom_traversal_range::{
-    RangeState, compare_points, node_length, range_to_string, wrap_range_index,
+    RangeState, alloc_range, compare_points, node_length, range_slot_exposed, range_to_string,
+    release_range, wrap_range_index,
 };
-use crate::value::{JsVal, ObjId, ObjectKind};
+use crate::value::{FxHashMap, JsVal, ObjId, ObjectKind, fx_hash_map};
 use crate::vm::JsRuntime;
 use crate::web_apis::{
     DomEventInit, dispatch_dom_event, throw_dom_exception, unwrap_dom_node, wrap_dom_node,
@@ -221,32 +222,38 @@ fn set_range(
     let before = snapshot(rt, idx);
     let old = rt.selections[idx].range_idx;
     let owns = rt.selections[idx].owns_range;
-    let wrapper = rt.selections[idx].wrapper;
-    let exposed = wrapper
-        .and_then(|oid| rt.get_hidden(oid, "@@range"))
-        .is_some();
+    let exposed = old.is_some_and(|ri| range_slot_exposed(rt, ri));
     let reusable = old.filter(|&ri| owns && !exposed && ri < rt.ranges.len());
     let new_idx = match reusable {
-        Some(ri) => ri,
-        None => {
-            let ri = rt.ranges.len();
-            rt.ranges.push(RangeState {
+        Some(ri) => {
+            rt.ranges[ri] = RangeState {
                 start_container,
                 start_offset,
                 end_container,
                 end_offset,
-            });
+            };
             ri
         }
-    };
-    rt.ranges[new_idx] = RangeState {
-        start_container,
-        start_offset,
-        end_container,
-        end_offset,
+        None => alloc_range(
+            rt,
+            RangeState {
+                start_container,
+                start_offset,
+                end_container,
+                end_offset,
+            },
+        ),
     };
     if old != Some(new_idx) {
         clear_range_hidden(rt, idx);
+        if let Some(old_idx) = old
+            && owns
+            && !exposed
+            && old_idx != new_idx
+            && !rt.selections.iter().any(|s| s.range_idx == Some(old_idx))
+        {
+            release_range(rt, old_idx);
+        }
     }
     rt.selections[idx].range_idx = Some(new_idx);
     rt.selections[idx].owns_range = true;
@@ -256,10 +263,20 @@ fn set_range(
 
 fn clear_range(rt: &mut JsRuntime, idx: usize) {
     let before = snapshot(rt, idx);
+    let old = rt.selections[idx].range_idx;
+    let owns = rt.selections[idx].owns_range;
+    let exposed = old.is_some_and(|ri| range_slot_exposed(rt, ri));
     clear_range_hidden(rt, idx);
     rt.selections[idx].range_idx = None;
     rt.selections[idx].owns_range = false;
     rt.selections[idx].backward = false;
+    if let Some(old_idx) = old
+        && owns
+        && !exposed
+        && !rt.selections.iter().any(|s| s.range_idx == Some(old_idx))
+    {
+        release_range(rt, old_idx);
+    }
     queue_if_changed(rt, idx, before);
 }
 
@@ -365,9 +382,20 @@ fn add_range(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, J
         return Ok(JsVal::Undefined);
     }
     let before = snapshot(rt, idx);
+    let old = rt.selections[idx].range_idx;
+    let owns = rt.selections[idx].owns_range;
+    let exposed = old.is_some_and(|ri| range_slot_exposed(rt, ri));
     rt.selections[idx].range_idx = Some(range_idx);
     rt.selections[idx].owns_range = false;
     rt.selections[idx].backward = false;
+    if let Some(old_idx) = old
+        && owns
+        && !exposed
+        && old_idx != range_idx
+        && !rt.selections.iter().any(|s| s.range_idx == Some(old_idx))
+    {
+        release_range(rt, old_idx);
+    }
     if let JsVal::Object(sel_oid) = this {
         rt.set_hidden(sel_oid, "@@range", JsVal::Object(range_oid));
     }
@@ -455,8 +483,10 @@ fn select_all_children(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Resul
     if !in_document_tree(rt, doc_root, node) {
         return Ok(JsVal::Undefined);
     }
-    let end = node_length(&rt.doc, node);
-    set_range(rt, idx, node, 0, node, end, false);
+    // Selection API: the range ends at the number of children of `node`
+    // (`0` for Text/Comment; not the CharacterData length).
+    let child_count = rt.doc.children(node).len();
+    set_range(rt, idx, node, 0, node, child_count, false);
     Ok(JsVal::Undefined)
 }
 
@@ -747,11 +777,32 @@ pub(crate) fn notify_range_changed(rt: &mut JsRuntime, range_idx: usize) {
     }
 }
 
-/// Dispatches queued `selectionchange` events (one per document) as a microtask.
-pub(crate) fn dispatch_pending(rt: &mut JsRuntime) {
-    rt.selectionchange_queued = false;
+/// Fires queued `selectionchange` events (one task per document) from the
+/// host task loop. A listener that changes the selection while an event is
+/// being dispatched queues that document again for a later task, never
+/// recursing into the current dispatch.
+pub(crate) fn dispatch_task(rt: &mut JsRuntime) -> bool {
+    if rt.pending_selectionchange.is_empty()
+        || rt.call_depth != 0
+        || crate::interrupt::requested()
+    {
+        return false;
+    }
     let docs = std::mem::take(&mut rt.pending_selectionchange);
-    for doc_root in docs {
+    let mut fired = false;
+    for (i, doc_root) in docs.iter().copied().enumerate() {
+        if crate::interrupt::requested()
+            || (fired && crate::interrupt::yield_requested())
+        {
+            let mut rest = docs[i..].to_vec();
+            for doc_root in rt.pending_selectionchange.drain(..) {
+                if !rest.contains(&doc_root) {
+                    rest.push(doc_root);
+                }
+            }
+            rt.pending_selectionchange = rest;
+            break;
+        }
         if !rt
             .doc
             .nodes
@@ -771,7 +822,9 @@ pub(crate) fn dispatch_pending(rt: &mut JsRuntime) {
                 ..Default::default()
             },
         );
+        fired = true;
     }
+    fired
 }
 
 /// Snapshot of the live selection range for `doc_root`, if it has one.
@@ -819,14 +872,16 @@ pub(crate) fn set_document_range(
     rt.selections[idx].range_idx
 }
 
-/// Drops selection state whose live JS object did not survive GC and clears
-/// live ranges/selections that reference arena slots reclaimed by GC.
+/// Drops selection state whose live JS object did not survive GC, clears
+/// live ranges/selections that reference arena slots reclaimed by GC, and
+/// releases range slots no live `Range` wrapper or selection references so
+/// they can be reused.
 pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
     for st in &mut rt.selections {
         let wrapper_alive = st
             .wrapper
             .is_some_and(|id| marked.get(id.0).copied().unwrap_or(false));
-        if !wrapper_alive {
+        if st.wrapper.is_some() && !wrapper_alive {
             *st = SelectionState::empty(None);
         } else if let Some(doc_root) = st.doc_root
             && !rt.doc.contains(doc_root)
@@ -834,25 +889,26 @@ pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
             *st = SelectionState::empty(None);
         }
     }
+    if rt.ranges.is_empty() {
+        rt.free_ranges.clear();
+        rt.range_wrappers.clear();
+        return;
+    }
     // NodeArena frees detached slots with a generation bump. A range or a
     // selection still holding such a stale NodeId must be reset before its
     // slot can be reused; NodeId equality already prevents accidental matches,
     // but storing dead handles would keep stale references in runtime tables.
-    let stale_ranges: Vec<usize> = rt
+    let stale: Vec<bool> = rt
         .ranges
         .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container)
-        })
-        .map(|(idx, _)| idx)
+        .map(|r| !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container))
         .collect();
-    if stale_ranges.is_empty() {
-        return;
-    }
     let mut detached_selections = Vec::new();
     for (idx, st) in rt.selections.iter_mut().enumerate() {
-        if st.range_idx.is_some_and(|ri| stale_ranges.contains(&ri)) {
+        if st
+            .range_idx
+            .is_some_and(|ri| stale.get(ri).copied().unwrap_or(false))
+        {
             st.range_idx = None;
             st.owns_range = false;
             st.backward = false;
@@ -866,12 +922,70 @@ pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
             rt.heap[oid.0].props.remove("@@range");
         }
     }
-    for idx in stale_ranges {
-        rt.ranges[idx] = RangeState {
-            start_container: NodeId::ROOT,
-            start_offset: 0,
-            end_container: NodeId::ROOT,
-            end_offset: 0,
-        };
+    // Only live JS Range wrappers and surviving selections own range slots;
+    // slots of collected wrappers (including selection ranges replaced after
+    // `getRangeAt` exposed them) are dropped and the remaining slots are
+    // compacted so later mutations only walk live ranges.
+    let mut owned = vec![false; rt.ranges.len()];
+    let mut live_wrappers: FxHashMap<usize, u32> = fx_hash_map();
+    rt.heap.for_each_live(|slot, obj| {
+        if marked.get(slot).copied().unwrap_or(false)
+            && let ObjectKind::DomRange(ri) = &obj.kind
+            && let Some(flag) = owned.get_mut(*ri)
+        {
+            *flag = true;
+            *live_wrappers.entry(*ri).or_insert(0) += 1;
+        }
+    });
+    for st in &rt.selections {
+        if let Some(ri) = st.range_idx
+            && let Some(flag) = owned.get_mut(ri)
+        {
+            *flag = true;
+        }
+    }
+    let mut remap: Vec<Option<usize>> = vec![None; rt.ranges.len()];
+    let mut compacted = Vec::with_capacity(rt.ranges.len());
+    for (old_idx, is_owned) in owned.into_iter().enumerate() {
+        if !is_owned {
+            continue;
+        }
+        remap[old_idx] = Some(compacted.len());
+        if stale[old_idx] {
+            compacted.push(RangeState {
+                start_container: NodeId::ROOT,
+                start_offset: 0,
+                end_container: NodeId::ROOT,
+                end_offset: 0,
+            });
+        } else {
+            compacted.push(rt.ranges[old_idx].clone());
+        }
+    }
+    rt.ranges = compacted;
+    rt.free_ranges.clear();
+    rt.range_wrappers.clear();
+    for (old_idx, count) in live_wrappers {
+        if let Some(Some(new_idx)) = remap.get(old_idx).copied() {
+            rt.range_wrappers.insert(new_idx, count);
+        }
+    }
+    for st in &mut rt.selections {
+        if let Some(ri) = st.range_idx {
+            st.range_idx = remap.get(ri).copied().flatten();
+            if st.range_idx.is_none() {
+                st.owns_range = false;
+                st.backward = false;
+            }
+        }
+    }
+    // Rewrite indices stored in live `Range` wrappers to the compacted slots.
+    // Unmarked wrappers are recycled in the same GC pass and may be skipped.
+    for obj in rt.heap.iter_mut() {
+        if let ObjectKind::DomRange(old_idx) = &obj.kind
+            && let Some(Some(new_idx)) = remap.get(*old_idx).copied()
+        {
+            obj.kind = ObjectKind::DomRange(new_idx);
+        }
     }
 }
