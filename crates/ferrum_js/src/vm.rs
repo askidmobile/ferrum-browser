@@ -1876,10 +1876,14 @@ impl JsRuntime {
         self.gc_stats
     }
 
-    /// Exact current heap accounting (objects, pages/slots, out-of-line
-    /// properties/strings/arrays/envs, deferred queue, owned workers).
-    /// Walks only occupied slots; callers that need it periodically (the
-    /// Performance panel, telemetry probes) should cache between polls.
+    /// Current heap accounting: objects, pages/slots, out-of-line
+    /// properties/strings/arrays/envs and the deferred queue are scanned
+    /// exactly for this runtime's own heap. Dedicated workers contribute the
+    /// last snapshot they published; this call requests a refresh from each
+    /// live worker without blocking on a busy one, so their totals can lag
+    /// until the worker's next turn. Walks only occupied slots; callers that
+    /// need it periodically (the Performance panel, telemetry probes) should
+    /// cache between polls.
     pub fn heap_memory_stats(&self) -> perf::HeapMemoryStats {
         self.workers.request_heap_refresh();
         let arena = self.heap.stats();
@@ -1896,13 +1900,17 @@ impl JsRuntime {
                 perf::account_env(env, &mut acc);
             }
         }
-        self.finish_heap_memory_stats(
+        let scratch_bytes = self.gc_heap_acc.retained_bytes();
+        let stats = self.finish_heap_memory_stats(
             arena,
             live_objects,
             live_envs,
             &mut acc,
             self.retained_free_prop_bytes,
-        )
+            scratch_bytes,
+        );
+        acc.shrink_seen_strings();
+        stats
     }
 
     pub(crate) fn finish_heap_memory_stats(
@@ -1912,6 +1920,7 @@ impl JsRuntime {
         live_envs: usize,
         acc: &mut perf::HeapAccountAcc,
         retained_free_prop_bytes: u64,
+        scratch_bytes: u64,
     ) -> perf::HeapMemoryStats {
         // Buffers retained by swept-free environments live in the env slot
         // pool, not in reachable bindings.
@@ -1927,7 +1936,10 @@ impl JsRuntime {
                 + self.retained_scopes.capacity() * std::mem::size_of::<bool>()
                 + self.free_envs.capacity() * std::mem::size_of::<usize>()) as u64,
         );
-        acc.other_bytes = acc.other_bytes.saturating_add(retained_free_prop_bytes);
+        acc.other_bytes = acc
+            .other_bytes
+            .saturating_add(retained_free_prop_bytes)
+            .saturating_add(scratch_bytes);
         for &id in self.buffer_objects.values() {
             if let Some(obj) = self.heap.get(id.0)
                 && obj.alive
@@ -3379,15 +3391,21 @@ impl JsRuntime {
 
         let pause_us = gc_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.retained_free_prop_bytes = retained_free_prop_bytes;
+        heap_acc.shrink_seen_strings();
+        let scratch_bytes = heap_acc.retained_bytes();
         let last_memory = self.finish_heap_memory_stats(
             self.heap.stats(),
             live_objs,
             live_envs,
             &mut heap_acc,
             retained_free_prop_bytes,
+            scratch_bytes,
         );
         self.gc_heap_acc = heap_acc;
         self.invalidate_heap_stats_cache();
+        // A collection publishes fresh own-heap numbers; ask workers for
+        // their post-GC snapshot too so the next accounting read converges.
+        self.workers.request_heap_refresh();
         self.gc_stats = GcStats {
             collections: self.gc_stats.collections + 1,
             last_pause_us: pause_us,

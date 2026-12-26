@@ -122,7 +122,7 @@ impl ArrayPayload {
 
     /// Dense numeric payload holding `len` copies of `number` (used by `fill`
     /// on arrays such as `new Array(n)` before any element was stored).
-    pub fn filled_number(len: usize, number: f64) -> Self {
+    pub(crate) fn filled_number(len: usize, number: f64) -> Self {
         if len <= 4 {
             let buf = [number; 4];
             Self::from_inline_slice(&buf[..len])
@@ -133,10 +133,11 @@ impl ArrayPayload {
 
     /// Converts a `Values` payload made only of numbers back into the compact
     /// numeric representation (for example after `structuredClone` restored
-    /// the elements one by one). Holes are tracked separately by the object
-    /// and are never stored as `JsVal::Number`, so hole-bearing arrays keep
-    /// `Values`.
-    pub fn compact_numeric(&mut self) {
+    /// the elements one by one). Callers must ensure the owning array's dense
+    /// payload has no tracked holes or sparse tail; prop-table entries
+    /// (expando or out-of-prefix properties) are stored separately and are
+    /// unaffected by compaction.
+    pub(crate) fn compact_numeric(&mut self) {
         let Self::Values(values) = self else {
             return;
         };
@@ -162,17 +163,24 @@ impl ArrayPayload {
 
     /// Replaces `count` elements at `start` with `insert`, keeping the compact
     /// numeric representation when the payload is numeric and every inserted
-    /// value is a number. Returns `false` when the caller must promote to
-    /// `Values` (non-numeric payload or non-numeric insertion).
-    pub fn splice_dense(&mut self, start: usize, count: usize, insert: &[JsVal]) -> bool {
+    /// value is a number. Returns `false` without modifying the payload when
+    /// the caller must use the generic path (non-numeric payload/insertion or
+    /// an out-of-range/overflowing range).
+    pub(crate) fn splice_dense(&mut self, start: usize, count: usize, insert: &[JsVal]) -> bool {
         if !insert.iter().all(|v| matches!(v, JsVal::Number(_))) {
             return false;
         }
         let len = self.len();
-        if self.numbers().is_none() || start > len || start + count > len {
+        let Some(end) = start.checked_add(count) else {
+            return false;
+        };
+        if self.numbers().is_none() || start > len || end > len {
             return false;
         }
-        let new_len = len - count + insert.len();
+        let Some(new_len) = len.checked_sub(count).and_then(|n| n.checked_add(insert.len()))
+        else {
+            return false;
+        };
         let number = |value: &JsVal| match value {
             JsVal::Number(n) => *n,
             _ => unreachable!("insert was checked to hold only numbers"),
@@ -184,19 +192,19 @@ impl ArrayPayload {
             for (i, value) in insert.iter().enumerate() {
                 buf[start + i] = number(value);
             }
-            buf[start + insert.len()..new_len].copy_from_slice(&nums[start + count..]);
+            buf[start + insert.len()..new_len].copy_from_slice(&nums[end..]);
             *self = Self::from_inline_slice(&buf[..new_len]);
             return true;
         }
         if let Self::Numbers(values) = self {
-            values.splice(start..start + count, insert.iter().map(number));
+            values.splice(start..end, insert.iter().map(number));
             return true;
         }
         let nums = self.numbers().unwrap();
         let mut out = Vec::with_capacity(new_len);
         out.extend_from_slice(&nums[..start]);
         out.extend(insert.iter().map(number));
-        out.extend_from_slice(&nums[start + count..]);
+        out.extend_from_slice(&nums[end..]);
         *self = Self::Numbers(out);
         true
     }
@@ -615,6 +623,11 @@ mod tests {
         assert!(heap.splice_dense(0, 3, &[]));
         assert!(matches!(heap, ArrayPayload::Inline3([4.0, 5.0, 6.0])));
         assert!(!heap.splice_dense(0, 0, &[JsVal::Undefined]));
+        // Checked arithmetic rejects overflowing ranges without touching the payload.
+        assert!(!heap.splice_dense(usize::MAX, 1, &[JsVal::Number(1.0)]));
+        assert!(!heap.splice_dense(1, usize::MAX, &[]));
+        assert!(!heap.splice_dense(1, usize::MAX, &[JsVal::Number(1.0)]));
+        assert!(matches!(heap, ArrayPayload::Inline3([4.0, 5.0, 6.0])));
 
         let filled = ArrayPayload::filled_number(6, 0.0);
         assert!(matches!(

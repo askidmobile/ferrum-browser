@@ -779,3 +779,359 @@ fn numeric_loop_append_and_structured_clone_keep_compact_payloads() {
         )
     );
 }
+
+#[test]
+fn fill_fast_paths_observe_prototypes_proxies_and_integrity() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        globalThis.fillProtoLog = [];
+        globalThis.fillProto = Object.create(Array.prototype);
+        Object.defineProperty(fillProto, "1", {
+          configurable: true,
+          get() { return "get"; },
+          set(v) { fillProtoLog.push(v); }
+        });
+
+        // Sparse receiver with an inherited indexed accessor: the whole-array
+        // replacement fast path must bail out and route writes through [[Set]].
+        globalThis.fillProtoArray = new Array(5);
+        Object.setPrototypeOf(fillProtoArray, fillProto);
+        fillProtoArray.fill(9);
+
+        // Existing own dense elements shadow the inherited accessor; filling
+        // them in place must not call the prototype setter.
+        globalThis.fillDenseProto = [1, 2, 3, 4, 5, 6];
+        Object.setPrototypeOf(fillDenseProto, fillProto);
+        fillDenseProto.fill(8);
+
+        globalThis.fillProxyLog = [];
+        globalThis.fillProxyTarget = [1, 2, 3, 4];
+        globalThis.fillProxy = new Proxy(fillProxyTarget, {
+          set(t, k, v) {
+            fillProxyLog.push(String(k));
+            return Reflect.set(t, k, v);
+          }
+        });
+        globalThis.fillProxyResult = fillProxy.fill(7);
+
+        globalThis.fillReadonly = [1, 2, 3, 4];
+        Object.defineProperty(fillReadonly, "1", {
+          value: 2,
+          writable: false,
+          configurable: false,
+          enumerable: true
+        });
+        globalThis.fillReadonlyError = "";
+        try { fillReadonly.fill(6); }
+        catch (e) { fillReadonlyError = e instanceof TypeError ? "TypeError" : e.name; }
+
+        globalThis.fillSealed = Object.seal([1, 2, 3, 4, 5, 6]);
+        globalThis.fillSealedResult = fillSealed.fill(4);
+
+        globalThis.fillFrozen = Object.freeze([1, 2, 3, 4]);
+        globalThis.fillFrozenError = "";
+        try { fillFrozen.fill(5); }
+        catch (e) { fillFrozenError = e instanceof TypeError ? "TypeError" : e.name; }
+
+        globalThis.fillRigid = [1, 2, 3, 4, 5, 6];
+        Object.defineProperty(fillRigid, "length", { writable: false });
+        globalThis.fillRigidResult = fillRigid.fill(2);
+
+        globalThis.FillSub = class extends Array {};
+        globalThis.fillSub = new FillSub();
+        fillSub.push(1, 2, 3, 4, 5, 6);
+        fillSub.fill(3);
+        globalThis.fillSubHoles = new FillSub();
+        fillSubHoles.length = 6;
+        fillSubHoles.fill(5);
+        "#,
+    )
+    .unwrap();
+
+    let out = eval(
+        &mut rt,
+        r#"
+        [
+          fillProtoLog.join(","),
+          fillProtoArray.length,
+          Object.hasOwn(fillProtoArray, "1"),
+          fillProtoArray[1],
+          fillProtoArray.join(","),
+          fillDenseProto.join(","),
+          fillProxyResult === fillProxy,
+          fillProxyLog.join(","),
+          fillProxyTarget.join(","),
+          fillProxy[2],
+          fillReadonlyError,
+          fillReadonly.join(","),
+          fillSealedResult === fillSealed,
+          Object.isSealed(fillSealed),
+          fillSealed.join(","),
+          fillFrozenError,
+          fillFrozen.join(","),
+          fillRigidResult === fillRigid,
+          fillRigid.length,
+          fillRigid.join(","),
+          fillSub instanceof FillSub,
+          Array.isArray(fillSub),
+          fillSub.join(","),
+          fillSubHoles instanceof FillSub,
+          fillSubHoles.length,
+          fillSubHoles.join(",")
+        ].join("|")
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "9|5|false|get|9,get,9,9,9|",
+            "8,8,8,8,8,8|true|0,1,2,3|7,7,7,7|7|",
+            "TypeError|6,2,3,4|true|true|4,4,4,4,4,4|TypeError|1,2,3,4|true|6|",
+            "2,2,2,2,2,2|true|true|3,3,3,3,3,3|true|6|5,5,5,5,5,5"
+        )
+    );
+
+    let proto_array = array_id(&mut rt, "fillProtoArray");
+    assert!(matches!(payload(&rt, proto_array), ArrayPayload::Values(_)));
+    let dense_proto = array_id(&mut rt, "fillDenseProto");
+    assert!(matches!(
+        payload(&rt, dense_proto),
+        ArrayPayload::Numbers(values) if values.iter().all(|&n| n == 8.0)
+    ));
+    let sealed = array_id(&mut rt, "fillSealed");
+    assert!(matches!(
+        payload(&rt, sealed),
+        ArrayPayload::Numbers(values) if values.iter().all(|&n| n == 4.0)
+    ));
+    let sub = array_id(&mut rt, "fillSub");
+    assert!(is_numeric_payload(&rt, sub));
+    let sub_holes = array_id(&mut rt, "fillSubHoles");
+    assert!(matches!(
+        payload(&rt, sub_holes),
+        ArrayPayload::Numbers(values) if values.len() == 6 && values.iter().all(|&n| n == 5.0)
+    ));
+}
+
+#[test]
+fn mutation_fallbacks_preserve_holes_props_accessors_and_prototypes() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        // pop when the last index is a hole (fast path must be skipped).
+        globalThis.popHole = [1, 2, 3, 4];
+        delete popHole[3];
+        globalThis.popHoleValue = popHole.pop();
+
+        // pop reading an accessor at the last index.
+        globalThis.popAccessor = [1, 2, 3, 4];
+        globalThis.popAccessorCalls = 0;
+        Object.defineProperty(popAccessor, "3", {
+          configurable: true,
+          enumerable: true,
+          get() { popAccessorCalls++; return 40; }
+        });
+        globalThis.popAccessorValue = popAccessor.pop();
+
+        // shift across a hole, and with a named property.
+        globalThis.shiftHole = [1, , 3, 4];
+        globalThis.shiftHoleFirst = shiftHole.shift();
+        globalThis.shiftProps = [1, 2, 3, 4];
+        shiftProps.extra = "x";
+        globalThis.shiftPropsFirst = shiftProps.shift();
+
+        // splice replacing a hole with a number.
+        globalThis.spliceHole = [1, , 3, 4];
+        globalThis.spliceHoleRemoved = spliceHole.splice(1, 1, 9);
+
+        // splice with a named property and with a getter in the removed range.
+        globalThis.spliceProps = [1, 2, 3, 4];
+        spliceProps.extra = "y";
+        globalThis.splicePropsRemoved = spliceProps.splice(0, 1);
+        globalThis.spliceGet = [1, 2, 3, 4];
+        Object.defineProperty(spliceGet, "2", {
+          configurable: true,
+          enumerable: true,
+          get() { return 9; }
+        });
+        globalThis.spliceGetRemoved = spliceGet.splice(1, 2);
+
+        // Growing via unshift must consult prototype indexed properties.
+        globalThis.unshiftProtoLog = [];
+        globalThis.unshiftProto = Object.create(Array.prototype);
+        Object.defineProperty(unshiftProto, "4", {
+          configurable: true,
+          set(v) { unshiftProtoLog.push(v); }
+        });
+        globalThis.unshiftTarget = [1, 2, 3, 4];
+        Object.setPrototypeOf(unshiftTarget, unshiftProto);
+        globalThis.unshiftResult = unshiftTarget.unshift(9);
+
+        globalThis.unshiftRoProto = Object.create(Array.prototype);
+        Object.defineProperty(unshiftRoProto, "4", {
+          configurable: true,
+          value: 0,
+          writable: false
+        });
+        globalThis.unshiftRo = [1, 2, 3, 4];
+        Object.setPrototypeOf(unshiftRo, unshiftRoProto);
+        globalThis.unshiftRoError = "";
+        try { unshiftRo.unshift(9); }
+        catch (e) { unshiftRoError = e instanceof TypeError ? "TypeError" : e.name; }
+
+        // Proxy receiver: unshift goes through proxy traps, not the fast path.
+        globalThis.unshiftProxyLog = [];
+        globalThis.unshiftProxyTarget = [1, 2, 3, 4];
+        globalThis.unshiftProxy = new Proxy(unshiftProxyTarget, {
+          set(t, k, v) {
+            unshiftProxyLog.push(String(k));
+            return Reflect.set(t, k, v);
+          }
+        });
+        globalThis.unshiftProxyResult = unshiftProxy.unshift(0);
+        "#,
+    )
+    .unwrap();
+
+    let out = eval(
+        &mut rt,
+        r#"
+        [
+          String(popHoleValue), popHole.length, 3 in popHole, popHole.join(","),
+          popAccessorValue, popAccessorCalls, popAccessor.length, popAccessor.join(","),
+          shiftHoleFirst, shiftHole.length, shiftHole.join(","), 0 in shiftHole, 1 in shiftHole,
+          shiftPropsFirst, shiftProps.length, shiftProps.join(","), shiftProps.extra,
+          spliceHole.length, spliceHole.join(","), spliceHoleRemoved.length,
+          0 in spliceHoleRemoved, JSON.stringify(spliceHoleRemoved),
+          spliceProps.length, spliceProps.join(","), spliceProps.extra,
+          splicePropsRemoved.join(","),
+          spliceGet.length, spliceGet.join(","), spliceGetRemoved.join(","),
+          JSON.stringify(spliceGetRemoved),
+          unshiftResult, unshiftTarget.length, Object.hasOwn(unshiftTarget, "4"),
+          unshiftTarget.join(","), unshiftProtoLog.join(","),
+          unshiftRoError,
+          unshiftProxyResult, unshiftProxyLog.join(","), unshiftProxy.length,
+          unshiftProxy.join(","), Object.hasOwn(unshiftProxyTarget, "4"),
+          unshiftProxyTarget.join(",")
+        ].join("|")
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "undefined|3|false|1,2,3|",
+            "40|1|3|1,2,3|",
+            "1|3|,3,4|false|true|",
+            "1|3|2,3,4|x|",
+            "4|1,9,3,4|1|false|[null]|",
+            "3|2,3,4|y|1|",
+            "2|1,4|2,9|[2,9]|",
+            "5|5|false|9,1,2,3,|4|",
+            "TypeError|",
+            "5|4,3,2,1,0,length|5|0,1,2,3,4|true|0,1,2,3,4"
+        )
+    );
+    let pop_hole = array_id(&mut rt, "popHole");
+    assert!(matches!(payload(&rt, pop_hole), ArrayPayload::Values(_)));
+    let shift_hole = array_id(&mut rt, "shiftHole");
+    assert_eq!(rt.heap[shift_hole.0].array_holes(), &[0]);
+    let splice_hole = array_id(&mut rt, "spliceHole");
+    assert!(matches!(
+        payload(&rt, splice_hole),
+        ArrayPayload::Values(values) if values.len() == 4
+    ));
+    let splice_props = array_id(&mut rt, "spliceProps");
+    assert!(rt.heap[splice_props.0].props.get("extra").is_some());
+}
+
+#[test]
+fn structured_clone_preserves_sparse_expando_and_undefined_arrays() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        let sparse = [1, 2, 3, 4];
+        sparse[10] = 5;
+        sparse.note = "sparse";
+        globalThis.cloneSparse = structuredClone(sparse);
+
+        let expando = [1, 2, 3, 4, 5, 6];
+        expando.extra = "kept";
+        globalThis.cloneExpando = structuredClone(expando);
+
+        globalThis.cloneUndefined = structuredClone([1, undefined, 3, 4, 5, 6]);
+        "#,
+    )
+    .unwrap();
+
+    let out = eval(
+        &mut rt,
+        r#"
+        [
+          cloneSparse.length, cloneSparse[0], cloneSparse[3], cloneSparse[10],
+          4 in cloneSparse, 5 in cloneSparse, 10 in cloneSparse, cloneSparse.note,
+          cloneExpando.length, cloneExpando.join(","), cloneExpando.extra,
+          Object.hasOwn(cloneExpando, "extra"),
+          cloneUndefined.length, 1 in cloneUndefined, cloneUndefined[1] === undefined,
+          cloneUndefined.join(","), JSON.stringify(cloneUndefined)
+        ].join("|")
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "11|1|4|5|false|false|true|sparse|",
+            "6|1,2,3,4,5,6|kept|true|",
+            "6|true|true|1,,3,4,5,6|[1,null,3,4,5,6]"
+        )
+    );
+
+    let sparse_clone = array_id(&mut rt, "cloneSparse");
+    assert!(matches!(
+        payload(&rt, sparse_clone),
+        ArrayPayload::Values(values) if values.len() == 6
+    ));
+    assert_eq!(rt.heap[sparse_clone.0].array_holes(), &[4, 5]);
+    let expando_clone = array_id(&mut rt, "cloneExpando");
+    assert!(is_numeric_payload(&rt, expando_clone));
+    let undefined_clone = array_id(&mut rt, "cloneUndefined");
+    assert!(matches!(payload(&rt, undefined_clone), ArrayPayload::Values(_)));
+}
+
+#[test]
+fn numeric_loop_gap_writes_promote_to_values_with_holes() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        function buildGap(n) {
+          let a = [];
+          for (let i = 0; i < n; i++) a[i * 2] = i + 1;
+          return a;
+        }
+        globalThis.gapWarm = buildGap(16);
+        globalThis.gapBuilt = buildGap(40);
+        "#,
+    )
+    .unwrap();
+
+    let built = array_id(&mut rt, "gapBuilt");
+    match payload(&rt, built) {
+        ArrayPayload::Values(values) => {
+            assert_eq!(values.len(), 79);
+            assert!(matches!(&values[2], JsVal::Number(n) if *n == 2.0));
+        }
+        other => panic!("gapped numeric loop must promote to Values, got {other:?}"),
+    }
+    let holes = rt.heap[built.0].array_holes();
+    assert_eq!(holes.len(), 39);
+    assert_eq!(holes[0], 1);
+    assert_eq!(holes[38], 77);
+    let warmed = array_id(&mut rt, "gapWarm");
+    match payload(&rt, warmed) {
+        ArrayPayload::Values(values) => assert_eq!(values.len(), 31),
+        other => panic!("warmed gapped loop must stay Values, got {other:?}"),
+    }
+    assert_eq!(eval(&mut rt, "gapBuilt.length"), "79");
+    assert_eq!(eval(&mut rt, "gapBuilt[78]"), "40");
+    assert_eq!(eval(&mut rt, "1 in gapBuilt"), "false");
+    assert_eq!(eval(&mut rt, "2 in gapBuilt"), "true");
+}

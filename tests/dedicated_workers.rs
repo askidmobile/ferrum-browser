@@ -495,7 +495,8 @@ fn dedicated_worker_heap_is_included_in_owner_accounting() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Workers publish their heap totals at most twice a second.
+    // Workers publish heap totals on demand: each owner accounting read asks
+    // for a refresh, and a worker scans at most once per 250 ms.
     let publish_until = Instant::now() + Duration::from_secs(3);
     let memory = loop {
         let memory = rt.heap_memory_stats();
@@ -519,5 +520,17 @@ fn dedicated_worker_heap_is_included_in_owner_accounting() {
         memory.live_objects,
         memory.worker_objects
     );
-    assert_eq!(bytes, memory.total_bytes);
+    // Exact and panel reads are separate snapshots (another worker publish
+    // may land between them), so compare components with >= rather than the
+    // combined totals for equality.
+    assert!(
+        bytes >= memory.own_bytes(),
+        "panel bytes must include the owner heap: {bytes} < {}",
+        memory.own_bytes()
+    );
+    assert!(
+        bytes >= memory.worker_bytes,
+        "panel bytes must include published worker heap: {bytes} < {}",
+        memory.worker_bytes
+    );
 }

@@ -527,7 +527,8 @@ impl Snapshot {
                     // Cloned numeric arrays were built as Undefined placeholders;
                     // after filling every dense slot they can return to the
                     // compact numeric representation. Holes and missing tail
-                    // slots keep the general vector.
+                    // slots keep the general vector; `props` entries are
+                    // stored separately and are unaffected by compaction.
                     if matches!(node, Node::Array(_, _)) {
                         let compact = {
                             let o = &rt.heap[id.0];

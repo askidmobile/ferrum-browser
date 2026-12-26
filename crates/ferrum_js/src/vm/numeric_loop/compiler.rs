@@ -298,21 +298,8 @@ impl<'a> Compiler<'_, 'a> {
         if !receiver.extensible || receiver.sealed_elements {
             return false;
         }
-        let mut parent = receiver.proto();
-        for _ in 0..16 {
-            let Some(id) = parent else { return true };
-            let p = &self.rt.heap[id.0];
-            if !matches!(&p.kind, ObjectKind::Ordinary)
-                && !matches!(&p.kind, ObjectKind::Array(a) if a.is_empty() && p.sparse_len() == 0)
-            {
-                return false;
-            }
-            if p.props.len() > 256 || p.props.keys().any(|name| array::index(name).is_some()) {
-                return false;
-            }
-            parent = p.proto();
-        }
-        false
+        let rt: &JsRuntime = &*self.rt;
+        !array::prototype_may_intercept_index(rt, id)
     }
 
     fn enter(&mut self, depth: usize) -> Option<()> {

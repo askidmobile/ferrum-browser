@@ -853,7 +853,8 @@ fn peak_rss_single_synchronous_call_benchmark() {
 }
 
 /// The Performance panel must not turn its own metric read into a full heap
-/// walk on every frame: repeated reads reuse a cached snapshot, and a
+/// walk on every frame: repeated reads reuse a cached snapshot, a heap change
+/// without a collection stays invisible until the cache expires, and a
 /// collection refreshes both the exact GC accounting and the panel cache.
 #[test]
 fn performance_panel_heap_reads_are_cached_and_agree_with_exact_accounting() {
@@ -877,11 +878,29 @@ fn performance_panel_heap_reads_are_cached_and_agree_with_exact_accounting() {
         "the panel must report the same byte total as exact accounting"
     );
 
-    // Repeated reads inside the cache window do not change the numbers.
-    assert_eq!(rt.approx_heap_stats(), panel);
-    assert_eq!(rt.approx_heap_stats(), panel);
+    // A heap mutation outside a collection changes exact accounting, while a
+    // panel read inside the cache window still returns the cached snapshot.
+    // This proves the panel really reused the previous scan (equal repeated
+    // reads alone would also pass with a full scan every time).
+    rt.eval_script(
+        "for (let i = 0; i < 200; i++) keep.push({ added: i, label: 'panel-added-' + i });",
+    )
+    .unwrap();
+    let panel_cached = rt.approx_heap_stats();
+    assert_eq!(
+        panel_cached, panel,
+        "panel read inside the cache window must reuse the snapshot ({panel_cached:?} vs {panel:?})"
+    );
+    let exact_grown = rt.heap_memory_stats();
+    assert!(
+        exact_grown.live_objects >= exact.live_objects + 200,
+        "heap mutation must be visible to exact accounting: {} -> {}",
+        exact.live_objects,
+        exact_grown.live_objects
+    );
 
-    // After a collection the panel reflects the swept heap again.
+    // After a collection the panel reflects the swept heap again, and it
+    // agrees with the post-GC snapshot.
     rt.eval_script("keep.length = 10;").unwrap();
     rt.collect_garbage();
     let after = rt.heap_memory_stats();
@@ -895,5 +914,9 @@ fn performance_panel_heap_reads_are_cached_and_agree_with_exact_accounting() {
     assert!(
         after.live_objects <= exact.live_objects,
         "dropping elements must not increase the live object count"
+    );
+    assert_ne!(
+        panel_after, panel_cached,
+        "the post-GC panel read must not be the pre-GC cached snapshot"
     );
 }

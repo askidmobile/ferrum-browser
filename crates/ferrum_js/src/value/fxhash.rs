@@ -84,6 +84,20 @@ impl BuildHasher for FxBuildHasher {
     }
 }
 
+/// SplitMix64 finalizer for pointer-valued keys.
+///
+/// Heap addresses are aligned, so page-aligned pointers differ only in high
+/// bits. Hashing them raw would give every key the same low bucket bits and
+/// degrade the hash table into linear probing. This mix is a bijection on
+/// `u64`, so distinct addresses never collide in the mixed value itself.
+#[inline]
+pub(crate) fn mix_address(address: usize) -> usize {
+    let mut z = (address as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as usize
+}
+
 pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 pub type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
@@ -100,4 +114,50 @@ pub fn fx_hash_map_with_capacity<K, V>(cap: usize) -> FxHashMap<K, V> {
 #[inline]
 pub fn fx_hash_set<K>() -> FxHashSet<K> {
     HashSet::with_hasher(FxBuildHasher)
+}
+
+#[inline]
+pub fn fx_hash_set_with_capacity<K>(cap: usize) -> FxHashSet<K> {
+    HashSet::with_capacity_and_hasher(cap, FxBuildHasher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::Hasher;
+
+    #[test]
+    fn mix_address_spreads_aligned_pointer_keys() {
+        // Page-aligned addresses share their low 12 bits; raw FxHash keys
+        // would all land in the same small-table bucket.
+        let mut raw_buckets = [0usize; 256];
+        let mut mixed_buckets = [0usize; 256];
+        for i in 0..4096usize {
+            let address = 0x1000_0000usize + i * 4096;
+            let mut raw = FxHasher::default();
+            raw.write_usize(address);
+            raw_buckets[(raw.finish() as usize) & 255] += 1;
+
+            let mut mixed = FxHasher::default();
+            mixed.write_usize(mix_address(address));
+            mixed_buckets[(mixed.finish() as usize) & 255] += 1;
+        }
+        let raw_used = raw_buckets.iter().filter(|&&n| n > 0).count();
+        assert!(raw_used <= 4, "raw aligned addresses should cluster: {raw_used}");
+        let used = mixed_buckets.iter().filter(|&&n| n > 0).count();
+        let max = *mixed_buckets.iter().max().unwrap();
+        assert!(
+            used >= 200,
+            "mixed addresses must spread over buckets: {used}/256 used"
+        );
+        assert!(max <= 80, "mixed address buckets must stay balanced: max {max}");
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let unique: FxHashSet<usize> = (0..4096usize)
+                .map(|i| mix_address(0x1000_0000usize + i * 16))
+                .collect();
+            assert_eq!(unique.len(), 4096, "mix must stay injective on 64-bit");
+        }
+    }
 }
