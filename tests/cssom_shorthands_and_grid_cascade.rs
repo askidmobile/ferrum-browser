@@ -40,7 +40,7 @@ fn get_computed_style_tracks_nested_where_blockification_inherit_and_rem() {
           <div id="card" class="card">card</div>
           <div id="row" class="box"><span id="item" class="item">item</span></div>
           <div id="paint" class="fill"><span id="ci" class="child-inherit">child</span></div>
-          <p id="p" lang="en">text</p>
+          <p id="p">text</p>
           <div class="fixed"><span id="rem" class="rem">rem</span></div>
         </body></html>"#,
     );
@@ -60,6 +60,8 @@ fn get_computed_style_tracks_nested_where_blockification_inherit_and_rem() {
         document.documentElement.classList.add('dark');
         out.push(cs('card').backgroundColor);
         document.documentElement.lang = 'ru';
+        // `:lang()` resolves from the nearest ancestor language, so this `p`
+        // (no own `lang`) must follow `<html lang="ru">` through the delta.
         out.push(cs('p').color);
         out.join('|')
         "#,
@@ -94,7 +96,7 @@ fn get_computed_style_uses_attribute_delta_and_live_flow_after_style_only_reads(
           <div id="card" class="card">card</div>
           <div id="row" class="box"><span id="item" class="item">item</span></div>
           <div id="paint" class="fill"><span id="ci" class="child-inherit">child</span></div>
-          <p id="p" lang="en">text</p>
+          <p id="p">text</p>
           <div class="fixed"><span id="rem" class="rem">rem</span></div>
           <div id="go"></div><div id="next"></div>
         "#,
@@ -121,19 +123,31 @@ fn get_computed_style_uses_attribute_delta_and_live_flow_after_style_only_reads(
         document.documentElement.classList.add('dark');
         out.push(cs('card').backgroundColor);
         document.documentElement.lang = 'ru';
+        // `:lang()` follows the nearest ancestor language; #p has no own lang.
         out.push(cs('p').color);
-        const nextTop = () => Math.round(byId('next').getBoundingClientRect().top);
-        out.push(nextTop());
-        // A style-only height change must move the following flow sibling.
+        // Switching the language back off must restyle it again (not stale).
+        document.documentElement.lang = 'fr';
+        out.push(cs('p').color);
+        // The style-only height change must move the following flow sibling.
+        // Avoid absolute viewport coordinates (preceding blocks contribute
+        // their own heights/margins): compare against `#go`'s own bottom edge
+        // and require an exact +25px shift after `height: 20px -> 45px`.
+        const go = byId('go'), next = byId('next');
+        const box = el => el.getBoundingClientRect();
+        const flushed = () => Math.round(box(go).height);
+        const contiguous = () => Math.abs(box(next).top - box(go).bottom) < 0.5;
+        const nextTop = () => box(next).top;
+        out.push(flushed(), contiguous());
+        const topBefore = nextTop();
         byId('go').classList.add('tall');
         cs('go').color;
-        out.push(nextTop());
+        out.push(flushed(), contiguous(), Math.round(nextTop() - topBefore));
         out.join('|')
         "#,
     );
     assert_eq!(
         result,
-        "block|rgb(9, 8, 7)|40px|rgb(10, 20, 30)|rgb(200, 10, 20)|20|45"
+        "block|rgb(9, 8, 7)|40px|rgb(10, 20, 30)|rgb(200, 10, 20)|rgb(0, 0, 0)|20|true|45|true|25"
     );
 
     // A leaf class toggle on the long list must still use the localized delta
