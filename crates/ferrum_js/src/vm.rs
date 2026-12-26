@@ -4195,7 +4195,7 @@ impl JsRuntime {
         self.eval_pre_parsed(PreParsedScript {
             stmts,
             origin,
-            ast_bytes: ast_bytes.max(source.len()),
+            ast_bytes: ast_bytes.saturating_add(source.len()),
         })
     }
 

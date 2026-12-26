@@ -37,6 +37,7 @@ pub(super) fn decode(resp: &HttpResponse) -> Option<TrueTypeFont> {
 pub(super) fn decode_cached(
     resp: &HttpResponse,
     cache_scope: u64,
+    cache_generation: u64,
     cacheable: bool,
 ) -> Option<Arc<TrueTypeFont>> {
     if !(200..300).contains(&resp.status) || resp.body.len() > 12 * 1024 * 1024 {
@@ -55,6 +56,7 @@ pub(super) fn decode_cached(
     if cacheable {
         crate::resource_cache::store_font(
             cache_scope,
+            cache_generation,
             &url,
             variant,
             digest,

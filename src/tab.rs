@@ -940,6 +940,9 @@ pub struct Tab {
     pub csp: Option<CspPolicy>,
     cross_origin_isolated: bool,
     js_profiling_allowed: bool,
+    /// Whether the current document response permits caching processed
+    /// results of its inline scripts (`no-store`/`private`/credentials forbid it).
+    document_cacheable: bool,
     pub loaded_from_cache: bool,
 
     pub history: Vec<Url>,
@@ -1342,6 +1345,23 @@ impl Tab {
         self.resource_cache_scope
     }
 
+    /// Appends this tab's and every embedded descendant's processed-resource
+    /// cache scope to `out`.
+    pub(crate) fn collect_cache_scopes(&self, out: &mut Vec<u64>) {
+        out.push(self.resource_cache_scope);
+        for child in self.frames.child_tabs() {
+            child.collect_cache_scopes(out);
+        }
+    }
+
+    /// Releases ephemeral scopes of dropped child tabs that no surviving tab
+    /// of this tree references. Profile scopes are shared and stay.
+    pub(crate) fn release_dropped_child_scopes(&self, retired: &[u64]) {
+        let mut live = Vec::new();
+        self.collect_cache_scopes(&mut live);
+        crate::resource_cache::release_ephemeral_scopes(retired, &live);
+    }
+
     pub(super) fn apply_popup_init(&mut self, popup: TabPopupInit) {
         self.opener = popup.opener;
         self.last_reported_window_name = popup.window_name.clone();
@@ -1554,6 +1574,7 @@ impl Tab {
             csp: None,
             cross_origin_isolated: false,
             js_profiling_allowed: false,
+            document_cacheable: true,
             loaded_from_cache: false,
             history: Vec::new(),
             history_idx: 0,
@@ -2801,7 +2822,8 @@ impl Tab {
             self.owned_popup_ids.clear();
         }
         self.js = None;
-        self.frames.reset();
+        let frame_owner_scope = self.resource_cache_scope;
+        self.frames.reset(frame_owner_scope);
         self.raw_html.clear();
         self.cancel_pointer_drag();
         self.select_popup = None;
@@ -2850,6 +2872,7 @@ impl Tab {
         self.csp = None;
         self.cross_origin_isolated = false;
         self.js_profiling_allowed = false;
+        self.document_cacheable = true;
         self.allow_fullscreen = true;
         self.permissions_policy = Default::default();
         req.referrer_policy.get_or_insert(self.http.referrer_policy);
@@ -3465,6 +3488,8 @@ impl Tab {
             let js_enabled = self.js_enabled;
             let js_profiling_allowed = self.js_profiling_allowed;
             let resource_cache_scope = self.resource_cache_scope;
+            let resource_cache_generation =
+                crate::resource_cache::scope_generation(resource_cache_scope);
             let request_no_store = request_blocks_processed_cache(&req);
             let font_origin = matches!(kind,NetResourceKind::WebFont)
                 .then(||(self.url.clone(),self.csp.clone()));
@@ -3544,6 +3569,7 @@ impl Tab {
                                         crate::resource_cache::decode_image_response(
                                             resp,
                                             resource_cache_scope,
+                                            resource_cache_generation,
                                             cacheable,
                                             resp.origin_tainted,
                                         )
@@ -3561,6 +3587,7 @@ impl Tab {
                                         fonts::decode_cached(
                                             resp,
                                             resource_cache_scope,
+                                            resource_cache_generation,
                                             cacheable,
                                         )
                                     })
@@ -3574,6 +3601,7 @@ impl Tab {
                                         parse_stylesheet_for_response(
                                             resp,
                                             resource_cache_scope,
+                                            resource_cache_generation,
                                             cacheable,
                                         )
                                     })
@@ -3586,6 +3614,7 @@ impl Tab {
                                         crate::resource_cache::parse_script_response(
                                             resp,
                                             resource_cache_scope,
+                                            resource_cache_generation,
                                             cacheable && !js_profiling_allowed,
                                         )
                                     })
@@ -3601,6 +3630,7 @@ impl Tab {
                                                 parse_stylesheet_for_response(
                                                     resp,
                                                     resource_cache_scope,
+                                                    resource_cache_generation,
                                                     cacheable,
                                                 )
                                             })
@@ -3613,6 +3643,7 @@ impl Tab {
                                                 crate::resource_cache::parse_script_response(
                                                     resp,
                                                     resource_cache_scope,
+                                                    resource_cache_generation,
                                                     cacheable && !js_profiling_allowed,
                                                 )
                                             })
@@ -3623,6 +3654,7 @@ impl Tab {
                                                 crate::resource_cache::decode_image_response(
                                                     resp,
                                                     resource_cache_scope,
+                                                    resource_cache_generation,
                                                     cacheable,
                                                     resp.origin_tainted,
                                                 )
@@ -3635,6 +3667,7 @@ impl Tab {
                                                 fonts::decode_cached(
                                                     resp,
                                                     resource_cache_scope,
+                                                    resource_cache_generation,
                                                     cacheable,
                                                 )
                                             })
@@ -4388,6 +4421,16 @@ impl Tab {
             for (script_nid, block_kind, ext_opt, inline_code, is_async, is_defer, style_order) in
                 scripts
             {
+                // Position among all inline script blocks of the document
+                // (synchronous, deferred, module and import map alike), so
+                // the cache key stays stable when unrelated blocks change.
+                let inline_ordinal = if ext_opt.is_none() {
+                    let ordinal = inline_script_ordinal;
+                    inline_script_ordinal = inline_script_ordinal.wrapping_add(1);
+                    Some(ordinal)
+                } else {
+                    None
+                };
                 if block_kind == ferrum_js::ScriptBlockKind::ImportMap {
                     if ext_opt.is_none() && rt.script_can_execute_in_current_doc(script_nid) {
                         rt.register_import_map(&inline_code);
@@ -4551,10 +4594,7 @@ impl Tab {
                         }
                     }
                 } else {
-                    // Position among all inline scripts of this document keeps
-                    // the cache key stable when unrelated blocks change size.
-                    let ordinal = inline_script_ordinal;
-                    inline_script_ordinal = inline_script_ordinal.wrapping_add(1);
+                    let ordinal = inline_ordinal.unwrap_or_default();
                     let pre_parsed = if inline_code.len() >= 4096 {
                         let (tx, rx) = mpsc::channel();
                         let src = inline_code.clone();
@@ -4563,19 +4603,17 @@ impl Tab {
                         let cache_scope = self.resource_cache_scope;
                         let cache_generation =
                             crate::resource_cache::scope_generation(cache_scope);
-                        let cache_inline = !self.js_profiling_allowed;
+                        let cache_inline =
+                            !self.js_profiling_allowed && self.document_cacheable;
                         pool::TabPool::parser().spawn(move || {
-                            let parsed = if cache_inline {
-                                crate::resource_cache::parse_inline_script(
-                                    cache_scope,
-                                    cache_generation,
-                                    &doc_url,
-                                    ordinal,
-                                    &src,
-                                )
-                            } else {
-                                ferrum_js::pre_parse_script_with_url(&src, Some(&doc_url))
-                            };
+                            let parsed = crate::resource_cache::parse_inline_script(
+                                cache_scope,
+                                cache_generation,
+                                &doc_url,
+                                ordinal,
+                                cache_inline,
+                                &src,
+                            );
                             if tx.send(parsed).is_ok() && let Some(wake) = wake {
                                 wake();
                             }
@@ -4922,6 +4960,11 @@ impl Tab {
                         && resp.requests_isolated_group()
                         && policy.allows_self("cross-origin-isolated", &doc_origin);
                     self.js_profiling_allowed = resp.allows_js_profiling();
+                    // A document response marked `no-store`/`private`, or fetched
+                    // with `cache_mode: no-store`/credentials, must not seed the
+                    // shared processed cache through its inline scripts either.
+                    self.document_cacheable = !msg.no_store
+                        && crate::resource_cache::document_allows_processed_cache(&resp);
                     self.permissions_policy = policy;
                     self.http.referrer_policy = resp.header("referrer-policy")
                         .and_then(ferrum_net::ReferrerPolicy::parse)
@@ -5093,10 +5136,17 @@ impl Tab {
                             self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                             if Self::css_response_allowed(&resp) {
                                 let cache_scope = self.resource_cache_scope;
+                                let cache_generation =
+                                    crate::resource_cache::scope_generation(cache_scope);
                                 let cacheable = !msg.no_store
                                     && crate::resource_cache::response_cacheable(&resp);
                                 let mut sheet = pre_sheet.unwrap_or_else(|| {
-                                    parse_stylesheet_for_response(&resp, cache_scope, cacheable)
+                                    parse_stylesheet_for_response(
+                                        &resp,
+                                        cache_scope,
+                                        cache_generation,
+                                        cacheable,
+                                    )
                                 });
                                 sheet.scope = self.js.as_ref().and_then(|js| js.doc.shadow_scope(owner.0));
                                 sheet.owner = Some(owner);
@@ -13535,7 +13585,12 @@ fn request_blocks_processed_cache(req: &HttpRequest) -> bool {
 /// Parses an external stylesheet or reuses a cached parsed template.
 /// The returned sheet never carries document-bound `owner`/`scope`; callers
 /// assign those after taking it out of the shared cache.
-fn parse_stylesheet_for_response(resp: &HttpResponse, scope: u64, cacheable: bool) -> Stylesheet {
+fn parse_stylesheet_for_response(
+    resp: &HttpResponse,
+    scope: u64,
+    generation: u64,
+    cacheable: bool,
+) -> Stylesheet {
     let css_text = resp.text();
     let bytes = css_text.as_bytes();
     let digest = crate::resource_cache::content_digest(bytes);
@@ -13564,18 +13619,32 @@ fn parse_stylesheet_for_response(resp: &HttpResponse, scope: u64, cacheable: boo
     // `@import` addresses are relative to the stylesheet URL (redirects
     // included), not to the document base. Resolving them before caching keeps
     // the template reusable when the same sheet is linked from another page.
+    // If any import cannot be resolved, the relative URL stays as-is and the
+    // template is not cached: reusing it from another document would resolve
+    // that import against the wrong base.
+    let mut imports_resolved = true;
     for import in &mut sheet.imports {
-        if let Ok(resolved) = resp.final_url.join_subresource(import) {
-            *import = resolved.to_string();
+        match resp.final_url.join_subresource(import) {
+            Ok(resolved) => *import = resolved.to_string(),
+            Err(_) => imports_resolved = false,
         }
     }
     for rule in &mut sheet.import_rules {
-        if let Ok(resolved) = resp.final_url.join_subresource(&rule.url) {
-            rule.url = resolved.to_string();
+        match resp.final_url.join_subresource(&rule.url) {
+            Ok(resolved) => rule.url = resolved.to_string(),
+            Err(_) => imports_resolved = false,
         }
     }
-    if cacheable {
-        crate::resource_cache::store_style(scope, &url, variant, digest, bytes.len(), &sheet);
+    if cacheable && imports_resolved {
+        crate::resource_cache::store_style(
+            scope,
+            generation,
+            &url,
+            variant,
+            digest,
+            bytes.len(),
+            &sheet,
+        );
     }
     sheet
 }
@@ -16686,7 +16755,8 @@ mod resource_cache_tab_tests {
             nosniff: false,
         };
         let scope = crate::resource_cache::ephemeral_scope();
-        let sheet = parse_stylesheet_for_response(&resp, scope, true);
+        let generation = crate::resource_cache::scope_generation(scope);
+        let sheet = parse_stylesheet_for_response(&resp, scope, generation, true);
         assert_eq!(
             sheet.imports,
             vec![String::from("https://cdn.example.test/css/base.css")]
@@ -16700,7 +16770,7 @@ mod resource_cache_tab_tests {
             vec![String::from("https://cdn.example.test/css/font.woff2")]
         );
         assert!(crate::resource_cache::stats_for_scope(scope).entries >= 1);
-        let again = parse_stylesheet_for_response(&resp, scope, true);
+        let again = parse_stylesheet_for_response(&resp, scope, generation, true);
         assert_eq!(again.import_rules[0].url, sheet.import_rules[0].url);
         assert_eq!(crate::resource_cache::stats_for_scope(scope).style_hits, 1);
         crate::resource_cache::clear_scope(scope);
@@ -16708,6 +16778,7 @@ mod resource_cache_tab_tests {
 
     #[test]
     fn sandboxed_opaque_tab_uses_ephemeral_resource_cache_scope() {
+        let _guard = crate::resource_cache::test_lock();
         let mut storage = BrowserStorage::in_memory();
         let url = Url::parse("about:blank").unwrap();
         let popup = TabPopupInit {
@@ -16731,6 +16802,7 @@ mod resource_cache_tab_tests {
 
     #[test]
     fn tabs_of_one_profile_share_a_scope_but_isolated_profiles_do_not() {
+        let _guard = crate::resource_cache::test_lock();
         let mut storage = BrowserStorage::in_memory();
         let url = Url::parse("about:blank").unwrap();
         let first = Tab::new(
@@ -16788,6 +16860,7 @@ mod resource_cache_tab_tests {
 
     #[test]
     fn no_store_stylesheet_is_not_looked_up_or_stored() {
+        let _guard = crate::resource_cache::test_lock();
         let body = b"@import \"base.css\"; body{color:red}";
         let resp = HttpResponse {
             final_url: Url::parse("https://cdn.example.test/css/site.css").unwrap(),
@@ -16806,13 +16879,119 @@ mod resource_cache_tab_tests {
             nosniff: false,
         };
         let scope = crate::resource_cache::ephemeral_scope();
-        let first = parse_stylesheet_for_response(&resp, scope, false);
-        let second = parse_stylesheet_for_response(&resp, scope, false);
+        let generation = crate::resource_cache::scope_generation(scope);
+        let first = parse_stylesheet_for_response(&resp, scope, generation, false);
+        let second = parse_stylesheet_for_response(&resp, scope, generation, false);
         assert_eq!(first.imports, second.imports);
         let stats = crate::resource_cache::stats_for_scope(scope);
         assert_eq!(stats.entries, 0, "no-store stylesheet must not be cached");
         assert_eq!(stats.style_hits, 0);
         assert_eq!(stats.style_misses, 0, "no-store skips the lookup too");
+        crate::resource_cache::clear_scope(scope);
+    }
+
+    #[test]
+    fn document_response_policy_controls_inline_script_caching() {
+        let report = |url: &str, status: u16, headers: Vec<(&str, &str)>| {
+            let mut resp = HttpResponse {
+                final_url: Url::parse(url).unwrap(),
+                version: None,
+                status,
+                reason: String::from("OK"),
+                headers: Vec::new(),
+                body: b"<!doctype html><script>var x = 1;</script>".to_vec(),
+                encoded_body_size: 0,
+                duration_ms: 0,
+                timing: Default::default(),
+                from_cache: false,
+                origin_tainted: false,
+                tls_info: None,
+                csp: None,
+                nosniff: false,
+            };
+            for (name, value) in headers {
+                resp.headers.push((String::from(name), String::from(value)));
+            }
+            resp
+        };
+        let ok = report("https://doc.example.test/", 200, vec![]);
+        assert!(crate::resource_cache::document_allows_processed_cache(&ok));
+        let with_cookie = report(
+            "https://doc.example.test/",
+            200,
+            vec![("Set-Cookie", "a=b")],
+        );
+        assert!(
+            crate::resource_cache::document_allows_processed_cache(&with_cookie),
+            "a cookie alone does not forbid caching inline script text of the document"
+        );
+        let no_store = report(
+            "https://doc.example.test/",
+            200,
+            vec![("Cache-Control", "no-store")],
+        );
+        assert!(!crate::resource_cache::document_allows_processed_cache(&no_store));
+        let private = report(
+            "https://doc.example.test/",
+            200,
+            vec![("Cache-Control", "private, max-age=60")],
+        );
+        assert!(!crate::resource_cache::document_allows_processed_cache(&private));
+        for status in [204u16, 205, 206, 304, 404] {
+            let resp = report("https://doc.example.test/", status, vec![]);
+            assert!(
+                !crate::resource_cache::document_allows_processed_cache(&resp),
+                "status {status} must not permit processed caching"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_script_cache_respects_document_eligibility() {
+        let _guard = crate::resource_cache::test_lock();
+        let scope = crate::resource_cache::ephemeral_scope();
+        let doc = "https://inline.example.test/page.html";
+        let big = "var inlineLong = 1;\n".repeat(300);
+        assert!(big.len() >= 4096);
+        let generation = crate::resource_cache::scope_generation(scope);
+        let digest = crate::resource_cache::content_digest(big.as_bytes());
+        let variant = crate::resource_cache::variant_tag(&digest, big.len());
+        for ordinal in 0..2u32 {
+            let _ = crate::resource_cache::parse_inline_script(
+                scope,
+                generation,
+                doc,
+                ordinal,
+                false,
+                &big,
+            )
+            .unwrap();
+        }
+        let key = format!("{doc}#inline-0");
+        assert!(
+            crate::resource_cache::lookup_inline_script(scope, &key, variant, &digest, big.len())
+                .is_none(),
+            "a no-store/private document must not seed the shared cache"
+        );
+        let stats = crate::resource_cache::stats_for_scope(scope);
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.script_hits, 0);
+        assert_eq!(stats.script_misses, 0);
+
+        let _ = crate::resource_cache::parse_inline_script(
+            scope,
+            generation,
+            doc,
+            0,
+            true,
+            &big,
+        )
+        .unwrap();
+        assert!(
+            crate::resource_cache::lookup_inline_script(scope, &key, variant, &digest, big.len())
+                .is_some(),
+            "an eligible document caches its inline scripts as before"
+        );
         crate::resource_cache::clear_scope(scope);
     }
 }

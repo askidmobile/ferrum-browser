@@ -182,6 +182,28 @@ impl Server {
                                     "Access-Control-Allow-Origin: *\r\n",
                                     &triangle_font(),
                                 ),
+                                "/no-store-page.html" => {
+                                    let mut body = String::from(
+                                        "<!doctype html><html><body>\
+                                         <script src=\"/no-store-block.js\"></script><script>",
+                                    );
+                                    for i in 0..400 {
+                                        body.push_str(&format!(
+                                            "globalThis.__noStoreInline = {i};\n"
+                                        ));
+                                    }
+                                    body.push_str("</script></body></html>");
+                                    http_response(
+                                        "text/html; charset=utf-8",
+                                        "Cache-Control: no-store\r\n",
+                                        body.as_bytes(),
+                                    )
+                                }
+                                "/no-store-block.js" => http_response(
+                                    "application/javascript",
+                                    "Cache-Control: no-store\r\n",
+                                    b"globalThis.__noStoreBlock = 1;\n",
+                                ),
                                 _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
                             };
                             let _ = conn.write_all(&resp);
@@ -333,8 +355,8 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
         .get("/img.png")
         .expect("image decoded");
     assert_eq!(red.get_pixel(0, 0), [255, 0, 0, 255]);
-    assert!(
-        first.entries >= 4,
+    assert_eq!(
+        first.entries, 4,
         "image+style+script+font cached, got {}",
         first.entries
     );
@@ -373,8 +395,9 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
             && s.style_misses > second.style_misses
             && s.script_misses > second.script_misses
     });
-    assert!(
-        third.entries >= second.entries + 3,
+    assert_eq!(
+        third.entries,
+        second.entries + 3,
         "changed image/style/script add new representations (old variants stay bounded): {} -> {}",
         second.entries,
         third.entries
@@ -408,6 +431,32 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
     assert!(server.hits("/app.js") >= 3);
     assert!(server.hits("/img.png") >= 3);
     assert!(server.hits("/font.woff2") >= 2);
+}
+
+#[test]
+fn inline_scripts_of_no_store_documents_are_not_cached() {
+    let server = Server::start();
+    let url = format!("{}/no-store-page.html", server.base);
+    let mut page = Page::open(&url);
+    let scope = page.app.storage.resource_cache_scope();
+    page.wait_settled();
+    assert_eq!(
+        page.eval("String(globalThis.__noStoreInline)"),
+        "399",
+        "the document's inline script must still execute"
+    );
+    let stats = resource_cache::stats_for_scope(scope);
+    assert_eq!(stats.entries, 0, "no-store document resources stay out of cache");
+    assert_eq!(stats.script_hits, 0);
+    assert_eq!(stats.script_misses, 0, "no-store skips the inline lookup too");
+
+    page.app.tabs[0].reload(&mut page.app.storage);
+    page.wait_settled();
+    assert_eq!(page.eval("String(globalThis.__noStoreInline)"), "399");
+    let again = resource_cache::stats_for_scope(scope);
+    assert_eq!(again.entries, 0);
+    assert_eq!(again.script_hits, 0);
+    assert_eq!(again.script_misses, 0);
 }
 
 #[test]

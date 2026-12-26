@@ -170,6 +170,7 @@ mod tests {
         let digest = resource_cache::content_digest(body);
         resource_cache::store_image(
             scope,
+            resource_cache::scope_generation(scope),
             url,
             resource_cache::variant_tag(&digest, body.len()),
             digest,

@@ -1292,13 +1292,12 @@ impl BrowserApp {
         self.flush_all_tabs_storage();
         let profile_scope = self.storage.resource_cache_scope();
         crate::resource_cache::clear_scope(profile_scope);
+        let mut scopes = Vec::new();
         for tab in &self.tabs {
-            let scope = tab.cache_scope();
-            if scope != profile_scope {
-                // Opaque popup/iframe tabs own ephemeral scopes.
-                crate::resource_cache::clear_scope(scope);
-            }
+            tab.collect_cache_scopes(&mut scopes);
         }
+        // Opaque popup/iframe tabs and their embedded frames own ephemeral scopes.
+        crate::resource_cache::release_ephemeral_scopes(&scopes, &[profile_scope]);
         self.should_quit = true;
     }
 
@@ -1324,11 +1323,11 @@ impl BrowserApp {
         if self.tabs.len() <= 1 {
             // Closing the last tab of the window: release its processed
             // resources instead of keeping them until process exit.
-            let last_scope = self.tabs[0].cache_scope();
-            crate::resource_cache::clear_scope(self.storage.resource_cache_scope());
-            if last_scope != self.storage.resource_cache_scope() {
-                crate::resource_cache::clear_scope(last_scope);
-            }
+            let profile_scope = self.storage.resource_cache_scope();
+            crate::resource_cache::clear_scope(profile_scope);
+            let mut last_scopes = Vec::new();
+            self.tabs[0].collect_cache_scopes(&mut last_scopes);
+            crate::resource_cache::release_ephemeral_scopes(&last_scopes, &[profile_scope]);
             self.tabs[0].opener = None;
             self.tabs[0].popup_aliases.clear();
             self.tabs[0].popup_alias_origins.clear();
@@ -1343,13 +1342,16 @@ impl BrowserApp {
             return;
         }
         let mut removed = self.tabs.remove(index);
-        let removed_scope = removed.cache_scope();
-        if removed_scope != self.storage.resource_cache_scope()
-            && self.tabs.iter().all(|tab| tab.cache_scope() != removed_scope)
-        {
-            // Opaque/isolated popup scope is no longer referenced.
-            crate::resource_cache::clear_scope(removed_scope);
+        let mut retired_scopes = Vec::new();
+        removed.collect_cache_scopes(&mut retired_scopes);
+        let profile_scope = self.storage.resource_cache_scope();
+        let mut live_scopes = vec![profile_scope];
+        for tab in &self.tabs {
+            tab.collect_cache_scopes(&mut live_scopes);
         }
+        // Opaque popup scopes and the removed tab's embedded-frame scopes are
+        // released once no live tab owns them.
+        crate::resource_cache::release_ephemeral_scopes(&retired_scopes, &live_scopes);
         for (opener_tab_id, opener_nav_gen, popup_id) in
             removed.opener.into_iter().chain(removed.popup_aliases.iter().copied())
         {

@@ -139,9 +139,12 @@ struct ScopeCounters {
 struct Store {
     entries: HashMap<Key, Entry>,
     scopes: HashMap<u64, ScopeCounters>,
-    /// Bumped on every clear; late background parses compare the value they
-    /// captured before parsing and skip inserting stale results.
-    generations: HashMap<u64, u64>,
+    /// Global clear epoch. Every `clear_scope`/`clear_origin`/`clear_all`
+    /// increments it, so background decode/parse work that captured an older
+    /// value cannot insert stale results after a clear, including a scope that
+    /// had no generation record yet. One global counter also avoids keeping a
+    /// per-scope generation map entry for every short-lived ephemeral scope.
+    epoch: u64,
     seq: u64,
 }
 
@@ -165,6 +168,24 @@ static NEXT_TEMP_SCOPE: AtomicU64 = AtomicU64::new(1);
 /// Scope id that is never shared with a profile or another ephemeral context.
 pub fn ephemeral_scope() -> u64 {
     (1u64 << 63) | NEXT_TEMP_SCOPE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether `scope` belongs to an ephemeral opaque context rather than a
+/// profile. Ephemeral scopes are owned by one tab tree and released with it.
+pub(crate) fn is_ephemeral_scope(scope: u64) -> bool {
+    scope >> 63 == 1
+}
+
+/// Releases ephemeral scopes in `retired` that no surviving tab references
+/// (`live`). Profile scopes are never touched here.
+pub(crate) fn release_ephemeral_scopes(retired: &[u64], live: &[u64]) {
+    let mut seen = std::collections::HashSet::new();
+    for &scope in retired {
+        if !is_ephemeral_scope(scope) || live.contains(&scope) || !seen.insert(scope) {
+            continue;
+        }
+        clear_scope(scope);
+    }
 }
 
 /// SHA-256 digest of the representation. Collision resistance matters here:
@@ -193,6 +214,23 @@ fn digest_tag(digest: &[u8; 32]) -> String {
     out
 }
 
+/// `Cache-Control: no-store` / `private`, which forbid retaining a
+/// representation beyond the current request.
+fn cache_control_forbids_storage(resp: &HttpResponse) -> bool {
+    for (name, value) in &resp.headers {
+        if !name.eq_ignore_ascii_case("cache-control") {
+            continue;
+        }
+        for directive in value.split(',') {
+            let key = directive.split('=').next().unwrap_or("").trim();
+            if key.eq_ignore_ascii_case("no-store") || key.eq_ignore_ascii_case("private") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether the HTTP response may be retained in the processed cache.
 ///
 /// Subresources only reach this layer from successful 2xx loads; `304`/`204`/
@@ -202,19 +240,8 @@ pub(crate) fn response_cacheable(resp: &HttpResponse) -> bool {
     if !(200..300).contains(&resp.status) || matches!(resp.status, 204 | 205 | 206) {
         return false;
     }
-    if resp.header("set-cookie").is_some() {
+    if resp.header("set-cookie").is_some() || cache_control_forbids_storage(resp) {
         return false;
-    }
-    for (name, value) in &resp.headers {
-        if !name.eq_ignore_ascii_case("cache-control") {
-            continue;
-        }
-        for directive in value.split(',') {
-            let key = directive.split('=').next().unwrap_or("").trim();
-            if key.eq_ignore_ascii_case("no-store") || key.eq_ignore_ascii_case("private") {
-                return false;
-            }
-        }
     }
     let varies_star = resp
         .headers
@@ -223,6 +250,19 @@ pub(crate) fn response_cacheable(resp: &HttpResponse) -> bool {
         .flat_map(|(_, value)| value.split(','))
         .any(|field| field.trim() == "*");
     !varies_star
+}
+
+/// Whether a document's HTML response permits caching the processed results
+/// of its inline scripts.
+///
+/// Unlike [`response_cacheable`] a `Set-Cookie` or a specific `Vary` list does
+/// not forbid this: the script text is already part of the document itself.
+/// `no-store`/`private` still do, because they forbid retaining anything from
+/// that response beyond the current request.
+pub(crate) fn document_allows_processed_cache(resp: &HttpResponse) -> bool {
+    (200..300).contains(&resp.status)
+        && !matches!(resp.status, 204 | 205 | 206)
+        && !cache_control_forbids_storage(resp)
 }
 
 fn clone_value(value: &Value) -> Value {
@@ -323,23 +363,38 @@ fn insert_value(
     // Under the lock: a clear that raced the background parse must win, and
     // inline scripts from one document must stay within the per-document cap.
     if let Some(expected) = guard_generation
-        && store.generations.get(&scope).copied().unwrap_or(0) != expected
+        && store.epoch != expected
     {
         return;
     }
     if let Some(prefix) = inline_prefix {
-        let count = store
-            .entries
-            .keys()
-            .filter(|k| {
-                k.scope == scope
-                    && k.kind == CacheKind::InlineScript
-                    && k.url.starts_with(prefix)
-            })
-            .count();
-        if count >= MAX_INLINE_PER_DOCUMENT {
+        // Count distinct inline blocks (not Vary variants of one block) and
+        // exclude the block being replaced, so new code for an existing
+        // `#inline-N` block still updates the cache at the cap.
+        let blocks = {
+            let mut urls = std::collections::HashSet::new();
+            for existing in store.entries.keys() {
+                if existing.scope == scope
+                    && existing.kind == CacheKind::InlineScript
+                    && existing.url.starts_with(prefix)
+                    && existing.url.as_str() != key.url.as_str()
+                {
+                    urls.insert(existing.url.as_str());
+                }
+            }
+            urls.len()
+        };
+        if blocks >= MAX_INLINE_PER_DOCUMENT {
             return;
         }
+        // A block identity (`document#inline-N`) keeps only its latest
+        // representation; older variants of a changed block are dropped
+        // instead of accumulating against the per-document cap.
+        store.entries.retain(|existing, _| {
+            !(existing.scope == scope
+                && existing.kind == CacheKind::InlineScript
+                && existing.url == key.url)
+        });
     }
     // Replacing this exact representation (or rejecting oversized content)
     // drops the stale artifact. Other variants of the same URL remain.
@@ -449,36 +504,38 @@ pub fn stats_for_scope(scope: u64) -> CacheStats {
     stats_from(&store, Some(scope))
 }
 
-/// Drops all entries and counters belonging to one profile scope.
+/// Drops all entries and counters belonging to one profile or ephemeral scope.
 pub fn clear_scope(scope: u64) {
     let mut store = lock_store();
     store.entries.retain(|key, _| key.scope != scope);
     store.scopes.remove(&scope);
-    let generation = store.generations.entry(scope).or_insert(0);
-    *generation = generation.wrapping_add(1);
+    store.epoch = store.epoch.wrapping_add(1);
 }
 
-/// Current clear generation for a scope. Background parse jobs capture this
-/// before parsing and pass it to store helpers so a clear that happens while
-/// they run cannot be undone by a late insert.
-pub fn scope_generation(scope: u64) -> u64 {
-    lock_store().generations.get(&scope).copied().unwrap_or(0)
+/// Current clear epoch. Background decode/parse jobs capture this before
+/// doing work and pass it to store helpers: any `clear_scope`,
+/// `clear_origin`, or `clear_all` that happens meanwhile bumps the epoch
+/// under the store lock, so a late insert of the stale work is dropped.
+pub fn scope_generation(_scope: u64) -> u64 {
+    lock_store().epoch
 }
 
 fn url_matches_site(scope: &SiteDataScope, url: &str) -> bool {
     scope.matches_storage(url.split('#').next().unwrap_or(url))
 }
 
-/// Drops every entry of `scope` whose representation URL belongs to `site`.
-/// Used when the user clears one origin's site data; counters that describe
-/// the scope stay monotonic, live byte totals are recomputed from entries.
+/// Drops every entry of `scope` whose representation URL belongs to `site`,
+/// and matching entries in ephemeral opaque-context scopes too (an opaque
+/// iframe/popup of that origin must not survive a site-data clear). Used when
+/// the user clears one origin's site data; counters that describe the scope
+/// stay monotonic, live byte totals are recomputed from entries.
 pub fn clear_origin(scope: u64, site: &SiteDataScope) {
     let mut store = lock_store();
-    store
-        .entries
-        .retain(|key, _| !(key.scope == scope && url_matches_site(site, &key.url)));
-    let generation = store.generations.entry(scope).or_insert(0);
-    *generation = generation.wrapping_add(1);
+    store.entries.retain(|key, _| {
+        !((key.scope == scope || is_ephemeral_scope(key.scope))
+            && url_matches_site(site, &key.url))
+    });
+    store.epoch = store.epoch.wrapping_add(1);
 }
 
 /// Drops all processed-resource cache entries (used by tests/shutdown).
@@ -486,9 +543,7 @@ pub fn clear_all() {
     let mut store = lock_store();
     store.entries.clear();
     store.scopes.clear();
-    for generation in store.generations.values_mut() {
-        *generation = generation.wrapping_add(1);
-    }
+    store.epoch = store.epoch.wrapping_add(1);
     store.seq = 0;
 }
 
@@ -505,9 +560,13 @@ pub(crate) fn lookup_image(
     }
 }
 
-/// Stores an untainted static image, charging retained pixels *and* mip levels.
+/// Stores an untainted static image, charging the full lazy mip-pyramid
+/// ceiling plus the key URL. `generation` is captured before decoding; a
+/// `clear_scope`/`clear_origin`/`clear_all` that happened meanwhile wins and
+/// the insert is dropped.
 pub(crate) fn store_image(
     scope: u64,
+    generation: u64,
     url: &str,
     variant: [u8; 16],
     digest: [u8; 32],
@@ -519,7 +578,9 @@ pub(crate) fn store_image(
     if image.is_animated() || image.tainted() {
         return;
     }
-    let bytes = image.retained_bytes() + url.len();
+    // Charge the full mip-pyramid ceiling so lazily built smaller levels
+    // cannot grow a shared image past its budgeted size later.
+    let bytes = image.retained_bytes_ceiling().saturating_add(url.len());
     if bytes > MAX_IMAGE_BYTES {
         return;
     }
@@ -533,7 +594,7 @@ pub(crate) fn store_image(
         Value::Image(image.clone()),
         bytes,
         MAX_IMAGE_BYTES,
-        None,
+        Some(generation),
         None,
     );
 }
@@ -554,6 +615,7 @@ pub(crate) fn lookup_style(
 
 pub(crate) fn store_style(
     scope: u64,
+    generation: u64,
     url: &str,
     variant: [u8; 16],
     digest: [u8; 32],
@@ -578,7 +640,7 @@ pub(crate) fn store_style(
         Value::Style(Arc::new(template)),
         bytes,
         MAX_STYLE_BYTES,
-        None,
+        Some(generation),
         None,
     );
 }
@@ -598,6 +660,7 @@ pub(crate) fn lookup_font(
 
 pub(crate) fn store_font(
     scope: u64,
+    generation: u64,
     url: &str,
     variant: [u8; 16],
     digest: [u8; 32],
@@ -618,7 +681,7 @@ pub(crate) fn store_font(
         Value::Font(Arc::clone(font)),
         bytes,
         MAX_FONT_BYTES,
-        None,
+        Some(generation),
         None,
     );
 }
@@ -638,6 +701,7 @@ pub(crate) fn lookup_script(
 
 pub(crate) fn store_script(
     scope: u64,
+    generation: u64,
     url: &str,
     variant: [u8; 16],
     digest: [u8; 32],
@@ -658,7 +722,7 @@ pub(crate) fn store_script(
         Value::Script(Arc::new(script.cold_clone())),
         bytes,
         MAX_SCRIPT_BYTES,
-        None,
+        Some(generation),
         None,
     );
 }
@@ -721,6 +785,7 @@ pub(crate) fn store_inline_script(
 pub(crate) fn decode_image_response(
     resp: &HttpResponse,
     scope: u64,
+    generation: u64,
     cacheable: bool,
     taint: bool,
 ) -> Option<ImageResource> {
@@ -737,7 +802,7 @@ pub(crate) fn decode_image_response(
     image.prewarm_mip_pyramid();
     if cacheable {
         // Store the untainted decode; `taint` is per-request (CORS/SOP).
-        store_image(scope, &url, variant, digest, len, &image);
+        store_image(scope, generation, &url, variant, digest, len, &image);
     }
     Some(image.with_origin_taint(taint))
 }
@@ -747,25 +812,46 @@ pub(crate) fn decode_image_response(
 pub(crate) fn parse_script_response(
     resp: &HttpResponse,
     scope: u64,
+    generation: u64,
     cacheable: bool,
 ) -> Result<PreParsedScript, String> {
     let code = resp.text();
     let url = resp.final_url.to_string();
-    parse_script_text(scope, url.clone(), &url, &code, cacheable, false, None)
+    parse_script_text(
+        scope,
+        url.clone(),
+        &url,
+        &code,
+        cacheable,
+        false,
+        Some(generation),
+    )
 }
 
+/// `cacheable` reflects the owning document's cache eligibility: a document
+/// fetched with `no-store`/`private`, `cache_mode: no-store` or credentials
+/// must not populate the shared cache through its inline scripts either.
 pub(crate) fn parse_inline_script(
     scope: u64,
     generation: u64,
     document_url: &str,
     ordinal: u32,
+    cacheable: bool,
     code: &str,
 ) -> Result<PreParsedScript, String> {
     // The key includes the block position so two inline scripts with the same
     // document URL never evict each other and identical code at different
     // positions keeps independent origins; stack traces keep the plain URL.
     let cache_url = format!("{document_url}#inline-{ordinal}");
-    parse_script_text(scope, cache_url, document_url, code, true, true, Some(generation))
+    parse_script_text(
+        scope,
+        cache_url,
+        document_url,
+        code,
+        cacheable,
+        true,
+        Some(generation),
+    )
 }
 
 fn parse_script_text(
@@ -777,6 +863,9 @@ fn parse_script_text(
     inline: bool,
     generation: Option<u64>,
 ) -> Result<PreParsedScript, String> {
+    // Capture the clear epoch before parsing if the caller did not already
+    // capture it before dispatching the background work.
+    let generation = generation.unwrap_or_else(|| scope_generation(scope));
     let len = code.len();
     let digest = content_digest(code.as_bytes());
     let variant = variant_tag(&digest, len);
@@ -797,7 +886,7 @@ fn parse_script_text(
         if inline {
             store_inline_script(
                 scope,
-                generation.unwrap_or_else(|| scope_generation(scope)),
+                generation,
                 origin_url,
                 &cache_url,
                 variant,
@@ -806,7 +895,7 @@ fn parse_script_text(
                 script,
             );
         } else {
-            store_script(scope, &cache_url, variant, digest, len, script);
+            store_script(scope, generation, &cache_url, variant, digest, len, script);
         }
     }
     parsed
@@ -843,8 +932,26 @@ mod tests {
     }
 
     fn store_simple_image(scope: u64, url: &str, bytes: &[u8], image: &ImageResource) {
+        store_simple_image_at(scope, scope_generation(scope), url, bytes, image);
+    }
+
+    fn store_simple_image_at(
+        scope: u64,
+        generation: u64,
+        url: &str,
+        bytes: &[u8],
+        image: &ImageResource,
+    ) {
         let digest = content_digest(bytes);
-        store_image(scope, url, variant_tag(&digest, bytes.len()), digest, bytes.len(), image);
+        store_image(
+            scope,
+            generation,
+            url,
+            variant_tag(&digest, bytes.len()),
+            digest,
+            bytes.len(),
+            image,
+        );
     }
 
     fn lookup_simple_image(scope: u64, url: &str, bytes: &[u8]) -> Option<ImageResource> {
@@ -916,8 +1023,9 @@ mod tests {
         let first = http_response(url, "application/javascript", b"var a = 1;\n", false);
         let second = http_response(url, "application/javascript", b"var a = 2;\n", false);
         assert_eq!(first.body.len(), second.body.len());
-        let _ = parse_script_response(&first, scope, true).unwrap();
-        let other = parse_script_response(&second, scope, true).unwrap();
+        let generation = scope_generation(scope);
+        let _ = parse_script_response(&first, scope, generation, true).unwrap();
+        let other = parse_script_response(&second, scope, generation, true).unwrap();
         let mut rt = ferrum_js::JsRuntime::new(
             ferrum_html::parse_html("<!doctype html><body></body>"),
             Url::parse("https://cache.test/").unwrap(),
@@ -987,18 +1095,19 @@ mod tests {
         let png = pixels.encode_png();
         let url = "https://cache.test/taint.png";
         let tainted = http_response(url, "image/png", &png, true);
-        let first = decode_image_response(&tainted, scope, true, true).unwrap();
+        let generation = scope_generation(scope);
+        let first = decode_image_response(&tainted, scope, generation, true, true).unwrap();
         assert!(first.tainted(), "a no-CORS cross-origin response must taint pixels");
         // A later CORS-readable response with identical bytes must not inherit
         // taint; the tainted decode was never stored.
         let readable = http_response(url, "image/png", &png, false);
-        let second = decode_image_response(&readable, scope, true, false).unwrap();
+        let second = decode_image_response(&readable, scope, generation, true, false).unwrap();
         assert!(!second.tainted());
         assert_eq!(second.get_pixel(0, 0), [7, 8, 9, 255]);
         // Both readable loads hit the cached untainted decode; the taint flag
         // is never baked into the shared pixels.
         assert_eq!(stats_for_scope(scope).image_hits, 1);
-        let third = decode_image_response(&readable, scope, true, false).unwrap();
+        let third = decode_image_response(&readable, scope, generation, true, false).unwrap();
         assert!(!third.tainted());
         assert_eq!(stats_for_scope(scope).image_hits, 2);
         clear_scope(scope);
@@ -1042,8 +1151,9 @@ mod tests {
             source,
             false,
         );
-        let first = parse_script_response(&resp, scope, true).unwrap();
-        let second = parse_script_response(&resp, scope, true).unwrap();
+        let generation = scope_generation(scope);
+        let first = parse_script_response(&resp, scope, generation, true).unwrap();
+        let second = parse_script_response(&resp, scope, generation, true).unwrap();
         assert_eq!(stats_for_scope(scope).script_hits, 1);
 
         let mut rt1 = ferrum_js::JsRuntime::new(
@@ -1092,9 +1202,10 @@ mod tests {
             source,
             false,
         );
-        let first = parse_script_response(&resp, scope, true).unwrap();
+        let generation = scope_generation(scope);
+        let first = parse_script_response(&resp, scope, generation, true).unwrap();
         // Second runtime gets its AST from the cache (cold clone).
-        let second = parse_script_response(&resp, scope, true).unwrap();
+        let second = parse_script_response(&resp, scope, generation, true).unwrap();
         assert_eq!(stats_for_scope(scope).script_hits, 1);
         let mut results = Vec::new();
         for program in [first, second] {
@@ -1125,8 +1236,9 @@ mod tests {
             b"function (",
             false,
         );
-        assert!(parse_script_response(&resp, scope, true).is_err());
-        assert!(parse_script_response(&resp, scope, true).is_err());
+        let generation = scope_generation(scope);
+        assert!(parse_script_response(&resp, scope, generation, true).is_err());
+        assert!(parse_script_response(&resp, scope, generation, true).is_err());
         let stats = stats_for_scope(scope);
         assert_eq!(stats.script_hits, 0);
         assert_eq!(stats.script_misses, 2);
@@ -1145,7 +1257,7 @@ mod tests {
         for (ordinal, code) in [a, b].into_iter().enumerate() {
             let dig = content_digest(code.as_bytes());
             let variant = variant_tag(&dig, code.len());
-            let _ = parse_inline_script(scope, generation, doc, ordinal as u32, code).unwrap();
+            let _ = parse_inline_script(scope, generation, doc, ordinal as u32, true, code).unwrap();
             let key_url = format!("{doc}#inline-{ordinal}");
             assert!(
                 lookup_inline_script(scope, &key_url, variant, &dig, code.len()).is_some(),
@@ -1158,7 +1270,7 @@ mod tests {
         // A parse that started before a clear must not repopulate the cache.
         let stale_generation = scope_generation(scope);
         clear_scope(scope);
-        let _ = parse_inline_script(scope, stale_generation, doc, 2, "var late = 3;").unwrap();
+        let _ = parse_inline_script(scope, stale_generation, doc, 2, true, "var late = 3;").unwrap();
         assert_eq!(
             stats_for_scope(scope).entries,
             0,
@@ -1174,9 +1286,10 @@ mod tests {
         let url = "https://cache.test/vary.js";
         let first = b"var v = 'a';";
         let second = b"var v = 'b';";
+        let generation = scope_generation(scope);
         for body in [first.as_slice(), second.as_slice()] {
             let resp = http_response(url, "application/javascript", body, false);
-            let _ = parse_script_response(&resp, scope, true).unwrap();
+            let _ = parse_script_response(&resp, scope, generation, true).unwrap();
         }
         // Both variants remain addressable.
         let dig_a = content_digest(first);
@@ -1254,21 +1367,187 @@ mod tests {
     }
 
     #[test]
-    fn byte_budget_counts_retained_pixels_mips_and_urls() {
+    fn byte_budget_counts_full_mip_pyramid_ceiling_and_url() {
         let _guard = exclusive();
         let scope = 900_110;
         let bytes = b"budget";
         let image = image(64, 64, 7);
         image.prewarm_mip_pyramid();
-        let expected = image.retained_bytes() + "https://cache.test/mips.png".len();
+        let ceiling = image.retained_bytes_ceiling();
+        let expected = ceiling + "https://cache.test/mips.png".len();
         store_simple_image(scope, "https://cache.test/mips.png", bytes, &image);
         let stats = stats_for_scope(scope);
         assert_eq!(
             stats.bytes, expected,
-            "image accounting must include mip levels and the key URL"
+            "image accounting must charge the full lazy mip ceiling and the key URL"
         );
-        assert!(image.retained_bytes() > image.decoded_byte_len());
+        assert!(ceiling > image.retained_bytes());
+        assert!(image.retained_bytes() >= image.decoded_byte_len());
+        // A later thumbnail pass that builds more levels cannot exceed the
+        // budgeted size.
+        let _ = image.for_display(1.0, 1.0);
+        assert!(image.retained_bytes() <= ceiling);
         clear_scope(scope);
+    }
+
+    #[test]
+    fn generation_guard_drops_late_external_inserts_after_clear() {
+        let _guard = exclusive();
+        let scope = 900_130;
+        let url = "https://cache.test/late.png";
+        let bytes = b"late image";
+        let image = image(2, 2, 5);
+        let stale = scope_generation(scope);
+        clear_all();
+        store_simple_image_at(scope, stale, url, bytes, &image);
+        assert_eq!(
+            stats_for_scope(scope).entries,
+            0,
+            "a clear that raced the decode must win over a late external insert"
+        );
+        let fresh = scope_generation(scope);
+        store_simple_image_at(scope, fresh, url, bytes, &image);
+        assert_eq!(stats_for_scope(scope).entries, 1);
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn generation_guard_drops_late_script_parse_after_clear() {
+        let _guard = exclusive();
+        let scope = 900_131;
+        let resp = http_response(
+            "https://cache.test/late.js",
+            "application/javascript",
+            b"var late = 1;",
+            false,
+        );
+        let stale = scope_generation(scope);
+        clear_all();
+        assert!(parse_script_response(&resp, scope, stale, true).is_ok());
+        assert_eq!(
+            stats_for_scope(scope).entries,
+            0,
+            "a background parse captured before a clear must not repopulate the cache"
+        );
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn vary_variants_beyond_the_cap_evict_the_oldest() {
+        let _guard = exclusive();
+        let scope = 900_132;
+        let url = "https://cache.test/vary5.js";
+        let bodies: Vec<Vec<u8>> = (0..MAX_VARIANTS + 1)
+            .map(|i| format!("var v = '{i}';").into_bytes())
+            .collect();
+        let generation = scope_generation(scope);
+        for body in &bodies {
+            let resp = http_response(url, "application/javascript", body, false);
+            let _ = parse_script_response(&resp, scope, generation, true).unwrap();
+        }
+        assert_eq!(stats_for_scope(scope).entries, MAX_VARIANTS);
+        let first = &bodies[0];
+        let dig = content_digest(first);
+        assert!(
+            lookup_script(scope, url, variant_tag(&dig, first.len()), &dig, first.len()).is_none(),
+            "the oldest Vary variant of one URL is evicted at the cap"
+        );
+        for body in &bodies[1..] {
+            let dig = content_digest(body);
+            assert!(
+                lookup_script(scope, url, variant_tag(&dig, body.len()), &dig, body.len()).is_some()
+            );
+        }
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn inline_cap_still_updates_an_existing_block() {
+        let _guard = exclusive();
+        let scope = 900_133;
+        let doc = "https://cache.test/full-inline.html";
+        let generation = scope_generation(scope);
+        let code = "var block = 1;";
+        for ordinal in 0..MAX_INLINE_PER_DOCUMENT as u32 {
+            let _ = parse_inline_script(scope, generation, doc, ordinal, true, code).unwrap();
+        }
+        assert_eq!(stats_for_scope(scope).entries, MAX_INLINE_PER_DOCUMENT);
+        // A changed block with the same `#inline-0` identity is accepted at the
+        // cap: it replaces the block instead of being silently dropped, and it
+        // does not add a stale extra variant.
+        let changed = "var block = 2;";
+        let _ = parse_inline_script(scope, generation, doc, 0, true, changed).unwrap();
+        assert_eq!(stats_for_scope(scope).entries, MAX_INLINE_PER_DOCUMENT);
+        let key_url = format!("{doc}#inline-0");
+        let changed_digest = content_digest(changed.as_bytes());
+        assert!(
+            lookup_inline_script(
+                scope,
+                &key_url,
+                variant_tag(&changed_digest, changed.len()),
+                &changed_digest,
+                changed.len(),
+            )
+            .is_some(),
+            "an updated inline block must replace the cached one"
+        );
+        let stale_digest = content_digest(code.as_bytes());
+        assert!(
+            lookup_inline_script(
+                scope,
+                &key_url,
+                variant_tag(&stale_digest, code.len()),
+                &stale_digest,
+                code.len(),
+            )
+            .is_none(),
+            "the previous representation of that block is dropped"
+        );
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn clear_origin_also_clears_ephemeral_scope_records() {
+        let _guard = exclusive();
+        let profile = 900_134;
+        let ephemeral = ephemeral_scope();
+        let other = ephemeral_scope();
+        let bytes = b"img";
+        let pixel = image(1, 1, 4);
+        let site = SiteDataScope::site(&Url::parse("https://a.example.com/").unwrap()).unwrap();
+        store_simple_image(profile, "https://a.example.com/x.png", bytes, &pixel);
+        store_simple_image(ephemeral, "https://a.example.com/x.png", bytes, &pixel);
+        store_simple_image(other, "https://b.example.org/y.png", bytes, &pixel);
+        clear_origin(profile, &site);
+        assert_eq!(stats_for_scope(profile).entries, 0);
+        assert_eq!(
+            stats_for_scope(ephemeral).entries,
+            0,
+            "an opaque context of that origin must not survive a site-data clear"
+        );
+        assert_eq!(stats_for_scope(other).entries, 1);
+        clear_scope(profile);
+        clear_scope(ephemeral);
+        clear_scope(other);
+    }
+
+    #[test]
+    fn release_ephemeral_scopes_only_frees_unreferenced_scopes() {
+        let _guard = exclusive();
+        let profile = 900_135;
+        let live = ephemeral_scope();
+        let retired = ephemeral_scope();
+        let bytes = b"img";
+        let pixel = image(1, 1, 6);
+        store_simple_image(live, "https://cache.test/live.png", bytes, &pixel);
+        store_simple_image(retired, "https://cache.test/retired.png", bytes, &pixel);
+        release_ephemeral_scopes(&[live, retired, retired, profile], &[profile, live]);
+        assert_eq!(stats_for_scope(live).entries, 1);
+        assert_eq!(stats_for_scope(retired).entries, 0);
+        release_ephemeral_scopes(&[retired], &[profile]);
+        assert_eq!(stats_for_scope(retired).entries, 0);
+        clear_scope(profile);
+        clear_scope(live);
     }
 
     #[test]
@@ -1282,12 +1561,12 @@ mod tests {
         let variant = variant_tag(&digest, code.len());
         // Storing the same block repeatedly must not create extra entries.
         for _ in 0..3 {
-            let _ = parse_inline_script(scope, generation, doc, 0, code).unwrap();
+            let _ = parse_inline_script(scope, generation, doc, 0, true, code).unwrap();
         }
         assert_eq!(stats_for_scope(scope).entries, 1);
         // Distinct ordinals up to the cap are kept; the cap then rejects more.
         for ordinal in 1..(MAX_INLINE_PER_DOCUMENT as u32 + 4) {
-            let _ = parse_inline_script(scope, generation, doc, ordinal, code).unwrap();
+            let _ = parse_inline_script(scope, generation, doc, ordinal, true, code).unwrap();
         }
         let stats = stats_for_scope(scope);
         assert_eq!(
@@ -1317,7 +1596,7 @@ mod tests {
         let digest = content_digest(code.as_bytes());
         let variant = variant_tag(&digest, code.len());
         for url in [doc, other] {
-            let _ = parse_inline_script(scope, generation, url, 0, code).unwrap();
+            let _ = parse_inline_script(scope, generation, url, 0, true, code).unwrap();
         }
         assert_eq!(stats_for_scope(scope).entries, 2);
         let site = SiteDataScope::site(&Url::parse("https://a.example.com/").unwrap()).unwrap();
@@ -1340,7 +1619,7 @@ mod tests {
             globalThis.total = sum;
         "#;
         let resp = http_response("https://cache.test/clone.js", "application/javascript", source, false);
-        let parsed = parse_script_response(&resp, scope, true).unwrap();
+        let parsed = parse_script_response(&resp, scope, scope_generation(scope), true).unwrap();
         let mut first = ferrum_js::JsRuntime::new(
             ferrum_html::parse_html("<!doctype html><body></body>"),
             Url::parse("https://cache.test/").unwrap(),
@@ -1371,8 +1650,9 @@ mod tests {
             b"var secret = 1;",
             false,
         );
-        assert!(parse_script_response(&resp, scope, false).is_ok());
-        assert!(parse_script_response(&resp, scope, false).is_ok());
+        let generation = scope_generation(scope);
+        assert!(parse_script_response(&resp, scope, generation, false).is_ok());
+        assert!(parse_script_response(&resp, scope, generation, false).is_ok());
         let stats = stats_for_scope(scope);
         assert_eq!(stats.entries, 0);
         assert_eq!(stats.script_hits, 0);
