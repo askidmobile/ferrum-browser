@@ -1186,6 +1186,7 @@ pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
     rt.focused_node = Some(nid);
     rt.focus_changed = true;
     rt.dom_mutated = true;
+    rt.view.invalidate_interaction_styles();
     if let Some(p) = prev {
         rt.doc.mark_tree_mutated(p);
     }
@@ -1266,6 +1267,7 @@ pub(crate) fn blur_dom_node(rt: &mut JsRuntime, nid: NodeId) {
         rt.focused_node = None;
         rt.focus_changed = true;
         rt.dom_mutated = true;
+        rt.view.invalidate_interaction_styles();
         rt.doc.mark_tree_mutated(cur);
         rt.doc.mark_dirty();
         let cur_realm = crate::realms::active_realm_for_node(rt, cur).unwrap_or(rt.realms.current);
@@ -8245,6 +8247,10 @@ pub fn set_dom_node_prop(
             } else {
                 rt.doc.remove_attribute(nid, "selected");
             }
+            // `remove_attribute` returns early when no `selected` attribute is
+            // present, while `el.selected` above still changed. Mark the node
+            // explicitly so `:checked`/style caches observe the form-state flip.
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
             Ok(true)
         }

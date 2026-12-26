@@ -122,6 +122,12 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
     let mask = text_prop_mask(name);
     if inherit {
         copy(st, parent, name);
+        // `outline-color: currentcolor` is stored as `None`; an explicit
+        // `inherit`/`outline: inherit` must copy the parent's resolved color
+        // rather than resolving `currentcolor` against the child's own color.
+        if st.outline_color.is_none() && matches!(name, "outline" | "outline-color") {
+            st.outline_color = Some(parent.color);
+        }
         st.own_text_props &= !mask;
     } else {
         INITIAL.with(|initial| copy(st, initial, name));
