@@ -706,6 +706,18 @@ impl SiblingIndex {
     }
 
     fn visit_complex(&mut self, sel: &ComplexSelector, outer_sibling_after: bool) {
+        self.visit_complex_inner(sel, outer_sibling_after, false);
+    }
+
+    /// `inside_has` suppresses registering matches inside a `:has()` argument
+    /// as global sibling triggers: their sibling relationships are evaluated
+    /// by the relation itself (`has_sibling_inside`), not by `classify`.
+    fn visit_complex_inner(
+        &mut self,
+        sel: &ComplexSelector,
+        outer_sibling_after: bool,
+        inside_has: bool,
+    ) {
         for (i, part) in sel.parts.iter().enumerate() {
             let tail = if i < sel.combinators.len() {
                 &sel.combinators[i..]
@@ -740,16 +752,19 @@ impl SiblingIndex {
                     | PseudoClass::HostContext(list)
                     | PseudoClass::Slotted(list) => {
                         for sub in list {
-                            self.visit_complex(sub, nested_outer_sibling);
+                            self.visit_complex_inner(sub, nested_outer_sibling, inside_has);
                         }
                     }
                     PseudoClass::Has(rel) => {
                         for r in rel.iter() {
-                            self.visit_complex(&r.selector, false);
+                            self.visit_complex_inner(&r.selector, false, true);
                         }
                     }
                     _ => {}
                 }
+            }
+            if inside_has {
+                continue;
             }
             if let Some(&comb) = tail.first() {
                 match comb {
@@ -1048,6 +1063,7 @@ impl StyleCache {
                 self.mark_added_sheet_matches(doc, sheets, &added, interaction);
                 if !self.index.relational.is_empty()
                     && self.index.relational.len() != old_relational_len
+                    && self.index.relational.len() <= MAX_RELATIONAL
                 {
                     for (&id, entry) in self.nodes.entries.iter_mut() {
                         if doc.as_element(id).is_some() {
@@ -1181,6 +1197,9 @@ impl StyleCache {
             let Some(el) = doc.as_element(node) else {
                 return true;
             };
+            if self.index.relational.len() > MAX_RELATIONAL {
+                return true;
+            }
             if !self.index.relational.is_empty()
                 && Relation::evaluate(&self.index.relational, doc, node, interaction)
                     != entry.relations
@@ -1274,6 +1293,9 @@ impl StyleCache {
         within: &HashSet<NodeId>,
         active_chain: &HashSet<NodeId>,
     ) -> bool {
+        if self.index.relational.len() > MAX_RELATIONAL {
+            return true;
+        }
         if !self.siblings.tracks_sibling_changes() && self.index.relational.is_empty() {
             return false;
         }
@@ -8223,5 +8245,100 @@ mod tests {
         sheets.remove(1);
         let removed = cache.compute(&doc, &sheets, vp, &state);
         assert_exact(&doc, &sheets, vp, &state, &removed, "removed sheet");
+    }
+
+    /// A single-compound `:has()` argument testing `:lang()` / `:dir()` looks
+    /// at ancestor attributes outside the changed node's path; the
+    /// attribute-only fast path must not clone a stale anchor style.
+    #[test]
+    fn relational_lang_and_dir_arguments_fall_back_for_attribute_only_edits() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='wrap'><div id='box' class='box'>\
+               <span id='label' class='label'>x</span></div></div>\
+             <div id='dir_wrap'><div id='dir_box' class='dirbox'>\
+               <span id='dir_label' class='dirlabel'>x</span></div></div>\
+             </body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".box:has(.label:lang(fr)) { color: rgb(200, 5, 5); }\
+             .dirbox:has(.dirlabel:dir(rtl)) { width: 43px; }\
+             .dirbox:has(.dirlabel:dir(ltr)) { height: 29px; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let wrap = doc.get_element_by_id("wrap").unwrap();
+        let box_id = doc.get_element_by_id("box").unwrap();
+        let dir_wrap = doc.get_element_by_id("dir_wrap").unwrap();
+        let dir_box = doc.get_element_by_id("dir_box").unwrap();
+
+        let s0 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s0, "lang/dir init");
+        assert_ne!(s0[&box_id].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(s0[&dir_box].height, LengthVal::Px(29.0));
+
+        // Attribute-only edit on an ancestor: `:has(.label:lang(fr))`.
+        doc.set_attribute(wrap, "lang", "fr");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s1, "lang ancestor attribute");
+        assert_eq!(s1[&box_id].color, crate::CssColor::rgb(200, 5, 5));
+
+        // Remove the attribute again.
+        doc.remove_attribute(wrap, "lang");
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s2, "lang ancestor restore");
+        assert_ne!(s2[&box_id].color, crate::CssColor::rgb(200, 5, 5));
+
+        // `:dir()` via ancestor `dir` attribute (including `dir=auto`).
+        doc.set_attribute(dir_wrap, "dir", "rtl");
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s3, "dir ancestor rtl");
+        assert_eq!(s3[&dir_box].width, LengthVal::Px(43.0));
+        assert_ne!(s3[&dir_box].height, LengthVal::Px(29.0));
+
+        doc.set_attribute(dir_wrap, "dir", "auto");
+        let s4 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s4, "dir ancestor auto");
+        let s5 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s5, "dir ancestor auto stable");
+    }
+
+    /// Appending a sheet that introduces `:has()` refreshes cached relation
+    /// bits of existing anchors, so a later DOM mutation invalidates them.
+    #[test]
+    fn appended_has_sheet_refreshes_cached_relation_bits() {
+        let doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='box' class='box'><span id='flag' class='flag'></span></div>\
+             <div id='other'>o</div></body></html>",
+        );
+        let s1 = Rc::new(parse_stylesheet(".box { color: rgb(10, 10, 10); }"));
+        let mut sheets = vec![Rc::clone(&s1)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let box_id = doc.get_element_by_id("box").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "append-has init");
+
+        let s2 = Rc::new(parse_stylesheet(
+            ".box:has(.flag.on) { color: rgb(200, 5, 5); }",
+        ));
+        sheets.push(Rc::clone(&s2));
+        let appended = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &appended, "append-has sheet");
+        assert_eq!(appended[&box_id].color, crate::CssColor::rgb(10, 10, 10));
+
+        doc.set_attribute(doc.get_element_by_id("flag").unwrap(), "class", "flag on");
+        let flipped = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &flipped, "append-has flip mutation");
+        assert_eq!(flipped[&box_id].color, crate::CssColor::rgb(200, 5, 5));
+
+        doc.set_attribute(doc.get_element_by_id("flag").unwrap(), "class", "flag");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &restored, "append-has restore mutation");
+        assert_eq!(restored[&box_id].color, crate::CssColor::rgb(10, 10, 10));
     }
 }

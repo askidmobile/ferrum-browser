@@ -116,10 +116,11 @@ pub(super) struct Relation {
     /// anchor can depend on children or following siblings that the leading
     /// combinator alone does not describe.
     sibling_inside: bool,
-    /// The argument is not a single simple compound: it walks descendants or
-    /// carries nested selector lists. Such a relation can depend on anchors
-    /// below a changed ancestor, which the changed node's ancestor chain does
-    /// not enumerate.
+    /// The argument walks descendants, carries a nested selector list that
+    /// does, or tests ancestor-dependent pseudo-classes (`:lang()`, `:dir()`).
+    /// Such a relation can depend on anchors below a changed ancestor or on
+    /// ancestor attributes outside the changed node's ancestor chain, so
+    /// attribute-only deltas must fall back to `prepare`.
     descendant_anchors: bool,
 }
 impl Relation {
@@ -164,25 +165,48 @@ impl Relation {
         }
     }
 
+    /// Ancestor-dependent pseudo-classes resolve attributes (`lang`, `dir`,
+    /// including `dir=auto` behavior) along the ancestor chain, which the
+    /// changed node's own ancestor set does not cover when the test runs on a
+    /// descendant inside `:has(...)`.
+    fn pseudo_uses_ancestor_attrs(pseudo: &crate::selector::PseudoClass) -> bool {
+        use crate::selector::PseudoClass::*;
+        match pseudo {
+            Dir(_) | Lang(_) => true,
+            Is(list) | Where(list) | Not(list) | Host(list) | HostContext(list) | Slotted(list) => {
+                list.iter().any(Self::complex_uses_ancestor_attrs)
+            }
+            Has(rel) => rel.iter().any(|r| Self::complex_uses_ancestor_attrs(&r.selector)),
+            _ => false,
+        }
+    }
+
+    fn complex_uses_ancestor_attrs(selector: &ComplexSelector) -> bool {
+        selector
+            .parts
+            .iter()
+            .any(|part| part.pseudos.iter().any(Self::pseudo_uses_ancestor_attrs))
+    }
+
     fn complex_is_nested(selector: &ComplexSelector) -> bool {
         use crate::selector::PseudoClass::*;
-        selector.parts.len() > 1
-            || selector.parts.iter().any(|part| {
-                part.pseudos.iter().any(|pseudo| {
-                    matches!(
-                        pseudo,
-                        Is(_)
-                            | Where(_)
-                            | Not(_)
-                            | Has(_)
-                            | Host(_)
-                            | HostContext(_)
-                            | Slotted(_)
-                            | Part(_)
-                            | Unknown(_)
-                    )
-                })
+        if selector.parts.len() > 1 || Self::complex_uses_ancestor_attrs(selector) {
+            return true;
+        }
+        selector.parts.iter().any(|part| {
+            part.pseudos.iter().any(|pseudo| match pseudo {
+                Is(list) | Where(list) | Not(list) => {
+                    list.iter().any(|sub| Self::complex_is_nested(sub))
+                }
+                Has(_)
+                | Host(_)
+                | HostContext(_)
+                | Slotted(_)
+                | Part(_)
+                | Unknown(_) => true,
+                _ => false,
             })
+        })
     }
 
     pub(super) fn collect(selector: &ComplexSelector, out: &mut Vec<Self>) {
@@ -198,6 +222,10 @@ impl Relation {
                 Mask::default()
             });
             for pseudo in &part.pseudos {
+                // One entry past the limit is kept as an overflow sentinel:
+                // `compute_inner` checks `relational.len() > MAX_RELATIONAL`
+                // and falls back to a full pass. Callers must not evaluate
+                // relation bits on such an overflowing list.
                 if out.len() > MAX_RELATIONAL {
                     return;
                 }
@@ -239,6 +267,8 @@ impl Relation {
         id: NodeId,
         interaction: &InteractionState,
     ) -> RelationBits {
+        // Overflowing lists (`> MAX_RELATIONAL`) are handled by a full pass
+        // and must not be evaluated here.
         debug_assert!(all.len() <= MAX_RELATIONAL);
         let anchor = Filter::element(Filter::default(), doc.as_element(id).unwrap());
         let mut matches = RelationBits::default();
