@@ -919,6 +919,24 @@ fn rects_to_viewport_row_spans(rects: &[Rect], vp_y: i32, vp_h: i32) -> Vec<(u32
     ferrum_render::damage_row_spans(&damage, vp_y, vp_h)
 }
 
+/// Fingerprint of everything that can change the result of the whole-DOM
+/// `<img>` / `<link>` discovery scans. The layout generation alone only covers
+/// structural/text/other-attribute mutations; arena identity, theme,
+/// reduced-motion and scripting mode also select `<picture><source media>`,
+/// `srcset` candidates and `<link media>` preloads. Putting them in the key
+/// keeps the caches valid even when a manual reset point is missed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScanKey {
+    epoch: u64,
+    layout_generation: u64,
+    viewport_w: u32,
+    viewport_h: u32,
+    zoom: u32,
+    dark_mode: bool,
+    reduced_motion: bool,
+    js_enabled: bool,
+}
+
 pub struct Tab {
     worker: Option<Box<worker::Client>>,
     page_visible: bool,
@@ -993,7 +1011,11 @@ pub struct Tab {
     preload_consumers: HashMap<PreloadKey, Vec<(HttpRequest, NetResourceKind)>>,
     preload_links: HashMap<NodeId, PreloadKey>,
     pending_link_events: VecDeque<(NodeId, &'static str, Option<PreloadKey>)>,
-    last_link_scan_gen: u64,
+    last_link_scan: Option<ScanKey>,
+    /// DOM/viewport/preference fingerprint of the last image-source scan;
+    /// class/style-only mutations bump the generations without adding or
+    /// changing `<img>` nodes, so a repeat scan under the same key is skipped.
+    last_eager_image_scan: Option<ScanKey>,
     image_queue: images::ImageQueue,
     image_animations: images::ImageAnimations,
     window_load_fired: bool,
@@ -1584,7 +1606,8 @@ impl Tab {
             preload_consumers: HashMap::new(),
             preload_links: HashMap::new(),
             pending_link_events: VecDeque::new(),
-            last_link_scan_gen: u64::MAX,
+            last_link_scan: None,
+            last_eager_image_scan: None,
             image_queue: Default::default(),
             image_animations: Default::default(),
             window_load_fired: false,
@@ -2122,26 +2145,93 @@ impl Tab {
         self.net_waker = Some(waker);
     }
 
+    fn scan_key(&self, js: &JsRuntime) -> ScanKey {
+        ScanKey {
+            epoch: js.doc.epoch.get(),
+            layout_generation: js.doc.layout_generation,
+            viewport_w: self.viewport_w.to_bits(),
+            viewport_h: self.viewport_h.to_bits(),
+            zoom: self.zoom.to_bits(),
+            dark_mode: self.dark_mode,
+            reduced_motion: js.reduced_motion,
+            js_enabled: self.js_enabled,
+        }
+    }
+
+    /// Invalidates both whole-DOM discovery caches. The keys already cover all
+    /// inputs, so resets only make an immediate rescan explicit at lifecycle
+    /// boundaries (navigation, viewport/zoom, theme and motion switches).
+    fn reset_scan_caches(&mut self) {
+        self.last_link_scan = None;
+        self.last_eager_image_scan = None;
+    }
+
     fn scan_eager_images(&mut self) {
-        let (new_imgs, has_changed) = {
-            let Some(js) = self.js.as_ref() else {
+        let Some(key) = self.js.as_ref().map(|js| self.scan_key(js)) else {
+            return;
+        };
+        let media_changed = self.last_eager_image_scan.is_none_or(|prev| {
+            prev.epoch != key.epoch
+                || prev.viewport_w != key.viewport_w
+                || prev.viewport_h != key.viewport_h
+                || prev.zoom != key.zoom
+                || prev.dark_mode != key.dark_mode
+                || prev.reduced_motion != key.reduced_motion
+                || prev.js_enabled != key.js_enabled
+        });
+        let mut new_imgs = {
+            let Some(js) = self.js.as_mut() else {
                 return;
             };
-            let mut imgs = Vec::new();
-            for node in &js.doc.nodes {
-                let nid = node.id;
-                let Some(el) = js.doc.as_element(nid) else {
-                    continue;
-                };
-                if el.tag_name == "img" && js.doc.composed_root(nid) == js.doc.root() {
-                    imgs.push(nid);
+            // The arena hands over only `<img>` elements that were created,
+            // connected, or had source-affecting attributes changed since the
+            // last drain (full `NodeId`s, so a reused slot arrives with its new
+            // generation). A whole-arena pass is only the safety net for a
+            // bounded-queue overflow and for media-input changes below.
+            let (pending, overflow) = js.doc.take_pending_images();
+            let root = js.doc.root();
+            let mut imgs: Vec<NodeId> = pending
+                .into_iter()
+                .filter(|&nid| js.doc.composed_root(nid) == root)
+                .collect();
+            if overflow {
+                for node in &js.doc.nodes {
+                    let nid = node.id;
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img")
+                        && js.doc.composed_root(nid) == root
+                    {
+                        imgs.push(nid);
+                    }
                 }
             }
-            (imgs, js.has_changed_images())
+            // Attribute-driven changes from script (`image_attr_changed`) are
+            // merged here, before deduplication, so the same node is selected
+            // once per drain instead of twice through `select_images`.
+            imgs.extend(js.changed_images());
+            // Theme, reduced-motion, viewport, scripting mode and document
+            // epoch changes select `<picture><source media>` / `srcset`
+            // sources without touching the DOM. Re-run discovery for every
+            // connected image when they change; pure DOM mutations are already
+            // covered by the incremental queue above.
+            if media_changed {
+                for node in &js.doc.nodes {
+                    let nid = node.id;
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img")
+                        && js.doc.composed_root(nid) == root
+                    {
+                        imgs.push(nid);
+                    }
+                }
+            }
+            imgs
         };
-        if !new_imgs.is_empty() || has_changed {
-            self.select_images(new_imgs);
+        self.last_eager_image_scan = Some(key);
+        if new_imgs.is_empty() {
+            return;
         }
+        new_imgs.sort_unstable();
+        new_imgs.dedup();
+        self.select_images(new_imgs);
     }
 
     pub fn doc(&self) -> Option<&Document> {
@@ -2477,6 +2567,10 @@ impl Tab {
             js.stop_modules();
             js.cancel_all_requests_for_stop();
             js.frames.waiting = 0;
+            // Drop incremental image work queued before Stop; the document is
+            // settled and must not select stale nodes on a later layout pass.
+            let _ = js.doc.take_pending_images();
+            let _ = js.changed_images();
             if !was_complete {
                 js.set_ready_state("complete");
             }
@@ -2797,7 +2891,7 @@ impl Tab {
         self.preload_consumers.clear();
         self.preload_links.clear();
         self.pending_link_events.clear();
-        self.last_link_scan_gen = u64::MAX;
+        self.reset_scan_caches();
         self.has_hover_rules = false;
         self.has_fixed_bg = false;
         self.hover_style_dirty = false;
@@ -3252,10 +3346,15 @@ impl Tab {
         let Some(js) = &self.js else {
             return;
         };
-        if js.doc.dirty_generation == self.last_link_scan_gen {
+        // `<link>` discovery depends on tree/attribute mutations, which bump
+        // `layout_generation`, plus the media inputs carried by the scan key;
+        // class/style-only updates (hover toggles, paint-only animations) do
+        // not force a whole-DOM rescan.
+        let key = self.scan_key(js);
+        if self.last_link_scan == Some(key) {
             return;
         }
-        self.last_link_scan_gen = js.doc.dirty_generation;
+        self.last_link_scan = Some(key);
 
         let mut pending_css: Vec<(usize, Url, NodeId, String, HttpRequest)> = Vec::new();
         let mut pending_preloads: Vec<(NodeId, Url, PreloadAs, HttpRequest)> = Vec::new();
@@ -3700,7 +3799,7 @@ impl Tab {
         self.preload_consumers.clear();
         self.preload_links.clear();
         self.pending_link_events.clear();
-        self.last_link_scan_gen = u64::MAX;
+        self.reset_scan_caches();
         self.has_hover_rules = false;
         self.has_fixed_bg = false;
         self.hover_style_dirty = false;
@@ -3781,7 +3880,6 @@ impl Tab {
         let mut blocked_script_warnings: Vec<String> = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
-        let mut image_nodes = Vec::new();
         let mut favicon_url: Option<Url> = None;
         let mut autofocus_node: Option<NodeId> = None;
 
@@ -3940,7 +4038,7 @@ impl Tab {
                         }
                     }
                 }
-                "img" => image_nodes.push(nid),
+                "img" => {}
                 "input" | "textarea" => {
                     if autofocus_node.is_none()
                         && el.get_attr("autofocus").is_some()
@@ -4168,7 +4266,7 @@ impl Tab {
         if !opaque_frame {
             rt.connect_channels(&storage.channels, &top.origin());
         }
-        rt.view.sources.inline = inline_sheets;
+        rt.view.sources.set_inline(inline_sheets);
         let nav_doc_log = self
             .net_logs
             .iter()
@@ -4337,7 +4435,7 @@ impl Tab {
                 copy.scope = rt.doc.shadow_scope(owner.0);
                 let rc = Rc::new(copy);
                 self.external_stylesheets.push((order_idx, Rc::clone(&rc)));
-                rt.view.sources.external.push((order_idx, rc));
+                rt.view.sources.push_external(order_idx, rc);
                 continue;
             }
             if self.js_enabled && Self::blocks_scripts(&rt, owner.0) {
@@ -4589,6 +4687,31 @@ impl Tab {
         for req in sprite_requests {
             self.spawn_net_task(req, NetResourceKind::SvgSprite);
         }
+        // The parser's connect hook queued every `<img>` already; sync scripts
+        // executed above may have queued more. Drain once instead of scanning
+        // `active_elements` a second time and selecting each image twice.
+        let mut image_nodes = Vec::new();
+        if let Some(js) = self.js.as_mut() {
+            let root = js.doc.root();
+            let (pending, overflow) = js.doc.take_pending_images();
+            image_nodes.extend(
+                pending
+                    .into_iter()
+                    .filter(|&nid| js.doc.composed_root(nid) == root),
+            );
+            if overflow {
+                for (nid, _) in js.doc.active_elements(self.js_enabled) {
+                    if js.doc.as_element(nid).is_some_and(|el| el.tag_name == "img") {
+                        image_nodes.push(nid);
+                    }
+                }
+            }
+            // Script attribute changes (`new Image().src`, `img.setAttribute`)
+            // are merged before deduplication and selected once.
+            image_nodes.extend(js.changed_images());
+        }
+        image_nodes.sort_unstable();
+        image_nodes.dedup();
         self.select_images(image_nodes);
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
@@ -5076,7 +5199,7 @@ impl Tab {
                                 self.external_stylesheets.push((order_idx, Rc::new(sheet)));
                                 self.external_stylesheets.sort_by_key(|(ord, _)| *ord);
                                 if let Some(js)=&mut self.js {
-                                    js.view.sources.external.clone_from(&self.external_stylesheets);
+                                    js.view.sources.set_external(&self.external_stylesheets);
                                     js.view.invalidate();
                                 }
                                 self.layout_deferrable = false;
@@ -7002,7 +7125,7 @@ impl Tab {
             self.dark_mode = dark_mode;
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
-            self.last_link_scan_gen = u64::MAX;
+            self.reset_scan_caches();
             self.bump_paint_epoch();
             self.needs_repaint = true;
             if dark_changed {
@@ -7038,7 +7161,7 @@ impl Tab {
             }
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
-            self.last_link_scan_gen = u64::MAX;
+            self.reset_scan_caches();
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
@@ -7840,10 +7963,10 @@ impl Tab {
         js.view.styles = Rc::default();
         let bounds_changed = if any_transform_changed {
             let moved = Rc::make_mut(tree).update_layers(&changed);
-            Rc::make_mut(tree).update_paint_styles(&changed);
+            Rc::make_mut(tree).update_paint_styles_pruned(&js.doc, &changed);
             moved
         } else {
-            Rc::make_mut(tree).update_paint_styles(&changed);
+            Rc::make_mut(tree).update_paint_styles_pruned(&js.doc, &changed);
             false
         };
         let styles_mut = Rc::make_mut(&mut self.styles);
@@ -7894,19 +8017,34 @@ impl Tab {
         // with the script runtime. The host now owns the only handle, so the
         // retained tree is patched in place without cloning.
         let mut pending_paint_flushed = false;
+        let mut pending_paint_stale = false;
         if let Some(js) = &mut self.js {
             if js.has_pending_paint_styles() {
                 if self.layout.is_some() {
-                    js.flush_pending_paint_styles(&mut self.layout);
-                    if !js.view.styles.is_empty() {
-                        self.styles = Rc::clone(&js.view.styles);
-                        js.view.layout_styles = Rc::downgrade(&self.styles);
+                    if js.flush_pending_paint_styles(&mut self.layout) {
+                        if !js.view.styles.is_empty() {
+                            self.styles = Rc::clone(&js.view.styles);
+                            js.view.layout_styles = Rc::downgrade(&self.styles);
+                        }
+                        pending_paint_flushed = true;
+                    } else {
+                        // Deferred patches were computed for another
+                        // document/layout tree and were dropped: force a fresh
+                        // style/layout pass instead of keeping stale styles.
+                        pending_paint_stale = true;
                     }
-                    pending_paint_flushed = true;
                 } else {
                     js.clear_pending_paint_styles();
                 }
             }
+        }
+        if pending_paint_stale {
+            self.needs_style_and_layout = true;
+            self.layout_deferrable = false;
+            self.needs_repaint = true;
+            // The view dropped its retained tree together with the stale
+            // patches; drop the host handle so the full rebuild starts clean.
+            self.layout = None;
         }
         if pending_paint_flushed {
             self.bump_paint_epoch();
@@ -7929,6 +8067,9 @@ impl Tab {
             }
         }
         // Select sources now. The initial media queue opens after painting.
+        // `scan_eager_images` also re-scans every `<img>` when the media
+        // viewport (resize/zoom/theme/motion) or document epoch changed, so
+        // responsive `<picture><source media>` picks happen before layout.
         self.scan_eager_images();
         let Some(js) = &mut self.js else {
             return;
@@ -7943,7 +8084,7 @@ impl Tab {
 
         let style_t0 = std::time::Instant::now();
         // Re-collect live `<style>` and `<link rel="stylesheet">` tags in exact DOM document order!
-        js.view.sources.external.clone_from(&self.external_stylesheets);
+        js.view.sources.set_external(&self.external_stylesheets);
         let css_vp = MediaViewport {
             width: (self.viewport_w / self.zoom).max(120.0),
             height: (self.viewport_h / self.zoom).max(120.0),
@@ -8241,13 +8382,12 @@ impl Tab {
         // Scan DOM for dynamically inserted `<img>`, `<object>`, and `<script src>` elements
         let mut pending_img_fetches: Vec<(String, Url)> = Vec::new();
         let mut pending_sprites = Vec::new();
-        let mut image_nodes = Vec::new();
         for (nid,_) in js.doc.active_elements(self.js_enabled) {
             let Some(el) = js.doc.as_element(nid) else {
                 continue;
             };
             match el.tag_name.as_str() {
-                "img" => image_nodes.push(nid),
+                "img" => {}
                 "input"
                     if el
                         .get_attr("type")
@@ -8561,7 +8701,10 @@ impl Tab {
             ));
             self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
-        self.select_images(image_nodes);
+        // `scan_eager_images` already selected every affected `<img>`
+        // (including responsive `<picture><source media>` picks when the media
+        // viewport changed) before style/layout; no post-layout full pass is
+        // needed.
         self.font_set.clear_coalesced();
         self.nearby_images();
         self.sync_rendered_image_animations(std::time::Instant::now());
@@ -16565,6 +16708,259 @@ mod scroll_blit_tests {
         for r in &rows {
             let row = r.y as u32;
             assert!(spans.iter().any(|&(a, b)| a <= row && row < b), "row {row} dropped");
+        }
+    }
+
+    #[test]
+    fn media_scan_keys_follow_theme_motion_epoch_picture_and_preload() {
+        const LIGHT: &str =
+            "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+        const DARK: &str =
+            "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+        const CALM: &str =
+            "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://scan.example/page").unwrap();
+        let html = format!(
+            r#"<!doctype html><body style="margin:0">
+                <picture>
+                    <source media="(prefers-color-scheme: dark)" srcset="{DARK}">
+                    <source media="(prefers-reduced-motion: reduce)" srcset="{CALM}">
+                    <img id="p" src="{LIGHT}">
+                </picture>
+                <link id="pre" rel="preload" as="style" media="(prefers-color-scheme: dark)" href="data:text/css,body%7Bcolor%3Ared%7D">
+                <link id="prem" rel="preload" as="style" media="(prefers-reduced-motion: reduce)" href="data:text/css,body%7Bcolor%3Ablue%7D">
+            </body>"#
+        );
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 420., 320.);
+        tab.dark_mode = false;
+        tab.reduced_motion = false;
+        tab.install_html_document(url, html, None, None, &mut storage);
+        tab.js.as_mut().unwrap().initialize_reduced_motion(false);
+        tab.scan_eager_images();
+        let img = tab.doc().unwrap().get_element_by_id("p").unwrap();
+        let pre = tab.doc().unwrap().get_element_by_id("pre").unwrap();
+        let prem = tab.doc().unwrap().get_element_by_id("prem").unwrap();
+        let selected = |tab: &Tab| {
+            tab.js
+                .as_ref()
+                .and_then(|js| js.doc.image_sources.get(&img))
+                .map(|s| s.key().to_owned())
+        };
+        assert_eq!(selected(&tab).as_deref(), Some(LIGHT));
+        let light_key = tab.last_eager_image_scan.expect("scan key recorded");
+        // Repeat scan with unchanged inputs must keep the same key (early return).
+        tab.scan_eager_images();
+        assert_eq!(tab.last_eager_image_scan, Some(light_key));
+        // Light theme: the dark-media preload link does not match yet.
+        tab.scan_dynamic_links();
+        assert!(!tab.preload_links.contains_key(&pre));
+        // `link_media_matches` feeds the same theme/motion viewport as the scan.
+        // Probe it with a detached element as well.
+        let probe = tab
+            .js
+            .as_mut()
+            .unwrap()
+            .doc
+            .create_element(
+                "link",
+                ferrum_html::Namespace::Html,
+                vec![(
+                    "media".to_string(),
+                    "(prefers-color-scheme: dark)".to_string(),
+                )],
+            );
+        let probe_el = tab.doc().unwrap().as_element(probe).unwrap().clone();
+        assert!(!tab.link_media_matches(&probe_el));
+        let probe_motion = tab
+            .js
+            .as_mut()
+            .unwrap()
+            .doc
+            .create_element(
+                "link",
+                ferrum_html::Namespace::Html,
+                vec![(
+                    "media".to_string(),
+                    "(prefers-reduced-motion: reduce)".to_string(),
+                )],
+            );
+        let probe_motion_el = tab.doc().unwrap().as_element(probe_motion).unwrap().clone();
+        assert!(!tab.link_media_matches(&probe_motion_el));
+
+        // In-process theme toggle invalidates both scan caches via set_dark_mode.
+        tab.change_theme(true);
+        assert!(tab.last_eager_image_scan.is_none());
+        assert!(tab.last_link_scan.is_none());
+        assert!(
+            tab.link_media_matches(&probe_el),
+            "theme switch must reach <link media> matching"
+        );
+        tab.scan_eager_images();
+        tab.scan_dynamic_links();
+        assert_eq!(selected(&tab).as_deref(), Some(DARK));
+        assert_ne!(tab.last_eager_image_scan, Some(light_key));
+        assert!(
+            tab.preload_links.contains_key(&pre),
+            "dark preload link must match after theme switch"
+        );
+
+        // Motion preference switch selects the reduced-motion <source>.
+        tab.change_theme(false);
+        tab.scan_eager_images();
+        assert_eq!(selected(&tab).as_deref(), Some(LIGHT));
+        tab.set_reduced_motion(true);
+        assert!(tab.last_eager_image_scan.is_none());
+        assert!(tab.last_link_scan.is_none());
+        tab.scan_eager_images();
+        assert_eq!(selected(&tab).as_deref(), Some(CALM));
+        assert!(
+            tab.link_media_matches(&probe_motion_el),
+            "reduced-motion switch must reach <link media> matching"
+        );
+        tab.scan_dynamic_links();
+        assert!(
+            tab.preload_links.contains_key(&prem),
+            "reduced-motion preload link must match after motion switch"
+        );
+
+        // OS-level reduced-motion updates `js.reduced_motion` directly; the key
+        // must still notice without any explicit cache reset.
+        tab.set_reduced_motion(false);
+        tab.scan_eager_images();
+        tab.scan_dynamic_links();
+        assert_eq!(selected(&tab).as_deref(), Some(LIGHT));
+        let before_os = tab.last_eager_image_scan;
+        let before_os_link = tab.last_link_scan;
+        tab.js.as_mut().unwrap().reduced_motion = true;
+        tab.scan_eager_images();
+        tab.scan_dynamic_links();
+        assert_ne!(tab.last_eager_image_scan, before_os);
+        assert_ne!(tab.last_link_scan, before_os_link);
+        assert_eq!(selected(&tab).as_deref(), Some(CALM));
+
+        // Navigation/document epoch replacement invalidates via the key.
+        let before_epoch = tab.last_eager_image_scan;
+        let before_epoch_link = tab.last_link_scan;
+        tab.js.as_mut().unwrap().doc.reepoch();
+        tab.scan_eager_images();
+        tab.scan_dynamic_links();
+        assert_ne!(tab.last_eager_image_scan, before_epoch);
+        assert_ne!(tab.last_link_scan, before_epoch_link);
+
+        // Viewport/zoom resets keep both caches explicitly invalidated too.
+        tab.set_viewport(500., 360., false);
+        assert!(tab.last_eager_image_scan.is_none());
+        assert!(tab.last_link_scan.is_none());
+        tab.set_zoom(1.5);
+        assert!(tab.last_eager_image_scan.is_none());
+        assert!(tab.last_link_scan.is_none());
+    }
+
+    #[test]
+    fn media_scan_keys_follow_theme_and_motion_in_child_frame() {
+        const LIGHT: &str =
+            "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+        const DARK: &str =
+            "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+        const CALM: &str =
+            "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://frame-scan.example/parent").unwrap();
+        let child_html = format!(
+            r#"<!doctype html><body style='margin:0'><picture><source media='(prefers-color-scheme: dark)' srcset='{DARK}'><source media='(prefers-reduced-motion: reduce)' srcset='{CALM}'><img id='cp' src='{LIGHT}'></picture><link id='cpre' rel='preload' as='style' media='(prefers-color-scheme: dark)' href='data:text/css,body%7Bcolor%3Ared%7D'></body>"#
+        );
+        let html = format!(
+            r#"<!doctype html><body style="margin:0"><iframe id="f" srcdoc="{child_html}"></iframe></body>"#
+        );
+        let mut tab = Tab::empty(2, url.clone(), HttpClient::new(), &storage, 420., 320.);
+        tab.dark_mode = false;
+        tab.reduced_motion = false;
+        tab.install_html_document(url, html, None, None, &mut storage);
+        for _ in 0..10 {
+            if tab
+                .frames
+                .child_tabs()
+                .any(|c| c.doc().and_then(|d| d.get_element_by_id("cp")).is_some())
+            {
+                break;
+            }
+            tab.tick(&mut storage);
+        }
+        let selected = |tab: &Tab, img: NodeId| {
+            tab.js
+                .as_ref()
+                .and_then(|js| js.doc.image_sources.get(&img))
+                .map(|s| s.key().to_owned())
+        };
+        let child_img = {
+            let child = tab
+                .frames
+                .child_tabs_mut()
+                .find(|c| c.doc().and_then(|d| d.get_element_by_id("cp")).is_some())
+                .expect("child iframe with picture");
+            child.dark_mode = false;
+            child.reduced_motion = false;
+            child.js.as_mut().unwrap().initialize_reduced_motion(false);
+            let img = child.doc().unwrap().get_element_by_id("cp").unwrap();
+            let pre = child.doc().unwrap().get_element_by_id("cpre").unwrap();
+            child.scan_eager_images();
+            child.scan_dynamic_links();
+            assert_eq!(selected(child, img).as_deref(), Some(LIGHT));
+            assert!(!child.preload_links.contains_key(&pre));
+            assert!(child.last_eager_image_scan.is_some());
+            assert!(child.last_link_scan.is_some());
+            img
+        };
+
+        // In-process theme change propagates to the child frame and its scan
+        // caches are invalidated there as well.
+        tab.change_theme(true);
+        {
+            let child = tab
+                .frames
+                .child_tabs_mut()
+                .find(|c| c.doc().and_then(|d| d.get_element_by_id("cp")).is_some())
+                .expect("child tab");
+            assert!(child.dark_mode);
+            assert!(child.js.as_ref().unwrap().dark_mode);
+            assert!(child.last_eager_image_scan.is_none());
+            assert!(child.last_link_scan.is_none());
+            child.scan_eager_images();
+            child.scan_dynamic_links();
+            let pre = child.doc().unwrap().get_element_by_id("cpre").unwrap();
+            assert_eq!(selected(child, child_img).as_deref(), Some(DARK));
+            assert!(child.preload_links.contains_key(&pre));
+        }
+
+        tab.change_theme(false);
+        {
+            let child = tab
+                .frames
+                .child_tabs_mut()
+                .find(|c| c.doc().and_then(|d| d.get_element_by_id("cp")).is_some())
+                .expect("child tab");
+            assert!(!child.dark_mode);
+            assert!(child.last_eager_image_scan.is_none());
+            child.scan_eager_images();
+            assert_eq!(selected(child, child_img).as_deref(), Some(LIGHT));
+        }
+
+        // Motion preference changes propagate as well and select the
+        // reduced-motion picture source in the child.
+        tab.set_reduced_motion(true);
+        {
+            let child = tab
+                .frames
+                .child_tabs_mut()
+                .find(|c| c.doc().and_then(|d| d.get_element_by_id("cp")).is_some())
+                .expect("child tab");
+            assert!(child.reduced_motion);
+            assert!(child.js.as_ref().unwrap().reduced_motion);
+            assert!(child.last_eager_image_scan.is_none());
+            assert!(child.last_link_scan.is_none());
+            child.scan_eager_images();
+            assert_eq!(selected(child, child_img).as_deref(), Some(CALM));
         }
     }
 }

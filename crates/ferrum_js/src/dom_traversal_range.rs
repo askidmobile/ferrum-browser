@@ -34,6 +34,75 @@ pub struct RangeState {
     pub start_offset: usize,
     pub end_container: NodeId,
     pub end_offset: usize,
+    /// True when this slot is on `JsRuntime::free_ranges` and holds no live
+    /// range. Hot mutation hooks check the flag instead of scanning the
+    /// free list.
+    pub released: bool,
+}
+
+impl RangeState {
+    #[inline]
+    pub fn new(
+        start_container: NodeId,
+        start_offset: usize,
+        end_container: NodeId,
+        end_offset: usize,
+    ) -> Self {
+        Self {
+            start_container,
+            start_offset,
+            end_container,
+            end_offset,
+            released: false,
+        }
+    }
+
+    /// Storage written into a released slot. `released` is authoritative;
+    /// the rest only keeps the DOM arena collection from pinning nodes.
+    pub(crate) const RELEASED: Self = Self {
+        start_container: NodeId::ROOT,
+        start_offset: 0,
+        end_container: NodeId::ROOT,
+        end_offset: 0,
+        released: true,
+    };
+}
+
+/// Reserves a slot in `JsRuntime::ranges`, reusing a released one when any.
+/// Stale free-list entries above the trimmed length are skipped in O(1).
+pub(crate) fn alloc_range(rt: &mut JsRuntime, state: RangeState) -> usize {
+    while let Some(idx) = rt.free_ranges.pop() {
+        if idx < rt.ranges.len() && rt.ranges[idx].released {
+            rt.ranges[idx] = state;
+            return idx;
+        }
+    }
+    let idx = rt.ranges.len();
+    rt.ranges.push(state);
+    idx
+}
+
+/// `true` while any JS `Range` wrapper still references this slot, so its
+/// value is observable and must neither change underneath script nor be
+/// handed to another range.
+pub(crate) fn range_slot_exposed(rt: &JsRuntime, idx: usize) -> bool {
+    rt.range_wrappers.get(&idx).is_some_and(|ids| !ids.is_empty())
+}
+
+/// Releases an unused range slot so later ranges can reuse it instead of
+/// growing `JsRuntime::ranges` without bound.
+pub(crate) fn release_range(rt: &mut JsRuntime, idx: usize) {
+    if idx >= rt.ranges.len() || rt.ranges[idx].released || range_slot_exposed(rt, idx) {
+        return;
+    }
+    rt.ranges[idx] = RangeState::RELEASED;
+    rt.free_ranges.push(idx);
+    // Drop trailing released slots so the vector only spans live ranges.
+    // Their free-list entries stay as lazy holes that `alloc_range` skips
+    // whenever the index is no longer inside `ranges`.
+    while rt.ranges.last().is_some_and(|r| r.released) {
+        rt.ranges.pop();
+    }
 }
 
 // ============================================================================
@@ -234,6 +303,9 @@ pub fn notify_dom_pre_remove(rt: &mut JsRuntime, node: NodeId) {
     // 2. WHATWG DOM §5.5 Live Range pre-removing steps
     let mut changed = Vec::new();
     for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
+        if r.released {
+            continue;
+        }
         let mut moved = false;
         if is_inclusive_ancestor(&rt.doc, node, r.start_container) {
             if r.start_container != parent || r.start_offset != idx {
@@ -268,6 +340,9 @@ pub fn notify_dom_pre_remove(rt: &mut JsRuntime, node: NodeId) {
 pub fn notify_dom_post_insert(rt: &mut JsRuntime, parent: NodeId, idx: usize) {
     let mut changed = Vec::new();
     for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
+        if r.released {
+            continue;
+        }
         let mut moved = false;
         if r.start_container == parent && r.start_offset > idx {
             r.start_offset += 1;
@@ -302,6 +377,9 @@ pub fn notify_character_data_replace(
     let end = offset.saturating_add(count);
     let mut changed = Vec::new();
     for (range_idx, r) in rt.ranges.iter_mut().enumerate() {
+        if r.released {
+            continue;
+        }
         let mut moved = false;
         if r.start_container == node {
             if r.start_offset > offset && r.start_offset <= end {
@@ -710,19 +788,15 @@ fn tw_next_node(rt: &mut JsRuntime, idx: usize) -> Result<JsVal, JsVal> {
 // ============================================================================
 
 pub fn create_range(rt: &mut JsRuntime, doc_node: NodeId) -> JsVal {
-    let idx = rt.ranges.len();
-    rt.ranges.push(RangeState {
-        start_container: doc_node,
-        start_offset: 0,
-        end_container: doc_node,
-        end_offset: 0,
-    });
+    let idx = alloc_range(rt, RangeState::new(doc_node, 0, doc_node, 0));
     wrap_range(rt, idx)
 }
 
 fn wrap_range(rt: &mut JsRuntime, idx: usize) -> JsVal {
     let proto = rt.dom_interfaces["Range"];
-    JsVal::Object(rt.alloc_obj(Some(proto), ObjectKind::DomRange(idx)))
+    let produced = rt.alloc_obj(Some(proto), ObjectKind::DomRange(idx));
+    rt.range_wrappers.entry(idx).or_default().push(produced);
+    JsVal::Object(produced)
 }
 
 pub(crate) fn wrap_range_index(rt: &mut JsRuntime, idx: usize) -> JsVal {
@@ -837,12 +911,7 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
             return Err(throw_dom_exception(rt, 24, "INVALID_NODE_TYPE_ERR"));
         };
         let before = rt.ranges[idx].clone();
-        rt.ranges[idx] = RangeState {
-            start_container: p,
-            start_offset: ci,
-            end_container: p,
-            end_offset: ci + 1,
-        };
+        rt.ranges[idx] = RangeState::new(p, ci, p, ci + 1);
         if rt.ranges[idx] != before {
             crate::selection::notify_range_changed(rt, idx);
         }
@@ -858,12 +927,7 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         }
         let len = node_length(&rt.doc, node);
         let before = rt.ranges[idx].clone();
-        rt.ranges[idx] = RangeState {
-            start_container: node,
-            start_offset: 0,
-            end_container: node,
-            end_offset: len,
-        };
+        rt.ranges[idx] = RangeState::new(node, 0, node, len);
         if rt.ranges[idx] != before {
             crate::selection::notify_range_changed(rt, idx);
         }
@@ -892,8 +956,7 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
     rt.set_native_method(obj, "cloneRange", |rt, this, _| {
         let idx = get_range_idx(rt, &this)?;
         let cloned = rt.ranges[idx].clone();
-        let new_idx = rt.ranges.len();
-        rt.ranges.push(cloned);
+        let new_idx = alloc_range(rt, cloned);
         Ok(wrap_range(rt, new_idx))
     });
     rt.set_native_method(obj, "comparePoint", |rt, this, args| {
@@ -901,16 +964,16 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         let Some(node) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
             return Err(rt.throw_str("TypeError: expected Node"));
         };
+        let r = rt.ranges[idx].clone();
+        if rt.doc.tree_root(node) != rt.doc.tree_root(r.start_container) {
+            return Err(throw_dom_exception(rt, 4, "WrongDocumentError"));
+        }
         if matches!(rt.doc.nodes[node.0].kind, NodeKind::Doctype(_)) {
             return Err(throw_dom_exception(rt, 24, "InvalidNodeTypeError"));
         }
         let offset = args.get(1).map(JsVal::to_u32).unwrap_or(0) as usize;
         if offset > node_length(&rt.doc, node) {
             return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
-        }
-        let r = rt.ranges[idx].clone();
-        if rt.doc.tree_root(node) != rt.doc.tree_root(r.start_container) {
-            return Err(throw_dom_exception(rt, 4, "WrongDocumentError"));
         }
         let to_start = compare_points(&rt.doc, node, offset, r.start_container, r.start_offset)
             .ok_or_else(|| throw_dom_exception(rt, 4, "WrongDocumentError"))?;
@@ -929,6 +992,9 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         let r = rt.ranges[idx].clone();
         if rt.doc.tree_root(node) != rt.doc.tree_root(r.start_container) {
             return Ok(JsVal::Bool(false));
+        }
+        if matches!(rt.doc.nodes[node.0].kind, NodeKind::Doctype(_)) {
+            return Err(throw_dom_exception(rt, 24, "InvalidNodeTypeError"));
         }
         let offset = args.get(1).map(JsVal::to_u32).unwrap_or(0) as usize;
         if offset > node_length(&rt.doc, node) {
@@ -1405,12 +1471,7 @@ fn range_surround_contents(rt: &mut JsRuntime, idx: usize, new_parent: NodeId) -
         crate::web_apis::process_connected_nodes(rt, c);
     }
     if let Some((p, ci)) = child_index_in_parent(&rt.doc, new_parent) {
-        rt.ranges[idx] = RangeState {
-            start_container: p,
-            start_offset: ci,
-            end_container: p,
-            end_offset: ci + 1,
-        };
+        rt.ranges[idx] = RangeState::new(p, ci, p, ci + 1);
     }
     Ok(())
 }
@@ -1632,21 +1693,15 @@ fn range_clone_or_extract(
             _ => {
                 let fp_clone = rt.doc.clone_node(fp, false);
                 rt.doc.append_child(frag, fp_clone);
-                // Temporary live range for the recursion. It must not stay in
-                // `rt.ranges`: every DOM mutation walks that table, and a leaked
-                // entry would also keep nodes alive. `truncate` also removes any
-                // nested temporaries if a recursive call bailed out early.
-                let sub_idx = rt.ranges.len();
                 let fp_len = node_length(&rt.doc, fp);
-                rt.ranges.push(RangeState {
-                    start_container: original_start,
-                    start_offset: original_start_off,
-                    end_container: fp,
-                    end_offset: fp_len,
-                });
-                let sub = range_clone_or_extract(rt, sub_idx, extract);
-                rt.ranges.truncate(sub_idx);
-                for c in rt.doc.children(sub?) {
+                let sub_idx = alloc_range(
+                    rt,
+                    RangeState::new(original_start, original_start_off, fp, fp_len),
+                );
+                let sub_frag = range_clone_or_extract(rt, sub_idx, extract);
+                release_range(rt, sub_idx);
+                let sub_frag = sub_frag?;
+                for c in rt.doc.children(sub_frag) {
                     rt.doc.append_child(fp_clone, c);
                 }
             }
@@ -1701,16 +1756,14 @@ fn range_clone_or_extract(
             _ => {
                 let lp_clone = rt.doc.clone_node(lp, false);
                 rt.doc.append_child(frag, lp_clone);
-                let sub_idx = rt.ranges.len();
-                rt.ranges.push(RangeState {
-                    start_container: lp,
-                    start_offset: 0,
-                    end_container: original_end,
-                    end_offset: original_end_off,
-                });
-                let sub = range_clone_or_extract(rt, sub_idx, extract);
-                rt.ranges.truncate(sub_idx);
-                for c in rt.doc.children(sub?) {
+                let sub_idx = alloc_range(
+                    rt,
+                    RangeState::new(lp, 0, original_end, original_end_off),
+                );
+                let sub_frag = range_clone_or_extract(rt, sub_idx, extract);
+                release_range(rt, sub_idx);
+                let sub_frag = sub_frag?;
+                for c in rt.doc.children(sub_frag) {
                     rt.doc.append_child(lp_clone, c);
                 }
             }
@@ -1718,12 +1771,7 @@ fn range_clone_or_extract(
     }
 
     if extract {
-        rt.ranges[idx] = RangeState {
-            start_container: new_node,
-            start_offset: new_off,
-            end_container: new_node,
-            end_offset: new_off,
-        };
+        rt.ranges[idx] = RangeState::new(new_node, new_off, new_node, new_off);
         rt.dom_mutated = true;
     }
 
