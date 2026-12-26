@@ -8309,7 +8309,7 @@ mod tests {
     /// bits of existing anchors, so a later DOM mutation invalidates them.
     #[test]
     fn appended_has_sheet_refreshes_cached_relation_bits() {
-        let doc = parse_html(
+        let mut doc = parse_html(
             "<!doctype html><html><body>\
              <div id='box' class='box'><span id='flag' class='flag'></span></div>\
              <div id='other'>o</div></body></html>",
