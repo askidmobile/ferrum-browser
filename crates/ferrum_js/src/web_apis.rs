@@ -2897,6 +2897,7 @@ fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
         rt.realms.mark_lifecycle_open(realm);
         if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
             rt.heap[doc_obj.0].props.remove("@@no_quirks_blank");
+            rt.doc.set_no_quirks_blank(doc_nid, false);
             rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
         }
     }
@@ -6471,53 +6472,7 @@ pub(crate) fn document_compat_mode(
     doc_root: NodeId,
     content_type: &str,
 ) -> &'static str {
-    if content_type.to_ascii_lowercase().contains("xml") {
-        return "CSS1Compat";
-    }
-    let children = doc.children(doc_root);
-    // Standalone SVG documents render in standards mode even without a DOCTYPE.
-    if children.iter().any(|&c| {
-        doc.as_element(c)
-            .is_some_and(|el| el.namespace == Namespace::Svg)
-    }) {
-        return "CSS1Compat";
-    }
-    let Some((name, public_id, system_id)) = children.iter().find_map(|&c| {
-        if let NodeKind::Doctype(dt) = &doc.nodes[c.0].kind {
-            Some((
-                dt.name.as_str(),
-                dt.public_id.as_str(),
-                dt.system_id.as_str(),
-            ))
-        } else {
-            None
-        }
-    }) else {
-        return "BackCompat";
-    };
-    if !name.eq_ignore_ascii_case("html") {
-        return "BackCompat";
-    }
-    let pub_low = public_id.trim().to_ascii_lowercase();
-    if pub_low.is_empty() {
-        return "CSS1Compat";
-    }
-    let sys_empty = system_id.trim().is_empty();
-    if (pub_low.contains("html 4.01 transitional") || pub_low.contains("html 4.01 frameset"))
-        && sys_empty
-    {
-        return "BackCompat";
-    }
-    if pub_low.contains("html 4.0 transitional")
-        || pub_low.contains("html 4.0 frameset")
-        || pub_low.contains("html 3.")
-        || pub_low.contains("html 2.")
-        || pub_low.contains("html level")
-        || pub_low == "html"
-    {
-        return "BackCompat";
-    }
-    "CSS1Compat"
+    doc.compat_mode(doc_root, content_type).as_str()
 }
 
 pub(crate) fn wrap_constructed_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
@@ -6989,14 +6944,6 @@ pub fn get_dom_node_prop(
                 return Some(Ok(JsVal::str(rt.doc.doc_content_type(nid))));
             }
             "compatMode" => {
-                if rt
-                    .dom_wrappers
-                    .get(&nid)
-                    .and_then(|&o| rt.get_hidden(o, "@@no_quirks_blank"))
-                    .is_some()
-                {
-                    return Some(Ok(JsVal::str("CSS1Compat")));
-                }
                 let ct = rt.doc.doc_content_type(nid);
                 return Some(Ok(JsVal::str(document_compat_mode(&rt.doc, nid, ct))));
             }

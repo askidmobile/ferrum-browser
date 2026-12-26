@@ -27,7 +27,7 @@ fn contains_sibling_fn(value: &str) -> bool {
     contains_ascii_ci(value, "sibling-index") || contains_ascii_ci(value, "sibling-count")
 }
 
-use ferrum_html::{Document, NodeId, NodeKind};
+use ferrum_html::{CompatMode, Document, NodeId, NodeKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -1525,51 +1525,6 @@ fn ua_stylesheet() -> &'static Stylesheet {
     UA.get_or_init(|| parse_stylesheet(USER_AGENT_CSS))
 }
 
-/// Mirrors `document_compat_mode` in `ferrum_js`: a document without a valid
-/// standards DOCTYPE renders in quirks mode.
-fn document_is_quirks(doc: &Document) -> bool {
-    let children = doc.children(doc.root());
-    // Standalone SVG documents render in standards mode even without a DOCTYPE.
-    if children.iter().any(|&c| {
-        doc.as_element(c)
-            .is_some_and(|el| el.namespace == ferrum_html::Namespace::Svg)
-    }) {
-        return false;
-    }
-    let Some((name, public_id, system_id)) = children.iter().find_map(|&c| {
-        if let NodeKind::Doctype(dt) = &doc.nodes[c.0].kind {
-            Some((
-                dt.name.as_str(),
-                dt.public_id.as_str(),
-                dt.system_id.as_str(),
-            ))
-        } else {
-            None
-        }
-    }) else {
-        return true;
-    };
-    if !name.eq_ignore_ascii_case("html") {
-        return true;
-    }
-    let pub_low = public_id.trim().to_ascii_lowercase();
-    if pub_low.is_empty() {
-        return false;
-    }
-    let sys_empty = system_id.trim().is_empty();
-    if (pub_low.contains("html 4.01 transitional") || pub_low.contains("html 4.01 frameset"))
-        && sys_empty
-    {
-        return true;
-    }
-    pub_low.contains("html 4.0 transitional")
-        || pub_low.contains("html 4.0 frameset")
-        || pub_low.contains("html 3.")
-        || pub_low.contains("html 2.")
-        || pub_low.contains("html level")
-        || pub_low == "html"
-}
-
 mod filter;
 mod layers;
 mod wide;
@@ -1887,6 +1842,7 @@ pub fn compute_subtree_styles<'a>(
 
     let sheets: Vec<_> = std::iter::once(ua_stylesheet()).chain(author_sheets).collect();
     let rule_index = RuleIndex::build(&sheets, viewport);
+    let compat_mode = doc.compat_mode(doc_root, doc.doc_content_type(doc_root));
     let filter_tree = doc_root == doc.root() && !doc.has_shadow_trees();
     let empty_sizes = HashMap::new();
     let mut containers = crate::container::Context::new(&empty_sizes, viewport);
@@ -1945,6 +1901,7 @@ pub fn compute_subtree_styles<'a>(
             &mut cand_buf,
             &sheets,
             &containers,
+            compat_mode,
         );
         adjust_box(doc, node, node == html_id, is_item, is_inlinify, viewport, &mut style);
         let next_items = matches!(
@@ -2067,6 +2024,7 @@ fn compute_element_style_with_lookup(
     chain.reverse();
 
     let filter_tree = doc_root == doc.root() && !doc.has_shadow_trees();
+    let compat_mode = doc.compat_mode(doc_root, doc.doc_content_type(doc_root));
     let mut containers = crate::container::Context::new(sizes, viewport);
     let mut cand_buf = Vec::with_capacity(64);
     let mut parent_style = ComputedStyle::default();
@@ -2103,6 +2061,7 @@ fn compute_element_style_with_lookup(
                 &mut cand_buf,
                 sheets,
                 &containers,
+                compat_mode,
             );
             adjust_box(doc, node, is_root_html, item, inlinify, viewport, &mut computed);
             computed
@@ -2352,6 +2311,62 @@ pub(crate) fn can_patch_inherited_color(st: &ComputedStyle) -> bool {
         && st.background_color.a == 0
 }
 
+/// Collects cascaded declarations from `rules` into `matched`. A free
+/// function keeps the sheet lifetime explicit: a closure capturing `sheets`
+/// would infer a higher-ranked/escaping lifetime for pushed `MatchedDecl`s.
+/// `matched` may also hold local (presentational/inline) declarations borrowed
+/// for a shorter lifetime, hence the separate `'m` with `'s: 'm`.
+#[allow(clippy::too_many_arguments)]
+fn append_rule_candidates<'s, 'm>(
+    doc: &Document,
+    matched: &mut Vec<MatchedDecl<'m>>,
+    rules: &[&IndexedRule],
+    selector_node: NodeId,
+    host: Option<NodeId>,
+    projected: Option<NodeId>,
+    normal: u8,
+    important: u8,
+    filter: Filter,
+    sheets: &[&'s Stylesheet],
+    root_font_size: &mut f32,
+    interaction: &InteractionState,
+    containers: &crate::container::Context<'_>,
+) where
+    's: 'm,
+{
+    for ir in rules {
+        if !filter.permits(ir.filter) {continue;}
+        let sheet: &'s Stylesheet = sheets[ir.sheet as usize];
+        let rule = &sheet.rules[ir.rule as usize];
+        let selector = &rule.selectors[ir.selector as usize];
+        let matches = if let Some(limit) = rule.scope_limit {
+            crate::selector::matches_limited_scope(
+                doc, selector_node, selector, interaction, host, projected,
+                sheet, limit,
+            )
+        } else {
+            matches_scoped(doc, selector_node, selector, interaction, host, projected)
+        };
+        if !matches {
+            continue;
+        }
+        if !rule.containers.iter().all(|q| containers.matches(q, *root_font_size)) {
+            continue;
+        }
+        for (di, d) in rule.declarations.iter().enumerate() {
+            let origin = if ir.sheet == 0 { 0 } else if d.important { important } else { normal };
+            let layer = if d.important { u32::MAX - ir.layer } else { ir.layer };
+            matched.push(MatchedDecl {
+                key: (origin, u8::from(d.important), 0, layer, selector.specificity,
+                      ir.source_order, di as u16),
+                normal_layer: (if ir.sheet == 0 { 0 } else { normal }, ir.layer),
+                decl: d,
+                pseudo_el: selector.pseudo_element,
+            });
+        }
+    }
+}
+
 /// Computes the cascaded style for a single element from the rule index.
 fn compute_node<'a, 'b>(
     doc: &Document,
@@ -2366,6 +2381,7 @@ fn compute_node<'a, 'b>(
     cand_buf: &mut Vec<&'b IndexedRule>,
     sheets: &[&'a Stylesheet],
     containers: &crate::container::Context<'_>,
+    compat_mode: CompatMode,
 ) -> ComputedStyle {
     let Some(el) = doc.as_element(node) else {
         return ComputedStyle::inherit_from(parent_style);
@@ -2388,38 +2404,6 @@ fn compute_node<'a, 'b>(
     // UA rules apply in all trees. Author rules stay in their tree, with
     // explicit, separately indexed paths for hosts, slots and named parts.
     // Encapsulation precedes specificity (and reverses for !important).
-    let apply = |matched, rules: &[&IndexedRule], selector_node, host, projected, normal, important| {
-        for ir in rules {
-            if !filter.permits(ir.filter) {continue;}
-            let rule = &sheets[ir.sheet as usize].rules[ir.rule as usize];
-            let selector = &rule.selectors[ir.selector as usize];
-            let matches = if let Some(limit) = rule.scope_limit {
-                crate::selector::matches_limited_scope(
-                    doc, selector_node, selector, interaction, host, projected,
-                    sheets[ir.sheet as usize], limit,
-                )
-            } else {
-                matches_scoped(doc, selector_node, selector, interaction, host, projected)
-            };
-            if !matches {
-                continue;
-            }
-            if !rule.containers.iter().all(|q| containers.matches(q, *root_font_size)) {
-                continue;
-            }
-            for (di, d) in rule.declarations.iter().enumerate() {
-                let origin = if ir.sheet == 0 { 0 } else if d.important { important } else { normal };
-                let layer = if d.important { u32::MAX - ir.layer } else { ir.layer };
-                matched.push(MatchedDecl {
-                    key: (origin, u8::from(d.important), 0, layer, selector.specificity,
-                          ir.source_order, di as u16),
-                    normal_layer: (if ir.sheet == 0 { 0 } else { normal }, ir.layer),
-                    decl: d,
-                    pseudo_el: selector.pseudo_element,
-                });
-            }
-        }
-    };
     let scope = doc.shadow_scope(node);
     let host = scope.and_then(|id|doc.shadow(id)).map(|s|s.host);
     cand_buf.clear();
@@ -2427,7 +2411,47 @@ fn compute_node<'a, 'b>(
     if let Some(tree)=rule_index.for_tree(scope) {
         tree.local.collect_candidates(el,cand_buf);
     }
-    apply(&mut matched, cand_buf, node, host, None, 3, 7);
+    append_rule_candidates(
+        doc, &mut matched, cand_buf.as_slice(), node, host, None, 3, 7, filter, sheets,
+        root_font_size, interaction, containers,
+    );
+
+    if doc.has_shadow_trees() {
+        if let Some(id) = doc.shadow_root(node)
+            && let Some(tree) = rule_index.shadows.get(&id) {
+            cand_buf.clear();
+            cand_buf.extend(&tree.host);
+            append_rule_candidates(
+                doc, &mut matched, cand_buf.as_slice(), node, Some(node), None, 2, 9, filter,
+                sheets, root_font_size, interaction, containers,
+            );
+        }
+        if let Some(parent)=doc.nodes[node.0].parent
+            && let Some(root) = doc.shadow_root(parent)
+            && let Some(tree) = rule_index.shadows.get(&root)
+            && let Some(slot) = doc.assigned_slot(node)
+            && let Some(slot_el) = doc.as_element(slot) {
+            cand_buf.clear();
+            tree.slots.collect_candidates(slot_el,cand_buf);
+            append_rule_candidates(
+                doc, &mut matched, cand_buf.as_slice(), slot, Some(parent), Some(node), 2, 9,
+                filter, sheets, root_font_size, interaction, containers,
+            );
+        }
+        if el.get_attr("part").is_some() && let Some(host)=host
+            && let Some(host_el)=doc.as_element(host) {
+            let outer=doc.shadow_scope(host);
+            if let Some(tree)=rule_index.for_tree(outer){
+                cand_buf.clear();
+                tree.parts.collect_candidates(host_el,cand_buf);
+                let outer_host=outer.and_then(|root|doc.shadow(root)).map(|s|s.host);
+                append_rule_candidates(
+                    doc, &mut matched, cand_buf.as_slice(), host, outer_host, Some(node), 5, 6,
+                    filter, sheets, root_font_size, interaction, containers,
+                );
+            }
+        }
+    }
 
     // Quirks mode: Blink's quirks stylesheet has `table { text-align: start; }`
     // so `body { text-align: center }` is not inherited by table cells on
@@ -2435,7 +2459,7 @@ fn compute_node<'a, 'b>(
     // override this UA declaration through their higher origin rank.
     if el.namespace == ferrum_html::Namespace::Html
         && el.tag_name == "table"
-        && document_is_quirks(doc)
+        && compat_mode.is_quirks()
     {
         static QUIRKS_TABLE_TEXT_ALIGN: OnceLock<Declaration> = OnceLock::new();
         matched.push(MatchedDecl {
@@ -2448,34 +2472,6 @@ fn compute_node<'a, 'b>(
             }),
             pseudo_el: None,
         });
-    }
-
-    if doc.has_shadow_trees() {
-        if let Some(id) = doc.shadow_root(node)
-            && let Some(tree) = rule_index.shadows.get(&id) {
-            cand_buf.clear();
-            cand_buf.extend(&tree.host);
-            apply(&mut matched, cand_buf, node, Some(node), None, 2, 9);
-        }
-        if let Some(parent)=doc.nodes[node.0].parent
-            && let Some(root) = doc.shadow_root(parent)
-            && let Some(tree) = rule_index.shadows.get(&root)
-            && let Some(slot) = doc.assigned_slot(node)
-            && let Some(slot_el) = doc.as_element(slot) {
-            cand_buf.clear();
-            tree.slots.collect_candidates(slot_el,cand_buf);
-            apply(&mut matched, cand_buf, slot, Some(parent), Some(node), 2, 9);
-        }
-        if el.get_attr("part").is_some() && let Some(host)=host
-            && let Some(host_el)=doc.as_element(host) {
-            let outer=doc.shadow_scope(host);
-            if let Some(tree)=rule_index.for_tree(outer){
-                cand_buf.clear();
-                tree.parts.collect_candidates(host_el,cand_buf);
-                let outer_host=outer.and_then(|root|doc.shadow(root)).map(|s|s.host);
-                apply(&mut matched, cand_buf, host, outer_host, Some(node), 5, 6);
-            }
-        }
     }
 
     // 2. HTML presentational attributes
@@ -7458,6 +7454,7 @@ mod stacking_and_bg_tests {
             r#"<body style="text-align:center">
                 <table id="quirks"><tr><td id="quirks_cell">x</td></tr></table>
                 <table id="quirks_inline" style="text-align:right"><tr><td id="quirks_inline_cell">x</td></tr></table>
+                <table id="quirks_td_align"><tr><td id="quirks_td_align_cell" align="center">x</td></tr></table>
             </body>"#,
             "",
         );
@@ -7466,6 +7463,34 @@ mod stacking_and_bg_tests {
         assert_eq!(st("quirks_cell").text_align, TextAlign::Start);
         assert_eq!(st("quirks_inline").text_align, TextAlign::Right);
         assert_eq!(st("quirks_inline_cell").text_align, TextAlign::Right);
+        // Presentational `align` on a cell wins over the inherited quirks
+        // start value.
+        assert_eq!(st("quirks_td_align").text_align, TextAlign::Start);
+        assert_eq!(st("quirks_td_align_cell").text_align, TextAlign::WebkitCenter);
+
+        // Author normal/important declarations override the quirks UA rule.
+        let (doc, styles) = styles_for(
+            r#"<body style="text-align:center">
+                <table id="normal"><tr><td id="normal_cell">x</td></tr></table>
+                <table id="important" style="text-align:left !important"><tr><td id="important_cell">x</td></tr></table>
+            </body>"#,
+            "table { text-align: right; } table#normal { text-align: left; }",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("normal").text_align, TextAlign::Left);
+        assert_eq!(st("normal_cell").text_align, TextAlign::Left);
+        assert_eq!(st("important").text_align, TextAlign::Left);
+        assert_eq!(st("important_cell").text_align, TextAlign::Left);
+
+        let (doc, styles) = styles_for(
+            r#"<body style="text-align:center">
+                <table id="important_author" style="text-align:left"><tr><td id="important_author_cell">x</td></tr></table>
+            </body>"#,
+            "table { text-align: right !important; }",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("important_author").text_align, TextAlign::Right);
+        assert_eq!(st("important_author_cell").text_align, TextAlign::Right);
 
         let (doc, styles) = styles_for(
             r#"<!doctype html><html><body style="text-align:center">
@@ -7488,7 +7513,8 @@ mod stacking_and_bg_tests {
         assert_eq!(st("legacy").text_align, TextAlign::Start);
         assert_eq!(st("legacy_cell").text_align, TextAlign::Start);
 
-        // The system identifier switches the same doctype to standards mode.
+        // The system identifier switches the same doctype to limited quirks
+        // (standards for the table reset).
         let (doc, styles) = styles_for(
             r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd"><html><body style="text-align:center">
                 <table id="loose"><tr><td id="loose_cell">x</td></tr></table>
@@ -7497,5 +7523,101 @@ mod stacking_and_bg_tests {
         );
         let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
         assert_eq!(st("loose").text_align, TextAlign::Center);
+
+        // XHTML 1.0 Transitional is limited-quirks mode too.
+        let (doc, styles) = styles_for(
+            r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"><html><body style="text-align:center">
+                <table id="xhtml"><tr><td id="xhtml_cell">x</td></tr></table>
+            </body></html>"#,
+            "",
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("xhtml").text_align, TextAlign::Center);
+
+        // XML content types are standards even without a DOCTYPE.
+        let mut xml_doc = parse_html(
+            r#"<body style="text-align:center"><table id="xml"><tr><td id="xml_cell">x</td></tr></table></body>"#,
+        );
+        xml_doc.set_doc_meta(
+            xml_doc.root(),
+            "application/xml",
+            "about:blank",
+            false,
+            ferrum_html::DocWrapperKind::XmlDocument,
+        );
+        let viewport = MediaViewport {
+            width: 800.0,
+            height: 600.0,
+            dark_mode: false,
+            reduced_motion: false,
+        };
+        let xml_styles = compute_styles_from_root(
+            &xml_doc,
+            xml_doc.root(),
+            std::iter::empty::<&Stylesheet>(),
+            viewport,
+            &InteractionState::default(),
+        );
+        let xml_table = xml_doc.get_element_by_id("xml").unwrap();
+        assert_eq!(xml_styles[&xml_table].text_align, TextAlign::Center);
+
+        // A subdocument root resolves its own doctype/blank mode: a blank
+        // iframe-style document without a DOCTYPE is forced to standards when
+        // its `no_quirks_blank` flag is set, and a regular doctype makes the
+        // same subdocument standards.
+        let mut doc = Document::new();
+        let sub = doc.alloc_node(ferrum_html::NodeKind::Document);
+        doc.set_doc_meta(
+            sub,
+            "text/html",
+            "about:blank",
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
+        let html = doc.create_element("html", ferrum_html::Namespace::Html, Vec::new());
+        let body = doc.create_element("body", ferrum_html::Namespace::Html, Vec::new());
+        doc.set_attribute(body, "style", "text-align:center");
+        let table = doc.create_element("table", ferrum_html::Namespace::Html, Vec::new());
+        let tr = doc.create_element("tr", ferrum_html::Namespace::Html, Vec::new());
+        let td = doc.create_element("td", ferrum_html::Namespace::Html, Vec::new());
+        doc.append_child(tr, td);
+        doc.append_child(table, tr);
+        doc.append_child(body, table);
+        doc.append_child(html, body);
+        doc.append_child(sub, html);
+        let sub_styles = compute_styles_from_root(
+            &doc,
+            sub,
+            std::iter::empty::<&Stylesheet>(),
+            viewport,
+            &InteractionState::default(),
+        );
+        assert_eq!(sub_styles[&table].text_align, TextAlign::Start);
+        doc.set_no_quirks_blank(sub, true);
+        let blank_styles = compute_styles_from_root(
+            &doc,
+            sub,
+            std::iter::empty::<&Stylesheet>(),
+            viewport,
+            &InteractionState::default(),
+        );
+        assert_eq!(blank_styles[&table].text_align, TextAlign::Center);
+        doc.set_no_quirks_blank(sub, false);
+        let dt = doc.alloc_node(ferrum_html::NodeKind::Doctype(Box::new(
+            ferrum_html::DoctypeData {
+                name: "html".into(),
+                public_id: String::new(),
+                system_id: String::new(),
+            },
+        )));
+        doc.append_child(sub, dt);
+        let doctype_styles = compute_styles_from_root(
+            &doc,
+            sub,
+            std::iter::empty::<&Stylesheet>(),
+            viewport,
+            &InteractionState::default(),
+        );
+        assert_eq!(doctype_styles[&table].text_align, TextAlign::Center);
     }
 }

@@ -12,7 +12,7 @@ pub mod tokenizer;
 pub mod xml;
 
 pub use dom::{
-    is_void_element, CanvasSurface, DocNodeMeta, DocWrapperKind, DoctypeData, Document,
+    is_void_element, CanvasSurface, CompatMode, DocNodeMeta, DocWrapperKind, DoctypeData, Document,
     ElementData, Namespace, Node, NodeId, NodeKind,
 };
 pub use parser::{parse_fragment, parse_html};
@@ -96,5 +96,104 @@ mod tests {
         let dt_clone = doc.clone_node(dt, false);
         assert!(doc.is_equal_node(dt, dt_clone));
         assert_eq!(doc.outer_html(dt), "<!DOCTYPE html>");
+    }
+
+    #[test]
+    fn compat_mode_handles_legacy_doctypes_xml_blank_and_subdocuments() {
+        let mode = |html: &str| {
+            let doc = parse_html(html);
+            doc.compat_mode(doc.root(), "text/html")
+        };
+        // No doctype and non-HTML doctype names are quirks.
+        assert_eq!(mode("<p>x"), CompatMode::Quirks);
+        assert_eq!(mode("<!DOCTYPE foo><p>x"), CompatMode::Quirks);
+        // HTML5 and empty public id are standards.
+        assert_eq!(mode("<!DOCTYPE html><p>x"), CompatMode::Standards);
+        assert_eq!(
+            mode("<!DOCTYPE html SYSTEM \"about:legacy-compat\"><p>x"),
+            CompatMode::Standards
+        );
+        // HTML 4.01 Transitional/Frameset are quirks without a system id and
+        // limited-quirks with one.
+        assert_eq!(
+            mode("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">"),
+            CompatMode::Quirks
+        );
+        assert_eq!(
+            mode("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Frameset//EN\">"),
+            CompatMode::Quirks
+        );
+        assert_eq!(
+            mode("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">"),
+            CompatMode::LimitedQuirks
+        );
+        // XHTML 1.0 Transitional/Frameset are limited-quirks mode.
+        assert_eq!(
+            mode("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\">"),
+            CompatMode::LimitedQuirks
+        );
+        assert_eq!(
+            mode("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD XHTML 1.0 Frameset//EN\">"),
+            CompatMode::LimitedQuirks
+        );
+        // Vendor public ids, IBM system id and old W3C/HTML prefix lists.
+        assert_eq!(
+            mode("<!DOCTYPE HTML PUBLIC \"-//Microsoft//DTD Internet Explorer 3.0 HTML//\">"),
+            CompatMode::Quirks
+        );
+        assert_eq!(
+            mode("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2//EN\">"),
+            CompatMode::Quirks
+        );
+        assert_eq!(
+            mode("<!DOCTYPE HTML PUBLIC \"x\" \"http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd\">"),
+            CompatMode::Quirks
+        );
+        // XML content types and standalone SVG documents are standards.
+        let doc = parse_html("<p>x");
+        assert_eq!(
+            doc.compat_mode(doc.root(), "application/xml"),
+            CompatMode::Standards
+        );
+        let svg = parse_xml_strict(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .unwrap();
+        assert_eq!(
+            svg.compat_mode(svg.root(), "image/svg+xml"),
+            CompatMode::Standards
+        );
+        // Initial about:blank iframe documents are forced to standards.
+        let mut blank = parse_html("<p>x");
+        assert_eq!(blank.compat_mode(blank.root(), "text/html"), CompatMode::Quirks);
+        blank.set_no_quirks_blank(blank.root(), true);
+        assert_eq!(
+            blank.compat_mode(blank.root(), "text/html"),
+            CompatMode::Standards
+        );
+        // A standalone subdocument has its own doctype despite a standards
+        // main document.
+        let mut doc = parse_html("<!doctype html><html><body></body></html>");
+        let sub = doc.alloc_node(NodeKind::Document);
+        let html = doc.create_element("html", Namespace::Html, Vec::new());
+        doc.append_child(sub, html);
+        assert_eq!(
+            doc.compat_mode(doc.root(), "text/html"),
+            CompatMode::Standards
+        );
+        assert_eq!(
+            doc.compat_mode(sub, "text/html"),
+            CompatMode::Quirks
+        );
+        let dt = doc.alloc_node(NodeKind::Doctype(Box::new(DoctypeData {
+            name: "html".into(),
+            public_id: String::new(),
+            system_id: String::new(),
+        })));
+        doc.append_child(sub, dt);
+        assert_eq!(
+            doc.compat_mode(sub, "text/html"),
+            CompatMode::Standards
+        );
     }
 }

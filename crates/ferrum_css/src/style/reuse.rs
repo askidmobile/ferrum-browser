@@ -1443,6 +1443,7 @@ impl StyleCache {
             return None;
         }
         let html = doc.document_element()?;
+        let compat_mode = doc.compat_mode(doc.root(), doc.doc_content_type(doc.root()));
         let changed_index: HashMap<NodeId, usize> = changed
             .iter()
             .enumerate()
@@ -1582,6 +1583,7 @@ impl StyleCache {
                 &mut budget,
                 split_depth,
                 lanes,
+                compat_mode,
             )?;
         }
         if changed.iter().any(|(id, _)| !overlay.contains_key(id))
@@ -1847,6 +1849,7 @@ impl StyleCache {
             return Some(HashMap::new());
         }
         let root_html = doc.document_element()?;
+        let compat_mode = doc.compat_mode(doc.root(), doc.doc_content_type(doc.root()));
         let mut root_font_size = current_styles.get(&root_html)?.font_size.max(1.0);
         // Validate every changed node is a styled element in the current snapshot.
         for &id in changed_nodes {
@@ -2021,6 +2024,7 @@ impl StyleCache {
                     &mut cand_buf,
                     &sheets,
                     &containers,
+                    compat_mode,
                 );
                 adjust_box(doc, node, node == root_html, item, inlinify, viewport, &mut style);
                 let old_opt = current_styles.get(&node);
@@ -3605,6 +3609,7 @@ fn variable_delta_visit<'b>(
     budget: &mut DeltaBudget,
     split_depth: u8,
     lanes: usize,
+    compat_mode: ferrum_html::CompatMode,
 ) -> Option<()> {
     budget.visit();
     let entry = entries.entries.get(&node)?;
@@ -3694,6 +3699,7 @@ fn variable_delta_visit<'b>(
             cand_buf,
             sheets,
             containers,
+            compat_mode,
         );
         adjust_box(
             doc,
@@ -3826,6 +3832,7 @@ fn variable_delta_visit<'b>(
                                 &mut b_budget,
                                 child_split_depth,
                                 child_lanes,
+                                compat_mode,
                             )?;
                         }
                         Some((b_overlay, b_recomputed))
@@ -3927,6 +3934,7 @@ fn variable_delta_visit<'b>(
             budget,
             split_depth,
             lanes,
+            compat_mode,
         )?;
     }
     containers.truncate(depth);
@@ -6861,29 +6869,66 @@ mod tests {
     fn incremental_delta_restyles_table_cells_when_cellpadding_changes() {
         let mut doc = parse_html(
             "<!doctype html><body>\
-             <table id='outer' cellpadding='3'><tr><td id='a'>A</td><td id='b'>B</td></tr></table>\
-             <table id='inner'><tr><td id='c'>C</td></tr></table>\
+             <table id='outer' cellpadding='3' cellspacing='2'>\
+               <tr><td id='a' class='pad'>A</td><th id='h'>H</th></tr>\
+               <tr><td id='holder'><table id='inner' cellpadding='4'>\
+                 <tr><td id='b'>B</td></tr></table></td></tr>\
+             </table>\
+             <table id='plain'><tr><td id='c'>C</td></tr></table>\
+             <div id='fake_table' cellpadding='7' style='display:table'>\
+               <div id='fake_cell' style='display:table-cell'>F</div></div>\
              </body>",
         );
-        let sheets: Vec<Rc<Stylesheet>> = Vec::new();
+        let sheets = vec![Rc::new(parse_stylesheet(".pad { padding: 7px; }"))];
         let vp = MediaViewport::default();
         let state = InteractionState::default();
         let mut cache = StyleCache::default();
         let before = cache.compute(&doc, &sheets, vp, &state);
         let a = doc.get_element_by_id("a").unwrap();
+        let h = doc.get_element_by_id("h").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
         let c = doc.get_element_by_id("c").unwrap();
-        assert_eq!(before[&a].padding_top, LengthVal::Px(3.0));
+        let fake_cell = doc.get_element_by_id("fake_cell").unwrap();
+        // Author class padding wins over the table's presentational cellpadding;
+        // th, td and nested tables get the nearest table's cellpadding.
+        assert_eq!(before[&a].padding_top, LengthVal::Px(7.0));
+        assert_eq!(before[&h].padding_top, LengthVal::Px(3.0));
+        assert_eq!(before[&b].padding_top, LengthVal::Px(4.0));
         assert_eq!(before[&c].padding_top, LengthVal::Px(1.0));
+        assert_eq!(before[&fake_cell].padding_top, LengthVal::Px(0.0));
+
         let outer = doc.get_element_by_id("outer").unwrap();
         doc.set_attribute(outer, "cellpadding", "9");
         let after = cache.compute(&doc, &sheets, vp, &state);
         assert_exact(&doc, &sheets, vp, &state, &after, "cellpadding change");
-        assert_eq!(after[&a].padding_top, LengthVal::Px(9.0));
-        assert_eq!(after[&a].padding_left, LengthVal::Px(9.0));
+        assert_eq!(after[&a].padding_top, LengthVal::Px(7.0));
+        assert_eq!(after[&h].padding_top, LengthVal::Px(9.0));
+        assert_eq!(after[&h].padding_left, LengthVal::Px(9.0));
+        // A nested table with its own cellpadding is not affected.
+        assert_eq!(after[&b].padding_top, LengthVal::Px(4.0));
         assert_eq!(after[&c].padding_top, LengthVal::Px(1.0));
+        assert_eq!(after[&fake_cell].padding_top, LengthVal::Px(0.0));
+
         doc.remove_attribute(outer, "cellpadding");
         let removed = cache.compute(&doc, &sheets, vp, &state);
         assert_exact(&doc, &sheets, vp, &state, &removed, "cellpadding removal");
-        assert_eq!(removed[&a].padding_top, LengthVal::Px(1.0));
+        assert_eq!(removed[&h].padding_top, LengthVal::Px(1.0));
+        assert_eq!(removed[&b].padding_top, LengthVal::Px(4.0));
+        assert_eq!(removed[&a].padding_top, LengthVal::Px(7.0));
+
+        // cellspacing maps to the table's border-spacing presentational hint.
+        doc.set_attribute(outer, "cellspacing", "8");
+        let spacing = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &spacing, "cellspacing change");
+        assert_eq!(spacing[&outer].border_spacing, 8.0);
+
+        // Changing the nested table's cellpadding updates only its own cells.
+        let inner = doc.get_element_by_id("inner").unwrap();
+        doc.set_attribute(inner, "cellpadding", "6");
+        let nested = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &nested, "nested cellpadding change");
+        assert_eq!(nested[&b].padding_top, LengthVal::Px(6.0));
+        assert_eq!(nested[&h].padding_top, LengthVal::Px(1.0));
+        assert_eq!(nested[&c].padding_top, LengthVal::Px(1.0));
     }
 }

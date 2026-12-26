@@ -264,12 +264,39 @@ pub enum DocWrapperKind {
     PlainDocument,
 }
 
+/// HTML document compatibility mode (WHATWG HTML parsing §13.2.6.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompatMode {
+    Quirks,
+    LimitedQuirks,
+    Standards,
+}
+
+impl CompatMode {
+    /// Value exposed by `document.compatMode`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quirks => "BackCompat",
+            Self::LimitedQuirks | Self::Standards => "CSS1Compat",
+        }
+    }
+
+    /// True only for full quirks mode (limited quirks mode stays standards
+    /// for selector/CSS quirks such as the table `text-align` reset).
+    pub fn is_quirks(self) -> bool {
+        matches!(self, Self::Quirks)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DocNodeMeta {
     pub content_type: String,
     pub url: String,
     pub is_html: bool,
     pub wrapper_kind: DocWrapperKind,
+    /// True for an initial `about:blank` iframe document, which is always in
+    /// no-quirks mode (HTML §7.5.2).
+    pub no_quirks_blank: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1068,8 +1095,154 @@ impl Document {
                 url: url.into(),
                 is_html,
                 wrapper_kind,
+                no_quirks_blank: false,
             },
         );
+    }
+
+    /// Marks/unmarks an initial `about:blank` document root. Kept in sync
+    /// with the JS document wrapper's `@@no_quirks_blank` flag.
+    pub fn set_no_quirks_blank(&mut self, doc_id: NodeId, blank: bool) {
+        if let Some(meta) = self.doc_meta.get_mut(&doc_id) {
+            meta.no_quirks_blank = blank;
+        } else if blank {
+            self.doc_meta.insert(
+                doc_id,
+                DocNodeMeta {
+                    content_type: "text/html".into(),
+                    url: "about:blank".into(),
+                    is_html: true,
+                    wrapper_kind: DocWrapperKind::HtmlDocument,
+                    no_quirks_blank: true,
+                },
+            );
+        }
+    }
+
+    /// Computes HTML compatibility mode for a document root according to the
+    /// WHATWG DOCTYPE quirks rules, content type and blank-document flag.
+    pub fn compat_mode(&self, doc_root: NodeId, content_type: &str) -> CompatMode {
+        if content_type.to_ascii_lowercase().contains("xml") {
+            return CompatMode::Standards;
+        }
+        if self.doc_meta.get(&doc_root).is_some_and(|meta| meta.no_quirks_blank) {
+            return CompatMode::Standards;
+        }
+        let children = self.children(doc_root);
+        // Standalone SVG documents render in standards mode even without a DOCTYPE.
+        if children.iter().any(|&c| {
+            self.as_element(c)
+                .is_some_and(|el| el.namespace == Namespace::Svg)
+        }) {
+            return CompatMode::Standards;
+        }
+        let Some(doctype) = children.iter().find_map(|&c| {
+            if let NodeKind::Doctype(dt) = &self.nodes[c.0].kind {
+                Some(dt)
+            } else {
+                None
+            }
+        }) else {
+            return CompatMode::Quirks;
+        };
+        if !doctype.name.eq_ignore_ascii_case("html") {
+            return CompatMode::Quirks;
+        }
+        let public = doctype.public_id.trim().to_ascii_lowercase();
+        let system = doctype.system_id.trim().to_ascii_lowercase();
+        if public == "-//w3o//dtd w3 html strict 3.0//en//"
+            || public == "-/w3c/dtd html 4.0 transitional/en"
+            || public == "html"
+        {
+            return CompatMode::Quirks;
+        }
+        const QUIRKS_PUBLIC_PREFIXES: &[&str] = &[
+            "+//silmaril//dtd html pro v0r11 19970101//",
+            "-//as//dtd html 3.0 aswedit + extensions//",
+            "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+            "-//ietf//dtd html 2.0 level 1//",
+            "-//ietf//dtd html 2.0 level 2//",
+            "-//ietf//dtd html 2.0 strict level 1//",
+            "-//ietf//dtd html 2.0 strict level 2//",
+            "-//ietf//dtd html 2.0 strict//",
+            "-//ietf//dtd html 2.0//",
+            "-//ietf//dtd html 2.1e//",
+            "-//ietf//dtd html 3.0//",
+            "-//ietf//dtd html 3.2 final//",
+            "-//ietf//dtd html 3.2//",
+            "-//ietf//dtd html 3//",
+            "-//ietf//dtd html level 0//",
+            "-//ietf//dtd html level 1//",
+            "-//ietf//dtd html level 2//",
+            "-//ietf//dtd html level 3//",
+            "-//ietf//dtd html strict level 0//",
+            "-//ietf//dtd html strict level 1//",
+            "-//ietf//dtd html strict level 2//",
+            "-//ietf//dtd html strict level 3//",
+            "-//ietf//dtd html strict//",
+            "-//ietf//dtd html//",
+            "-//metrius//dtd metrius presentational//",
+            "-//microsoft//dtd internet explorer 2.0 html strict//",
+            "-//microsoft//dtd internet explorer 2.0 html//",
+            "-//microsoft//dtd internet explorer 2.0 tables//",
+            "-//microsoft//dtd internet explorer 3.0 html strict//",
+            "-//microsoft//dtd internet explorer 3.0 html//",
+            "-//microsoft//dtd internet explorer 3.0 tables//",
+            "-//netscape comm. corp.//dtd html//",
+            "-//netscape comm. corp.//dtd strict html//",
+            "-//o'reilly and associates//dtd html 2.0//",
+            "-//o'reilly and associates//dtd html extended 1.0//",
+            "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+            "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+            "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+            "-//spyglass//dtd html 2.0 extended//",
+            "-//sq//dtd html 2.0 hotmetal + extensions//",
+            "-//sun microsystems corp.//dtd hotjava html//",
+            "-//sun microsystems corp.//dtd hotjava strict html//",
+            "-//w3c//dtd html 3 1995-03-24//",
+            "-//w3c//dtd html 3.2 draft//",
+            "-//w3c//dtd html 3.2 final//",
+            "-//w3c//dtd html 3.2//",
+            "-//w3c//dtd html 3.2s draft//",
+            "-//w3c//dtd html 4.0 frameset//",
+            "-//w3c//dtd html 4.0 transitional//",
+            "-//w3c//dtd html experimental 19960712//",
+            "-//w3c//dtd html experimental 970421//",
+            "-//w3c//dtd w3 html//",
+            "-//w3o//dtd w3 html 3.0//",
+            "-//webtechs//dtd mozilla html 2.0//",
+            "-//webtechs//dtd mozilla html//",
+        ];
+        if QUIRKS_PUBLIC_PREFIXES
+            .iter()
+            .any(|prefix| public.starts_with(*prefix))
+        {
+            return CompatMode::Quirks;
+        }
+        let system_empty = system.is_empty();
+        if system_empty
+            && (public.starts_with("-//w3c//dtd html 4.01 frameset//")
+                || public.starts_with("-//w3c//dtd html 4.01 transitional//"))
+        {
+            return CompatMode::Quirks;
+        }
+        if !system_empty
+            && system == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
+        {
+            return CompatMode::Quirks;
+        }
+        if public.starts_with("-//w3c//dtd xhtml 1.0 frameset//")
+            || public.starts_with("-//w3c//dtd xhtml 1.0 transitional//")
+        {
+            return CompatMode::LimitedQuirks;
+        }
+        if !system_empty
+            && (public.starts_with("-//w3c//dtd html 4.01 frameset//")
+                || public.starts_with("-//w3c//dtd html 4.01 transitional//"))
+        {
+            return CompatMode::LimitedQuirks;
+        }
+        CompatMode::Standards
     }
 
     #[inline]

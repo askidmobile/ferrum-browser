@@ -2834,6 +2834,7 @@ fn create_child_realm_named(
         } else {
             // HTML §7.5.2: the initial `about:blank` document is always in no-quirks mode.
             rt.set_hidden(doc_obj, "@@no_quirks_blank", JsVal::Bool(true));
+            rt.doc.set_no_quirks_blank(sub_doc, true);
         }
     }
 
