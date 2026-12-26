@@ -1,7 +1,7 @@
 //! Zero-crate fast non-cryptographic `FxHasher` (64-bit word-at-a-time FNV/Fx mix)
 //! for hot JS property tables, lexical scopes, shape transitions, and VM maps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
 const FX_K: u64 = 0x517cc1b727220a95;
@@ -85,6 +85,7 @@ impl BuildHasher for FxBuildHasher {
 }
 
 pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 #[inline]
 pub fn fx_hash_map<K, V>() -> FxHashMap<K, V> {
@@ -94,4 +95,9 @@ pub fn fx_hash_map<K, V>() -> FxHashMap<K, V> {
 #[inline]
 pub fn fx_hash_map_with_capacity<K, V>(cap: usize) -> FxHashMap<K, V> {
     HashMap::with_capacity_and_hasher(cap, FxBuildHasher)
+}
+
+#[inline]
+pub fn fx_hash_set<K>() -> FxHashSet<K> {
+    HashSet::with_hasher(FxBuildHasher)
 }

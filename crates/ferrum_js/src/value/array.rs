@@ -120,6 +120,87 @@ impl ArrayPayload {
         }
     }
 
+    /// Dense numeric payload holding `len` copies of `number` (used by `fill`
+    /// on arrays such as `new Array(n)` before any element was stored).
+    pub fn filled_number(len: usize, number: f64) -> Self {
+        if len <= 4 {
+            let buf = [number; 4];
+            Self::from_inline_slice(&buf[..len])
+        } else {
+            Self::Numbers(vec![number; len])
+        }
+    }
+
+    /// Converts a `Values` payload made only of numbers back into the compact
+    /// numeric representation (for example after `structuredClone` restored
+    /// the elements one by one). Holes are tracked separately by the object
+    /// and are never stored as `JsVal::Number`, so hole-bearing arrays keep
+    /// `Values`.
+    pub fn compact_numeric(&mut self) {
+        let Self::Values(values) = self else {
+            return;
+        };
+        let numbers = if values.is_empty() {
+            Some(Vec::new())
+        } else if values.iter().all(|v| matches!(v, JsVal::Number(_))) {
+            Some(
+                values
+                    .iter()
+                    .map(|v| match v {
+                        JsVal::Number(n) => *n,
+                        _ => unreachable!(),
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        if let Some(numbers) = numbers {
+            *self = Self::from_numbers(numbers);
+        }
+    }
+
+    /// Replaces `count` elements at `start` with `insert`, keeping the compact
+    /// numeric representation when the payload is numeric and every inserted
+    /// value is a number. Returns `false` when the caller must promote to
+    /// `Values` (non-numeric payload or non-numeric insertion).
+    pub fn splice_dense(&mut self, start: usize, count: usize, insert: &[JsVal]) -> bool {
+        if !insert.iter().all(|v| matches!(v, JsVal::Number(_))) {
+            return false;
+        }
+        let len = self.len();
+        if self.numbers().is_none() || start > len || start + count > len {
+            return false;
+        }
+        let new_len = len - count + insert.len();
+        let number = |value: &JsVal| match value {
+            JsVal::Number(n) => *n,
+            _ => unreachable!("insert was checked to hold only numbers"),
+        };
+        if new_len <= 4 {
+            let nums = self.numbers().unwrap();
+            let mut buf = [0.0f64; 4];
+            buf[..start].copy_from_slice(&nums[..start]);
+            for (i, value) in insert.iter().enumerate() {
+                buf[start + i] = number(value);
+            }
+            buf[start + insert.len()..new_len].copy_from_slice(&nums[start + count..]);
+            *self = Self::from_inline_slice(&buf[..new_len]);
+            return true;
+        }
+        if let Self::Numbers(values) = self {
+            values.splice(start..start + count, insert.iter().map(number));
+            return true;
+        }
+        let nums = self.numbers().unwrap();
+        let mut out = Vec::with_capacity(new_len);
+        out.extend_from_slice(&nums[..start]);
+        out.extend(insert.iter().map(number));
+        out.extend_from_slice(&nums[start + count..]);
+        *self = Self::Numbers(out);
+        true
+    }
+
     /// Copies a short numeric slice inline without allocating for lengths up to four.
     pub fn from_numbers_slice(numbers: &[f64]) -> Self {
         if numbers.len() <= 4 {
@@ -378,14 +459,23 @@ impl ArrayPayload {
         if new_len >= self.len() {
             return;
         }
-        match self {
-            Self::Values(v) => v.truncate(new_len),
-            Self::Numbers(v) => v.truncate(new_len),
+        let replacement = match self {
+            Self::Values(v) => {
+                v.truncate(new_len);
+                v.is_empty().then_some(Self::Inline0)
+            }
+            Self::Numbers(v) => {
+                v.truncate(new_len);
+                (v.len() <= 4).then(|| Self::from_inline_slice(v.as_slice()))
+            }
             _ => {
                 let mut buf = [0.0f64; 4];
                 buf[..new_len].copy_from_slice(&self.inline_slice().unwrap()[..new_len]);
-                *self = Self::from_inline_slice(&buf[..new_len]);
+                Some(Self::from_inline_slice(&buf[..new_len]))
             }
+        };
+        if let Some(next) = replacement {
+            *self = next;
         }
     }
 
@@ -501,6 +591,73 @@ mod tests {
         assert!(matches!(moved, ArrayPayload::Inline2(_)));
         assert!(matches!(take, ArrayPayload::Inline0));
         assert!(take.is_empty());
+    }
+
+    #[test]
+    fn splice_fill_compaction_keep_compact_numeric_payloads() {
+        let mut inline = ArrayPayload::from_numbers(vec![1.0, 2.0, 3.0, 4.0]);
+        assert!(inline.splice_dense(1, 1, &[JsVal::Number(9.0)]));
+        assert!(matches!(
+            inline,
+            ArrayPayload::Inline4([1.0, 9.0, 3.0, 4.0])
+        ));
+        assert!(inline.splice_dense(1, 2, &[]));
+        assert!(matches!(inline, ArrayPayload::Inline2([1.0, 4.0])));
+        assert!(!inline.splice_dense(0, 0, &[JsVal::Bool(true)]));
+        assert!(matches!(inline, ArrayPayload::Inline2([1.0, 4.0])));
+
+        let mut heap = ArrayPayload::from_numbers(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert!(heap.splice_dense(1, 1, &[JsVal::Number(9.0)]));
+        assert!(matches!(
+            heap,
+            ArrayPayload::Numbers(ref v) if v == &[1.0, 9.0, 3.0, 4.0, 5.0, 6.0]
+        ));
+        assert!(heap.splice_dense(0, 3, &[]));
+        assert!(matches!(heap, ArrayPayload::Inline3([4.0, 5.0, 6.0])));
+        assert!(!heap.splice_dense(0, 0, &[JsVal::Undefined]));
+
+        let filled = ArrayPayload::filled_number(6, 0.0);
+        assert!(matches!(
+            filled,
+            ArrayPayload::Numbers(ref v) if v.len() == 6 && v.iter().all(|&n| n == 0.0)
+        ));
+        let inline_filled = ArrayPayload::filled_number(3, 7.0);
+        assert!(matches!(
+            inline_filled,
+            ArrayPayload::Inline3([7.0, 7.0, 7.0])
+        ));
+
+        let mut values = ArrayPayload::from_values(vec![
+            JsVal::Number(1.0),
+            JsVal::str("x"),
+        ]);
+        values.compact_numeric();
+        assert!(matches!(values, ArrayPayload::Values(_)));
+        let mut with_hole = ArrayPayload::from_values(vec![
+            JsVal::Number(1.0),
+            JsVal::Undefined,
+            JsVal::Number(3.0),
+        ]);
+        with_hole.compact_numeric();
+        assert!(matches!(with_hole, ArrayPayload::Values(_)));
+        let mut numeric_values = ArrayPayload::Values(vec![
+            JsVal::Number(1.0),
+            JsVal::Number(2.0),
+            JsVal::Number(3.0),
+            JsVal::Number(4.0),
+            JsVal::Number(5.0),
+        ]);
+        numeric_values.compact_numeric();
+        assert!(matches!(
+            numeric_values,
+            ArrayPayload::Numbers(ref v) if v == &[1.0, 2.0, 3.0, 4.0, 5.0]
+        ));
+
+        let mut truncated = ArrayPayload::from_numbers(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        truncated.truncate(3);
+        assert!(matches!(truncated, ArrayPayload::Inline3([1.0, 2.0, 3.0])));
+        truncated.truncate(0);
+        assert!(matches!(truncated, ArrayPayload::Inline0));
     }
 
     #[test]

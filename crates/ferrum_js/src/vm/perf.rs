@@ -5,6 +5,7 @@
 //! `dispatchEvent`) never double-count elapsed microseconds across categories.
 
 use super::*;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -172,6 +173,11 @@ pub(crate) struct JsPerfTracker {
     pub(crate) script_label: Option<String>,
     pub(super) timer_trace: bool,
     pub(super) timer_records: VecDeque<TimerTraceRecord>,
+    /// Throttled snapshot backing [`JsRuntime::approx_heap_stats`].
+    pub(super) heap_cache: Cell<Option<HeapStatsCache>>,
+    /// Number of full heap scans performed by the panel cache (tests).
+    #[cfg(test)]
+    pub(super) heap_scans: Cell<u32>,
 }
 
 impl JsPerfTracker {
@@ -407,17 +413,46 @@ impl HeapMemoryStats {
 }
 
 /// Accumulator shared by the on-demand scan and the GC mark phase.
-#[derive(Default)]
 pub(crate) struct HeapAccountAcc {
     pub prop_bytes: u64,
     pub string_bytes: u64,
     pub array_bytes: u64,
     pub env_bytes: u64,
     pub other_bytes: u64,
-    seen_strings: std::collections::HashSet<usize>,
+    seen_strings: FxHashSet<usize>,
+}
+
+impl Default for HeapAccountAcc {
+    fn default() -> Self {
+        Self {
+            prop_bytes: 0,
+            string_bytes: 0,
+            array_bytes: 0,
+            env_bytes: 0,
+            other_bytes: 0,
+            seen_strings: fx_hash_set(),
+        }
+    }
 }
 
 impl HeapAccountAcc {
+    /// Clears the accumulators while retaining the `seen_strings` table so
+    /// repeated GC cycles and periodic scans reuse its allocation.
+    pub(crate) fn reset(&mut self) {
+        self.prop_bytes = 0;
+        self.string_bytes = 0;
+        self.array_bytes = 0;
+        self.env_bytes = 0;
+        self.other_bytes = 0;
+        self.seen_strings.clear();
+    }
+
+    /// Capacity of the reusable string-dedup table (diagnostics and tests).
+    #[cfg(test)]
+    pub(crate) fn seen_strings_capacity(&self) -> usize {
+        self.seen_strings.capacity()
+    }
+
     #[inline]
     pub(crate) fn add_string(&mut self, value: &JsString) {
         if let Some(id) = value.allocation_ptr()
@@ -600,13 +635,72 @@ impl JsRuntime {
     /// flat `112 + 64` estimate, this walks occupied slots and charges the
     /// actual out-of-line property tables, string buffers, array elements,
     /// environments, deferred queue and worker heaps.
+    ///
+    /// The scan is throttled to `HEAP_STATS_CACHE_MS` (250 ms, 4 Hz) and a
+    /// collection invalidates the cache, so an open panel never walks the
+    /// whole heap on every frame while still reflecting the swept heap on
+    /// its next refresh. [`Self::heap_memory_stats`] remains exact and
+    /// unthrottled.
     pub fn approx_heap_stats(&self) -> (u32, u64) {
-        let stats = self.heap_memory_stats();
-        let objects = stats
-            .live_objects
-            .saturating_add(stats.worker_objects)
+        // The panel is a worker-heap consumer: ask workers for fresh totals
+        // on demand (each worker self-throttles to one scan per 250 ms).
+        self.workers.request_heap_refresh();
+        let (own_objects, own_bytes) = self.panel_heap_own();
+        let (worker_objects, worker_bytes) = self.workers.heap_totals();
+        let objects = own_objects
+            .saturating_add(worker_objects)
             .min(u32::MAX as usize) as u32;
-        (objects, stats.total_bytes)
+        (objects, own_bytes.saturating_add(worker_bytes))
+    }
+
+    /// Cached `(live_objects, own_bytes)` pair for the Performance panel.
+    fn panel_heap_own(&self) -> (usize, u64) {
+        let now = Instant::now();
+        if let Some(cache) = self.perf.heap_cache.get()
+            && cache.is_fresh(now)
+        {
+            return (cache.objects, cache.bytes);
+        }
+        // A collection invalidates this cache, so the next panel refresh
+        // always sees the swept heap instead of a pre-GC snapshot.
+        #[cfg(test)]
+        self.perf
+            .heap_scans
+            .set(self.perf.heap_scans.get().saturating_add(1));
+        let stats = self.heap_memory_stats();
+        let own = (stats.live_objects, stats.own_bytes());
+        self.perf.heap_cache.set(Some(HeapStatsCache {
+            at: now,
+            objects: own.0,
+            bytes: own.1,
+        }));
+        own
+    }
+
+    /// Drops the cached [`Self::approx_heap_stats`] snapshot, forcing the
+    /// next call to recompute (called after a collection so the swept heap is
+    /// reflected without waiting for the cache interval).
+    pub(crate) fn invalidate_heap_stats_cache(&self) {
+        self.perf.heap_cache.set(None);
+    }
+}
+
+/// Cached result of a Performance-panel heap scan: objects and bytes owned by
+/// this runtime only (worker totals are appended from published atomics).
+#[derive(Clone, Copy)]
+pub(crate) struct HeapStatsCache {
+    at: Instant,
+    objects: usize,
+    bytes: u64,
+}
+
+/// Minimum interval between cached heap scans for the Performance panel.
+pub(crate) const HEAP_STATS_CACHE_MS: u64 = 250;
+
+impl HeapStatsCache {
+    #[inline]
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at).as_millis() < HEAP_STATS_CACHE_MS as u128
     }
 }
 
@@ -620,4 +714,105 @@ pub(crate) fn shorten_url_tail(raw: &str) -> String {
         return last.to_owned();
     }
     trimmed.chars().take(48).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+
+    fn runtime() -> JsRuntime {
+        JsRuntime::new(
+            parse_html("<body></body>"),
+            Url::parse("https://test.example/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    #[test]
+    fn panel_heap_stats_are_throttled_and_refresh_after_collection() {
+        let mut rt = runtime();
+        rt.eval_script(
+            "globalThis.keep = []; for (let i = 0; i < 400; i++) keep.push({ i, label: 'item-' + i + '-long-payload' });",
+        )
+        .unwrap();
+        rt.collect_garbage();
+        rt.perf.heap_cache.set(None);
+        rt.perf.heap_scans.set(0);
+
+        let first = rt.approx_heap_stats();
+        assert_eq!(rt.perf.heap_scans.get(), 1, "a cold panel read scans once");
+        assert!(first.0 > 0 && first.1 > 0);
+
+        // Repeated panel reads within the cache window reuse the snapshot.
+        let cached = rt.approx_heap_stats();
+        assert_eq!(cached, first);
+        assert_eq!(rt.perf.heap_scans.get(), 1, "cached panel reads must not rescan");
+
+        // A collection invalidates the cache so the swept heap is reflected
+        // on the next panel refresh.
+        rt.collect_garbage();
+        let after_gc = rt.approx_heap_stats();
+        assert_eq!(rt.perf.heap_scans.get(), 2, "post-GC panel read scans once");
+        let exact = rt.heap_memory_stats();
+        assert_eq!(after_gc.0 as usize, exact.live_objects);
+        assert_eq!(after_gc.1, exact.total_bytes);
+
+        // An expired cache entry triggers a fresh scan.
+        rt.perf.heap_cache.set(Some(HeapStatsCache {
+            at: Instant::now() - std::time::Duration::from_millis(HEAP_STATS_CACHE_MS + 20),
+            objects: 0,
+            bytes: 0,
+        }));
+        let refreshed = rt.approx_heap_stats();
+        assert_eq!(rt.perf.heap_scans.get(), 3);
+        assert!(refreshed.0 > 0 && refreshed.1 > 0);
+    }
+
+    #[test]
+    fn heap_accounting_reset_reuses_fx_string_table() {
+        let mut acc = HeapAccountAcc::default();
+        let _: &FxHashSet<usize> = &acc.seen_strings;
+        for id in 0..1024 {
+            assert!(acc.seen_strings.insert(id));
+        }
+        let capacity = acc.seen_strings.capacity();
+        acc.string_bytes = 1234;
+        acc.reset();
+        assert_eq!(acc.string_bytes, 0);
+        assert!(acc.seen_strings.is_empty());
+        assert_eq!(acc.seen_strings.capacity(), capacity);
+        for id in 0..1024 {
+            assert!(acc.seen_strings.insert(id));
+        }
+        assert_eq!(
+            acc.seen_strings.capacity(),
+            capacity,
+            "reinserting the same count must reuse the retained table"
+        );
+    }
+
+    #[test]
+    fn gc_heap_accounting_reuses_fx_string_table_across_collections() {
+        let mut rt = runtime();
+        rt.eval_script(
+            "globalThis.strings = []; for (let i = 0; i < 400; i++) strings.push('accounted-long-string-' + i + '-padding-padding');",
+        )
+        .unwrap();
+        rt.collect_garbage();
+        let capacity = rt.gc_heap_acc.seen_strings_capacity();
+        assert!(capacity >= 400, "expected the dedup table to be sized, got {capacity}");
+        assert!(rt.gc_stats().last_memory.string_bytes > 0);
+        // Drop the long strings and collect again: a freshly allocated set
+        // would shrink to the few remaining runtime strings, while the reused
+        // scratch keeps its capacity and avoids reallocating on the next GC.
+        rt.eval_script("globalThis.strings = [];").unwrap();
+        rt.collect_garbage();
+        let reused = rt.gc_heap_acc.seen_strings_capacity();
+        assert!(
+            reused >= capacity,
+            "GC must retain the string-dedup table instead of rebuilding it: {reused} < {capacity}"
+        );
+    }
 }

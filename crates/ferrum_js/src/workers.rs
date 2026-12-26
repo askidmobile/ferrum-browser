@@ -28,13 +28,43 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 type ResultValue = Result<JsVal, JsVal>;
 
 /// Heap accounting published by a worker thread for its owner runtime.
-/// Updated at most twice a second so exact scans stay off the worker's
-/// hot timer/message path.
+/// Workers perform no heap scans while nobody consumes their totals: the
+/// owner bumps `requested` when it needs fresh numbers, and the worker
+/// publishes once for each request generation.
 #[derive(Default)]
 pub(crate) struct WorkerHeapStats {
     objects: AtomicU64,
     bytes: AtomicU64,
+    /// Monotonic request generation bumped by the owner.
+    requested: AtomicU64,
+    /// Last request generation a worker snapshot was published for.
+    published: AtomicU64,
 }
+
+impl WorkerHeapStats {
+    /// Raises a request generation and returns `true` only when the worker
+    /// was idle (no request pending), so the caller wakes it exactly once per
+    /// refresh rather than on every panel frame.
+    #[inline]
+    fn request(&self) -> bool {
+        if self.requested.load(Ordering::Relaxed) == self.published.load(Ordering::Relaxed) {
+            self.requested.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn pending(&self) -> Option<u64> {
+        let requested = self.requested.load(Ordering::Relaxed);
+        (requested != self.published.load(Ordering::Relaxed)).then_some(requested)
+    }
+}
+
+/// Minimum interval between worker heap scans when the owner requests
+/// refreshes faster than four times a second.
+const WORKER_HEAP_MIN_INTERVAL_MS: f64 = 250.0;
 
 struct Slot;
 impl Slot {
@@ -273,6 +303,16 @@ impl State {
                     bytes.saturating_add(p.heap.bytes.load(Ordering::Relaxed)),
                 )
             })
+    }
+
+    /// Asks every live worker to publish a fresh heap snapshot on its next
+    /// turn. Workers otherwise skip the full heap scan entirely.
+    pub(crate) fn request_heap_refresh(&self) {
+        for pipe in self.children.values().flatten() {
+            if pipe.heap.request() {
+                pipe.input.wake_up();
+            }
+        }
     }
     pub(crate) fn collect_active_transfers(&self, out: &mut Vec<Transfer>) {
         for pipe in self.children.values().flatten() {
@@ -761,21 +801,32 @@ fn run_module(
     Ok(())
 }
 
-/// Publishes the worker heap totals to the owner at most twice a second.
-/// Workers are independent runtimes; their owner reads these atomics without
-/// touching the worker thread.
-fn publish_worker_heap(rt: &JsRuntime, heap: &WorkerHeapStats, last_ms: &mut f64) {
-    let now = rt.now_ms();
-    if *last_ms >= 0.0 && now - *last_ms < 500.0 {
-        return;
+/// Returns the request generation to publish for, or `None` when no consumer
+/// asked for fresh totals or the refresh rate limit has not elapsed.
+fn heap_publish_due(heap: &WorkerHeapStats, now_ms: f64, last_ms: &mut f64) -> Option<u64> {
+    let requested = heap.pending()?;
+    if *last_ms >= 0.0 && now_ms - *last_ms < WORKER_HEAP_MIN_INTERVAL_MS {
+        return None;
     }
-    *last_ms = now;
+    *last_ms = now_ms;
+    Some(requested)
+}
+
+/// Publishes the worker heap totals when the owner asked for a refresh.
+/// Workers are independent runtimes; their owner reads these atomics without
+/// touching the worker thread. An idle worker with no consumer performs no
+/// heap scan at all.
+fn publish_worker_heap(rt: &JsRuntime, heap: &WorkerHeapStats, last_ms: &mut f64) {
+    let Some(requested) = heap_publish_due(heap, rt.now_ms(), last_ms) else {
+        return;
+    };
     let stats = rt.heap_memory_stats();
     heap.objects.store(
         (stats.live_objects.saturating_add(stats.worker_objects)) as u64,
         Ordering::Relaxed,
     );
     heap.bytes.store(stats.total_bytes, Ordering::Relaxed);
+    heap.published.store(requested, Ordering::Relaxed);
 }
 pub(crate) fn install(rt: &mut JsRuntime) {
     let (_, proto) = channels::interface(rt, "Worker", start, true);
@@ -863,4 +914,92 @@ fn install_scope(rt: &mut JsRuntime, name: String) {
         Ok(JsVal::Undefined)
     });
     rt.set_global_fn("importScripts", loader::import_scripts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_heap_refresh_is_on_demand() {
+        let heap = WorkerHeapStats::default();
+        // No consumer: nothing is pending, so an idle worker never scans.
+        assert_eq!(heap.pending(), None);
+        let mut last_ms = -1.0;
+        assert_eq!(heap_publish_due(&heap, 1000.0, &mut last_ms), None);
+        assert!(heap.request(), "first request must wake the worker");
+        assert_eq!(heap.pending(), Some(1));
+        assert!(!heap.request(), "already pending: no extra wake or generation");
+        assert_eq!(heap.pending(), Some(1));
+        // The worker publishes once for the pending generation.
+        assert_eq!(heap_publish_due(&heap, 1000.0, &mut last_ms), Some(1));
+        assert_eq!(last_ms, 1000.0);
+        heap.objects.store(42, Ordering::Relaxed);
+        heap.bytes.store(4242, Ordering::Relaxed);
+        heap.published.store(1, Ordering::Relaxed);
+        assert_eq!(heap.pending(), None, "published snapshot clears the request");
+        // Idle again: the worker loop does not scan while nothing is pending.
+        assert_eq!(heap_publish_due(&heap, 1200.0, &mut last_ms), None);
+        // A later request wakes for a fresh generation; scans are rate-limited.
+        assert!(heap.request(), "a later request wakes again");
+        assert_eq!(heap.pending(), Some(2));
+        assert_eq!(
+            heap_publish_due(&heap, 1100.0, &mut last_ms),
+            None,
+            "a refresh within 250 ms of the previous scan is deferred"
+        );
+        assert_eq!(heap.pending(), Some(2), "the request stays pending while deferred");
+        assert_eq!(heap_publish_due(&heap, 1250.0, &mut last_ms), Some(2));
+        // Reading totals through a state without workers never requests a scan.
+        let heap = WorkerHeapStats::default();
+        let state = State::default();
+        assert_eq!(state.heap_totals(), (0, 0));
+        assert_eq!(heap.pending(), None);
+    }
+
+    #[test]
+    fn owner_refresh_wakes_waiter_only_once_per_pending_generation() {
+        let input = Arc::new(Mailbox::default());
+        let heap = Arc::new(WorkerHeapStats::default());
+        let state = State {
+            children: HashMap::from([(
+                ObjId::new(0),
+                Some(Pipe {
+                    realm: 0,
+                    input: Arc::clone(&input),
+                    output: Arc::default(),
+                    control: Interrupt::default(),
+                    active_transfers: Arc::new(Mutex::new(Vec::new())),
+                    activity_gen: Arc::new(AtomicU64::new(0)),
+                    heap: Arc::clone(&heap),
+                }),
+            )]),
+            ..Default::default()
+        };
+        state.request_heap_refresh();
+        assert_eq!(heap.pending(), Some(1));
+        {
+            let q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(q.woken, "first request must wake the worker mailbox");
+        }
+        // A second refresh while the first is still pending does not spam wake-ups.
+        {
+            let mut q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.woken = false;
+        }
+        state.request_heap_refresh();
+        {
+            let q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!q.woken, "duplicate pending refresh must not wake again");
+        }
+        assert_eq!(heap.pending(), Some(1));
+        // Publishing the pending generation allows the next request to wake again.
+        heap.published.store(1, Ordering::Relaxed);
+        state.request_heap_refresh();
+        assert_eq!(heap.pending(), Some(2));
+        {
+            let q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(q.woken, "a new generation must wake the worker again");
+        }
+    }
 }

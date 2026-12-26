@@ -14,7 +14,7 @@ fn valid_length(rt: &mut JsRuntime, n: f64) -> Result<usize, JsVal> {
     Ok(n as usize)
 }
 mod length;
-pub(super) use length::{assign_length, construct, define_length, set_index};
+pub(super) use length::{assign_length, construct, define_length, resize_to, set_index};
 pub(crate) fn index(key: &str) -> Option<usize> {
     if key.len() > 10
         || !key.as_bytes().first()?.is_ascii_digit()
@@ -131,6 +131,28 @@ fn iterate(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], op: Op) -> ValueResu
         _ => JsVal::Undefined,
     })
 }
+/// True when an index write may be intercepted or rejected by the prototype
+/// chain (a proxy, an exotic object, an indexed accessor or a non-writable
+/// data property). Plain chains without indexed properties cannot observe it.
+fn prototype_may_intercept_index(rt: &JsRuntime, id: ObjId) -> bool {
+    let mut parent = rt.heap[id.0].proto();
+    for _ in 0..16 {
+        let Some(pid) = parent else {
+            return false;
+        };
+        let obj = &rt.heap[pid.0];
+        if !matches!(obj.kind, ObjectKind::Ordinary)
+            && !matches!(&obj.kind, ObjectKind::Array(a) if a.is_empty() && obj.sparse_len() == 0)
+        {
+            return true;
+        }
+        if obj.props.len() > 256 || obj.props.iter().any(|(key, _)| index(key).is_some()) {
+            return true;
+        }
+        parent = obj.proto();
+    }
+    true
+}
 fn fill(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let this = receiver(rt, this)?;
     let len = to_length(rt, &this)?;
@@ -149,11 +171,44 @@ fn fill(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         && end <= items.len()
     {
         items.fill(start, end, val);
-    } else {
-        for i in start..end {
-            rt.check_budget()?;
-            write(rt, &this, i, Some(val.clone()))?
+        return Ok(this);
+    }
+    // A whole-array numeric fill of a plain array (for example
+    // `new Array(n).fill(0)`) replaces the payload directly: every position is
+    // written, so holes disappear and the numeric shape stays compact.
+    if let JsVal::Number(number) = &val
+        && start == 0
+        && end <= MAX_ELEMENTS
+        && let JsVal::Object(id) = &this
+    {
+        let replace = {
+            let o = &rt.heap[id.0];
+            let total = match &o.kind {
+                ObjectKind::Array(items) => items.len().max(o.sparse_len() as usize),
+                _ => usize::MAX,
+            };
+            o.extensible
+                && !o.length_readonly
+                && !o.sealed_elements
+                && !o.frozen_elements
+                && o.props.is_empty()
+                && !o.has_holes()
+                && end == total
+                && !prototype_may_intercept_index(rt, *id)
+        };
+        if replace {
+            let number = *number;
+            let o = &mut rt.heap[id.0];
+            if let ObjectKind::Array(items) = &mut o.kind {
+                *items = ArrayPayload::filled_number(end, number);
+            }
+            o.set_sparse_len(0);
+            return Ok(this);
         }
+    }
+    for i in start..end {
+        rt.check_budget()?;
+        write(rt, &this, i, Some(val.clone()))?
     }
     Ok(this)
 }
@@ -326,15 +381,21 @@ fn move_items(
     }
     if total <= MAX_ELEMENTS
         && let &JsVal::Object(id) = this
+        && (add <= count || !prototype_may_intercept_index(rt, id))
         && let o = &mut rt.heap[id.0]
         && o.extensible
         && !o.length_readonly
+        && o.sparse_len() == 0
         && o.props.is_empty()
         && !o.has_holes()
-        && add <= count
         && let ObjectKind::Array(a) = &mut o.kind
         && a.len() == n
     {
+        // Numeric payloads keep their compact representation when every
+        // inserted value is a number; anything else promotes to `Values`.
+        if a.splice_dense(start, count, insert) {
+            return Ok(());
+        }
         a.as_vec_mut()
             .splice(start..start + count, insert.iter().cloned());
         return Ok(());
@@ -449,6 +510,20 @@ fn pop(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ValueResult {
         return Ok(JsVal::Undefined);
     }
     let value = rt.get_computed(&this, JsVal::Number((n - 1) as f64))?;
+    // A plain dense array has no observable delete: removing the last element
+    // is just shortening its payload, which keeps numeric arrays compact.
+    if let JsVal::Object(id) = &this
+        && let o = &mut rt.heap[id.0]
+        && matches!(o.kind, ObjectKind::Array(_))
+        && !o.length_readonly
+        && !o.sealed_elements
+        && !o.frozen_elements
+        && o.props.is_empty()
+        && o.array_holes().last().is_none_or(|&hole| hole < n - 1)
+    {
+        resize_to(o, n - 1);
+        return Ok(value);
+    }
     write(rt, &this, n - 1, None)?;
     resize(rt, &this, n - 1)?;
     Ok(value)

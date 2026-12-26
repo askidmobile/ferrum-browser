@@ -5,6 +5,20 @@ use ferrum_js::value::{ArrayPayload, ObjectKind};
 use ferrum_js::{JsRuntime, JsVal, ObjId};
 use ferrum_net::{HttpClient, Url};
 
+/// True when the array still uses the compact numeric payload (inline f64 or
+/// heap `Vec<f64>`), rather than the general `Vec<JsVal>`.
+fn is_numeric_payload(rt: &JsRuntime, id: ObjId) -> bool {
+    match payload(rt, id) {
+        ArrayPayload::Inline0
+        | ArrayPayload::Inline1(_)
+        | ArrayPayload::Inline2(_)
+        | ArrayPayload::Inline3(_)
+        | ArrayPayload::Inline4(_)
+        | ArrayPayload::Numbers(_) => true,
+        ArrayPayload::Values(_) => false,
+    }
+}
+
 fn runtime() -> JsRuntime {
     JsRuntime::new(
         parse_html("<body></body>"),
@@ -413,4 +427,355 @@ fn numeric_loops_operate_on_compact_array_payloads() {
         "#,
     );
     assert_eq!(out, "10|28|3,5,7,9|3,5,7,9,11,13,15");
+}
+
+#[test]
+fn pop_shift_splice_and_fill_keep_compact_numeric_payloads() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        globalThis.popInline = [1, 2, 3, 4];
+        globalThis.popInlineValue = popInline.pop();
+        globalThis.popHeap = [1, 2, 3, 4, 5, 6];
+        globalThis.popHeapValue = popHeap.pop();
+        globalThis.popToInline = [1, 2, 3, 4, 5];
+        globalThis.popToInlineA = popToInline.pop();
+        globalThis.popToInlineB = popToInline.pop();
+        globalThis.shiftHeap = [1, 2, 3, 4, 5, 6];
+        globalThis.shiftHeapValue = shiftHeap.shift();
+        globalThis.shiftToInline = [1, 2, 3, 4, 5];
+        globalThis.shiftToInlineValue = shiftToInline.shift();
+        globalThis.shiftInline = [1, 2, 3, 4];
+        globalThis.shiftInlineValue = shiftInline.shift();
+        globalThis.spliceHeap = [1, 2, 3, 4, 5, 6];
+        globalThis.spliceHeapRemoved = spliceHeap.splice(1, 2, 9);
+        globalThis.spliceInline = [1, 2, 3, 4];
+        globalThis.spliceInlineRemoved = spliceInline.splice(1, 1, 8);
+        globalThis.unshiftHeap = [1, 2, 3, 4, 5, 6];
+        globalThis.unshiftHeapLen = unshiftHeap.unshift(0);
+        globalThis.filledZeros = new Array(6).fill(0);
+        globalThis.filledSmall = new Array(3).fill(7);
+        globalThis.filledExplicit = [1, 2, 3, 4, 5, 6];
+        filledExplicit.fill(4);
+        "#,
+    )
+    .unwrap();
+
+    let pop_inline = array_id(&mut rt, "popInline");
+    assert!(matches!(
+        payload(&rt, pop_inline),
+        ArrayPayload::Inline3([1.0, 2.0, 3.0])
+    ));
+    let pop_heap = array_id(&mut rt, "popHeap");
+    assert!(matches!(
+        payload(&rt, pop_heap),
+        ArrayPayload::Numbers(values) if values == &[1.0, 2.0, 3.0, 4.0, 5.0]
+    ));
+    let pop_to_inline = array_id(&mut rt, "popToInline");
+    assert!(matches!(
+        payload(&rt, pop_to_inline),
+        ArrayPayload::Inline3([1.0, 2.0, 3.0])
+    ));
+    let shift_heap = array_id(&mut rt, "shiftHeap");
+    assert!(matches!(
+        payload(&rt, shift_heap),
+        ArrayPayload::Numbers(values) if values == &[2.0, 3.0, 4.0, 5.0, 6.0]
+    ));
+    let shift_to_inline = array_id(&mut rt, "shiftToInline");
+    assert!(matches!(
+        payload(&rt, shift_to_inline),
+        ArrayPayload::Inline4([2.0, 3.0, 4.0, 5.0])
+    ));
+    let shift_inline = array_id(&mut rt, "shiftInline");
+    assert!(matches!(
+        payload(&rt, shift_inline),
+        ArrayPayload::Inline3([2.0, 3.0, 4.0])
+    ));
+    let splice_heap = array_id(&mut rt, "spliceHeap");
+    assert!(matches!(
+        payload(&rt, splice_heap),
+        ArrayPayload::Numbers(values) if values == &[1.0, 9.0, 4.0, 5.0, 6.0]
+    ));
+    let splice_inline = array_id(&mut rt, "spliceInline");
+    assert!(matches!(
+        payload(&rt, splice_inline),
+        ArrayPayload::Inline4([1.0, 8.0, 3.0, 4.0])
+    ));
+    let unshift_heap = array_id(&mut rt, "unshiftHeap");
+    assert!(matches!(
+        payload(&rt, unshift_heap),
+        ArrayPayload::Numbers(values) if values == &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    ));
+    let filled_zeros = array_id(&mut rt, "filledZeros");
+    assert!(matches!(
+        payload(&rt, filled_zeros),
+        ArrayPayload::Numbers(values) if values.len() == 6 && values.iter().all(|&n| n == 0.0)
+    ));
+    let filled_small = array_id(&mut rt, "filledSmall");
+    assert!(matches!(
+        payload(&rt, filled_small),
+        ArrayPayload::Inline3([7.0, 7.0, 7.0])
+    ));
+    let filled_explicit = array_id(&mut rt, "filledExplicit");
+    assert!(matches!(
+        payload(&rt, filled_explicit),
+        ArrayPayload::Numbers(values) if values.len() == 6 && values.iter().all(|&n| n == 4.0)
+    ));
+
+    let out = eval(
+        &mut rt,
+        r#"
+        [
+          popInlineValue, popHeapValue, popToInlineA, popToInlineB,
+          shiftHeapValue, shiftToInlineValue, shiftInlineValue,
+          popInline.length, popInline.join(','),
+          popHeap.length, popHeap.join(','),
+          popToInline.length, popToInline.join(','),
+          shiftHeap.length, shiftHeap.join(','),
+          shiftToInline.length, shiftToInline.join(','),
+          shiftInline.length, shiftInline.join(','),
+          spliceHeap.length, spliceHeap.join(','), spliceHeapRemoved.join(','),
+          spliceInline.length, spliceInline.join(','), spliceInlineRemoved.join(','),
+          unshiftHeapLen, unshiftHeap.join(','),
+          filledZeros.length, filledZeros.join(','), 0 in filledZeros,
+          filledSmall.join(','), filledExplicit.join(',')
+        ].join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "4|6|5|4|1|1|1|",
+            "3|1,2,3|5|1,2,3,4,5|3|1,2,3|",
+            "5|2,3,4,5,6|4|2,3,4,5|3|2,3,4|",
+            "5|1,9,4,5,6|2,3|4|1,8,3,4|2|",
+            "7|0,1,2,3,4,5,6|",
+            "6|0,0,0,0,0,0|true|7,7,7|4,4,4,4,4,4"
+        )
+    );
+}
+
+#[test]
+fn numeric_mutations_keep_edge_bits_and_fall_back_for_holes_and_descriptors() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        globalThis.edgePop = [NaN, -0, Infinity, -Infinity, 7];
+        globalThis.edgePopValue = edgePop.pop();
+        globalThis.edgeShift = [NaN, -0, Infinity, 5, 6];
+        globalThis.edgeShiftValue = edgeShift.shift();
+        globalThis.edgeSplice = [NaN, -0, 1, 2, 3, 4];
+        globalThis.edgeSpliceRemoved = edgeSplice.splice(1, 2, -0, NaN);
+        globalThis.edgeFill = [NaN, -0, 3, 4, 5, 6];
+        edgeFill.fill(-0);
+
+        globalThis.holeArray = [1, 2, 3, 4];
+        delete holeArray[1];
+        globalThis.holePop = holeArray.pop();
+        globalThis.holeLength = holeArray.length;
+
+        globalThis.named = [1, 2, 3, 4];
+        named.extra = true;
+        globalThis.namedPop = named.pop();
+        globalThis.namedShift = named.shift();
+        globalThis.namedSplice = named.splice(0, 1);
+
+        globalThis.def = [1, 2, 3, 4];
+        Object.defineProperty(def, "1", { get() { return 9; }, configurable: true });
+        globalThis.defPop = def.pop();
+
+        globalThis.mixed = [1, 2, 3, 4];
+        mixed[1] = "x";
+        globalThis.mixedPop = mixed.pop();
+        globalThis.mixedSplice = mixed.splice(0, 1);
+
+        globalThis.frozen = Object.freeze([1, 2, 3]);
+        globalThis.frozenPop = (() => {
+          try { frozen.pop(); return "no-throw"; }
+          catch (e) { return e instanceof TypeError ? "TypeError" : e.name; }
+        })();
+
+        globalThis.sealed = Object.seal([1, 2, 3]);
+        globalThis.sealedPop = (() => {
+          try { sealed.pop(); return "no-throw"; }
+          catch (e) { return e instanceof TypeError ? "TypeError" : e.name; }
+        })();
+        "#,
+    )
+    .unwrap();
+
+    let edge_pop = array_id(&mut rt, "edgePop");
+    assert!(matches!(
+        payload(&rt, edge_pop),
+        ArrayPayload::Inline4(values)
+            if values[0].is_nan()
+                && values[1] == 0.0
+                && values[1].is_sign_negative()
+                && values[2].is_infinite()
+                && values[2].is_sign_positive()
+                && values[3].is_infinite()
+                && values[3].is_sign_negative()
+    ));
+    let edge_shift = array_id(&mut rt, "edgeShift");
+    assert!(matches!(
+        payload(&rt, edge_shift),
+        ArrayPayload::Inline4(values)
+            if values[0] == 0.0
+                && values[0].is_sign_negative()
+                && values[1].is_infinite()
+                && values[1].is_sign_positive()
+    ));
+    let edge_splice = array_id(&mut rt, "edgeSplice");
+    assert!(matches!(
+        payload(&rt, edge_splice),
+        ArrayPayload::Numbers(values)
+            if values.len() == 6
+                && values[0].is_nan()
+                && values[1] == 0.0
+                && values[1].is_sign_negative()
+                && values[2].is_nan()
+    ));
+    let edge_fill = array_id(&mut rt, "edgeFill");
+    assert!(matches!(
+        payload(&rt, edge_fill),
+        ArrayPayload::Numbers(values)
+            if values.len() == 6
+                && values.iter().all(|n| *n == 0.0 && n.is_sign_negative())
+    ));
+    let hole_array = array_id(&mut rt, "holeArray");
+    assert!(matches!(payload(&rt, hole_array), ArrayPayload::Values(_)));
+    let named = array_id(&mut rt, "named");
+    assert!(matches!(payload(&rt, named), ArrayPayload::Values(_)));
+    let mixed = array_id(&mut rt, "mixed");
+    assert!(matches!(payload(&rt, mixed), ArrayPayload::Values(_)));
+
+    let out = eval(
+        &mut rt,
+        r#"
+        [
+          Object.is(edgePop[0], NaN), Object.is(edgePop[1], -0), 1 / edgePop[1],
+          String(edgePop[2]), String(edgePop[3]), edgePopValue,
+          Object.is(edgeShift[0], -0), 1 / edgeShift[0],
+          String(edgeShift[1]), edgeShift[2], edgeShift[3], String(edgeShiftValue),
+          Object.is(edgeSplice[0], NaN), Object.is(edgeSplice[1], -0),
+          Object.is(edgeSplice[2], NaN), edgeSplice[3], edgeSplice[4], edgeSplice[5],
+          Object.is(edgeSpliceRemoved[0], -0), edgeSpliceRemoved[1],
+          Object.is(edgeFill[0], -0), 1 / edgeFill[5],
+          holePop, holeLength, 1 in holeArray, holeArray.join(','),
+          namedPop, namedShift, namedSplice.join(','), named.join(','), named.extra,
+          defPop, def.length, def[1], def.join(','),
+          mixedPop, mixedSplice.join(','), mixed.join(','),
+          frozenPop, sealedPop
+        ].join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "true|true|-Infinity|Infinity|-Infinity|7|",
+            "true|-Infinity|Infinity|5|6|NaN|",
+            "true|true|true|2|3|4|true|1|",
+            "true|-Infinity|",
+            "4|3|false|1,,3|",
+            "4|1|2|3|true|",
+            "4|3|9|1,9,3|",
+            "4|1|x,3|",
+            "TypeError|TypeError"
+        )
+    );
+}
+
+#[test]
+fn numeric_loop_append_and_structured_clone_keep_compact_payloads() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        function build(n) {
+          let a = [];
+          for (let i = 0; i < n; i++) a[i] = i * 2;
+          return a;
+        }
+        globalThis.warmed = build(16);
+        globalThis.warmedLen = warmed.length;
+        globalThis.built = build(400);
+        globalThis.zeros = new Array(6).fill(0);
+        globalThis.cloneHeap = structuredClone([1, 2, 3, 4, 5, 6]);
+        globalThis.cloneInline = structuredClone([1, 2, 3, 4]);
+        globalThis.cloneMixed = structuredClone(["x", 2, 3, 4]);
+        globalThis.cloneHoles = structuredClone([1, , 3, 4]);
+        globalThis.cloneEdge = structuredClone([NaN, -0, Infinity, -Infinity, 9, 8]);
+        "#,
+    )
+    .unwrap();
+
+    let built = array_id(&mut rt, "built");
+    match payload(&rt, built) {
+        ArrayPayload::Numbers(values) => {
+            assert_eq!(values.len(), 400);
+            assert_eq!(values[0], 0.0);
+            assert_eq!(values[200], 400.0);
+            assert_eq!(values[399], 798.0);
+        }
+        other => panic!("numeric-loop append must keep compact Numbers, got {other:?}"),
+    }
+    assert_eq!(eval(&mut rt, "warmedLen"), "16");
+    let warmed = array_id(&mut rt, "warmed");
+    assert!(is_numeric_payload(&rt, warmed));
+
+    let zeros = array_id(&mut rt, "zeros");
+    assert!(matches!(
+        payload(&rt, zeros),
+        ArrayPayload::Numbers(values) if values.len() == 6 && values.iter().all(|&n| n == 0.0)
+    ));
+    let clone_heap = array_id(&mut rt, "cloneHeap");
+    assert!(matches!(
+        payload(&rt, clone_heap),
+        ArrayPayload::Numbers(values) if values == &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    ));
+    let clone_inline = array_id(&mut rt, "cloneInline");
+    assert!(matches!(
+        payload(&rt, clone_inline),
+        ArrayPayload::Inline4([1.0, 2.0, 3.0, 4.0])
+    ));
+    let clone_mixed = array_id(&mut rt, "cloneMixed");
+    assert!(matches!(payload(&rt, clone_mixed), ArrayPayload::Values(_)));
+    let clone_holes = array_id(&mut rt, "cloneHoles");
+    assert!(matches!(payload(&rt, clone_holes), ArrayPayload::Values(_)));
+    let clone_edge = array_id(&mut rt, "cloneEdge");
+    assert!(matches!(
+        payload(&rt, clone_edge),
+        ArrayPayload::Numbers(values)
+            if values.len() == 6
+                && values[0].is_nan()
+                && values[1] == 0.0
+                && values[1].is_sign_negative()
+                && values[2].is_infinite()
+                && values[2].is_sign_positive()
+                && values[3].is_infinite()
+                && values[3].is_sign_negative()
+    ));
+
+    let out = eval(
+        &mut rt,
+        r#"
+        [
+          built.length, built[0], built[200], built[399], warmed.length, warmed[15],
+          zeros.length, zeros.join(','), 0 in zeros,
+          cloneHeap.join(','), cloneInline.join(','), cloneMixed.join(','),
+          cloneHoles.length, 1 in cloneHoles, JSON.stringify(cloneHoles),
+          Object.is(cloneEdge[0], NaN), Object.is(cloneEdge[1], -0), 1 / cloneEdge[1],
+          String(cloneEdge[2]), String(cloneEdge[3])
+        ].join('|')
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "400|0|400|798|16|30|",
+            "6|0,0,0,0,0,0|true|",
+            "1,2,3,4,5,6|1,2,3,4|x,2,3,4|",
+            "4|false|[1,null,3,4]|",
+            "true|true|-Infinity|Infinity|-Infinity"
+        )
+    );
 }

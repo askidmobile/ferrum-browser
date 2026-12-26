@@ -502,6 +502,10 @@ pub struct JsRuntime {
     /// last sweep (bounded by RETAINED_FREE_SLOTS); included in the
     /// accounting `other_bytes` until the next sweep recomputes it.
     retained_free_prop_bytes: u64,
+    /// Heap-accounting accumulator reused across stop-the-world collections.
+    /// Keeping the accumulator keeps its FxHashSet of accounted string
+    /// pointers allocated instead of building a fresh SipHash set per GC.
+    gc_heap_acc: perf::HeapAccountAcc,
     rng_state: u64,
     ident_cache: IdentCache,
     /// Annex B.3.3 eligibility per block-level FunctionDeclaration AST.
@@ -979,6 +983,7 @@ impl JsRuntime {
             gc_last_live: 0,
             gc_stats: GcStats::default(),
             retained_free_prop_bytes: 0,
+            gc_heap_acc: perf::HeapAccountAcc::default(),
             ident_cache: IdentCache::new(),
             annex_b_functions: HashMap::new(),
             dom_version: 0,
@@ -1876,6 +1881,7 @@ impl JsRuntime {
     /// Walks only occupied slots; callers that need it periodically (the
     /// Performance panel, telemetry probes) should cache between polls.
     pub fn heap_memory_stats(&self) -> perf::HeapMemoryStats {
+        self.workers.request_heap_refresh();
         let arena = self.heap.stats();
         let mut acc = perf::HeapAccountAcc::default();
         let mut live_objects = 0usize;
@@ -1894,7 +1900,7 @@ impl JsRuntime {
             arena,
             live_objects,
             live_envs,
-            acc,
+            &mut acc,
             self.retained_free_prop_bytes,
         )
     }
@@ -1904,7 +1910,7 @@ impl JsRuntime {
         arena: HeapArenaStats,
         live_objects: usize,
         live_envs: usize,
-        mut acc: perf::HeapAccountAcc,
+        acc: &mut perf::HeapAccountAcc,
         retained_free_prop_bytes: u64,
     ) -> perf::HeapMemoryStats {
         // Buffers retained by swept-free environments live in the env slot
@@ -2472,7 +2478,11 @@ impl JsRuntime {
     fn collect_garbage_inner(&mut self, automatic: bool) {
         let gc_start = Instant::now();
         let sample = ferrum_media::trace_start().map(|_| (Instant::now(), self.gc_live_counts()));
-        let mut heap_acc = perf::HeapAccountAcc::default();
+        // Reuse the accumulator (and its FxHashSet of accounted string
+        // pointers) across stop-the-world cycles so GC does not build a
+        // fresh SipHash table every collection.
+        let mut heap_acc = std::mem::take(&mut self.gc_heap_acc);
+        heap_acc.reset();
         if !automatic {
             // Explicit collection retains its synchronous release guarantee.
             self.gc_reclaim = reclaim::Queue::default();
@@ -3373,9 +3383,11 @@ impl JsRuntime {
             self.heap.stats(),
             live_objs,
             live_envs,
-            heap_acc,
+            &mut heap_acc,
             retained_free_prop_bytes,
         );
+        self.gc_heap_acc = heap_acc;
+        self.invalidate_heap_stats_cache();
         self.gc_stats = GcStats {
             collections: self.gc_stats.collections + 1,
             last_pause_us: pause_us,

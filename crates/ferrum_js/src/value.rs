@@ -12,7 +12,7 @@ mod bigint;
 pub(crate) mod float16;
 pub use bigint::BigInt;
 pub(crate) mod fxhash;
-pub(crate) use fxhash::{FxHashMap, fx_hash_map};
+pub(crate) use fxhash::{FxHashMap, FxHashSet, fx_hash_map, fx_hash_set};
 mod array;
 pub use array::{ArrayIter, ArrayPayload};
 mod slots;

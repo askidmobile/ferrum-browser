@@ -377,10 +377,17 @@ impl Sequence {
                         unreachable!()
                     };
                     let old = a.len();
-                    if i >= old {
+                    if i > old {
+                        // Skipping indices creates holes; the object records
+                        // them below, so keep the previous promotion fallback.
                         a.resize(i + 1, JsVal::Undefined);
+                        a.set_value(i, JsVal::Number(n));
+                    } else if i == old {
+                        // Appending at the end keeps a compact numeric payload.
+                        a.push_number(n);
+                    } else {
+                        a.set_value(i, JsVal::Number(n));
                     }
-                    a.set_value(i, JsVal::Number(n));
                     (old, a.len())
                 };
                 if i > old_len {

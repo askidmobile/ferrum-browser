@@ -524,6 +524,21 @@ impl Snapshot {
                             rt.heap[id.0].array_holes_mut().extend(next..prefix);
                         }
                     }
+                    // Cloned numeric arrays were built as Undefined placeholders;
+                    // after filling every dense slot they can return to the
+                    // compact numeric representation. Holes and missing tail
+                    // slots keep the general vector.
+                    if matches!(node, Node::Array(_, _)) {
+                        let compact = {
+                            let o = &rt.heap[id.0];
+                            o.sparse_len() == 0 && !o.has_holes()
+                        };
+                        if compact
+                            && let ObjectKind::Array(a) = &mut rt.heap[id.0].kind
+                        {
+                            a.compact_numeric();
+                        }
+                    }
                 }
                 Node::Map(entries) => {
                     rt.heap[id.0].kind = ObjectKind::Map(Box::new(

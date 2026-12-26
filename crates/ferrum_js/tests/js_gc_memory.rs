@@ -851,3 +851,49 @@ fn peak_rss_single_synchronous_call_benchmark() {
         "collection must release pages from the burst"
     );
 }
+
+/// The Performance panel must not turn its own metric read into a full heap
+/// walk on every frame: repeated reads reuse a cached snapshot, and a
+/// collection refreshes both the exact GC accounting and the panel cache.
+#[test]
+fn performance_panel_heap_reads_are_cached_and_agree_with_exact_accounting() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        globalThis.keep = [];
+        for (let i = 0; i < 500; i++) keep.push({ i: i, label: "panel-" + i + "-payload" });
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    let exact = rt.heap_memory_stats();
+    let panel = rt.approx_heap_stats();
+    assert_eq!(
+        panel.0 as usize, exact.live_objects,
+        "the panel must report the same object count as exact accounting"
+    );
+    assert_eq!(
+        panel.1, exact.total_bytes,
+        "the panel must report the same byte total as exact accounting"
+    );
+
+    // Repeated reads inside the cache window do not change the numbers.
+    assert_eq!(rt.approx_heap_stats(), panel);
+    assert_eq!(rt.approx_heap_stats(), panel);
+
+    // After a collection the panel reflects the swept heap again.
+    rt.eval_script("keep.length = 10;").unwrap();
+    rt.collect_garbage();
+    let after = rt.heap_memory_stats();
+    let panel_after = rt.approx_heap_stats();
+    assert_eq!(panel_after.0 as usize, after.live_objects);
+    assert_eq!(panel_after.1, after.total_bytes);
+    assert_eq!(
+        panel_after.1, rt.gc_stats().last_memory.total_bytes,
+        "the panel must stay consistent with the post-GC snapshot"
+    );
+    assert!(
+        after.live_objects <= exact.live_objects,
+        "dropping elements must not increase the live object count"
+    );
+}
