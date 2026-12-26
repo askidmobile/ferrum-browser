@@ -7,7 +7,47 @@ use ferrum_html::ElementData;
 use ferrum_html::{Document, NodeId};
 use std::sync::Arc;
 
-type Mask = u128;
+/// 256-bit feature bloom for one element/subject or one selector requirement.
+/// Wider than a single `u128` so the ancestor union of a deep element does not
+/// saturate and let unrelated compounds through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mask([u64; 4]);
+
+impl Default for Mask {
+    fn default() -> Self {
+        Self([0; 4])
+    }
+}
+
+impl Mask {
+    #[inline]
+    fn insert(&mut self, index: usize) {
+        self.0[index >> 6] |= 1u64 << (index & 63);
+    }
+    #[inline]
+    fn union(self, other: Self) -> Self {
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+    #[inline]
+    fn subset_of(self, have: Self) -> bool {
+        // A requirement bit missing from `have` is a definitive no-match;
+        // hash collisions only keep a candidate alive for the scoped match.
+        let missing = [
+            self.0[0] & !have.0[0],
+            self.0[1] & !have.0[1],
+            self.0[2] & !have.0[2],
+            self.0[3] & !have.0[3],
+        ];
+        (missing[0] | missing[1] | missing[2] | missing[3]) == 0
+    }
+}
+
+const MAX_MASK: Mask = Mask([u64::MAX; 4]);
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Filter {
@@ -20,22 +60,29 @@ fn bit(kind: u32, name: &str) -> Mask {
     for b in name.bytes() {
         hash = (hash ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(16777619);
     }
-    1 << (hash >> 25)
+    // Final avalanche: the top byte of an unfinished FNV-1a step still
+    // correlates with the tail bytes of the name.
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x7feb_352d);
+    hash ^= hash >> 15;
+    let mut mask = Mask::default();
+    mask.insert((hash >> 24) as usize & 0xff);
+    mask
 }
 
 fn compound(part: &CompoundSelector) -> Mask {
-    let mut result = 0;
+    let mut result = Mask::default();
     if let Some(tag) = &part.tag {
-        result |= bit(1, tag);
+        result = result.union(bit(1, tag));
     }
     if let Some(id) = &part.id {
-        result |= bit(2, id);
+        result = result.union(bit(2, id));
     }
     for class in &part.classes {
-        result |= bit(3, class);
+        result = result.union(bit(3, class));
     }
     for attr in &part.attrs {
-        result |= bit(4, &attr.name);
+        result = result.union(bit(4, &attr.name));
     }
     result
 }
@@ -66,6 +113,10 @@ pub(super) struct Relation {
     selectors: Arc<[RelativeSelector]>,
 }
 impl Relation {
+    pub(super) fn anchor_filter(&self) -> Filter {
+        self.anchor
+    }
+
     pub(super) fn crosses_siblings(&self) -> bool {
         self.selectors.iter().any(|s| {
             matches!(
@@ -82,12 +133,11 @@ impl Relation {
     fn visit(selector: &ComplexSelector, outer: Mask, out: &mut Vec<Self>) {
         use crate::selector::PseudoClass::*;
         for (i, part) in selector.parts.iter().enumerate() {
-            let local = compound(part)
-                | if i + 1 == selector.parts.len() {
-                    outer
-                } else {
-                    0
-                };
+            let local = compound(part).union(if i + 1 == selector.parts.len() {
+                outer
+            } else {
+                Mask::default()
+            });
             for pseudo in &part.pseudos {
                 if out.len() > MAX_RELATIONAL {
                     return;
@@ -96,7 +146,7 @@ impl Relation {
                     Has(selectors) => out.push(Self {
                         anchor: Filter {
                             subject: local,
-                            ancestors: 0,
+                            ancestors: Mask::default(),
                         },
                         selectors: Arc::clone(selectors),
                     }),
@@ -139,7 +189,7 @@ impl Filter {
     pub(super) fn from_compound(part: &CompoundSelector) -> Self {
         Self {
             subject: compound(part),
-            ancestors: 0,
+            ancestors: Mask::default(),
         }
     }
 
@@ -148,12 +198,12 @@ impl Filter {
             return Self::default();
         };
         let subject = compound(last);
-        let mut ancestors = 0;
+        let mut ancestors = Mask::default();
         for (part, combinator) in left.iter().zip(&selector.combinators) {
             // A sibling is not necessarily an ancestor. Pseudo-class
             // arguments may be negative or alternatives. Ignore them.
             if matches!(combinator, Combinator::Child | Combinator::Descendant) {
-                ancestors |= compound(part);
+                ancestors = ancestors.union(compound(part));
             }
         }
         Self { subject, ancestors }
@@ -161,27 +211,27 @@ impl Filter {
     pub(super) fn element(parent: Self, el: &ElementData) -> Self {
         let mut subject = bit(1, &el.tag_name);
         if let Some(id) = &el.id {
-            subject |= bit(2, id);
+            subject = subject.union(bit(2, id));
         }
         for class in &el.classes {
-            subject |= bit(3, class);
+            subject = subject.union(bit(3, class));
         }
         for (key, _) in &el.attributes {
-            subject |= bit(4, key);
+            subject = subject.union(bit(4, key));
         }
         Self {
             subject,
-            ancestors: parent.ancestors | parent.subject,
+            ancestors: parent.ancestors.union(parent.subject),
         }
     }
     pub(super) fn unrestricted() -> Self {
         Self {
-            subject: Mask::MAX,
-            ancestors: Mask::MAX,
+            subject: MAX_MASK,
+            ancestors: MAX_MASK,
         }
     }
     #[inline]
     pub(super) fn permits(self, required: Self) -> bool {
-        (required.subject & !self.subject) | (required.ancestors & !self.ancestors) == 0
+        required.subject.subset_of(self.subject) && required.ancestors.subset_of(self.ancestors)
     }
 }

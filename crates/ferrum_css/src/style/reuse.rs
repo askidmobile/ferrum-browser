@@ -1,12 +1,15 @@
 //! Retain the unanimated cascade, separately from the sampled styles seen
 //! by script and layout. No global keys or pointers into a previous document.
 use super::{
-    IndexedRule, RuleIndex, adjust_box, compute_element_style_with_index, compute_element_style_with_lookup, compute_node, flat_parent, parallel,
+    Buckets, IndexedRule, RuleIndex, adjust_box, compute_element_style_with_index,
+    compute_element_style_with_lookup, compute_node, flat_parent, parallel,
     filter::{Filter, MAX_RELATIONAL, Relation, RelationBits},
     ua_stylesheet,
 };
 use crate::variables::{CustomProperties, name_hash};
-use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass};
+use crate::selector::{
+    Combinator, ComplexSelector, CompoundSelector, PseudoClass, matches_scoped,
+};
 use crate::{
     ComputedStyle, Display, FloatMode, InteractionState, LengthVal, MediaViewport, Stylesheet,
 };
@@ -214,6 +217,13 @@ impl HoverIndex {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShiftKind {
+    None,
+    Tail,
+    Any,
+}
+
 const SIBLING_NEXT: u8 = 1 << 0;
 const SIBLING_SUBSEQUENT: u8 = 1 << 1;
 
@@ -223,28 +233,32 @@ struct SiblingIndex {
     all_subsequent: bool,
     next_lhs: Vec<Filter>,
     subsequent_lhs: Vec<Filter>,
-    /// Matches by index among preceding siblings (`:nth-child`, `:first-child`,
-    /// `:nth-of-type`): inserting or removing a preceding sibling shifts the
-    /// match of every later sibling.
-    nth_head: bool,
-    /// Matches by being the final child or a singleton (`:last-child`,
-    /// `:only-child`): a pure append only moves the honour from the previous
-    /// final child, and a truncate only crowns the new final child.
-    nth_tail_child: bool,
-    /// Matches by type among siblings (`:last-of-type`, `:only-of-type`,
-    /// `:nth-last-of-type`): the affected same-type sibling can sit anywhere
-    /// in the list, so any list change invalidates conservatively.
-    nth_tail_type: bool,
-    /// `:nth-last-child`: the end-relative index of every sibling shifts on
-    /// any list change, including a pure append or truncate.
-    nth_last_child: bool,
-    /// A declaration value (grid placement directly, or through a custom
-    /// property) resolves `sibling-index()` from the live sibling index.
-    decl_positional: bool,
     /// A `:has()` argument contains a sibling combinator somewhere in its
     /// nested chain: the anchor's match can then depend on its own previous
     /// siblings, which the leading-combinator `crosses_siblings` check misses.
     has_sibling_inside: bool,
+    /// Subject filters for compounds matching by head-relative position
+    /// (`:first-child`, `:nth-child`, `:first-of-type`, `:nth-of-type`).
+    /// Inserting or removing an earlier sibling can flip them only for
+    /// siblings that satisfy the compound's basic features.
+    head_filters: Vec<Filter>,
+    head_universal: bool,
+    /// Subject filters for compounds matching by tail-relative position
+    /// (`:last-of-type`, `:only-of-type`, `:nth-last-child`,
+    /// `:nth-last-of-type`) and for rules whose declarations resolve
+    /// `sibling-index()`/`sibling-count()`. Appending, truncating or reordering
+    /// siblings can flip them for any surviving sibling of the affected list,
+    /// but only those that can match the compound.
+    tail_filters: Vec<Filter>,
+    tail_universal: bool,
+    /// Subject filters for compounds carrying `:last-child` / `:only-child`:
+    /// only the previous and the new final child can flip those matches.
+    boundary_filters: Vec<Filter>,
+    boundary_universal: bool,
+    /// Some `:has()` argument contains a positional test: no single subject
+    /// filter describes the affected anchors, so keep the sibling list
+    /// conservative.
+    positional_universal: bool,
 }
 
 impl SiblingIndex {
@@ -266,12 +280,381 @@ impl SiblingIndex {
                 for sel in &rule.selectors {
                     idx.visit_complex(sel, false);
                 }
+                let mut declares_positional = false;
                 for decl in &rule.declarations {
-                    idx.note_positional_declaration(&decl.property, &decl.value);
+                    if idx.note_positional_declaration(&decl.property, &decl.value) {
+                        declares_positional = true;
+                    }
+                }
+                if declares_positional {
+                    for sel in &rule.selectors {
+                        if let Some(last) = sel.parts.last() {
+                            idx.push_position_filter(Filter::from_compound(last), true, true, true);
+                        }
+                    }
                 }
             }
         }
         idx
+    }
+
+    /// Records a subject filter for a positional compound. A compound without
+    /// basic features (`tag`/`id`/`class`/`attr`) matches any element, so the
+    /// whole sibling list must stay conservative.
+    fn push_position_filter(&mut self, filter: Filter, head: bool, tail: bool, boundary: bool) {
+        let universal = Filter::default().permits(filter);
+        if head {
+            if universal {
+                self.head_universal = true;
+            } else {
+                HoverIndex::push_unique(&mut self.head_filters, filter);
+            }
+        }
+        if tail {
+            if universal {
+                self.tail_universal = true;
+            } else {
+                HoverIndex::push_unique(&mut self.tail_filters, filter);
+            }
+        }
+        if boundary {
+            if universal {
+                self.boundary_universal = true;
+            } else {
+                HoverIndex::push_unique(&mut self.boundary_filters, filter);
+            }
+        }
+    }
+
+    /// Head/tail sides of positional tests in a pseudo-class tree. `:last-child`
+    /// / `:only-child` are deliberately excluded: they can only flip on the
+    /// old/new final sibling, which the neighbour fast path handles exactly.
+    fn positional_sides(ps: &PseudoClass) -> (bool, bool) {
+        match ps {
+            PseudoClass::FirstChild
+            | PseudoClass::NthChild(..)
+            | PseudoClass::FirstOfType
+            | PseudoClass::NthOfType(..) => (true, false),
+            PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType
+            | PseudoClass::NthLastChild(..)
+            | PseudoClass::NthLastOfType(..) => (false, true),
+            PseudoClass::Not(list)
+            | PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::Host(list)
+            | PseudoClass::HostContext(list)
+            | PseudoClass::Slotted(list) => {
+                let mut sides = (false, false);
+                for sub in list {
+                    for part in &sub.parts {
+                        for inner in &part.pseudos {
+                            let (h, t) = Self::positional_sides(inner);
+                            sides.0 |= h;
+                            sides.1 |= t;
+                        }
+                    }
+                }
+                sides
+            }
+            _ => (false, false),
+        }
+    }
+
+    fn pseudo_has_boundary(ps: &PseudoClass) -> bool {
+        match ps {
+            PseudoClass::LastChild | PseudoClass::OnlyChild => true,
+            PseudoClass::Not(list)
+            | PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::Host(list)
+            | PseudoClass::HostContext(list)
+            | PseudoClass::Slotted(list) => list.iter().any(|sub| {
+                sub.parts.iter().any(|part| {
+                    part.pseudos.iter().any(Self::pseudo_has_boundary)
+                })
+            }),
+            _ => false,
+        }
+    }
+
+    /// True when the pseudo-class or any nested selector list contains any
+    /// positional test, including `:last-child`/`:only-child` and `:has()`.
+    fn pseudo_has_positional(ps: &PseudoClass) -> bool {
+        match ps {
+            PseudoClass::FirstChild
+            | PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::FirstOfType
+            | PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType
+            | PseudoClass::NthChild(..)
+            | PseudoClass::NthLastChild(..)
+            | PseudoClass::NthOfType(..)
+            | PseudoClass::NthLastOfType(..) => true,
+            PseudoClass::Not(list)
+            | PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::Host(list)
+            | PseudoClass::HostContext(list)
+            | PseudoClass::Slotted(list) => list.iter().any(|sub| {
+                sub.parts
+                    .iter()
+                    .any(|part| part.pseudos.iter().any(Self::pseudo_has_positional))
+            }),
+            PseudoClass::Has(rel) => rel.iter().any(|r| {
+                r.selector
+                    .parts
+                    .iter()
+                    .any(|part| part.pseudos.iter().any(Self::pseudo_has_positional))
+            }),
+            _ => false,
+        }
+    }
+
+    fn note_has_sibling_inside(&mut self, sel: &ComplexSelector) {
+        if sel
+            .combinators
+            .iter()
+            .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling))
+        {
+            self.has_sibling_inside = true;
+        }
+        for part in &sel.parts {
+            for ps in &part.pseudos {
+                match ps {
+                    PseudoClass::Not(list)
+                    | PseudoClass::Is(list)
+                    | PseudoClass::Where(list)
+                    | PseudoClass::Host(list)
+                    | PseudoClass::HostContext(list)
+                    | PseudoClass::Slotted(list) => {
+                        for sub in list {
+                            self.note_has_sibling_inside(sub);
+                        }
+                    }
+                    PseudoClass::Has(rel) => {
+                        for r in rel.iter() {
+                            self.note_has_sibling_inside(&r.selector);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Records the filters for a compound carrying a positional test. The
+    /// element whose own match can flip is a sibling satisfying the compound's
+    /// basic features. When the outer compound is universal, nested `:is()` /
+    /// `:not()` alternatives contribute their own inner compounds instead.
+    fn note_position_filter(&mut self, part: &CompoundSelector) {
+        let mut direct_head = false;
+        let mut direct_tail = false;
+        let mut direct_boundary = false;
+        let mut nested_head = false;
+        let mut nested_tail = false;
+        let mut nested_boundary = false;
+        for ps in &part.pseudos {
+            match ps {
+                PseudoClass::FirstChild
+                | PseudoClass::NthChild(..)
+                | PseudoClass::FirstOfType
+                | PseudoClass::NthOfType(..) => direct_head = true,
+                PseudoClass::LastOfType
+                | PseudoClass::OnlyOfType
+                | PseudoClass::NthLastChild(..)
+                | PseudoClass::NthLastOfType(..) => direct_tail = true,
+                PseudoClass::LastChild | PseudoClass::OnlyChild => direct_boundary = true,
+                PseudoClass::Has(rel) => {
+                    for r in rel.iter() {
+                        if Self::complex_has_positional(&r.selector) {
+                            // The positional test runs inside `:has()`; no
+                            // subject filter describes every affected anchor.
+                            self.positional_universal = true;
+                        }
+                        self.note_has_sibling_inside(&r.selector);
+                    }
+                }
+                PseudoClass::Not(list)
+                | PseudoClass::Is(list)
+                | PseudoClass::Where(list)
+                | PseudoClass::Host(list)
+                | PseudoClass::HostContext(list)
+                | PseudoClass::Slotted(list) => {
+                    for sub in list {
+                        for inner in &sub.parts {
+                            for inner_ps in &inner.pseudos {
+                                let (h, t) = Self::positional_sides(inner_ps);
+                                nested_head |= h;
+                                nested_tail |= t;
+                                if Self::pseudo_has_boundary(inner_ps) {
+                                    nested_boundary = true;
+                                }
+                                if matches!(inner_ps, PseudoClass::Has(_))
+                                    && Self::pseudo_has_positional(inner_ps)
+                                {
+                                    self.positional_universal = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !(direct_head
+            || direct_tail
+            || direct_boundary
+            || nested_head
+            || nested_tail
+            || nested_boundary)
+        {
+            return;
+        }
+        let filter = Filter::from_compound(part);
+        if !Filter::default().permits(filter) {
+            self.push_position_filter(
+                filter,
+                direct_head || nested_head,
+                direct_tail || nested_tail,
+                direct_boundary || nested_boundary,
+            );
+            return;
+        }
+        // The outer compound has no basic features. Direct positional tests are
+        // universal; nested selector lists may narrow by their inner compounds.
+        if direct_head {
+            self.head_universal = true;
+            nested_head = false;
+        }
+        if direct_tail {
+            self.tail_universal = true;
+            nested_tail = false;
+        }
+        if direct_boundary {
+            self.boundary_universal = true;
+            nested_boundary = false;
+        }
+        let mut covered = (false, false, false);
+        self.push_nested_position_filters(&part.pseudos, &mut covered);
+        if nested_head && !covered.0 {
+            self.head_universal = true;
+        }
+        if nested_tail && !covered.1 {
+            self.tail_universal = true;
+        }
+        if nested_boundary && !covered.2 {
+            self.boundary_universal = true;
+        }
+    }
+
+    fn complex_has_positional(sel: &ComplexSelector) -> bool {
+        sel.parts
+            .iter()
+            .any(|part| part.pseudos.iter().any(Self::pseudo_has_positional))
+    }
+
+    fn push_nested_position_filters(
+        &mut self,
+        pseudos: &[PseudoClass],
+        covered: &mut (bool, bool, bool),
+    ) {
+        for ps in pseudos {
+            match ps {
+                PseudoClass::Not(list)
+                | PseudoClass::Is(list)
+                | PseudoClass::Where(list)
+                | PseudoClass::Host(list)
+                | PseudoClass::HostContext(list)
+                | PseudoClass::Slotted(list) => {
+                    for sub in list {
+                        for part in &sub.parts {
+                            let mut head = false;
+                            let mut tail = false;
+                            let mut boundary = false;
+                            for inner in &part.pseudos {
+                                let (h, t) = Self::positional_sides(inner);
+                                head |= h;
+                                tail |= t;
+                                if Self::pseudo_has_boundary(inner) {
+                                    boundary = true;
+                                }
+                                if matches!(inner, PseudoClass::Has(_))
+                                    && Self::pseudo_has_positional(inner)
+                                {
+                                    self.positional_universal = true;
+                                    covered.0 = true;
+                                    covered.1 = true;
+                                    covered.2 = true;
+                                }
+                            }
+                            if !(head || tail || boundary) {
+                                continue;
+                            }
+                            let filter = Filter::from_compound(part);
+                            if Filter::default().permits(filter) {
+                                if head {
+                                    self.head_universal = true;
+                                    covered.0 = true;
+                                }
+                                if tail {
+                                    self.tail_universal = true;
+                                    covered.1 = true;
+                                }
+                                if boundary {
+                                    self.boundary_universal = true;
+                                    covered.2 = true;
+                                }
+                            } else {
+                                self.push_position_filter(filter, head, tail, boundary);
+                                covered.0 |= head;
+                                covered.1 |= tail;
+                                covered.2 |= boundary;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn head_permits(&self, el: &ElementData) -> bool {
+        if self.head_universal || self.positional_universal {
+            return true;
+        }
+        if self.head_filters.is_empty() {
+            return false;
+        }
+        let f = Filter::element(Filter::default(), el);
+        self.head_filters.iter().any(|&req| f.permits(req))
+    }
+
+    fn tail_permits(&self, el: &ElementData) -> bool {
+        if self.tail_universal || self.positional_universal {
+            return true;
+        }
+        if self.tail_filters.is_empty() {
+            return false;
+        }
+        let f = Filter::element(Filter::default(), el);
+        self.tail_filters.iter().any(|&req| f.permits(req))
+    }
+
+    fn boundary_permits(&self, el: &ElementData) -> bool {
+        if self.boundary_universal || self.positional_universal {
+            return true;
+        }
+        if self.boundary_filters.is_empty() {
+            return false;
+        }
+        let f = Filter::element(Filter::default(), el);
+        self.boundary_filters.iter().any(|&req| f.permits(req))
+    }
+
+    fn has_boundary(&self) -> bool {
+        self.boundary_universal || !self.boundary_filters.is_empty()
     }
 
     fn record(&mut self, part: &CompoundSelector, subsequent: bool) {
@@ -293,95 +676,12 @@ impl SiblingIndex {
         }
     }
 
-    /// Records which pseudo-classes make a match depend on sibling position.
-    /// `:has()` arguments are scanned too: an inner selector can constrain the
-    /// anchor's own position (`:has(> :is(.x:last-child > .y))`), which the
-    /// relational pass alone does not recheck.
-    fn note_positional_pseudo(&mut self, ps: &PseudoClass) {
-        match ps {
-            PseudoClass::FirstChild
-            | PseudoClass::NthChild(..)
-            | PseudoClass::FirstOfType
-            | PseudoClass::NthOfType(..) => self.nth_head = true,
-            PseudoClass::LastChild | PseudoClass::OnlyChild => self.nth_tail_child = true,
-            PseudoClass::LastOfType | PseudoClass::OnlyOfType => self.nth_tail_type = true,
-            PseudoClass::NthLastChild(..) => self.nth_last_child = true,
-            PseudoClass::NthLastOfType(..) => self.nth_tail_type = true,
-            PseudoClass::Not(list)
-            | PseudoClass::Is(list)
-            | PseudoClass::Where(list)
-            | PseudoClass::Host(list)
-            | PseudoClass::HostContext(list)
-            | PseudoClass::Slotted(list) => {
-                for sub in list {
-                    for part in &sub.parts {
-                        for inner in &part.pseudos {
-                            self.note_positional_pseudo(inner);
-                        }
-                    }
-                }
-            }
-            PseudoClass::Has(rel) => {
-                for r in rel.iter() {
-                    self.note_has_argument(&r.selector);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Scans a `:has()` argument: positional pseudo-classes feed the nth
-    /// flags, and a sibling combinator anywhere inside the nested chain marks
-    /// [`Self::has_sibling_inside`].
-    fn note_has_argument(&mut self, sel: &ComplexSelector) {
-        if sel
-            .combinators
-            .iter()
-            .any(|c| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling))
-        {
-            self.has_sibling_inside = true;
-        }
-        for part in &sel.parts {
-            for ps in &part.pseudos {
-                self.note_positional_pseudo(ps);
-                match ps {
-                    PseudoClass::Not(list)
-                    | PseudoClass::Is(list)
-                    | PseudoClass::Where(list)
-                    | PseudoClass::Host(list)
-                    | PseudoClass::HostContext(list)
-                    | PseudoClass::Slotted(list) => {
-                        for sub in list {
-                            self.note_has_argument(sub);
-                        }
-                    }
-                    PseudoClass::Has(rel) => {
-                        for r in rel.iter() {
-                            self.note_has_argument(&r.selector);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// True when a declaration value can resolve `sibling-index()` / a live
-    /// sibling count. The engine applies it to grid placement directly and to
-    /// custom properties that feed grid placement through `var()`.
-    fn note_positional_declaration(&mut self, property: &str, value: &str) {
-        if self.decl_positional {
-            return;
-        }
-        // Case-insensitive substring test without allocating a lowercased copy
-        // of every declaration value in the stylesheet.
-        let positional = contains_ascii_ci(value, "sibling-index")
-            || contains_ascii_ci(value, "sibling-count");
-        if !positional {
-            return;
-        }
-        if property.starts_with("--")
-            || matches!(
+    /// True when a declaration value resolves a live sibling index or count:
+    /// only custom properties and grid placement accept `sibling-index()` /
+    /// `sibling-count()`.
+    fn note_positional_declaration(&mut self, property: &str, value: &str) -> bool {
+        if !property.starts_with("--")
+            && !matches!(
                 property,
                 "grid-area"
                     | "grid-row"
@@ -392,8 +692,11 @@ impl SiblingIndex {
                     | "grid-column-end"
             )
         {
-            self.decl_positional = true;
+            return false;
         }
+        // Case-insensitive substring test without allocating a lowercased copy
+        // of every declaration value in the stylesheet.
+        contains_ascii_ci(value, "sibling-index") || contains_ascii_ci(value, "sibling-count")
     }
 
     fn visit_complex(&mut self, sel: &ComplexSelector, outer_sibling_after: bool) {
@@ -408,8 +711,15 @@ impl SiblingIndex {
                 Some(Combinator::NextSibling | Combinator::SubsequentSibling)
             );
             let nested_outer_sibling = outer_sibling_after || direct_sibling;
+            if part.pseudos.iter().any(Self::pseudo_has_positional) {
+                self.note_position_filter(part);
+            }
             for ps in &part.pseudos {
-                self.note_positional_pseudo(ps);
+                if let PseudoClass::Has(rel) = ps {
+                    for r in rel.iter() {
+                        self.note_has_sibling_inside(&r.selector);
+                    }
+                }
                 match ps {
                     PseudoClass::Not(list)
                     | PseudoClass::Is(list)
@@ -635,23 +945,47 @@ impl StyleCache {
     /// were built against this same arena keep their state, child lists,
     /// sibling masks and relation bits: they are invalidated wholesale
     /// instead of dropped, so the next pass skips the cold repopulation walk.
+    ///
+    /// Appending a plain author sheet while the document, viewport and earlier
+    /// sheets are unchanged only adds source-order-later declarations. The
+    /// rebuild walks entries once (`mark_added_sheet_matches`) and flags only
+    /// those whose element is matched by an added selector for recomputation.
+    /// Replaced/reordered sheets, shadow scopes, `@layer`/`@scope`, and any
+    /// structural risk keep the wholesale invalidation.
     fn reindex(
         &mut self,
         doc: &Document,
         author: &[Rc<Stylesheet>],
         sheets: &[&Stylesheet],
         viewport: MediaViewport,
+        interaction: &InteractionState,
     ) {
-        self.index = RuleIndex::build(sheets, viewport);
-        self.hover = HoverIndex::build(sheets, viewport);
-        self.siblings = SiblingIndex::build(sheets, viewport);
-        self.sheets = author.to_vec();
-        self.viewport = Some((
+        let viewport_key = Some((
             viewport.width,
             viewport.height,
             viewport.dark_mode,
             viewport.reduced_motion,
         ));
+        let old_sheets = self.sheets.len();
+        let incremental = self.doc_epoch == doc.epoch.get()
+            && !self.nodes.entries.is_empty()
+            && self.summary_valid
+            && self.viewport == viewport_key
+            && !doc.has_shadow_trees()
+            && author.len() > old_sheets
+            && self
+                .sheets
+                .iter()
+                .zip(author)
+                .all(|(old, new)| Rc::ptr_eq(old, new))
+            && sheets
+                .iter()
+                .all(|sheet| sheet.scope.is_none() && sheet.scope_limits.is_empty() && sheet.layers.is_empty());
+        self.index = RuleIndex::build(sheets, viewport);
+        self.hover = HoverIndex::build(sheets, viewport);
+        self.siblings = SiblingIndex::build(sheets, viewport);
+        self.sheets = author.to_vec();
+        self.viewport = viewport_key;
         self.summary = StyleSummary::default();
         self.summary_valid = false;
         self.line_height_epoch = None;
@@ -661,7 +995,84 @@ impl StyleCache {
             self.nodes = Elements::default();
             self.doc_epoch = doc.epoch.get();
         } else if !self.nodes.entries.is_empty() {
-            self.nodes.invalidate_all(&self.siblings);
+            if incremental {
+                self.nodes.reclassify_siblings(&self.siblings);
+                let first_new_sheet = old_sheets + 1; // sheets[0] is the UA sheet
+                let mut added = Buckets::default();
+                for (si, sheet) in sheets.iter().enumerate().skip(first_new_sheet) {
+                    for (ri, rule) in sheet.rules.iter().enumerate() {
+                        if rule.declarations.is_empty() {
+                            continue;
+                        }
+                        if let Some(cond) = &rule.media_condition
+                            && !crate::parser::matches_media_query(cond, viewport)
+                        {
+                            continue;
+                        }
+                        for (sel_i, sel) in rule.selectors.iter().enumerate() {
+                            let Some(last) = sel.parts.last() else { continue };
+                            added.insert(
+                                IndexedRule {
+                                    filter: Filter::selector(sel),
+                                    sheet: si as u32,
+                                    rule: ri as u32,
+                                    selector: sel_i as u32,
+                                    source_order: 0,
+                                    layer: u32::MAX,
+                                },
+                                last,
+                            );
+                        }
+                    }
+                }
+                self.mark_added_sheet_matches(doc, sheets, &added, interaction);
+            } else {
+                self.nodes.invalidate_all(&self.siblings);
+            }
+        }
+    }
+
+    /// Marks cached entries matched by any selector of the appended sheets so
+    /// the next `prepare` recomputes them (and their descendants). Elements
+    /// outside every added rule keep their previous cascade result: appended
+    /// sheets only add source-order-later declarations, and the guards in
+    /// `reindex` exclude `@layer`/`@scope`/shadow retargeting that could
+    /// reorder existing rules.
+    fn mark_added_sheet_matches(
+        &mut self,
+        doc: &Document,
+        sheets: &[&Stylesheet],
+        added: &Buckets,
+        interaction: &InteractionState,
+    ) {
+        let Some(root) = doc.document_element() else { return };
+        let mut stack = vec![(root, Filter::default())];
+        let mut candidates: Vec<&IndexedRule> = Vec::new();
+        let mut hits: Vec<NodeId> = Vec::new();
+        while let Some((id, ancestor_filter)) = stack.pop() {
+            let Some(entry) = self.nodes.entries.get(&id) else { continue };
+            let filter = Filter::element(ancestor_filter, &entry.element);
+            candidates.clear();
+            added.collect_candidates(&entry.element, &mut candidates);
+            for ir in &candidates {
+                if !filter.permits(ir.filter) {
+                    continue;
+                }
+                let rule = &sheets[ir.sheet as usize].rules[ir.rule as usize];
+                let selector = &rule.selectors[ir.selector as usize];
+                if matches_scoped(doc, id, selector, interaction, None, None) {
+                    hits.push(id);
+                    break;
+                }
+            }
+            for &child in entry.children.iter().rev() {
+                stack.push((child, filter));
+            }
+        }
+        for id in hits {
+            if let Some(entry) = self.nodes.entries.get_mut(&id) {
+                entry.sheet_changed = true;
+            }
         }
     }
 
@@ -957,7 +1368,7 @@ impl StyleCache {
             self.doc_epoch = doc.epoch.get();
         }
         if !self.covers(author, viewport) {
-            self.reindex(doc, author, &sheets, viewport);
+            self.reindex(doc, author, &sheets, viewport, interaction);
         }
         compute_element_style_with_index(
             doc,
@@ -1052,7 +1463,7 @@ impl StyleCache {
             self.last_fresh.clear();
         }
         if !self.covers(author, viewport) {
-            self.reindex(doc, author, &sheets, viewport);
+            self.reindex(doc, author, &sheets, viewport, interaction);
             self.dirty_containers.clear();
         }
         if self.index.relational.len() > MAX_RELATIONAL {
@@ -1332,7 +1743,7 @@ impl StyleCache {
         index: &RuleIndex,
         sizes: &crate::container::Sizes,
         lanes: usize,
-        siblings: &SiblingIndex,
+        _siblings: &SiblingIndex,
         nodes: &mut Elements,
         summary: &mut StyleSummary,
         summary_valid: bool,
@@ -1347,12 +1758,7 @@ impl StyleCache {
             || nodes.structural_changed
             || nodes.other_own_changes
             || doc.has_shadow_trees()
-            || !index.relational.is_empty()
         {
-            return None;
-        }
-        let sib = siblings;
-        if sib.all_next || sib.all_subsequent || !sib.next_lhs.is_empty() || !sib.subsequent_lhs.is_empty() {
             return None;
         }
         let changed = std::mem::take(&mut nodes.changed_roots);
@@ -1372,6 +1778,10 @@ impl StyleCache {
             if el.namespace == Namespace::Svg || el.tag_name == "svg" {
                 return None;
             }
+        }
+        let changed_ids: Vec<NodeId> = changed.iter().map(|(id, _)| *id).collect();
+        if !relational_matches_unchanged(doc, interaction, &index.relational, nodes, &changed_ids) {
+            return None;
         }
         let forced = HashSet::new();
         Self::run_attribute_delta(
@@ -1417,7 +1827,6 @@ impl StyleCache {
             || changed.len() > 8192
             || forced.len() > 8192
             || doc.has_shadow_trees()
-            || !index.relational.is_empty()
             || sheets
                 .iter()
                 .any(|sheet| sheet.scope.is_some() || !sheet.scope_limits.is_empty())
@@ -1625,6 +2034,16 @@ impl StyleCache {
             entry.style = Some(style.clone());
             entry.invalid = false;
         }
+        if !index.relational.is_empty() {
+            for &id in &recomputed {
+                if doc.as_element(id).is_none() {
+                    continue;
+                }
+                if let Some(entry) = nodes.entries.get_mut(&id) {
+                    entry.relations = Relation::evaluate(&index.relational, doc, id, interaction);
+                }
+            }
+        }
         if let (Some(traverse_ms), Some(map_ms), Some(tc)) = (traverse_ms, map_ms, t_commit) {
             eprintln!(
                 "[style-debug] delta-split: traverse={traverse_ms:.2}ms map={map_ms:.2}ms commit={:.2}ms overlay={} recomputed={}",
@@ -1655,7 +2074,6 @@ impl StyleCache {
             || self.nodes.entries.is_empty()
             || self.nodes.entries.len() != self.summary.count
             || !self.dirty_containers.is_empty()
-            || !self.index.relational.is_empty()
             || doc.has_shadow_trees()
             || sheets
                 .iter()
@@ -1716,6 +2134,22 @@ impl StyleCache {
                 visited,
                 forced,
             } => {
+                let changed_ids: Vec<NodeId> = changes.iter().map(|change| change.node).collect();
+                if !relational_matches_unchanged(
+                    doc,
+                    interaction,
+                    &self.index.relational,
+                    &self.nodes,
+                    &changed_ids,
+                ) {
+                    if let Some(ms) = detect_ms {
+                        eprintln!(
+                            "[style-debug] incremental-delta REFUSED: relation changed detect={ms:.2}ms changed={}",
+                            changes.len()
+                        );
+                    }
+                    return None;
+                }
                 let changed: Vec<(NodeId, ElementData)> = changes
                     .iter()
                     .map(|change| (change.node, change.old.clone()))
@@ -2243,8 +2677,10 @@ enum OrderShape {
     Append { from: usize },
     /// New list is a strict prefix of the old: children removed from the end.
     Truncate { last_kept: usize },
-    /// Insert, removal, reorder, or first fill: treat conservatively.
-    Other,
+    /// Insert, removal, reorder, or first fill. `diverged` is the length of
+    /// the common child prefix: siblings before it keep their index and
+    /// preceding set; later siblings may shift.
+    Other { diverged: usize },
 }
 
 struct Entry {
@@ -2293,7 +2729,7 @@ impl Entry {
             later_changed: false,
             relations: RelationBits::default(),
             order_changed: true,
-            order_shape: OrderShape::Other,
+            order_shape: OrderShape::Other { diverged: 0 },
             container_changed: false,
             sheet_changed: false,
             never_reuse: false,
@@ -2387,6 +2823,15 @@ impl Elements {
         self.invalid_count = self.entries.len();
     }
 
+    /// Newly indexed sibling selectors (`+` / `~`) can make previously
+    /// unclassified cached entries sensitive to following-sibling changes.
+    fn reclassify_siblings(&mut self, siblings: &SiblingIndex) {
+        for e in self.entries.values_mut() {
+            e.sibling_mask = siblings.classify(&e.element);
+            e.sibling_trigger = e.sibling_mask;
+        }
+    }
+
     pub(super) fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
         let e = self.entries.get(&id)?;
         if e.invalid { None } else { e.style.as_ref() }
@@ -2454,6 +2899,11 @@ impl Elements {
             .flat_map(|id| std::iter::once(id).chain(doc.event_path(id, true)))
             .collect();
         let mut count = 0usize;
+        // Light-DOM traversal visits exactly the nodes the cascade styled;
+        // journaling only styled children keeps `entries.len()` aligned with
+        // the style map count (hidden subtrees and unused SVG siblings stay
+        // unmaterialized).
+        let filter_by_styles = !doc.has_shadow_trees();
         let mut visit = vec![root];
         let mut scratch: Vec<NodeId> = Vec::new();
         while let Some(node) = visit.pop() {
@@ -2502,13 +2952,18 @@ impl Elements {
             } else {
                 None
             };
-            let skip_children = relational.is_empty() && svg_descendants == Some(false);
+            // `svg_descendants` is `Some(true)` when a hidden subtree has a
+            // styled immediate child (an SVG resource); otherwise its
+            // descendants have no styles and stay out of the entry map. With
+            // `:has()` active the relations are still evaluated from the live
+            // DOM, and mutations below a pruned node bump its mutation stamp.
+            let skip_children = svg_descendants == Some(false);
             if !skip_children {
                 scratch.clear();
-                scratch.extend(
-                    doc.child_ids(node)
-                        .filter(|&id| doc.as_element(id).is_some()),
-                );
+                scratch.extend(doc.child_ids(node).filter(|&id| {
+                    doc.as_element(id).is_some()
+                        && (!filter_by_styles || styles.contains_key(&id))
+                }));
             }
             let relations = if relational.is_empty() {
                 RelationBits::default()
@@ -2623,7 +3078,9 @@ impl Elements {
                 .entries
                 .entry(node)
                 .or_insert_with(|| Entry::new(el, state, siblings.classify(el)));
-            e.stamp = doc.subtree_mutation(node);
+            let stamp_now = doc.subtree_mutation(node);
+            let subtree_mutated = stamp_now != e.stamp;
+            e.stamp = stamp_now;
             let element_same = e.element.ptr_eq(el)
                 || (e.element.tag_name == el.tag_name
                     && e.element.attributes == el.attributes
@@ -2651,8 +3108,7 @@ impl Elements {
             if changed {
                 e.state = state;
             }
-            let skip_children = relational.is_empty()
-                && !changed
+            let skip_children = !changed
                 && !dirty_containers.contains(&node)
                 && e.svg_descendants == Some(false)
                 && e.style.as_ref().is_some_and(|s| s.display == Display::None);
@@ -2686,7 +3142,7 @@ impl Elements {
                     structural_changed = true;
                 }
                 e.order_shape = if !e.children_populated {
-                    OrderShape::Other
+                    OrderShape::Other { diverged: 0 }
                 } else if scratch.len() > e.children.len() && common == e.children.len() {
                     OrderShape::Append {
                         from: e.children.len(),
@@ -2699,7 +3155,7 @@ impl Elements {
                         last_kept: scratch.len() - 1,
                     }
                 } else if e.order_changed {
-                    OrderShape::Other
+                    OrderShape::Other { diverged: common }
                 } else {
                     OrderShape::Same
                 };
@@ -2709,7 +3165,9 @@ impl Elements {
             e.seen = true;
             e.own_changed =
                 changed || e.sheet_changed || (!shadow_affected && e.style.is_none());
-            e.subtree_changed = e.own_changed || e.order_changed;
+            e.subtree_changed = e.own_changed
+                || e.order_changed
+                || (skip_children && subtree_mutated && !relational.is_empty());
             e.later_changed = false;
             e.container_changed = false;
             e.sheet_changed = false;
@@ -2730,7 +3188,7 @@ impl Elements {
         for &cid in dirty_containers {
             if let Some(entry) = self.entries.get_mut(&cid) {
                 entry.order_changed = true;
-                entry.order_shape = OrderShape::Other;
+                entry.order_shape = OrderShape::Other { diverged: 0 };
                 entry.container_changed = true;
                 entry.subtree_changed = true;
             } else if cid == doc.root()
@@ -2746,7 +3204,7 @@ impl Elements {
                 while let Some(anc) = cur {
                     if let Some(entry) = self.entries.get_mut(&anc) {
                         entry.order_changed = true;
-                        entry.order_shape = OrderShape::Other;
+                        entry.order_shape = OrderShape::Other { diverged: 0 };
                         entry.container_changed = true;
                         entry.subtree_changed = true;
                         break;
@@ -2756,7 +3214,8 @@ impl Elements {
             }
         }
         if !relational.is_empty() {
-            let check_siblings = relational.iter().any(Relation::crosses_siblings);
+            let check_siblings =
+                relational.iter().any(Relation::crosses_siblings) || siblings.has_sibling_inside;
             for &id in order.iter().rev() {
                 if !self.entries[&id].subtree_changed {
                     continue;
@@ -2805,22 +3264,6 @@ impl Elements {
         // `:has()` argument with positional pseudos or sibling combinators in
         // its nested chain. Remaining relational anchors re-evaluate from
         // `subtree_changed` / `later_changed` above.
-        let sibling_sensitive = siblings.all_next
-            || siblings.all_subsequent
-            || !siblings.next_lhs.is_empty()
-            || !siblings.subsequent_lhs.is_empty();
-        let position_sensitive = sibling_sensitive
-            || siblings.nth_head
-            || siblings.nth_tail_child
-            || siblings.nth_tail_type
-            || siblings.nth_last_child
-            || siblings.decl_positional
-            || siblings.has_sibling_inside;
-        // These observers can be touched by any surviving sibling on any list
-        // change, so they give up the append/truncate fast paths entirely.
-        let shift_all = siblings.nth_tail_type
-            || siblings.nth_last_child
-            || siblings.decl_positional;
         for id in order {
             let e = &self.entries[&id];
             if e.invalid {
@@ -2828,32 +3271,53 @@ impl Elements {
             }
             let parent_invalid = e.invalid;
             // Children at or after `from` are invalidated; `usize::MAX` keeps
-            // every surviving sibling cached.
+            // every surviving sibling cached. Positional observers narrow it:
+            // a head-relative rule only affects siblings past the divergence
+            // that satisfy the rule's subject compound, a tail-relative rule
+            // only affects siblings matching its subject compound, and the
+            // neighbour rule (`:last-child`) only the old/new final sibling.
             let mut from = usize::MAX;
+            let mut extra_kind = ShiftKind::None;
+            let mut head_floor = usize::MAX;
             if e.container_changed {
                 from = 0;
             } else if e.order_changed {
                 match e.order_shape {
                     OrderShape::Append { from: start } => {
-                        from = if shift_all {
-                            0
-                        } else if siblings.nth_tail_child {
-                            start.saturating_sub(1)
+                        if siblings.has_boundary() {
+                            // Only the previous final child loses its honour.
+                            from = start.saturating_sub(1);
                         } else {
-                            start
-                        };
+                            from = start;
+                        }
+                        extra_kind = ShiftKind::Tail;
                     }
                     OrderShape::Truncate { last_kept } => {
-                        from = if shift_all {
-                            0
-                        } else if siblings.nth_tail_child {
-                            last_kept
+                        if siblings.has_boundary() {
+                            from = last_kept;
+                        }
+                        extra_kind = ShiftKind::Tail;
+                    }
+                    OrderShape::Other { diverged } => {
+                        // Siblings before the divergence keep index, preceding
+                        // set and neighbours; later ones can match head-,
+                        // tail- or boundary-relative rules. Sibling-combinator
+                        // selectors (including combinators nested in `:has()`)
+                        // can also change for those later siblings.
+                        let sibling_sensitive = siblings.all_next
+                            || siblings.all_subsequent
+                            || !siblings.next_lhs.is_empty()
+                            || !siblings.subsequent_lhs.is_empty()
+                            || siblings.has_sibling_inside;
+                        from = if sibling_sensitive {
+                            diverged
                         } else {
                             usize::MAX
                         };
+                        head_floor = diverged;
+                        extra_kind = ShiftKind::Any;
                     }
-                    _ if position_sensitive => from = 0,
-                    _ => {}
+                    OrderShape::Same => {}
                 }
             }
             let n = e.children.len();
@@ -2864,8 +3328,22 @@ impl Elements {
                 let Some(k) = self.entries.get_mut(&child) else {
                     return false;
                 };
-                let incoming =
-                    parent_invalid || next_invalid || subsequent_invalid || i >= from;
+                let mut incoming = parent_invalid || next_invalid || subsequent_invalid || i >= from;
+                if !incoming && extra_kind != ShiftKind::None {
+                    if let Some(el) = doc.as_element(child) {
+                        incoming = match extra_kind {
+                            ShiftKind::None => false,
+                            ShiftKind::Tail => siblings.tail_permits(el),
+                            ShiftKind::Any => {
+                                let tail_hit = siblings.tail_permits(el);
+                                let head_hit =
+                                    i >= head_floor && siblings.head_permits(el);
+                                let boundary_hit = siblings.boundary_permits(el);
+                                tail_hit || head_hit || boundary_hit
+                            }
+                        };
+                    }
+                }
                 let propagated = update(k, child, incoming);
                 next_invalid = false;
                 if propagated && !parent_invalid && !subsequent_invalid {
@@ -3189,6 +3667,76 @@ fn detect_attribute_changes(
         visited,
         forced,
     }
+}
+
+/// Proves that an attribute-only edit leaves every cached `:has()` relation
+/// bit unchanged. The only nodes whose relational outcome can depend on the
+/// edited attributes are the changed roots, their ancestors (descendant
+/// arguments), and preceding element siblings (leading `+` / `~` arguments).
+/// If any of those anchors flips its relation bits — or the candidate set is
+/// too large to verify cheaply — the caller falls back to the full prepare
+/// path so nested `:has()` selectors refresh exactly.
+fn relational_matches_unchanged(
+    doc: &Document,
+    interaction: &InteractionState,
+    relational: &[Relation],
+    nodes: &Elements,
+    changed: &[NodeId],
+) -> bool {
+    if relational.is_empty() {
+        return true;
+    }
+    let sibling_related = relational.iter().any(Relation::crosses_siblings);
+    let mut anchors: Vec<NodeId> = Vec::new();
+    let mut seen: HashSet<NodeId> = HashSet::new();
+    for &id in changed {
+        let mut cur = Some(id);
+        let mut depth = 0usize;
+        while let Some(node) = cur {
+            depth += 1;
+            if depth > 512 || doc.as_element(node).is_none() {
+                break;
+            }
+            if seen.insert(node) {
+                anchors.push(node);
+                if anchors.len() > 2048 {
+                    return false;
+                }
+            }
+            if sibling_related {
+                let mut sib = doc.nodes[node.0].prev_sibling;
+                while let Some(s) = sib {
+                    sib = doc.nodes[s.0].prev_sibling;
+                    if doc.as_element(s).is_some() && seen.insert(s) {
+                        anchors.push(s);
+                        if anchors.len() > 2048 {
+                            return false;
+                        }
+                    }
+                }
+            }
+            cur = flat_parent(doc, node);
+        }
+    }
+    for anchor in anchors {
+        let Some(entry) = nodes.entries.get(&anchor) else {
+            continue;
+        };
+        if entry.never_reuse || entry.style.is_none() {
+            continue;
+        }
+        let Some(el) = doc.as_element(anchor) else {
+            continue;
+        };
+        let f = Filter::element(Filter::default(), el);
+        if !relational.iter().any(|r| f.permits(r.anchor_filter())) {
+            continue;
+        }
+        if Relation::evaluate(relational, doc, anchor, interaction) != entry.relations {
+            return false;
+        }
+    }
+    true
 }
 
 /// Selector subjects whose ancestor compound can match a changed root
@@ -6050,9 +6598,14 @@ mod tests {
         doc.set_attribute(html_id, "class", "theme");
         let after = cache.compute(&doc, &sheets, vp, &state);
         assert_matches_full(&doc, &sheets, vp, &state, &after, "html class toggle");
-        // `:has()` makes the cascade relational; the variable delta must
-        // conservatively fall back to the full pass and still stay exact.
-        assert_eq!(cache.last_recomputed(), after.len());
+        // `:has()` no longer disables the delta path on its own: the anchor
+        // relations were proven stable, so only variable-dependent nodes
+        // recompute while the result still matches a cold cascade.
+        assert!(
+            cache.last_recomputed() < after.len() / 2,
+            "relational stylesheet must still take the variable delta, got {}",
+            cache.last_recomputed()
+        );
         assert_eq!(
             after[&doc.get_element_by_id("u").unwrap()].color,
             crate::CssColor::rgb(7, 8, 9)
@@ -6843,5 +7396,278 @@ mod tests {
         let noop = cache.compute(&doc, &sheets, vp, &state);
         assert_exact(&doc, &sheets, vp, &state, &noop, "noop pass");
         assert_eq!(cache.last_recomputed(), 0);
+    }
+
+    /// Property test: a long deterministic sequence of class, attribute,
+    /// inline-style, structural and hover mutations must keep every cached
+    /// style equal to a cold full cascade, whether each step uses the
+    /// attribute delta, the prepare path or the full pass.
+    #[test]
+    fn random_mutations_keep_cached_styles_equal_to_full_cascade() {
+        let mut html = String::from("<!doctype html><html><body><main id='root'>");
+        for i in 0..36 {
+            let flag = if i % 2 == 0 {
+                format!("<span class='flag' id='f{i}'>f{i}</span>")
+            } else {
+                String::new()
+            };
+            html.push_str(&format!(
+                "<div class='card c{}' id='c{i}' data-k='{i}'>\
+                 <span class='name'>n{i}</span><span class='price'>p{i}</span>{flag}</div>",
+                i % 3
+            ));
+        }
+        html.push_str("</main></body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ".card { color: rgb(10, 10, 10); }\
+             .card.hot { color: rgb(200, 10, 10); }\
+             .card[data-k='1'] .name { font-weight: 700; }\
+             #c5 .price { width: 21px; }\
+             .card:nth-child(2n) { background-color: rgb(240, 240, 240); }\
+             .card:has(.flag) .name { outline-color: rgb(1, 2, 3); }\
+             .card:has(.flag.on) .name { letter-spacing: 2px; }\
+             .card:has(+ .card.hot) { margin-top: 1px; }\
+             .card + .card { border-top: 1px solid rgb(1, 2, 3); }\
+             .card:last-of-type { padding-left: 4px; }\
+             .card:last-child .price { color: rgb(0, 0, 200); }\
+             .card:hover .price { color: rgb(0, 120, 0); }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let vp = MediaViewport::default();
+        let mut state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let first = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &first, "initial cascade");
+        let cards: Vec<NodeId> = (0..36)
+            .map(|i| doc.get_element_by_id(&format!("c{i}")).unwrap())
+            .collect();
+        let flags: Vec<NodeId> = (0..36)
+            .filter(|i| i % 2 == 0)
+            .map(|i| doc.get_element_by_id(&format!("f{i}")).unwrap())
+            .collect();
+        let root = doc.get_element_by_id("root").unwrap();
+        let mut extras: Vec<NodeId> = Vec::new();
+        let classes = [
+            "card",
+            "card hot",
+            "card c1 flag",
+            "card c2 hot",
+            "card c0",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for step in 0..70 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let roll = (seed >> 33) as usize;
+            let target = cards[roll % cards.len()];
+            match roll % 12 {
+                0..=2 => {
+                    doc.set_attribute(target, "class", classes[(roll >> 8) % classes.len()]);
+                }
+                3 => {
+                    if roll & 0x100 != 0 {
+                        doc.set_attribute(target, "data-k", if roll & 0x200 != 0 { "1" } else { "2" });
+                    } else {
+                        doc.remove_attribute(target, "data-k");
+                    }
+                }
+                4 => {
+                    if roll & 0x100 != 0 {
+                        doc.set_attribute(target, "style", "font-size: 13px; --ink: rgb(9, 8, 7);");
+                    } else {
+                        doc.remove_attribute(target, "style");
+                    }
+                }
+                5 => {
+                    let child = doc.create_element("span", Namespace::Html, vec![]);
+                    doc.set_attribute(child, "class", "extra");
+                    doc.append_child(target, child);
+                    extras.push(child);
+                }
+                6 => {
+                    if let Some(child) = extras.pop() {
+                        doc.detach(child);
+                    }
+                }
+                7 => {
+                    let marker = doc.create_element("div", Namespace::Html, vec![]);
+                    doc.set_attribute(marker, "class", "card marker");
+                    let anchor = cards[(roll >> 8) % cards.len()];
+                    doc.insert_before(root, marker, Some(anchor));
+                    extras.push(marker);
+                }
+                8 => {
+                    state.hovered.clear();
+                    if roll & 0x100 != 0 {
+                        state.hovered.insert(target);
+                    }
+                }
+                9 | 10 => {
+                    let flag = flags[(roll >> 8) % flags.len()];
+                    doc.set_attribute(
+                        flag,
+                        "class",
+                        if roll & 0x100 != 0 { "flag on" } else { "flag" },
+                    );
+                }
+                _ => {
+                    doc.set_attribute(target, "id", &format!("x{step}"));
+                }
+            }
+            let styles = cache.compute(&doc, &sheets, vp, &state);
+            assert_exact(&doc, &sheets, vp, &state, &styles, &format!("random step {step}"));
+        }
+    }
+
+    /// Appending a stylesheet only invalidates entries matched by the added
+    /// rules; a non-matching sheet keeps the whole cascade cached and a
+    /// matching one approaches a cold cascade exactly.
+    #[test]
+    fn appended_sheets_invalidate_only_matched_entries_and_match_full_cascade() {
+        let mut html = String::from("<!doctype html><html><body><main id='r'>");
+        for i in 0..48 {
+            html.push_str(&format!(
+                "<div class='card' id='c{i}'><span class='name'>n{i}</span></div>"
+            ));
+        }
+        html.push_str("</main></body></html>");
+        let doc = parse_html(&html);
+        let s1 = Rc::new(parse_stylesheet(
+            ".card { color: rgb(10, 10, 10); } .name { font-weight: 700; }",
+        ));
+        let mut sheets = vec![Rc::clone(&s1)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "initial");
+
+        // An appended sheet whose selectors match nothing keeps all cached styles.
+        let s2 = Rc::new(parse_stylesheet(".absent-rule-xyz { color: rgb(1, 2, 3); }"));
+        sheets.push(Rc::clone(&s2));
+        let same = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &same, "non-matching sheet append");
+        assert_eq!(
+            cache.fresh_nodes().len(),
+            0,
+            "an unmatched appended sheet must not recompute any entry"
+        );
+
+        // A matching appended sheet refreshes only its matched subtree.
+        let s3 = Rc::new(parse_stylesheet(
+            "#c7 { color: rgb(200, 20, 20); } #c7 .name { letter-spacing: 1px; }",
+        ));
+        sheets.push(Rc::clone(&s3));
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "matching sheet append");
+        assert!(
+            cache.fresh_nodes().len() <= 4,
+            "only the matched card and its name should recompute, got {}",
+            cache.fresh_nodes().len()
+        );
+
+        // Replacing an earlier sheet (not an append) still matches a cold cascade.
+        sheets[0] = Rc::new(parse_stylesheet(".card { color: rgb(30, 40, 50); }"));
+        let replaced = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &replaced, "replaced sheet");
+    }
+
+    /// Hidden subtrees stay pruned even when `:has()` is active, while a
+    /// mutation inside the hidden subtree still flips the visible anchor's
+    /// relation bit and recomputes exactly.
+    #[test]
+    fn hidden_subtree_pruning_keeps_relational_anchors_exact() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='box' class='box'>\
+               <div id='hide' style='display:none'><span id='flag' class='flag'>x</span></div>\
+               <p id='other'>o</p>\
+             </div></body></html>",
+        );
+        let flag = doc.get_element_by_id("flag").unwrap();
+        let box_id = doc.get_element_by_id("box").unwrap();
+        let sheet = Rc::new(parse_stylesheet(
+            ".box:has(.flag) { width: 10px; }\
+             .box:has(.flag.on) { color: rgb(200, 5, 5); }\
+             .box:has(.flag.on) > p { font-weight: 700; }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let first = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &first, "hidden init");
+        assert_eq!(cache.nodes.entries.len(), first.len(), "hidden descendants must stay pruned");
+        assert_eq!(first[&box_id].width, LengthVal::Px(10.0));
+        assert!(!first.contains_key(&flag));
+
+        doc.set_attribute(flag, "class", "flag on");
+        let second = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &second, "hidden relation flip");
+        assert_eq!(second[&box_id].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(
+            second[&doc.get_element_by_id("other").unwrap()].font_weight,
+            700
+        );
+        assert_eq!(cache.nodes.entries.len(), second.len());
+        assert!(!second.contains_key(&flag));
+
+        doc.set_attribute(flag, "class", "flag");
+        let third = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &third, "hidden relation restore");
+        assert_eq!(third[&box_id].width, LengthVal::Px(10.0));
+        assert_eq!(cache.nodes.entries.len(), third.len());
+    }
+
+    /// `:has()` with sibling-leading arguments invalidates previous siblings
+    /// for structural edits; ordinary attribute edits stay on the delta path
+    /// when no relation flips and fall back exactly when one does.
+    #[test]
+    fn relational_delta_and_sibling_has_match_full_cascade() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><div id='list'>\
+             <div class='row' id='r0'><span class='dot'></span></div>\
+             <div class='row' id='r1'><span class='dot'></span></div>\
+             <div class='row last' id='r2'><span class='dot'></span></div>\
+             </div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".row { color: rgb(10, 10, 10); }\
+             .row:has(+ .row.hi) { color: rgb(20, 120, 20); }\
+             .row.hi:has(~ .row.last) { width: 33px; }\
+             .row + .row .dot { background: rgb(5, 6, 7); }\
+             .row:nth-child(2n) { height: 14px; }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let r0 = doc.get_element_by_id("r0").unwrap();
+        let r1 = doc.get_element_by_id("r1").unwrap();
+        let r2 = doc.get_element_by_id("r2").unwrap();
+        let list = doc.get_element_by_id("list").unwrap();
+        assert_exact(&doc, &sheets, vp, &state, &cache.compute(&doc, &sheets, vp, &state), "rel init");
+        // Stable attribute edit: sibling-leading `:has()` relations don't flip.
+        doc.set_attribute(r1, "title", "t");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s1, "rel stable attr");
+        // Flipping a relation must still be exact (fallback allowed).
+        doc.set_attribute(r1, "class", "row hi");
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s2, "rel sibling flip");
+        assert_eq!(s2[&r0].color, crate::CssColor::rgb(20, 120, 20));
+        assert_eq!(s2[&r1].width, LengthVal::Px(33.0));
+        // Structural insertion shifts siblings and preceding `:has(+ ...)`.
+        let extra = doc.create_element("div", Namespace::Html, vec![]);
+        doc.set_attribute(extra, "class", "row last");
+        doc.insert_before(list, extra, Some(r2));
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s3, "rel insert sibling");
+        // Remove the middle row; surviving sibling state must match cold cascade.
+        doc.detach(r1);
+        let s4 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s4, "rel remove sibling");
     }
 }

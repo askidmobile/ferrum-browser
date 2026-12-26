@@ -2468,7 +2468,7 @@ fn compute_node<'a, 'b>(
         });
     }
 
-    matched.sort_by_key(|m| m.key);
+    matched.sort_unstable_by_key(|m| m.key);
     dbg_mark!(1);
 
     // Resolve this element's custom properties before processing other

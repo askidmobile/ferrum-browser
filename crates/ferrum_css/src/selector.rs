@@ -981,29 +981,72 @@ fn matches_compound(
 }
 
 fn matches_attr(el: &ElementData, m: &AttrMatcher) -> bool {
-    let Some(raw_val) = el.get_attr(&m.name) else {
+    let Some(val) = el.get_attr(&m.name) else {
         return false;
     };
-    if m.op == AttrOp::Exists {
-        return true;
-    }
-    let (val_cow, pat_cow);
-    let (val, pat) = if m.case_insensitive {
-        val_cow = raw_val.to_ascii_lowercase();
-        pat_cow = m.value.to_ascii_lowercase();
-        (val_cow.as_str(), pat_cow.as_str())
-    } else {
-        (raw_val, m.value.as_str())
-    };
-
+    let pat = m.value.as_str();
     match m.op {
         AttrOp::Exists => true,
-        AttrOp::Equals => val == pat,
-        AttrOp::Includes => !pat.is_empty() && val.split_whitespace().any(|w| w == pat),
-        AttrOp::DashMatch => val == pat || (val.starts_with(pat) && val.as_bytes().get(pat.len()) == Some(&b'-')),
-        AttrOp::Prefix => !pat.is_empty() && val.starts_with(pat),
-        AttrOp::Suffix => !pat.is_empty() && val.ends_with(pat),
-        AttrOp::Substring => !pat.is_empty() && val.contains(pat),
+        AttrOp::Equals => {
+            if m.case_insensitive {
+                val.eq_ignore_ascii_case(pat)
+            } else {
+                val == pat
+            }
+        }
+        AttrOp::Includes => {
+            !pat.is_empty()
+                && if m.case_insensitive {
+                    val.split_whitespace()
+                        .any(|w| w.eq_ignore_ascii_case(pat))
+                } else {
+                    val.split_whitespace().any(|w| w == pat)
+                }
+        }
+        AttrOp::DashMatch => {
+            let bytes = val.as_bytes();
+            let pbytes = pat.as_bytes();
+            let prefix = if m.case_insensitive {
+                bytes.len() >= pbytes.len()
+                    && bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes)
+            } else {
+                val.starts_with(pat)
+            };
+            prefix && (bytes.len() == pbytes.len() || bytes.get(pbytes.len()) == Some(&b'-'))
+        }
+        AttrOp::Prefix => {
+            !pat.is_empty()
+                && if m.case_insensitive {
+                    let bytes = val.as_bytes();
+                    let pbytes = pat.as_bytes();
+                    bytes.len() >= pbytes.len()
+                        && bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes)
+                } else {
+                    val.starts_with(pat)
+                }
+        }
+        AttrOp::Suffix => {
+            !pat.is_empty()
+                && if m.case_insensitive {
+                    let bytes = val.as_bytes();
+                    let pbytes = pat.as_bytes();
+                    bytes.len() >= pbytes.len()
+                        && bytes[bytes.len() - pbytes.len()..].eq_ignore_ascii_case(pbytes)
+                } else {
+                    val.ends_with(pat)
+                }
+        }
+        AttrOp::Substring => {
+            !pat.is_empty()
+                && if m.case_insensitive {
+                    let pbytes = pat.as_bytes();
+                    val.as_bytes()
+                        .windows(pbytes.len())
+                        .any(|w| w.eq_ignore_ascii_case(pbytes))
+                } else {
+                    val.contains(pat)
+                }
+        }
     }
 }
 
@@ -1026,6 +1069,13 @@ fn is_active_or_ancestor(doc: &Document, node: NodeId, active: NodeId) -> bool {
     false
 }
 
+#[inline]
+fn has_element_parent(doc: &Document, node: NodeId) -> bool {
+    doc.nodes[node.0]
+        .parent
+        .is_some_and(|p| matches!(doc.nodes[p.0].kind, NodeKind::Element(_) | NodeKind::DocumentFragment))
+}
+
 fn matches_pseudo(
     doc: &Document,
     node: NodeId,
@@ -1034,9 +1084,6 @@ fn matches_pseudo(
     state: &InteractionState,
     scope: Scope,
 ) -> bool {
-    let parent_is_el = doc.nodes[node.0]
-        .parent
-        .is_some_and(|p| matches!(doc.nodes[p.0].kind, NodeKind::Element(_) | NodeKind::DocumentFragment));
     match ps {
         PseudoClass::Scope => scope.query.or_else(||doc.document_element()) == Some(node),
         PseudoClass::Root => {
@@ -1120,15 +1167,15 @@ fn matches_pseudo(
             NodeKind::Text(t) => t.is_empty(),
             _ => false,
         }),
-        PseudoClass::FirstChild => parent_is_el && prev_element_sibling(doc, node).is_none(),
-        PseudoClass::LastChild => parent_is_el && next_element_sibling(doc, node).is_none(),
+        PseudoClass::FirstChild => has_element_parent(doc, node) && prev_element_sibling(doc, node).is_none(),
+        PseudoClass::LastChild => has_element_parent(doc, node) && next_element_sibling(doc, node).is_none(),
         PseudoClass::OnlyChild => {
-            parent_is_el
+            has_element_parent(doc, node)
                 && prev_element_sibling(doc, node).is_none()
                 && next_element_sibling(doc, node).is_none()
         }
         PseudoClass::FirstOfType => {
-            if !parent_is_el {
+            if !has_element_parent(doc, node) {
                 return false;
             }
             let mut cur = prev_element_sibling(doc, node);
@@ -1141,7 +1188,7 @@ fn matches_pseudo(
             true
         }
         PseudoClass::LastOfType => {
-            if !parent_is_el {
+            if !has_element_parent(doc, node) {
                 return false;
             }
             let mut cur = next_element_sibling(doc, node);
@@ -1154,7 +1201,7 @@ fn matches_pseudo(
             true
         }
         PseudoClass::OnlyOfType => {
-            if !parent_is_el {
+            if !has_element_parent(doc, node) {
                 return false;
             }
             let mut cur = prev_element_sibling(doc, node);
@@ -1174,7 +1221,7 @@ fn matches_pseudo(
             true
         }
         PseudoClass::NthChild(a, b) => {
-            if !parent_is_el {
+            if !has_element_parent(doc, node) {
                 return false;
             }
             let mut index = 1i32;
@@ -1186,7 +1233,7 @@ fn matches_pseudo(
             matches_an_plus_b(index, *a, *b)
         }
         PseudoClass::NthLastChild(a, b) => {
-            if !parent_is_el {
+            if !has_element_parent(doc, node) {
                 return false;
             }
             let mut index = 1i32;
@@ -1198,7 +1245,7 @@ fn matches_pseudo(
             matches_an_plus_b(index, *a, *b)
         }
         PseudoClass::NthOfType(a, b) => {
-            if !parent_is_el {
+            if !has_element_parent(doc, node) {
                 return false;
             }
             let mut index = 1i32;
@@ -1212,7 +1259,7 @@ fn matches_pseudo(
             matches_an_plus_b(index, *a, *b)
         }
         PseudoClass::NthLastOfType(a, b) => {
-            if !parent_is_el {
+            if !has_element_parent(doc, node) {
                 return false;
             }
             let mut index = 1i32;
