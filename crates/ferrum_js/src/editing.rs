@@ -42,7 +42,21 @@ pub struct ClipboardPasteResult {
 struct DomTarget {
     doc_root: NodeId,
     host: NodeId,
-    range_idx: usize,
+}
+
+impl DomTarget {
+    /// Resolves the live range slot backing this document's selection on every
+    /// access. The slot index is never cached across native editing steps:
+    /// dispatching `beforeinput`/`input` events can run script callbacks and a
+    /// GC sweep compacts `JsRuntime::ranges`, remapping slot indices.
+    fn range_index(&self, rt: &JsRuntime) -> Option<usize> {
+        crate::selection::document_range_index(rt, self.doc_root)
+    }
+
+    fn range(&self, rt: &JsRuntime) -> Option<(usize, RangeState)> {
+        let idx = self.range_index(rt)?;
+        Some((idx, rt.ranges.get(idx)?.clone()))
+    }
 }
 
 enum ActiveEdit {
@@ -166,13 +180,12 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         return el.can_edit().then_some(ActiveEdit::Text(f));
     }
     for doc in candidate_doc_roots(rt) {
-        if let Some((range_idx, range)) = selection_for_root(rt, doc)
+        if let Some((_range_idx, range)) = selection_for_root(rt, doc)
             && let Some((host, _)) = editing_target_for_selection(rt, &range)
         {
             return Some(ActiveEdit::Dom(DomTarget {
                 doc_root: doc,
                 host,
-                range_idx,
             }));
         }
     }
@@ -184,13 +197,9 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
     {
         let doc_root = document_root_for_node(rt, host);
         let len = node_length(&rt.doc, host);
-        let range_idx =
+        let _ =
             crate::selection::set_document_range(rt, doc_root, host, len, host, len, false)?;
-        return Some(ActiveEdit::Dom(DomTarget {
-            doc_root,
-            host,
-            range_idx,
-        }));
+        return Some(ActiveEdit::Dom(DomTarget { doc_root, host }));
     }
     let doc_root = rt.current_doc_root();
     if rt.design_mode_docs.get(&doc_root).copied().unwrap_or(false)
@@ -198,13 +207,9 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
             .or_else(|| rt.doc.element_children(doc_root).into_iter().next())
     {
         let len = node_length(&rt.doc, host);
-        let range_idx =
+        let _ =
             crate::selection::set_document_range(rt, doc_root, host, len, host, len, false)?;
-        return Some(ActiveEdit::Dom(DomTarget {
-            doc_root,
-            host,
-            range_idx,
-        }));
+        return Some(ActiveEdit::Dom(DomTarget { doc_root, host }));
     }
     None
 }
@@ -466,7 +471,7 @@ fn delete_range_in_dom(rt: &mut JsRuntime, range_idx: usize) -> bool {
 }
 
 fn insert_text_in_dom(rt: &mut JsRuntime, target: &DomTarget, text: &str) -> bool {
-    let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((range_idx, r)) = target.range(rt) else {
         return false;
     };
     if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
@@ -501,7 +506,7 @@ fn insert_text_in_dom(rt: &mut JsRuntime, target: &DomTarget, text: &str) -> boo
         rt.doc.nodes[text_node.0].owner_doc = owner;
         let old_len = rt.doc.children(r.start_container).len();
         let pos = r.start_offset.min(old_len);
-        if insert_node_at_range(rt, target.range_idx, text_node).is_err() {
+        if insert_node_at_range(rt, range_idx, text_node).is_err() {
             return false;
         }
         let _ = crate::selection::set_document_range(
@@ -694,7 +699,7 @@ fn dom_delete_command(rt: &mut JsRuntime, target: &DomTarget, input_type: &str, 
     let ActiveEdit::Dom(target) = fresh else {
         return false;
     };
-    let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((range_idx, r)) = target.range(rt) else {
         return false;
     };
     if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
@@ -702,7 +707,7 @@ fn dom_delete_command(rt: &mut JsRuntime, target: &DomTarget, input_type: &str, 
     }
     let collapsed = r.start_container == r.end_container && r.start_offset == r.end_offset;
     let changed = if !collapsed {
-        delete_range_in_dom(rt, target.range_idx)
+        delete_range_in_dom(rt, range_idx)
     } else {
         match previous_char_before(rt, target.host, r.start_container, r.start_offset) {
             Some((node, start, count)) => {
@@ -761,7 +766,7 @@ fn dom_insert_command(
     let ActiveEdit::Dom(target) = fresh else {
         return false;
     };
-    let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+    let Some((_range_idx, r)) = target.range(rt) else {
         return false;
     };
     let start = crate::content_editable::Point {
@@ -950,7 +955,7 @@ pub fn clipboard_default_cut(rt: &mut JsRuntime) -> bool {
             text_control_delete(rt, node, "deleteByCut", Some(dt), false)
         }
         ActiveEdit::Dom(target) => {
-            let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+            let Some((_range_idx, r)) = target.range(rt) else {
                 return false;
             };
             if r.start_container == r.end_container && r.start_offset == r.end_offset {
@@ -967,16 +972,19 @@ pub fn clipboard_default_cut(rt: &mut JsRuntime) -> bool {
             let ActiveEdit::Dom(fresh) = fresh else {
                 return false;
             };
-            let Some(r) = rt.ranges.get(fresh.range_idx).cloned() else {
+            let Some(r) = fresh.range(rt).map(|(_, range)| range) else {
                 return false;
             };
             if r.start_container == r.end_container && r.start_offset == r.end_offset {
                 return false;
             }
-            if !delete_range_in_dom(rt, fresh.range_idx) {
+            let Some(range_idx) = fresh.range_index(rt) else {
+                return false;
+            };
+            if !delete_range_in_dom(rt, range_idx) {
                 return false;
             }
-            if let Some(after) = rt.ranges.get(fresh.range_idx).cloned() {
+            if let Some((_after_idx, after)) = fresh.range(rt) {
                 if rt.doc.contains(after.start_container) && rt.doc.contains(after.end_container) {
                     let _ = crate::selection::set_document_range(
                         rt,
@@ -1031,11 +1039,11 @@ pub fn clipboard_default_paste(
             let ActiveEdit::Dom(target) = fresh else {
                 return false;
             };
-            let Some(r) = rt.ranges.get(target.range_idx).cloned() else {
+            let Some((range_idx, r)) = target.range(rt) else {
                 return false;
             };
             if !(r.start_container == r.end_container && r.start_offset == r.end_offset)
-                && !delete_range_in_dom(rt, target.range_idx)
+                && !delete_range_in_dom(rt, range_idx)
             {
                 return false;
             }

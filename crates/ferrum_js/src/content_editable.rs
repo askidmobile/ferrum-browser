@@ -627,9 +627,24 @@ fn detach_node(rt: &mut JsRuntime, node: NodeId) {
     {
         return;
     }
+    crate::frames::live::detach_in_mirror(rt, node);
+    detach_node_local(rt, node);
+}
+
+/// Detaches a node locally without touching its mirror; used after a
+/// single-turn mirror helper already applied the same removal.
+fn detach_node_local(rt: &mut JsRuntime, node: NodeId) {
+    if rt
+        .doc
+        .nodes
+        .get(node.0)
+        .and_then(|n| n.parent)
+        .is_none()
+    {
+        return;
+    }
     rt.caret_placeholders.remove(&node);
     rt.temporary_nbsp.remove(&node);
-    crate::frames::live::detach_in_mirror(rt, node);
     notify_dom_pre_remove(rt, node);
     rt.doc.detach(node);
     rt.dom_mutated = true;
@@ -2489,9 +2504,13 @@ fn remap_ranges_merge(
     to: NodeId,
     base: usize,
     from_len: usize,
+    boundary: Option<(NodeId, usize)>,
 ) {
     let mut changed = Vec::new();
     for (idx, r) in rt.ranges.iter_mut().enumerate() {
+        if r.released {
+            continue;
+        }
         let mut moved = false;
         if r.start_container == from {
             r.start_container = to;
@@ -2502,6 +2521,18 @@ fn remap_ranges_merge(
             r.end_container = to;
             r.end_offset = base + r.end_offset.min(from_len);
             moved = true;
+        }
+        if let Some((parent, index)) = boundary {
+            if r.start_container == parent && r.start_offset == index {
+                r.start_container = to;
+                r.start_offset = base;
+                moved = true;
+            }
+            if r.end_container == parent && r.end_offset == index {
+                r.end_container = to;
+                r.end_offset = base;
+                moved = true;
+            }
         }
         if moved {
             changed.push(idx);
@@ -2541,9 +2572,14 @@ fn merge_text_pair(
         // Foreign empty Text nodes (framework markers) must survive.
         return false;
     }
-    if replace_data_with_mirror(rt, first, first_len, 0, &second_data).is_err() {
+    // Append locally first, then hand the mirrored child document the
+    // append, range remap and removal in a single turn.
+    if crate::character_data::replace_data_raw(rt, first, first_len, 0, &second_data, false)
+        .is_err()
+    {
         return false;
     }
+    let mirrored = crate::frames::live::merge_text_in_mirror(rt, first, second, &second_data);
     if let Some(second_set) = rt.temporary_nbsp.remove(&second) {
         let entry = rt.temporary_nbsp.entry(first).or_default();
         for off in second_set {
@@ -2551,10 +2587,16 @@ fn merge_text_pair(
         }
     }
     rt.dom_mutated = true;
-    remap_ranges_merge(rt, second, first, first_len, second_len);
     let kids = rt.doc.children(parent);
     let first_idx = kids.iter().position(|&c| c == first);
     let second_idx = kids.iter().position(|&c| c == second);
+    // The boundary before the removed Text node moves to the end of the
+    // surviving node, matching `Node.normalize()`.
+    let boundary = match (first_idx, second_idx) {
+        (Some(fi), Some(si)) if si > fi => Some((parent, si)),
+        _ => None,
+    };
+    remap_ranges_merge(rt, second, first, first_len, second_len, boundary);
     if point.node == second {
         *point = Point {
             node: first,
@@ -2573,7 +2615,11 @@ fn merge_text_pair(
             point.offset = point.offset.saturating_sub(1);
         }
     }
-    detach_node(rt, second);
+    if mirrored {
+        detach_node_local(rt, second);
+    } else {
+        detach_node(rt, second);
+    }
     true
 }
 
@@ -2609,7 +2655,7 @@ fn remove_emptied_text(rt: &mut JsRuntime, host: NodeId, point: &mut Point, empt
             // leave the caret at the deleted node's parent/index boundary.
             (parent, idx)
         };
-        remap_ranges_merge(rt, node, remap.0, remap.1, 0);
+        remap_ranges_merge(rt, node, remap.0, remap.1, 0, None);
         if point.node == node {
             *point = Point {
                 node: remap.0,
@@ -3724,12 +3770,7 @@ fn range_text_between(rt: &JsRuntime, mut start: Point, mut end: Point) -> Strin
     {
         std::mem::swap(&mut start, &mut end);
     }
-    let range = RangeState {
-        start_container: start.node,
-        start_offset: start.offset,
-        end_container: end.node,
-        end_offset: end.offset,
-    };
+    let range = RangeState::new(start.node, start.offset, end.node, end.offset);
     range_to_string(&rt.doc, &range)
 }
 
