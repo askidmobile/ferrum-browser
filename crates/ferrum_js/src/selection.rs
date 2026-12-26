@@ -815,6 +815,32 @@ pub(crate) fn dispatch_task(rt: &mut JsRuntime) -> bool {
     true
 }
 
+/// Returns `true` while `doc_root` can still own a live document selection:
+/// the main document, an active in-heap child realm, a mirrored child
+/// document, an embedded frame document, or a document reachable from marked
+/// JS wrappers (`reachable` contains nodes pinned by the mark phase).
+///
+/// `Document` roots are separate arena roots (`tree_root(doc_root) ==
+/// doc_root` is true for detached documents too), so `rt.doc.contains` alone
+/// would keep a detached root alive until it is reclaimed. This predicate is
+/// used both by `sweep` before its empty-`ranges` early return and by
+/// `collect_live_dom_nodes` so a `SelectionState { doc_root: Some(doc),
+/// range_idx: None }` created by `window.getSelection()` cannot pin `doc`.
+pub(crate) fn doc_root_is_live(
+    rt: &JsRuntime,
+    doc_root: NodeId,
+    reachable: &std::collections::HashSet<NodeId>,
+) -> bool {
+    if !rt.doc.contains(doc_root) {
+        return false;
+    }
+    doc_root == rt.doc.root()
+        || rt.realms.is_connected_doc(doc_root)
+        || rt.frames.has_mirror(doc_root)
+        || rt.iframe_docs.values().any(|&doc| doc == doc_root)
+        || reachable.contains(&doc_root)
+}
+
 /// Drops selection state owned by a document whose realm or mirrored frame is
 /// torn down. Without this the `SelectionState.doc_root` (and an owned range
 /// slot) keep pinning the detached document root in `collect_live_dom_nodes`
@@ -895,7 +921,37 @@ pub(crate) fn set_document_range(
 /// The sweep is O(live ranges), not O(heap): live `Range` wrappers are tracked
 /// per slot in `JsRuntime::range_wrappers` (object ids collected from the
 /// mark phase's `marked` bitset), so no heap walk is needed to remap them.
-pub(crate) fn sweep(rt: &mut JsRuntime, marked: &[bool]) {
+pub(crate) fn sweep(
+    rt: &mut JsRuntime,
+    marked: &[bool],
+    reachable: &std::collections::HashSet<NodeId>,
+) {
+    // A selection state can exist without a range slot (`window.getSelection()`
+    // with no range). Clean unreachable document roots before the empty-range
+    // early return so `doc_root` cannot stay in `selections` and be re-pinned
+    // by `collect_live_dom_nodes` forever.
+    let mut dead_docs = Vec::new();
+    for st in &rt.selections {
+        if let Some(doc_root) = st.doc_root
+            && !doc_root_is_live(rt, doc_root, reachable)
+            && !dead_docs.contains(&doc_root)
+        {
+            dead_docs.push(doc_root);
+        }
+    }
+    for doc_root in dead_docs {
+        discard_document(rt, doc_root);
+    }
+    let dead_pending: Vec<NodeId> = rt
+        .pending_selectionchange
+        .iter()
+        .copied()
+        .filter(|&doc_root| !doc_root_is_live(rt, doc_root, reachable))
+        .collect();
+    if !dead_pending.is_empty() {
+        rt.pending_selectionchange
+            .retain(|doc_root| !dead_pending.contains(doc_root));
+    }
     for st in &mut rt.selections {
         let wrapper_alive = st
             .wrapper
@@ -1083,6 +1139,109 @@ mod tests {
         assert!(
             !rt.doc.contains(doc_root),
             "selection state must not pin the discarded document root"
+        );
+    }
+
+    #[test]
+    fn gc_clears_host_created_selection_for_detached_document_without_range() {
+        let mut rt = JsRuntime::new(
+            parse_html("<!doctype html><html><body><iframe id='f'></iframe></body></html>"),
+            Url::parse("https://example.test/app/").unwrap(),
+            HttpClient::new(),
+        );
+        let frame = rt.doc.get_element_by_id("f").unwrap();
+        let url = rt.base_url.clone();
+        let child = JsRuntime::new(
+            parse_html("<!doctype html><html><body>child</body></html>"),
+            url.clone(),
+            HttpClient::new(),
+        );
+        crate::frames::set_document_with_base(
+            &mut rt,
+            frame,
+            Some((&child.doc, &url, &url)),
+        );
+        let doc_root = *rt.iframe_docs.get(&frame).unwrap();
+        // `window.getSelection()` inside the mirror realm without any range
+        // creates `SelectionState { doc_root: Some(doc), range_idx: None }`
+        // and no range slot. Keep the returned wrapper reachable from the
+        // main global to model a live JS `Selection` object across teardown.
+        let realm = rt
+            .realms
+            .realm_for_doc(doc_root)
+            .expect("mirror realm for frame document");
+        let sel = rt.with_realm(realm, |rt| {
+            rt.eval_script_with_url("window.getSelection()", Some("https://example.test/frame"))
+                .expect("mirror window.getSelection()")
+        });
+        assert!(matches!(sel, JsVal::Object(_)));
+        let idx = rt
+            .selections
+            .iter()
+            .position(|s| s.doc_root == Some(doc_root))
+            .expect("selection slot for mirror document");
+        assert!(rt.selections[idx].range_idx.is_none());
+        assert!(rt.ranges.is_empty(), "no range slot was allocated");
+        assert!(rt.selections[idx].wrapper.is_some());
+
+        // Tear down the mirror frame through `frames::detach`, which removes
+        // the mirror realm/maps and calls `discard_document`.
+        crate::frames::detach(&mut rt, frame);
+        assert!(
+            !rt.selections.iter().any(|s| s.doc_root == Some(doc_root)),
+            "discard_document clears the selection state on mirror detach"
+        );
+        // Drop the inactive mirror realm slot without running the GC's
+        // `dropped_realm_docs` cleanup path, then recreate the range-less
+        // selection state as if a detached document were still referenced by
+        // a live `Selection` wrapper. `doc_root` is still in the arena
+        // (`contains` is true) but is no longer reachable from any table.
+        let mut open_buffers = std::collections::HashMap::new();
+        let mut dropped_docs = Vec::new();
+        rt.realms.sweep(
+            &[],
+            &mut rt.doc,
+            &mut open_buffers,
+            &mut dropped_docs,
+        );
+        assert!(dropped_docs.contains(&doc_root));
+        assert!(rt.realms.realm_for_doc(doc_root).is_none());
+        assert!(!rt.frames.has_mirror(doc_root));
+        assert!(!rt.iframe_docs.contains_key(&frame));
+        // The document wrapper created by the earlier `window.getSelection()`
+        // is dead and would be dropped by `dom_wrappers.retain` before
+        // `collect_live_dom_nodes`; mirror that state here.
+        rt.dom_wrappers.remove(&doc_root);
+        let sel = get_selection(&mut rt, doc_root);
+        rt.set_global("__orphanSelection", sel);
+        rt.dom_wrappers.remove(&doc_root);
+        let idx = rt
+            .selections
+            .iter()
+            .position(|s| s.doc_root == Some(doc_root))
+            .expect("recreated selection slot");
+        assert!(rt.selections[idx].range_idx.is_none());
+        assert!(rt.selections[idx].wrapper.is_some());
+        assert!(rt.doc.contains(doc_root), "document root is not yet reclaimed");
+        assert!(rt.ranges.is_empty(), "empty ranges take the early return");
+
+        let mut reachable = std::collections::HashSet::new();
+        rt.collect_live_dom_nodes(&mut reachable);
+        assert!(
+            !reachable.contains(&doc_root),
+            "collect_live_dom_nodes must not pin an unreachable selection doc_root"
+        );
+
+        rt.collect_garbage();
+        assert!(
+            !rt.selections
+                .iter()
+                .any(|s| s.doc_root == Some(doc_root)),
+            "GC must drop selection state with an unreachable detached doc_root"
+        );
+        assert!(
+            !rt.doc.contains(doc_root),
+            "detached document root must be reclaimed after selection cleanup"
         );
     }
 }

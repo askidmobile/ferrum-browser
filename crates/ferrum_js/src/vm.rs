@@ -3252,7 +3252,7 @@ impl JsRuntime {
         for doc_root in dropped_realm_docs {
             crate::selection::discard_document(self, doc_root);
         }
-        crate::selection::sweep(self, &obj_marked);
+        crate::selection::sweep(self, &obj_marked, &dom_live);
         self.events.sweep(&obj_marked);
         self.trusted.sweep(&obj_marked);
         self.classes.sweep(&obj_marked);
@@ -3463,7 +3463,7 @@ impl JsRuntime {
 
     /// Collects DOM node references held by runtime tables after the JS heap
     /// sweep. Detached subtrees containing any of these nodes stay alive.
-    fn collect_live_dom_nodes(&self, live: &mut std::collections::HashSet<NodeId>) {
+    pub(crate) fn collect_live_dom_nodes(&self, live: &mut std::collections::HashSet<NodeId>) {
         live.extend(self.dom_wrappers.keys().copied());
         live.extend(self.node_listeners.keys().map(|(node, _)| *node));
         live.extend(self.attribute_maps.keys().copied());
@@ -3489,11 +3489,17 @@ impl JsRuntime {
             live.insert(state.end_container);
         }
         for state in &self.selections {
-            if let Some(doc_root) = state.doc_root {
+            if let Some(doc_root) = state.doc_root
+                && crate::selection::doc_root_is_live(self, doc_root, live)
+            {
                 live.insert(doc_root);
             }
         }
-        live.extend(self.pending_selectionchange.iter().copied());
+        for &doc_root in &self.pending_selectionchange {
+            if crate::selection::doc_root_is_live(self, doc_root, live) {
+                live.insert(doc_root);
+            }
+        }
         self.doc.mutations.trace_nodes(|node| {
             live.insert(node);
         });
@@ -4738,6 +4744,11 @@ impl JsRuntime {
     /// most one document, then lets its listener's own microtasks settle before
     /// the tick returns. Later ticks handle remaining documents and any changes
     /// the listener made to the same document.
+    ///
+    /// No extra `yield_requested`/deadline check is needed after
+    /// `dispatch_task`: at most one document is delivered per tick, so if the
+    /// listener's microtasks exhaust the bounded checkpoint, `ran_any` is true
+    /// and the next tick delivers the remaining queued documents.
     fn deliver_selectionchange(&mut self) -> bool {
         if crate::interrupt::requested() || crate::interrupt::yield_requested() {
             return false;
