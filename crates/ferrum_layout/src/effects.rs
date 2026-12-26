@@ -320,8 +320,12 @@ impl Layers {
         Some(1.)
     }
 
+    /// Closes every layer whose stacking group has ended at or before `end`.
+    /// Band-culled plan steps may skip a group's exclusive end position, so
+    /// the next painted step (or the final `finish` at plan length) must
+    /// composite all finished layers instead of waiting for an exact match.
     pub fn finish(&mut self, painter: &mut Painter, end: usize, z: f32) {
-        while self.stack.last().is_some_and(|g| g.end == end) {
+        while self.stack.last().is_some_and(|g| g.end <= end) {
             let group = self.stack.pop().unwrap();
             let mut src = std::mem::replace(painter, group.parent);
             self.pixels -= src.pixels.len();

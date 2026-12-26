@@ -289,6 +289,14 @@ impl LayoutNode {
         self.fresh_epoch == epoch
     }
 
+    /// True when this box was laid out from scratch after `base_epoch`, the
+    /// epoch of the snapshot a delta capture starts from. Chained incremental
+    /// passes advance the epoch several times before a capture; a box laid
+    /// out in any intermediate pass is newer than that snapshot.
+    pub fn laid_out_after(&self, base_epoch: u64) -> bool {
+        self.fresh_epoch > base_epoch
+    }
+
     /// Appends a child. Only usable on detached trees: outside the crate no
     /// `&mut` to a plan-connected node is reachable (the root and the
     /// children field are crate-private), and in-crate layout code pairs
@@ -552,9 +560,11 @@ pub struct LayoutTree {
     /// Monotonic identity of this tree's layout pass. Incremental updates
     /// advance it; a full build starts at 1.
     pub(crate) epoch: u64,
-    /// Epoch of the tree this update was derived from (`None` after a full
-    /// build). A CSSOM snapshot captured from exactly `capture_delta_base`
-    /// may be patched incrementally instead of rebuilt.
+    /// Epoch of the snapshot the current delta chain started from (`None`
+    /// after a full build or after the chain was acknowledged/rebuilt). A
+    /// CSSOM snapshot captured from exactly `capture_delta_base` may be
+    /// patched incrementally instead of rebuilt; chained passes keep the
+    /// original base while advancing `epoch`.
     pub(crate) capture_delta_base: Option<u64>,
     /// True when a full rebuild produced the tree or a chained incremental
     /// pass inherited a full-bounds fallback, so node bounds need a full copy.

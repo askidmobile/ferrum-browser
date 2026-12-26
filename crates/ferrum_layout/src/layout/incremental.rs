@@ -109,6 +109,8 @@ impl TextLayoutCache {
 // Only one direct text node with no generated content, floats, inline
 // wrappers, column fragmentation or inherited typographic overrides. These
 // restrictions also rule out side effects in the positioned-fragment tables.
+// Outer floats shorten line boxes inside the reflowed block without changing
+// the key below, so float-aware line breaking must not reuse cached lines.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn layout_batch(
     ctx: &mut LayoutSession<'_, '_>,
@@ -128,6 +130,7 @@ pub(super) fn layout_batch(
                 && !before
                 && !after
                 && typo.is_none()
+                && ctx.outer_floats.is_empty()
                 && parent.children.is_empty()
                 && parent.text_runs.is_empty()
                 && parent.last_baseline.is_none()
@@ -300,6 +303,53 @@ mod tests {
         assert!(check(&doc, &mut fonts, &mut cache, 180.) < 3);
         assert_eq!(check(&doc, &mut fonts, &mut cache, 300.), 0);
         assert_eq!(check(&doc, &mut FontSystem::new(), &mut cache, 300.), 0);
+    }
+
+    #[test]
+    fn outer_float_change_reflows_batched_text_instead_of_reusing_lines() {
+        // Keep the run count under the cache limit (64) while still wrapping
+        // onto more lines beside a 90px float than without it.
+        let text = "wrapping text around a floated block with plenty of words to fill several lines and change breaks";
+        let mut doc = parse_html(&format!(
+            "<!doctype html><body><div id=wrap style='width:220px'>\
+             <div id=fl style='float:left;width:90px;height:10px'></div>\
+             <p id=t style='font-size:16px;line-height:16px'>{text}</p></div>"
+        ));
+        let fl = doc.get_element_by_id("fl").unwrap();
+        let text_id = doc.get_element_by_id("t").unwrap();
+        let mut fonts = FontSystem::new();
+        let mut cache = TextLayoutCache::default();
+        let full_height = |doc: &Document, fonts: &mut FontSystem| -> f32 {
+            let vp = MediaViewport {
+                width: 220.,
+                height: 480.,
+                ..Default::default()
+            };
+            let sheet = parse_stylesheet("body{margin:0} p{margin:0}");
+            let mut styles = compute_styles(doc, &[sheet], vp, &InteractionState::default());
+            crate::resolve_line_heights(&mut styles, fonts);
+            let images = HashMap::new();
+            let tree = build_layout_tree(LayoutContext {
+                doc,
+                styles: &styles,
+                images: &images,
+                fonts,
+                viewport_w: 220.,
+                viewport_h: 480.,
+            });
+            tree.node_bounds[&text_id].height
+        };
+        let short_height = full_height(&doc, &mut fonts);
+        assert_eq!(check(&doc, &mut fonts, &mut cache, 220.), 0);
+        doc.set_attribute(fl, "style", "float:left;width:90px;height:140px");
+        let tall_height = full_height(&doc, &mut fonts);
+        assert!(
+            tall_height > short_height + 0.5,
+            "the tall float must really reflow the paragraph onto more lines ({short_height} -> {tall_height})"
+        );
+        // Outer floats shorten line boxes but are not part of the batch key:
+        // the changed float must force fresh line breaking instead of a hit.
+        assert_eq!(check(&doc, &mut fonts, &mut cache, 220.), 0);
     }
 
     #[test]

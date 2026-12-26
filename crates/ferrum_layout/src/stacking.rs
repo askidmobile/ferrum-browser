@@ -952,6 +952,10 @@ impl LayoutTree {
     /// skipped; stacking groups, transforms, filters, fixed/sticky subtrees
     /// and everything unproven stay in the always list. `None` means the
     /// caller should walk the full plan.
+    ///
+    /// The exclusive `group_end` position of a group may itself be culled,
+    /// so painters must close finished layers by `end <= index` (see
+    /// `effects::Layers::finish`) instead of waiting for that exact step.
     pub(crate) fn paint_candidates(
         &self,
         placed: &PlacedView<'_>,
@@ -2088,6 +2092,17 @@ mod tests {
         w: u32,
         h: u32,
     ) -> (ferrum_html::Document, crate::LayoutTree, Painter) {
+        render_scene_scrolled(html, css, images, w, h, 0.0)
+    }
+
+    fn render_scene_scrolled(
+        html: &str,
+        css: &str,
+        images: &HashMap<String, ImageResource>,
+        w: u32,
+        h: u32,
+        scroll_y: f32,
+    ) -> (ferrum_html::Document, crate::LayoutTree, Painter) {
         let doc = parse_html(html);
         let sheet = parse_stylesheet(css);
         let styles = compute_styles(
@@ -2129,7 +2144,7 @@ mod tests {
                     height: h as f32,
                 },
                 scroll_x: 0.0,
-                scroll_y: 0.0,
+                scroll_y,
                 zoom: 1.0,
                 focused_node: None,
                 caret_visible: false,
@@ -3068,6 +3083,78 @@ mod tests {
         assert_ne!(build_zoom, last_build, "zoom change must rebuild the padded index");
         let _ = tree.paint_candidates(&placed, 0., 0., 1.5, clip, clip);
         assert_eq!(band_stats(&tree).0, build_zoom, "same zoom must reuse the index");
+    }
+
+    #[test]
+    fn band_culled_group_end_still_composites_the_trailing_offscreen_layer() {
+        // >256 one-step nodes enable the band index, which requires
+        // `plan.len() == static_nodes.len()`. The root negative-z opacity
+        // group is emitted right after the html Background and before every
+        // Block step. Its exclusive `group_end` position is the body Box at
+        // page y=0, which the band filter culls at scroll_y=2500. The offscreen
+        // layer opened at the group head must still be composited; otherwise
+        // every later block paints into a surface that is never flushed.
+        let css = "html,body{margin:0} body{height:0} .f{height:10px} \
+                   #overlay{position:absolute;left:10px;top:2600px;width:60px;height:40px;\
+                   z-index:-1;opacity:0.5;background:rgb(255,0,0)}";
+        let mut large = String::from("<!doctype html><html><body><div id='overlay'></div>");
+        for i in 0..300 {
+            if i == 260 {
+                large.push_str("<div class='f' style='background:rgb(0,128,0)'></div>");
+            } else {
+                large.push_str("<div class='f'></div>");
+            }
+        }
+        large.push_str("</body></html>");
+        // Fewer than 256 nodes -> `paint_candidates` returns None and the full
+        // plan walk paints the same visual scene.
+        let reference = "<!doctype html><html><body><div id='overlay'></div>\
+            <div style='height:2600px'></div>\
+            <div style='height:10px;background:rgb(0,128,0)'></div>\
+            <div style='height:390px'></div></body></html>";
+        let (doc, tree, painter) =
+            render_scene_scrolled(&large, css, &HashMap::new(), 200, 300, 2500.0);
+        let overlay = doc.get_element_by_id("overlay").unwrap();
+        let overlay_index = tree.dom_to_index[&overlay];
+        assert_eq!(tree.plan.len(), tree.static_nodes.len());
+        assert!(tree.static_nodes.len() >= 256);
+        let group_head = tree
+            .plan
+            .iter()
+            .position(|step| step.index == overlay_index && step.group_end > 0)
+            .expect("overlay must be a root stacking group head");
+        let group_end = tree.plan[group_head].group_end as usize;
+        assert!(group_end < tree.plan.len(), "group must have following steps");
+        let vp = Rect { x: 0., y: 0., width: 200., height: 300. };
+        let placed = tree.placements(0., 2500.0, None);
+        let candidates = tree
+            .paint_candidates(&placed, 0., 2500.0, 1.0, vp, vp)
+            .expect("band filter expected for a large simple tree");
+        assert!(
+            candidates.contains(&(group_head as u32)),
+            "group head stays in the always list"
+        );
+        assert!(
+            !candidates.contains(&(group_end as u32)),
+            "step at group_end must be band-culled to reproduce the layer leak"
+        );
+        let (_, _, full) =
+            render_scene_scrolled(reference, css, &HashMap::new(), 200, 300, 2500.0);
+        assert_eq!(
+            painter.pixels, full.pixels,
+            "band-filtered paint must match the full-plan walk"
+        );
+        // Green block row at page y 2600..2610 -> viewport y 100..110 and the
+        // semi-transparent red overlay behind it at y 100..140, x 10..70.
+        assert_eq!(rgb_at(&painter, 20, 105), (0, 128, 0));
+        assert_eq!(rgb_at(&painter, 150, 105), (0, 128, 0));
+        assert_eq!(rgb_at(&painter, 150, 115), (255, 255, 255));
+        let (r, g, b) = rgb_at(&painter, 20, 115);
+        assert!(r > 240, "overlay red channel {r}");
+        assert!(
+            (100..=160).contains(&g) && (100..=160).contains(&b),
+            "overlay must blend over white, got {g},{b}"
+        );
     }
 }
 

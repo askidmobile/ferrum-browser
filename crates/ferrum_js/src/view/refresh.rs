@@ -262,19 +262,20 @@ fn visit_capture(
     node.propagated_scroll_extent(extent)
 }
 
-/// Delta capture walk: recomputes boxes only for boxes laid out in this
-/// tree's epoch; wholesale-reused element subtrees keep their cached metrics
-/// and return their stored relative scroll extent. Returns `None` when a
-/// reused subtree has no cached extent (caller falls back to a full capture).
+/// Delta capture walk: recomputes boxes for boxes laid out after the captured
+/// base epoch (including intermediate chained container rounds); wholesale-
+/// reused element subtrees keep their cached metrics and return their stored
+/// relative scroll extent. Returns `None` when a reused subtree has no cached
+/// extent (caller falls back to a full capture).
 fn visit_delta(
     view: &mut View,
     doc: &Document,
     node: &LayoutNode,
     fonts: &mut FontSystem,
-    epoch: u64,
+    base_epoch: u64,
     is_root: bool,
 ) -> Option<ferrum_layout::ScrollExtent> {
-    let fresh = is_root || node.dom_node.is_none() || node.laid_out_in_epoch(epoch);
+    let fresh = is_root || node.dom_node.is_none() || node.laid_out_after(base_epoch);
     if !fresh {
         let id = node.dom_node?;
         let rel = *view.scroll_extents.get(&id)?;
@@ -289,7 +290,7 @@ fn visit_delta(
     let client = node.dims.padding_box();
     let mut failed = false;
     let extent = node.scroll_content_extent(|child| {
-        match visit_delta(view, doc, child, fonts, epoch, false) {
+        match visit_delta(view, doc, child, fonts, base_epoch, false) {
             Some(e) => e,
             None => {
                 failed = true;
@@ -442,8 +443,7 @@ impl View {
                 self.boxes.remove(&id);
                 self.scroll_extents.remove(&id);
             }
-            let epoch = tree.epoch();
-            if let Some(extent) = visit_delta(self, doc, tree.root(), fonts, epoch, true) {
+            if let Some(extent) = visit_delta(self, doc, tree.root(), fonts, base, true) {
                 self.content_size = (extent.right, tree.content_height);
                 delta_ok = true;
             }
@@ -2311,6 +2311,78 @@ mod tests {
         assert!(
             !updated.contains(&tail),
             "unchanged following sibling must stay out of the delta"
+        );
+        assert_delta_capture_matches_full(&mut rt);
+    }
+
+    #[test]
+    fn three_container_rounds_refresh_boxes_laid_out_in_an_intermediate_epoch() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    body { margin: 0; }
+                    #outer { container-type: inline-size; width: 200px; }
+                    #left { width: 50px; height: 40px; overflow: auto; }
+                    #filler { width: 400px; height: 200px; }
+                    #right { container-type: inline-size; width: 100px; }
+                    #leaf { width: 20px; height: 10px; }
+                    @container (min-width: 300px) {
+                        #left { width: 150px; }
+                        #right { width: 250px; }
+                    }
+                    @container (min-width: 200px) {
+                        #leaf { width: 60px; height: 30px; }
+                    }
+                </style><div id="outer"><div id="left"><div id="filler"></div></div><div id="right"><div id="leaf"></div></div></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_for_observers();
+        let outer = rt.doc.get_element_by_id("outer").unwrap();
+        let left = rt.doc.get_element_by_id("left").unwrap();
+        let leaf = rt.doc.get_element_by_id("leaf").unwrap();
+        assert_eq!(rt.view.boxes[&left].client_width, 50.0);
+        assert_eq!(rt.node_bounds[&leaf].2, 20.0);
+        let epoch0 = rt.view.layout.as_ref().unwrap().epoch();
+
+        rt.doc.set_attribute(outer, "style", "container-type:inline-size;width:400px");
+        rt.flush_for_observers();
+        let tree = rt.view.layout.as_ref().unwrap();
+        // Outer resize -> container feedback resizes #left/#right on one of
+        // the middle passes and #leaf on the final pass; #left is reused in
+        // the last pass even though its metrics changed after the snapshot.
+        assert!(
+            tree.epoch() >= epoch0 + 3,
+            "expected more than two container rounds, got epoch {} from {epoch0}",
+            tree.epoch()
+        );
+        assert_eq!(
+            tree.capture_delta_base(),
+            Some(epoch0),
+            "chained rounds must keep the originally captured base epoch"
+        );
+        assert_eq!(rt.node_bounds[&left].2, 150.0);
+        assert_eq!(rt.node_bounds[&leaf].2, 60.0);
+        assert_eq!(rt.node_bounds[&leaf].3, 30.0);
+        fn find<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+            if node.dom_node == Some(id) {
+                return Some(node);
+            }
+            node.children().iter().find_map(|child| find(child, id))
+        }
+        let left_node = find(tree.root(), left).expect("#left layout node");
+        assert!(
+            left_node.laid_out_after(epoch0),
+            "#left must be laid out after the captured base epoch"
+        );
+        assert!(
+            !left_node.laid_out_in_epoch(tree.epoch()),
+            "#left must be reused in the last container round for the intermediate-epoch case"
+        );
+        assert_eq!(
+            rt.view.boxes[&left].client_width, 150.0,
+            "box metrics of a node laid out in an intermediate container round must refresh"
         );
         assert_delta_capture_matches_full(&mut rt);
     }
