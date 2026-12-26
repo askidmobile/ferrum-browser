@@ -3454,7 +3454,7 @@ mod tests {
             if node.dom_node == Some(id) {
                 return Some(node);
             }
-            node.children.iter().find_map(|child| find_layout_node(child, id))
+            node.children().iter().find_map(|child| find_layout_node(child, id))
         }
         let tree = rt.view.layout.as_ref().expect("rebuilt tree");
         assert_eq!(

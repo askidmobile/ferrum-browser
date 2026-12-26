@@ -2924,6 +2924,7 @@ mod tests {
             placed_len,
             "pruned paint patch must invalidate placement pointers and rebuild placements"
         );
+        drop(placed_after);
         let id2 = doc.get_element_by_id("n1").unwrap();
         let mut style2 = styles[&id2].clone();
         style2.opacity = 0.5;
@@ -3141,7 +3142,7 @@ mod tests {
         let mut html = String::from(r#"<!doctype html><html><body>
             <div id="card1" class="card">alpha<span id="meta1">m1</span><span id="meta2">m2</span></div>
             <div id="pre1">p</div>
-            <div id="rtl1">abc</div>
+            <div id="rtl1">אבג</div>
             <div id="anon">text <span>inline</span> tail</div>
             <div id="shared" class="s">shared</div>
             <div id="untouched">stay</div>
@@ -3190,7 +3191,9 @@ mod tests {
             let Some(old) = old_styles.get(&id) else {
                 continue;
             };
-            if !old.same_data(st) {
+            // Compare by value: two compute passes wrap equal style data in
+            // distinct Arc allocations, so `same_data` would mark every node.
+            if old != st {
                 changed.insert(id, st.clone());
             }
         }
@@ -3204,7 +3207,18 @@ mod tests {
         changed.insert(untouched, old_styles[&untouched].clone());
         let prune = tree
             .paint_style_prune_set(&doc, &changed)
-            .expect("small paint change must take the pruned walk");
+            .unwrap_or_else(|| {
+                panic!(
+                    "small paint change must take the pruned walk: changed={} dom={} root_ok={} shadow={} contents={}",
+                    changed.len(),
+                    tree.dom_to_index.len(),
+                    tree.root.dom_node == Some(crate::layout::layout_root_dom(&doc)),
+                    doc.has_shadow_trees(),
+                    changed
+                        .values()
+                        .any(|s| s.display == ferrum_css::Display::Contents),
+                )
+            });
         let card1 = doc.get_element_by_id("card1").unwrap();
         let idle = doc.get_element_by_id("idle").unwrap();
         let shared = doc.get_element_by_id("shared").unwrap();
