@@ -492,65 +492,6 @@ fn detached_dom_nodes_stay_alive_while_wrappers_or_observers_reference_them() {
 }
 
 #[test]
-fn layout_observers_pin_only_observed_targets_roots_and_pending_entries() {
-    let mut rt = runtime();
-    let observed = rt
-        .doc
-        .create_element("div", ferrum_html::Namespace::Html, vec![]);
-    let unrelated = rt
-        .doc
-        .create_element("div", ferrum_html::Namespace::Html, vec![]);
-    let io_root = rt
-        .doc
-        .create_element("section", ferrum_html::Namespace::Html, vec![]);
-    let io_target = rt
-        .doc
-        .create_element("p", ferrum_html::Namespace::Html, vec![]);
-    rt.doc.append_child(io_root, io_target);
-    let observed_wrapper = wrap_dom_node(&mut rt, observed);
-    let root_wrapper = wrap_dom_node(&mut rt, io_root);
-    let target_wrapper = wrap_dom_node(&mut rt, io_target);
-    rt.set_global("roTarget", observed_wrapper);
-    rt.set_global("ioRoot", root_wrapper);
-    rt.set_global("ioTarget", target_wrapper);
-    rt.eval_script(
-        r#"
-        globalThis.ro = new ResizeObserver(() => {});
-        ro.observe(roTarget);
-        roTarget = null;
-        globalThis.io = new IntersectionObserver(() => {}, { root: ioRoot });
-        io.observe(ioTarget);
-        ioRoot = null;
-        ioTarget = null;
-        "#,
-    )
-    .unwrap();
-    rt.collect_garbage();
-    assert!(
-        rt.doc.contains(observed),
-        "observed ResizeObserver target must stay alive"
-    );
-    assert!(
-        rt.doc.contains(io_root),
-        "IntersectionObserver root must stay alive"
-    );
-    assert!(
-        rt.doc.contains(io_target),
-        "observed IntersectionObserver target must stay alive"
-    );
-    assert!(
-        !rt.doc.contains(unrelated),
-        "unobserved detached element must be reclaimed while layout observers exist"
-    );
-    rt.eval_script("ro.disconnect(); io.disconnect(); ro = null; io = null;")
-        .unwrap();
-    rt.collect_garbage();
-    assert!(!rt.doc.contains(observed));
-    assert!(!rt.doc.contains(io_root));
-    assert!(!rt.doc.contains(io_target));
-}
-
-#[test]
 fn dom_implementation_keeps_its_document_reachable_for_gc() {
     let mut rt = runtime();
     rt.eval_script(
@@ -581,6 +522,102 @@ fn dom_implementation_keeps_its_document_reachable_for_gc() {
         "9|true|false",
         "DOMImplementation must keep its associated document alive and create doctypes for it"
     );
+
+    // Once the last implementation reference is dropped, the hidden
+    // implementation -> @@doc -> document -> @@impl cycle is unreachable.
+    rt.eval_script("globalThis.__heldImpl = null; globalThis.__subDocRef = null;")
+        .unwrap();
+    rt.collect_garbage();
+}
+
+#[test]
+fn dom_implementation_document_cycle_is_collected_after_release() {
+    let mut rt = runtime();
+    // Accessing `.implementation` caches the DOMImplementation on the document
+    // wrapper (`@@impl`) while the implementation holds the document wrapper
+    // (`@@doc`): after dropping the script handle the two only reference each
+    // other and must be collected as a cycle.
+    rt.eval_script(
+        r#"
+        var __cycleSub = document.implementation.createHTMLDocument('cycle');
+        void __cycleSub.implementation;
+        __cycleSub = null;
+        void 0;
+        "#,
+    )
+    .unwrap();
+    let sub_doc = rt
+        .doc
+        .nodes
+        .iter()
+        .find(|n| n.id != rt.doc.root() && matches!(&n.kind, ferrum_html::NodeKind::Document))
+        .map(|n| n.id)
+        .expect("sub-document node allocated");
+    rt.collect_garbage();
+    assert!(
+        !rt.doc.contains(sub_doc),
+        "an unreachable implementation/document cycle must release its arena document"
+    );
+}
+
+#[test]
+fn layout_observers_pin_only_observed_targets_and_roots() {
+    let mut rt = runtime();
+    let observed = rt
+        .doc
+        .create_element("div", ferrum_html::Namespace::Html, vec![]);
+    let unrelated = rt
+        .doc
+        .create_element("div", ferrum_html::Namespace::Html, vec![]);
+    let io_root = rt
+        .doc
+        .create_element("section", ferrum_html::Namespace::Html, vec![]);
+    let io_target = rt
+        .doc
+        .create_element("p", ferrum_html::Namespace::Html, vec![]);
+    // The root is not an ancestor of the observed target: the observer must
+    // pin each independently (root via intersection.root, target via targets).
+    let observed_wrapper = wrap_dom_node(&mut rt, observed);
+    let root_wrapper = wrap_dom_node(&mut rt, io_root);
+    let target_wrapper = wrap_dom_node(&mut rt, io_target);
+    rt.set_global("roTarget", observed_wrapper);
+    rt.set_global("ioRoot", root_wrapper);
+    rt.set_global("ioTarget", target_wrapper);
+    rt.eval_script(
+        r#"
+        globalThis.ro = new ResizeObserver(() => {});
+        ro.observe(roTarget);
+        roTarget = null;
+        globalThis.io = new IntersectionObserver(() => {}, { root: ioRoot });
+        io.observe(ioTarget);
+        ioRoot = null;
+        ioTarget = null;
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    assert!(
+        rt.doc.contains(observed),
+        "observed ResizeObserver target must stay alive"
+    );
+    assert!(
+        rt.doc.contains(io_root),
+        "IntersectionObserver root must stay alive even after script drops it"
+    );
+    assert!(
+        rt.doc.contains(io_target),
+        "observed IntersectionObserver target must stay alive"
+    );
+    assert!(
+        !rt.doc.contains(unrelated),
+        "unobserved detached element must be reclaimed while layout observers exist"
+    );
+    rt.eval_script("ro.disconnect(); io.disconnect(); ro = null; io = null;")
+        .unwrap();
+    rt.collect_garbage();
+    assert!(!rt.doc.contains(observed));
+    assert!(!rt.doc.contains(io_root));
+    assert!(!rt.doc.contains(io_target));
 }
 
 #[test]

@@ -217,9 +217,13 @@ mod tests {
 
     #[test]
     fn node_id_fx_hash_map_handles_50k_inserts_and_lookups() {
+        // Deterministic functional guard: with the old multiply-only hash all
+        // 50k fresh nodes (generation 1) collapsed into one low-bit probe
+        // chain. With mixing every lookup below succeeds and the map size is
+        // exact; wall-clock performance is covered separately by the ignored
+        // benchmark to keep debug test builds stable on slow machines.
         const N: usize = 50_000;
         let ids: Vec<NodeId> = (1..=N).map(|slot| NodeId::from_slot(slot, 1)).collect();
-        let start = std::time::Instant::now();
         let mut map: FxHashMap<NodeId, u32> = fx_hash_map_with_capacity(N);
         for (index, &id) in ids.iter().enumerate() {
             map.insert(id, index as u32);
@@ -238,10 +242,22 @@ mod tests {
         for (index, &id) in ids.iter().enumerate() {
             assert_eq!(composite.get(&(id, "event")), Some(&(index as u32)));
         }
+    }
+
+    #[test]
+    #[ignore = "wall-clock benchmark; run explicitly with --ignored --release"]
+    fn node_id_fx_hash_map_50k_inserts_lookup_benchmark() {
+        const N: usize = 50_000;
+        let ids: Vec<NodeId> = (1..=N).map(|slot| NodeId::from_slot(slot, 1)).collect();
+        let start = std::time::Instant::now();
+        let mut map: FxHashMap<NodeId, u32> = fx_hash_map_with_capacity(N);
+        for (index, &id) in ids.iter().enumerate() {
+            map.insert(id, index as u32);
+        }
+        for (index, &id) in ids.iter().enumerate() {
+            assert_eq!(map.get(&id), Some(&(index as u32)));
+        }
         let elapsed = start.elapsed();
-        // Generous cap: the uniform distribution above is the deterministic
-        // guard against the old quadratic probe chain; this only catches a
-        // catastrophic regression in a debug test build.
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "50k NodeId inserts/lookups took {elapsed:?}"

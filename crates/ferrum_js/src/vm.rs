@@ -3529,12 +3529,12 @@ impl JsRuntime {
             };
         }
         self.modules.pinned_nodes(live);
-        // Pin only the DOM nodes layout observers actually reference (targets,
-        // queued entry nodes, IntersectionObserver roots). Detached subtrees
-        // nobody observes stay reclaimable while observers exist.
-        self.view.observers.trace_nodes(&self.heap, |node| {
-            live.insert(node);
-        });
+        // Observer-referenced nodes were already traced during the mark phase:
+        // `trace_dom_nodes` visits every marked `LayoutObserver`'s targets,
+        // pending entries and intersection root, and `trace_dom_tree` records
+        // their detached trees in `dom_live`. Tracing active observers again
+        // here would also pin nodes of an observer that the mark phase proved
+        // unreachable.
     }
 
     /// Clears per-node caches and runtime tables for slots freed by the DOM
