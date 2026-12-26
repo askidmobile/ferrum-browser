@@ -7,7 +7,6 @@ use crate::web_apis::{unwrap_dom_node, wrap_dom_node};
 use ferrum_css::{ComputedStyle, Position};
 use ferrum_html::NodeId;
 pub use refresh::StyleSources;
-use refresh::StyleSheetsCache;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -73,11 +72,6 @@ pub struct View {
     pending_style_measurements: u8,
     positioned_measurements: u8,
     overflow_measurements: u8,
-    /// Cached stylesheet list for repeated style-only reads within one DOM
-    /// generation (the `collect_at` walk is O(document)). The cache stores the
-    /// exact external stylesheet list (pointers + order) and compares it by
-    /// elements instead of a wrapping hash.
-    sheets_cache: Option<StyleSheetsCache>,
     pub(crate) observers: crate::observers::Observations,
     pub layout: Option<Rc<ferrum_layout::LayoutTree>>,
     projected: std::cell::RefCell<Option<Projection>>,

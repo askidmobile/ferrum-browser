@@ -55,42 +55,6 @@ pub struct StyleSources {
     external_revision: u64,
 }
 
-/// Inputs that determine the result of [`StyleSources::collect_at`]. The
-/// stylesheet walk is O(document), so the style-only flush path reuses its
-/// `Vec<Rc<Stylesheet>>` between reads until any input changes. External
-/// stylesheets are compared element-by-element (order + Rc pointer), not by a
-/// wrapping hash.
-pub(crate) struct StyleSheetsCache {
-    epoch: u64,
-    layout_generation: u64,
-    scripting: bool,
-    viewport: (u32, u32, bool, bool),
-    external: Vec<(usize, Rc<Stylesheet>)>,
-    sheets: Vec<Rc<Stylesheet>>,
-}
-
-impl StyleSheetsCache {
-    fn matches(
-        &self,
-        epoch: u64,
-        layout_generation: u64,
-        scripting: bool,
-        viewport: (u32, u32, bool, bool),
-        external: &[(usize, Rc<Stylesheet>)],
-    ) -> bool {
-        self.epoch == epoch
-            && self.layout_generation == layout_generation
-            && self.scripting == scripting
-            && self.viewport == viewport
-            && self.external.len() == external.len()
-            && self
-                .external
-                .iter()
-                .zip(external)
-                .all(|(cached, live)| cached.0 == live.0 && Rc::ptr_eq(&cached.1, &live.1))
-    }
-}
-
 // A large stylesheet is usually a single text node. Borrow it while validating
 // the CSP and comparing with the previous source, and retain the previous owned
 // string on a hit. Multiple text nodes still follow DOM textContent semantics.
