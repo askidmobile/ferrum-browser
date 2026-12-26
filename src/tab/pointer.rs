@@ -185,6 +185,12 @@ impl Tab {
             .interaction
             .hovered
             .clone_from(&self.interaction.hovered);
+        if self.hover_style_dirty {
+            // Synchronous `getComputedStyle`/geometry reads inside the
+            // pointerover/mouseover handlers must not reuse the pre-hover
+            // style or layout snapshot.
+            js.view.invalidate_interaction_styles();
+        }
         boundaries(js, &old, &self.pointer.path, event, |rt, nid, cx, cy| {
             Self::local_offset_for_node(
                 layout,

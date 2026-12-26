@@ -728,16 +728,32 @@ pub(crate) fn method(
             .map(|v| primitive(&v).unwrap_or(JsVal::Undefined))
             .map_err(|e| inner.format_console_val(&e, 0))
     })?;
-    if outcome.is_ok()
-        && matches!(name, "focus" | "blur")
-        && let Some(link) = rt.frames.mirrors.get(&rt.doc.nodes[node.0].owner_doc)
-    {
-        if name == "focus" {
-            rt.focused_node = Some(link.frame);
-            rt.focus_changed = true;
-        } else if rt.focused_node == Some(link.frame) {
-            rt.focused_node = None;
-            rt.focus_changed = true;
+    if outcome.is_ok() && matches!(name, "focus" | "blur") {
+        let frame = rt
+            .frames
+            .mirrors
+            .get(&rt.doc.nodes[node.0].owner_doc)
+            .map(|link| link.frame);
+        if let Some(frame) = frame {
+            let previous = rt.focused_node;
+            if name == "focus" {
+                if previous != Some(frame) {
+                    if let Some(old) = previous {
+                        rt.doc.mark_tree_mutated(old);
+                    }
+                    rt.focused_node = Some(frame);
+                    rt.focus_changed = true;
+                    rt.doc.mark_tree_mutated(frame);
+                    rt.doc.mark_dirty();
+                    rt.view.invalidate_interaction_styles();
+                }
+            } else if previous == Some(frame) {
+                rt.doc.mark_tree_mutated(frame);
+                rt.focused_node = None;
+                rt.focus_changed = true;
+                rt.doc.mark_dirty();
+                rt.view.invalidate_interaction_styles();
+            }
         }
     }
     Some(outcome.map_err(|e| rt.throw_str(e)))
