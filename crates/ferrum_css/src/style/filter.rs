@@ -127,7 +127,7 @@ impl Relation {
     }
 
     pub(super) fn collect(selector: &ComplexSelector, out: &mut Vec<Self>) {
-        Self::visit(selector, 0, out);
+        Self::visit(selector, Mask::default(), out);
     }
 
     fn visit(selector: &ComplexSelector, outer: Mask, out: &mut Vec<Self>) {
