@@ -147,7 +147,12 @@ fn check(ok: i32) -> io::Result<()> {
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
-fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+/// Creates the anonymous byte pipe pair used for renderer IPC: the read end is
+/// first and the write end is second. The 4 MiB buffer lets an entire 1320x860
+/// BGRA frame transfer without dozens of 64 KiB round-trip stalls. Exposed for
+/// the resource-cache probe so transport measurements use the renderer's pipe
+/// geometry.
+pub fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     // 4 MiB pipe buffer lets an entire 1320x860 BGRA frame (~4.5 MiB or less
     // for the content viewport) transfer without dozens of 64 KiB round-trip stalls.
     const PIPE_BUF_BYTES: u32 = 4 * 1024 * 1024;

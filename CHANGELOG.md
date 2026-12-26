@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Измерительный пример к T-030: замеры кэша обработанных ресурсов и транспорта (T030-0)
+
+- `examples/resource_cache_probe.rs` (новый): пример на стандартной библиотеке без внешних зависимостей измеряет обработку артефактов кэша T-017 (парсинг JS и `PreParsedScript::cold_clone()`, парсинг CSS и `Stylesheet::estimated_bytes()`, декодирование PNG/JPEG и `ImageResource::retained_bytes()` с `prewarm_mip_pyramid()`, WOFF2 → sfnt и `TrueTypeFont::storage_bytes()`, SHA-256), пропускную способность пары анонимных труб renderer (4 МиБ буфер) для блобов 1/8/32 МиБ, IPC-кодек `Encoder`/`Decoder` на блобе 8 МиБ и сводку «мс повторной обработки на 1 МБ артефакта»; корпуса и фикстуры задаются `--js`/`--css`/`--img-dir`/`--font`, без них используются синтетические данные; печатает markdown-таблицы и ничего не меняет в браузере.
+- `crates/ferrum_platform/src/sandbox.rs`: функция `pipe()` стала публичной, чтобы стенд создавал трубу с той же геометрией (4 МиБ), что и транспорт renderer.
+- `docs/BENCHMARKS.md`: раздел «Кэш обработанных ресурсов: замеры T030-0 (2026-12-27)» с методикой, таблицей-шаблоном и критерием выбора транспорта (труба или read-only секция общей памяти) через измеренные `P`, `R`, `R_clone` и `cold_clone / parse`.
+
 ### Сохранение компактных массивов и троттлинг учёта кучи JS (T-026)
 
 - `crates/ferrum_js/src/vm/array.rs`, `value/array.rs`, `vm/numeric_loop/compiler.rs`: `pop`, `splice`, `shift`/`unshift`, `fill` и дозапись numeric-loop сохраняют компактный `ArrayPayload` (`Inline0..4`/`Numbers`), когда результат остаётся плотным числовым; при дырках, нечисловых вставках, собственных свойствах/дескрипторах, Proxy, перехвате индексов прототипом или sealed/frozen срабатывает прежний общий путь. `fill` списывает `step_budget` пропорционально числу записываемых элементов на всех быстрых путях; `splice_dense` использует checked-арифметику. Публичный API `ArrayPayload::{filled_number, compact_numeric, splice_dense}` сужен до `pub(crate)`.
