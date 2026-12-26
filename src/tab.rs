@@ -1341,6 +1341,7 @@ impl Tab {
     }
 
     /// Profile or ephemeral scope that owns this tab's processed-resource cache.
+    #[cfg(test)]
     pub(crate) fn cache_scope(&self) -> u64 {
         self.resource_cache_scope
     }
