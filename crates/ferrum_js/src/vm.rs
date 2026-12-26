@@ -2439,6 +2439,7 @@ impl JsRuntime {
                     visit(target);
                 }
             }
+            ObjectKind::LayoutObserver(observer) => observer.trace_nodes(&mut visit),
             ObjectKind::CssRuleList(node)
             | ObjectKind::CssStyleSheet(node)
             | ObjectKind::Canvas2D(node)
@@ -3528,17 +3529,12 @@ impl JsRuntime {
             };
         }
         self.modules.pinned_nodes(live);
-        // Keep every Element (and its subtree) alive while any layout observer
-        // is registered. Text/comment detached roots can still be reclaimed.
-        if !self.view.observers.active.is_empty() {
-            live.extend(
-                self.doc
-                    .nodes
-                    .iter()
-                    .filter(|node| matches!(node.kind, ferrum_html::NodeKind::Element(_)))
-                    .map(|node| node.id),
-            );
-        }
+        // Observer-referenced nodes were already traced during the mark phase:
+        // `trace_dom_nodes` visits every marked `LayoutObserver`'s targets,
+        // pending entries and intersection root, and `trace_dom_tree` records
+        // their detached trees in `dom_live`. Tracing active observers again
+        // here would also pin nodes of an observer that the mark phase proved
+        // unreachable.
     }
 
     /// Clears per-node caches and runtime tables for slots freed by the DOM
