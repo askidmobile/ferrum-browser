@@ -767,7 +767,7 @@ fn move_node_preserving_ranges(
             }
         }
     }
-    for idx in changed {
+    for &idx in &changed {
         selection::notify_range_changed(rt, idx);
     }
     // Defensive normalization for any other path that may have produced an
