@@ -126,6 +126,15 @@ impl JsRuntime {
             self.set_hidden(o, "length", JsVal::Number(self.history.length as f64));
         }
     }
+    /// Updates session-history position/length for a restored page-cache realm
+    /// without recreating the existing `history.state` object.
+    pub fn sync_history_position(&mut self, length: usize, cursor: usize) {
+        self.history.length = length.max(1);
+        self.history.cursor = cursor.min(self.history.length - 1);
+        if let Some(o) = self.history.object {
+            self.set_hidden(o, "length", JsVal::Number(self.history.length as f64));
+        }
+    }
     pub(crate) fn record_child_fragment(&mut self, old_url: &str, new_url: &str, replace: bool) {
         if self.realms.current == 0 {
             return;

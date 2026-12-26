@@ -55,6 +55,7 @@ mod fonts;
 mod images;
 mod startup;
 mod history;
+mod bfcache;
 mod frames;
 mod view;
 use std::rc::Rc;
@@ -949,6 +950,8 @@ pub struct Tab {
     active_downloads: usize,
     queue: startup::Downloads,
     pub nav_generation: u64,
+    /// Next never-reused document generation after a page-cache restore.
+    pub(super) next_document_generation: u64,
     pub(super) doc_committed_gen: Option<u64>,
     pub(super) synced_parent_doc_gen: Option<u64>,
     fetch_generation: u64,
@@ -1129,6 +1132,7 @@ pub struct Tab {
     pending_open_tabs: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
+    bfcache: bfcache::Store,
 }
 
 /// Fingerprint of the current pass inputs for incremental layout.
@@ -1547,6 +1551,7 @@ impl Tab {
             active_downloads: 0,
             queue: startup::Downloads::default(),
             nav_generation: 0,
+            next_document_generation: 0,
             doc_committed_gen: None,
             synced_parent_doc_gen: None,
             fetch_generation: 0,
@@ -1679,6 +1684,7 @@ impl Tab {
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
             pending_popup_messages: VecDeque::new(),
+            bfcache: Default::default(),
         }
     }
 
@@ -2423,6 +2429,7 @@ impl Tab {
     }
 
     pub fn reload(&mut self, storage: &mut BrowserStorage) {
+        self.clear_page_cache();
         let mut req = HttpRequest::get(self.url.clone());
         // An ordinary reload must revalidate a stored response instead of
         // showing a fresh cache copy without asking the server.
@@ -2432,6 +2439,7 @@ impl Tab {
     }
 
     pub fn reload_bypass_cache(&mut self, storage: &mut BrowserStorage) {
+        self.clear_page_cache();
         let mut req = HttpRequest::get(self.url.clone());
         req.cache_mode = ferrum_net::CacheMode::Reload;
         req.bypass_cache = true;
@@ -2737,9 +2745,31 @@ impl Tab {
 
         if !from_history { self.save_history_scroll(); }
 
+        if !from_history {
+            let entry_document = self
+                .entries
+                .get(self.history_idx)
+                .map_or(self.nav_generation, |entry| entry.document);
+            let same_url = self.history.get(self.history_idx) == Some(&url);
+            let can_park = !self.frames.is_visual_mirror
+                && self.frames.context.is_none()
+                && self.js.is_some()
+                && req.method == "GET"
+                && !req.bypass_cache
+                && req.cache_mode == ferrum_net::CacheMode::Default
+                && push_history
+                && !same_url;
+            if !(can_park && self.park_current_page()) {
+                self.discard_cached_document(entry_document);
+                if self.nav_generation != entry_document {
+                    self.discard_cached_document(self.nav_generation);
+                }
+            }
+        }
+
         storage.flush_local_storage();
 
-        self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.nav_generation = self.allocate_nav_generation();
         self.doc_committed_gen = None;
         self.synced_parent_doc_gen = None;
         if !self.frames.is_visual_mirror

@@ -9,9 +9,9 @@ use ferrum_js::{history::MAX_ENTRIES, structured::Snapshot};
 use ferrum_platform::ipc::{Peer, Service};
 
 pub(super) struct Entry {
-    document: u64,
-    state: Option<Rc<Snapshot>>,
-    scroll: Option<(f32, f32)>,
+    pub(super) document: u64,
+    pub(super) state: Option<Rc<Snapshot>>,
+    pub(super) scroll: Option<(f32, f32)>,
     blank_creator: Option<super::BlankCreator>,
 }
 impl Tab {
@@ -116,10 +116,16 @@ impl Tab {
             if self.history.len() > MAX_ENTRIES {
                 self.history.remove(0);
                 self.entries.remove(0);
+                self.bfcache.on_front_removed();
             }
             self.history_idx = self.history.len() - 1;
         }
         debug_assert_eq!(self.history.len(), self.entries.len());
+        self.prune_bfcache_after_history_change();
+    }
+    fn prune_bfcache_after_history_change(&mut self) {
+        let keep: Vec<u64> = self.entries.iter().map(|entry| entry.document).collect();
+        self.bfcache.retain_documents(&keep);
     }
     pub(super) fn navigation_entry(&mut self, url: &Url, push: bool, from_history: bool) {
         let same = self.history.get(self.history_idx) == Some(url);
@@ -144,9 +150,11 @@ impl Tab {
         self.write_entry(url.clone(), entry, !push || same)
     }
     pub(super) fn redirect_entry(&mut self, url: &Url) {
+        let mut redirected = false;
         if let Some(old) = self.history.get_mut(self.history_idx)
             && old != url
         {
+            redirected = true;
             // Never carry state into a different origin on reload or traversal.
             if !old.same_origin(url) {
                 self.entries[self.history_idx] = Entry {
@@ -159,6 +167,21 @@ impl Tab {
             }
             *old = url.clone();
         }
+        if redirected {
+            // A redirect replaces the document in place; it must never inherit
+            // stale URL-keyed page-cache entries from either generation.
+            let entry_document = self
+                .entries
+                .get(self.history_idx)
+                .map_or(0, |entry| entry.document);
+            if entry_document != 0 {
+                self.discard_cached_document(entry_document);
+            }
+            if self.nav_generation != 0 {
+                self.discard_cached_document(self.nav_generation);
+            }
+        }
+        self.prune_bfcache_after_history_change();
         #[cfg(windows)]
         self.restore_group(url);
     }
@@ -290,6 +313,12 @@ impl Tab {
                 return true;
             }
         }
+        if !same {
+            if self.try_restore_from_bfcache(idx, storage) {
+                return true;
+            }
+            let _ = self.park_current_page();
+        }
         self.history_idx = idx;
         let target = self.history[idx].clone();
         let blank_creator = self.entries[idx].blank_creator.clone();
@@ -332,6 +361,56 @@ impl Tab {
             self.apply_fragment_scroll(frag);
         }
     }
+    /// Restores history metadata for a document returned from the page cache.
+    /// `park_idx` identifies the history entry the cached realm was parked at;
+    /// another entry of the same document group (pushState history) is applied
+    /// as a real same-document traversal with popstate/hashchange.
+    pub(super) fn restore_bfcache_history(&mut self, idx: usize, park_idx: usize) {
+        let len = self.history.len();
+        let target = match self.history.get(idx) {
+            Some(url) => url.clone(),
+            None => return,
+        };
+        let state = self.entries.get(idx).and_then(|entry| entry.state.clone());
+        let scroll = self.entries.get(idx).and_then(|entry| entry.scroll);
+        let manual = self
+            .js
+            .as_ref()
+            .is_some_and(JsRuntime::manual_scroll_restoration);
+        // The parked realm was left exactly at `park_idx`; returning to that
+        // entry only has to publish URL/history, not a popstate traversal.
+        // Another entry of the same document group (pushState history) is a
+        // real same-document traversal with popstate/hashchange.
+        let same_entry = idx == park_idx;
+        if let Some(js) = &mut self.js {
+            if same_entry {
+                js.sync_history_position(len, idx);
+            } else {
+                js.traverse_history(target.clone(), len, idx, state.as_deref(), true);
+                self.resolve_base_url = js.document_base_url.clone();
+            }
+        }
+        self.url = target.clone();
+        if !manual {
+            if let Some((x, y)) = scroll {
+                self.pending_fragment = None;
+                self.scroll_x = x * self.zoom;
+                self.scroll_y = y * self.zoom;
+            } else if !same_entry {
+                if let Some(fragment) = target.fragment.clone() {
+                    self.apply_fragment_scroll(fragment);
+                } else {
+                    self.pending_fragment = None;
+                }
+            }
+            self.clamp_scroll();
+        }
+        if !same_entry {
+            self.needs_style_and_layout = true;
+        }
+        self.needs_repaint = true;
+    }
+
     fn restore_entry(&mut self, url: Url, pop: bool) {
         self.url = url.clone();
         let entry = &self.entries[self.history_idx];

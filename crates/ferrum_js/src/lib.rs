@@ -56,6 +56,7 @@ mod trusted;
 mod temporal;
 pub use storage::{StorageNamespace,StorageBroker};
 pub mod history;
+mod bfcache;
 pub mod structured;
 mod requests;
 mod realtime;

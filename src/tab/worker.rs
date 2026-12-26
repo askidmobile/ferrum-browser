@@ -2091,6 +2091,12 @@ impl Client {
             tab.title = status.title;
             tab.window_name = status.window_name;
             tab.nav_generation = status.generation;
+            // A renderer page-cache restore can return an older document
+            // generation. Keep this shell's allocator above every generation
+            // the renderer has already published.
+            tab.next_document_generation = tab
+                .next_document_generation
+                .max(status.generation.wrapping_add(1));
             tab.url = status.url;
             tab.resolve_base_url = status.base;
             tab.tls_info = status.tls;
