@@ -2070,7 +2070,7 @@ mod tests {
         paint_webpage,
     };
     use ferrum_css::{InteractionState, MediaViewport, compute_styles, parse_stylesheet};
-    use ferrum_html::parse_html;
+    use ferrum_html::{Namespace, NodeId, ShadowRoot, parse_html};
     use ferrum_image::{ImageResource, RgbaImage};
     use ferrum_render::{FontSystem, Painter};
     use std::collections::HashMap;
@@ -2895,10 +2895,11 @@ mod tests {
             width: 400.,
             height: 1600.,
         };
-        {
+        let placed_len = {
             let placed = tree.placements(0., 0., None);
             let _ = tree.paint_candidates(&placed, 0., 0., 1.0, clip, clip);
-        }
+            placed.len()
+        };
         assert!(
             tree.paint_bands.borrow().is_some(),
             "band index must be built for a large simple tree"
@@ -2908,20 +2909,610 @@ mod tests {
         style.color = ferrum_css::CssColor::rgb(200, 10, 10);
         let mut changed = HashMap::new();
         changed.insert(id, style);
-        tree.update_paint_styles(&changed);
+        assert!(
+            tree.paint_style_prune_set(&doc, &changed).is_some(),
+            "small paint patch must take the pruned walk"
+        );
+        tree.update_paint_styles_pruned(&doc, &changed);
         assert!(
             tree.paint_bands.borrow().is_some(),
-            "paint-only color patch must keep the band index"
+            "pruned paint-only color patch must keep the band index"
         );
+        let placed_after = tree.placements(0., 0., None);
+        assert_eq!(
+            placed_after.len(),
+            placed_len,
+            "pruned paint patch must invalidate placement pointers and rebuild placements"
+        );
+        drop(placed_after);
         let id2 = doc.get_element_by_id("n1").unwrap();
         let mut style2 = styles[&id2].clone();
         style2.opacity = 0.5;
         let mut changed2 = HashMap::new();
         changed2.insert(id2, style2);
-        tree.update_paint_styles(&changed2);
+        tree.update_paint_styles_pruned(&doc, &changed2);
         assert!(
             tree.paint_bands.borrow().is_none(),
-            "opacity/stacking change must drop the band index"
+            "pruned opacity/stacking change must drop the band index"
+        );
+    }
+
+    #[test]
+    fn pruned_paint_style_patch_updates_only_target_and_ancestor_boxes() {
+        let mut html = String::from("<body style=\"margin:0\">");
+        for i in 0..40 {
+            html.push_str(&format!(
+                "<div id='card{i}' style='padding:1px 0;border-bottom:1px solid #ddd'>\
+                 a<span class='name' style='font-weight:600'>n{i}</span>\
+                 b<span class='meta'>m{i}</span>c<a class='link' href='#l{i}'>l{i}</a></div>"
+            ));
+        }
+        html.push_str("</body>");
+        let doc = parse_html(&html);
+        let sheet = parse_stylesheet(
+            "body{margin:0}.meta{color:#111}#card3::before{content:\"P\";display:block;color:rgb(7,8,9)}",
+        );
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 400.,
+                height: 800.,
+                ..Default::default()
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let mut tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 800.,
+        });
+        // A leaf `.meta` recolor must reach its own box and the block box that
+        // holds its text run (the card), while untouched cards keep old styles.
+        let target = doc.get_element_by_id("card3").unwrap();
+        let target_meta = doc
+            .element_children(target)
+            .into_iter()
+            .find(|&id| {
+                doc.as_element(id)
+                    .and_then(|el| el.get_attr("class"))
+                    .is_some_and(|c| c == "meta")
+            })
+            .expect("meta span");
+        let untouched = doc.get_element_by_id("card30").unwrap();
+        let mut new_meta = styles[&target_meta].clone();
+        new_meta.color = ferrum_css::CssColor::rgb(200, 10, 10);
+        let mut changed = HashMap::new();
+        changed.insert(target_meta, new_meta);
+        // The card block itself also changes paint colour (own box) and owns a
+        // generated `::before` box reached through its `pseudo_origin` anchor.
+        let mut new_card = styles[&target].clone();
+        new_card.background_color = ferrum_css::CssColor::rgb(1, 2, 3);
+        changed.insert(target, new_card);
+        let prune = tree
+            .paint_style_prune_set(&doc, &changed)
+            .expect("small paint patch must take the pruned walk");
+        assert!(prune.contains(&target));
+        assert!(prune.contains(&target_meta));
+        assert!(!prune.contains(&untouched), "untouched subtree must be pruned");
+        tree.update_paint_styles_pruned(&doc, &changed);
+        fn run_color(
+            node: &crate::box_model::LayoutNode,
+            style_node: ferrum_html::NodeId,
+        ) -> Option<ferrum_css::CssColor> {
+            if let Some(run) = node
+                .text_runs
+                .iter()
+                .find(|run| run.style_node == style_node)
+            {
+                return Some(run.style.color);
+            }
+            node.children
+                .iter()
+                .find_map(|c| run_color(c, style_node))
+        }
+        fn box_color(
+            node: &crate::box_model::LayoutNode,
+            id: ferrum_html::NodeId,
+        ) -> Option<ferrum_css::CssColor> {
+            if node.dom_node == Some(id) {
+                return Some(node.style.color);
+            }
+            node.children.iter().find_map(|c| box_color(c, id))
+        }
+        // Inline spans carry no box of their own: their text run lives on the
+        // card block and must get the new color from the changed map.
+        assert_eq!(
+            run_color(&tree.root, target_meta),
+            Some(ferrum_css::CssColor::rgb(200, 10, 10))
+        );
+        // The card block's own style changed and was applied to its box.
+        assert_eq!(
+            box_color(&tree.root, target),
+            Some(styles[&target].color)
+        );
+        assert_eq!(
+            find_paint_node(&tree.root, target).unwrap().style.background_color,
+            ferrum_css::CssColor::rgb(1, 2, 3)
+        );
+        // The generated `::before` box of the changed owner is preserved by
+        // the pruned walk (it is anchored via `pseudo_origin`).
+        assert!(
+            has_pseudo_before(&tree.root, target),
+            "generated ::before box must survive pruned update"
+        );
+        // An unrelated card keeps its old style (and was not visited).
+        assert_eq!(
+            box_color(&tree.root, untouched),
+            Some(styles[&untouched].color)
+        );
+    }
+
+    fn find_paint_node<'a>(
+        node: &'a crate::box_model::LayoutNode,
+        id: NodeId,
+    ) -> Option<&'a crate::box_model::LayoutNode> {
+        if node.dom_node == Some(id) {
+            return Some(node);
+        }
+        node.children.iter().find_map(|c| find_paint_node(c, id))
+    }
+
+    fn run_style_color(
+        node: &crate::box_model::LayoutNode,
+        style_node: NodeId,
+    ) -> Option<ferrum_css::CssColor> {
+        if let Some(run) = node
+            .text_runs
+            .iter()
+            .find(|run| run.style_node == style_node && !run.text.trim().is_empty())
+        {
+            return Some(run.style.color);
+        }
+        node.children
+            .iter()
+            .find_map(|c| run_style_color(c, style_node))
+    }
+
+    fn has_pseudo_before(node: &crate::box_model::LayoutNode, owner: NodeId) -> bool {
+        if node.pseudo_origin == Some(crate::PseudoOrigin::Before(owner)) {
+            return true;
+        }
+        node.children.iter().any(|c| has_pseudo_before(c, owner))
+    }
+
+    fn compare_paint_trees(
+        full: &crate::box_model::LayoutNode,
+        pruned: &crate::box_model::LayoutNode,
+        path: &str,
+    ) {
+        assert_eq!(full.dom_node, pruned.dom_node, "{path}: dom_node");
+        assert_eq!(
+            full.pseudo_origin, pruned.pseudo_origin,
+            "{path}: pseudo_origin"
+        );
+        assert!(
+            full.style == pruned.style,
+            "{path}: box style diverged between full and pruned walk"
+        );
+        assert_eq!(
+            full.text_runs.len(),
+            pruned.text_runs.len(),
+            "{path}: text run count"
+        );
+        for (i, (a, b)) in full.text_runs.iter().zip(&pruned.text_runs).enumerate() {
+            assert_eq!(a.style_node, b.style_node, "{path}/run{i}: style_node");
+            assert_eq!(a.text, b.text, "{path}/run{i}: text");
+            assert!(a.style == b.style, "{path}/run{i}: run style diverged");
+        }
+        assert_eq!(
+            full.children.len(),
+            pruned.children.len(),
+            "{path}: child count"
+        );
+        for (i, (a, b)) in full.children.iter().zip(&pruned.children).enumerate() {
+            compare_paint_trees(a, b, &format!("{path}/{i}"));
+        }
+    }
+
+    #[test]
+    fn pruned_paint_patch_matches_full_walk_for_rich_tree_shapes() {
+        let css = r#"
+            body { margin: 0; }
+            #card1 { width: 180px; color: rgb(10, 10, 10); background: rgb(250, 250, 250); }
+            #card1.hot { color: rgb(200, 10, 10); background: rgb(255, 240, 240); }
+            #meta1 { color: rgb(1, 2, 3); }
+            #meta1.hot { color: rgb(0, 100, 200); }
+            #meta2.hot { background-color: rgb(30, 40, 50); }
+            #pre1::before { content: "P"; display: block; color: rgb(4, 5, 6); background: rgb(7, 8, 9); }
+            #pre1.hot::before { color: rgb(220, 30, 40); }
+            #rtl1 { direction: rtl; color: rgb(9, 9, 9); }
+            #rtl1.hot { color: rgb(11, 22, 33); }
+            #anon { color: rgb(12, 13, 14); }
+            #anon.hot { color: rgb(44, 55, 66); }
+            #shared { color: rgb(20, 20, 20); }
+            #shared.hot { color: rgb(99, 88, 77); }
+            #card1.hot #meta1 { font-weight: 700; }
+        "#;
+        let mut html = String::from(r#"<!doctype html><html><body>
+            <div id="card1" class="card">alpha<span id="meta1">m1</span><span id="meta2">m2</span></div>
+            <div id="pre1">p</div>
+            <div id="rtl1">אבג</div>
+            <div id="anon">text <span>inline</span> tail</div>
+            <div id="shared" class="s">shared</div>
+            <div id="untouched">stay</div>
+            <div id="idle">idle</div>"#);
+        // Filler blocks keep the changed set well below the full-walk
+        // threshold so the small-change pruned path is actually selected.
+        for _ in 0..160 {
+            html.push_str("<div>f</div>");
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = parse_stylesheet(css);
+        let vp = MediaViewport {
+            width: 400.,
+            height: 400.,
+            ..Default::default()
+        };
+        let old_styles = compute_styles(&doc, &[sheet.clone()], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &old_styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 400.,
+        });
+        for id in ["card1", "meta1", "meta2", "pre1", "rtl1", "anon", "shared"] {
+            let nid = doc.get_element_by_id(id).unwrap();
+            let cls = doc
+                .as_element(nid)
+                .and_then(|el| el.get_attr("class"))
+                .unwrap_or("")
+                .to_owned();
+            let next = if cls.is_empty() {
+                "hot".to_owned()
+            } else {
+                format!("{cls} hot")
+            };
+            doc.set_attribute(nid, "class", &next);
+        }
+        let new_styles = compute_styles(&doc, &[sheet], vp, &InteractionState::default());
+        let mut changed = HashMap::new();
+        for (&id, st) in new_styles.iter() {
+            let Some(old) = old_styles.get(&id) else {
+                continue;
+            };
+            // Compare by value: two compute passes wrap equal style data in
+            // distinct Arc allocations, so `same_data` would mark every node.
+            if old != st {
+                changed.insert(id, st.clone());
+            }
+        }
+        assert!(
+            changed.len() >= 6,
+            "expected several changed paint styles, got {}",
+            changed.len()
+        );
+        // A same-data entry must be a no-op in both walks.
+        let untouched = doc.get_element_by_id("untouched").unwrap();
+        changed.insert(untouched, old_styles[&untouched].clone());
+        let prune = tree
+            .paint_style_prune_set(&doc, &changed)
+            .unwrap_or_else(|| {
+                panic!(
+                    "small paint change must take the pruned walk: changed={} dom={} root_ok={} shadow={} contents={}",
+                    changed.len(),
+                    tree.dom_to_index.len(),
+                    tree.root.dom_node == Some(crate::layout::layout_root_dom(&doc)),
+                    doc.has_shadow_trees(),
+                    changed
+                        .values()
+                        .any(|s| s.display == ferrum_css::Display::Contents),
+                )
+            });
+        let card1 = doc.get_element_by_id("card1").unwrap();
+        let idle = doc.get_element_by_id("idle").unwrap();
+        let shared = doc.get_element_by_id("shared").unwrap();
+        assert!(prune.contains(&card1));
+        assert!(prune.contains(&shared));
+        assert!(prune.contains(&untouched));
+        assert!(!prune.contains(&idle), "unmentioned subtree must be pruned");
+        let mut full = tree.clone();
+        let mut pruned = tree.clone();
+        full.update_paint_styles(&changed);
+        pruned.update_paint_styles_pruned(&doc, &changed);
+        compare_paint_trees(full.root(), pruned.root(), "root");
+        assert_eq!(
+            find_paint_node(pruned.root(), card1).unwrap().style.color,
+            ferrum_css::CssColor::rgb(200, 10, 10)
+        );
+        let meta1 = doc.get_element_by_id("meta1").unwrap();
+        assert_eq!(
+            run_style_color(pruned.root(), meta1),
+            Some(ferrum_css::CssColor::rgb(0, 100, 200))
+        );
+        // A descendant rule changed too: the `meta1` run carries the bold
+        // weight inside the same pruned pass.
+        let meta_run = find_paint_node(pruned.root(), card1)
+            .unwrap()
+            .text_runs
+            .iter()
+            .find(|r| r.style_node == meta1 && !r.text.trim().is_empty())
+            .expect("meta1 text run");
+        assert_eq!(
+            meta_run.style.font_weight, 700,
+            "descendant selector change must reach its text run"
+        );
+        // A second changed node shares the body ancestor with the first and
+        // must not be skipped by the ancestor set.
+        assert_eq!(
+            find_paint_node(pruned.root(), shared).unwrap().style.color,
+            ferrum_css::CssColor::rgb(99, 88, 77)
+        );
+        let pre1 = doc.get_element_by_id("pre1").unwrap();
+        assert!(
+            has_pseudo_before(pruned.root(), pre1),
+            "generated ::before box must survive pruning"
+        );
+        let rtl1 = doc.get_element_by_id("rtl1").unwrap();
+        let rtl_node = find_paint_node(pruned.root(), rtl1).unwrap();
+        assert!(
+            rtl_node
+                .text_runs
+                .iter()
+                .any(|r| r.style.direction_rtl && r.style.color == ferrum_css::CssColor::rgb(11, 22, 33)),
+            "rtl direction and updated color must be preserved"
+        );
+        let anon = doc.get_element_by_id("anon").unwrap();
+        assert_eq!(
+            run_style_color(pruned.root(), anon),
+            Some(ferrum_css::CssColor::rgb(44, 55, 66))
+        );
+        assert!(
+            find_paint_node(pruned.root(), untouched)
+                .unwrap()
+                .style
+                .same_data(&old_styles[&untouched]),
+            "same-data entry must not clone or change the untouched box"
+        );
+    }
+
+    #[test]
+    fn pruned_paint_patch_falls_back_for_display_contents_and_shadow_trees() {
+        let vp = MediaViewport {
+            width: 400.,
+            height: 300.,
+            ..Default::default()
+        };
+        // display: contents flattening disables pruning.
+        let fillers = "<div>f</div>".repeat(80);
+        let doc = parse_html(&format!(
+            r#"<body style="margin:0"><div id="dc" style="display:contents"><span id="dcc">x</span></div>{fillers}</body>"#
+        ));
+        let styles = compute_styles(&doc, &[], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 300.,
+        });
+        let dc = doc.get_element_by_id("dc").unwrap();
+        let dcc = doc.get_element_by_id("dcc").unwrap();
+        let mut child_only = HashMap::new();
+        let mut child_style = styles[&dcc].clone();
+        child_style.color = ferrum_css::CssColor::rgb(0, 128, 0);
+        child_only.insert(dcc, child_style.clone());
+        assert!(
+            tree.paint_style_prune_set(&doc, &child_only).is_some(),
+            "the fixture must be large enough to select pruning for a plain leaf change"
+        );
+        let mut changed = child_only;
+        let mut dc_style = styles[&dc].clone();
+        dc_style.color = ferrum_css::CssColor::rgb(0, 128, 0);
+        changed.insert(dc, dc_style);
+        assert!(
+            tree.paint_style_prune_set(&doc, &changed).is_none(),
+            "display: contents changed node must fall back to the full walk"
+        );
+        let mut full = tree.clone();
+        let mut pruned = tree.clone();
+        full.update_paint_styles(&changed);
+        pruned.update_paint_styles_pruned(&doc, &changed);
+        compare_paint_trees(full.root(), pruned.root(), "dc");
+        assert_eq!(
+            run_style_color(pruned.root(), dcc),
+            Some(ferrum_css::CssColor::rgb(0, 128, 0))
+        );
+        // Any shadow tree disables pruning as well. Fillers keep the changed
+        // set below the small-change heuristic so only the shadow tree can
+        // force the full walk.
+        let mut doc = parse_html(&format!(
+            r#"<body style="margin:0"><div id="host"></div><div id="light">L</div>{fillers}</body>"#
+        ));
+        let host = doc.get_element_by_id("host").unwrap();
+        let shadow = doc
+            .attach_shadow(ShadowRoot {
+                host,
+                closed: false,
+                declarative: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+            })
+            .expect("shadow root");
+        let slot = doc.create_element("slot", Namespace::Html, Vec::new());
+        doc.append_child(shadow, slot);
+        let styles = compute_styles(&doc, &[], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 300.,
+        });
+        assert!(
+            tree.dom_to_index.len() > 8,
+            "fixture must be large enough to select pruning without shadow trees"
+        );
+        let light = doc.get_element_by_id("light").unwrap();
+        let mut changed = HashMap::new();
+        let mut st = styles[&light].clone();
+        st.color = ferrum_css::CssColor::rgb(50, 60, 70);
+        changed.insert(light, st);
+        assert!(
+            tree.paint_style_prune_set(&doc, &changed).is_none(),
+            "shadow trees must disable the pruned walk"
+        );
+        let mut pruned = tree.clone();
+        pruned.update_paint_styles_pruned(&doc, &changed);
+        assert_eq!(
+            run_style_color(pruned.root(), light),
+            Some(ferrum_css::CssColor::rgb(50, 60, 70))
+        );
+    }
+
+    #[test]
+    fn pruned_paint_patch_falls_back_for_deep_dom_chains() {
+        // The HTML parser caps markup nesting, so build the deep chain
+        // programmatically to exceed the pruned walk's 512-ancestor budget.
+        let mut doc = parse_html("<body style=\"margin:0\"><div id=\"outer\"></div></body>");
+        let outer = doc.get_element_by_id("outer").unwrap();
+        let depth = 520usize;
+        let mut parent = outer;
+        let mut deepest = outer;
+        for i in 0..depth {
+            let id = format!("s{i}");
+            let el = doc.create_element(
+                "div",
+                Namespace::Html,
+                vec![("id".to_string(), id)],
+            );
+            doc.append_child(parent, el);
+            parent = el;
+            deepest = el;
+        }
+        let text = doc.create_text("deep");
+        doc.append_child(deepest, text);
+        let vp = MediaViewport {
+            width: 400.,
+            height: 300.,
+            ..Default::default()
+        };
+        let styles = compute_styles(&doc, &[parse_stylesheet("body{margin:0} div{min-height:1px}")], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let mut tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 300.,
+        });
+        let mut changed = HashMap::new();
+        // Cascade and layout both cap nesting below 512, so the deepest node
+        // is outside the cascade map; clone the shallow ancestor's snapshot
+        // for it to exercise the prune walk's own depth budget.
+        let mut st = styles[&outer].clone();
+        st.color = ferrum_css::CssColor::rgb(220, 20, 20);
+        changed.insert(deepest, st);
+        // Also change the shallow ancestor that does have a laid-out box: the
+        // full-walk fallback must still apply it while the deep chain forces
+        // prune=None.
+        let mut outer_style = styles[&outer].clone();
+        outer_style.color = ferrum_css::CssColor::rgb(33, 44, 55);
+        changed.insert(outer, outer_style);
+        assert!(
+            tree.dom_to_index.len() > changed.len() * 8,
+            "fixture must clear the small-change heuristic so the depth budget is the fallback trigger"
+        );
+        assert!(
+            tree.paint_style_prune_set(&doc, &changed).is_none(),
+            "chains longer than 512 ancestors must fall back to the full walk"
+        );
+        tree.update_paint_styles_pruned(&doc, &changed);
+        assert_eq!(
+            find_paint_node(tree.root(), outer).unwrap().style.color,
+            ferrum_css::CssColor::rgb(33, 44, 55)
+        );
+    }
+
+    #[test]
+    fn pruned_paint_patch_visits_anonymous_table_boxes() {
+        let fillers = "<div>f</div>".repeat(80);
+        let doc = parse_html(&format!(
+            r#"<body style="margin:0"><div style="display:table"><div id="cell" style="display:table-cell">cell text</div></div>{fillers}</body>"#
+        ));
+        let vp = MediaViewport {
+            width: 400.,
+            height: 300.,
+            ..Default::default()
+        };
+        let styles = compute_styles(&doc, &[], vp, &InteractionState::default());
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 400.,
+            viewport_h: 300.,
+        });
+        fn has_anonymous(node: &crate::box_model::LayoutNode) -> bool {
+            (node.dom_node.is_none() && node.pseudo_origin.is_none())
+                || node.children.iter().any(has_anonymous)
+        }
+        // Nested `display:table-cell` wrappers produce both an anonymous
+        // table row and anonymous cells besides the outer anonymous table.
+        let mut anonymous_table_rows = 0usize;
+        fn count_anonymous_table_rows(node: &crate::box_model::LayoutNode, count: &mut usize) {
+            if node.dom_node.is_none() && node.style.display == ferrum_css::Display::TableRow {
+                *count += 1;
+            }
+            for child in &node.children {
+                count_anonymous_table_rows(child, count);
+            }
+        }
+        count_anonymous_table_rows(tree.root(), &mut anonymous_table_rows);
+        assert!(
+            has_anonymous(tree.root()),
+            "table fixture must produce an anonymous wrapper box"
+        );
+        assert!(
+            anonymous_table_rows >= 1,
+            "table fixture must produce an anonymous row box"
+        );
+        let cell = doc.get_element_by_id("cell").unwrap();
+        let mut changed = HashMap::new();
+        let mut st = styles[&cell].clone();
+        st.color = ferrum_css::CssColor::rgb(77, 88, 99);
+        changed.insert(cell, st);
+        assert!(tree.paint_style_prune_set(&doc, &changed).is_some());
+        let mut full = tree.clone();
+        let mut pruned = tree.clone();
+        full.update_paint_styles(&changed);
+        pruned.update_paint_styles_pruned(&doc, &changed);
+        compare_paint_trees(full.root(), pruned.root(), "anon");
+        assert_eq!(
+            run_style_color(pruned.root(), cell),
+            Some(ferrum_css::CssColor::rgb(77, 88, 99))
         );
     }
 
@@ -3083,6 +3674,38 @@ mod tests {
         assert_ne!(build_zoom, last_build, "zoom change must rebuild the padded index");
         let _ = tree.paint_candidates(&placed, 0., 0., 1.5, clip, clip);
         assert_eq!(band_stats(&tree).0, build_zoom, "same zoom must reuse the index");
+
+        // The full (non-pruned) paint-style path used by the host must keep the
+        // band index for a plain colour change and only drop placement pointers.
+        let n5 = doc.get_element_by_id("n5").unwrap();
+        let mut changed = HashMap::new();
+        let mut st = styles[&n5].clone();
+        st.background_color = ferrum_css::CssColor::rgb(1, 2, 3);
+        changed.insert(n5, st);
+        let mut full = tree.clone();
+        full.update_paint_styles(&changed);
+        assert!(
+            full.paint_bands.borrow().is_some(),
+            "full paint-style update must keep the band index for a colour change"
+        );
+        let placed = full.placements(0., 0., None);
+        assert!(!full.plan.is_empty(), "paint plan must survive the colour patch");
+        let list = full
+            .paint_candidates(&placed, 0., 0., 1.0, clip, clip)
+            .expect("band filter must remain usable after a full paint update");
+        let n5_idx = *full
+            .dom_to_index
+            .get(&n5)
+            .expect("changed node stays in the paint plan");
+        let n5_pos = full
+            .plan
+            .iter()
+            .position(|step| step.index == n5_idx)
+            .expect("changed node has a paint step");
+        assert!(
+            list.contains(&(n5_pos as u32)),
+            "changed node must stay a paint candidate after the full update"
+        );
     }
 
     #[test]
