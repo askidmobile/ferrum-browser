@@ -14,6 +14,10 @@ pub(super) struct Tables {
 }
 
 impl Tables {
+    pub(super) fn memory(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
     pub(super) fn read(t: &HashMap<[u8; 4], TableRecord>) -> Option<Self> {
         Some(Self {
             axes: *t.get(b"fvar")?,

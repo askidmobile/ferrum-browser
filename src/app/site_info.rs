@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::site_info::{Panel, Removal, Screen};
-use ferrum_net::SiteDataScope;
+use ferrum_net::{HttpClient, SiteDataScope};
 
 pub(super) struct Cleanup {
     scope: SiteDataScope,
@@ -97,21 +97,11 @@ impl BrowserApp {
                 let target = scope.clone();
                 let http = self.http.clone();
                 let clear = self.storage.local_data_cleanup();
+                let cache_scope = self.storage.resource_cache_scope();
                 let task = std::thread::Builder::new()
                     .name("site-data".to_owned())
-                    .spawn(move || match change {
-                        Removal::CookiesAndStorage => {
-                            let cookies = http.cookies.clear_scope(&target);
-                            http.client_hints.clear_scope(&target);
-                            let stored = clear(&target);
-                            cookies && stored
-                        }
-                        Removal::Cache => {
-                            if target.domain().is_none() {
-                                http.http3.clear()
-                            }
-                            http.cache.clear_scope(&target)
-                        }
+                    .spawn(move || {
+                        apply_site_removal(change, &http, cache_scope, &target, clear)
                     });
                 match task {
                     Ok(task) => {
@@ -132,6 +122,81 @@ impl BrowserApp {
                     Removal::Cache
                 }));
             }
+        }
+    }
+}
+
+/// Applies one site-data removal across every cache layer, including the
+/// processed-resource cache. `clear` removes local storage/IndexedDB/Cache API
+/// data (the `CookiesAndStorage` flow); the `Cache` flow only drops HTTP and
+/// processed resources.
+fn apply_site_removal(
+    change: Removal,
+    http: &HttpClient,
+    cache_scope: u64,
+    target: &SiteDataScope,
+    clear: impl FnOnce(&SiteDataScope) -> bool,
+) -> bool {
+    match change {
+        Removal::CookiesAndStorage => {
+            let cookies = http.cookies.clear_scope(target);
+            http.client_hints.clear_scope(target);
+            crate::resource_cache::clear_origin(cache_scope, target);
+            let stored = clear(target);
+            cookies && stored
+        }
+        Removal::Cache => {
+            crate::resource_cache::clear_origin(cache_scope, target);
+            if target.domain().is_none() {
+                http.http3.clear()
+            }
+            http.cache.clear_scope(target)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_cache;
+    use ferrum_net::Url;
+
+    fn tiny_image() -> ferrum_image::ImageResource {
+        ferrum_image::ImageResource::from(ferrum_image::RgbaImage::new(1, 1))
+    }
+
+    fn seed(scope: u64, url: &str) {
+        let body = b"img";
+        let digest = resource_cache::content_digest(body);
+        resource_cache::store_image(
+            scope,
+            url,
+            resource_cache::variant_tag(&digest, body.len()),
+            digest,
+            body.len(),
+            &tiny_image(),
+        );
+    }
+
+    #[test]
+    fn site_removal_clears_processed_entries_for_both_flows() {
+        let _guard = resource_cache::test_lock();
+        let scope = resource_cache::ephemeral_scope();
+        let a = SiteDataScope::site(&Url::parse("https://a.example.com/").unwrap()).unwrap();
+        let other = "https://b.example.org/x.png";
+        for change in [Removal::Cache, Removal::CookiesAndStorage] {
+            seed(scope, "https://a.example.com/x.png");
+            seed(scope, "https://sub.a.example.com/y.png");
+            seed(scope, other);
+            let http = HttpClient::new();
+            let ok = apply_site_removal(change, &http, scope, &a, |_| true);
+            if matches!(change, Removal::CookiesAndStorage) {
+                assert!(ok);
+            }
+            let stats = resource_cache::stats_for_scope(scope);
+            assert_eq!(stats.entries, 1, "only the other origin survives");
+            assert!(stats.bytes > 0);
+            resource_cache::clear_scope(scope);
         }
     }
 }

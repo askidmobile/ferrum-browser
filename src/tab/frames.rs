@@ -658,6 +658,11 @@ impl Tab {
             300.,
             150.,
         ));
+        if opaque {
+            // Opaque sandboxed frame: never share processed artifacts with
+            // the embedding document or its profile.
+            tab.resource_cache_scope = crate::resource_cache::ephemeral_scope();
+        }
         tab.preserve_net_log = self.preserve_net_log;
         if let Some(waker) = &self.net_waker {
             tab.set_net_waker(Arc::clone(waker));
@@ -4777,6 +4782,7 @@ fn install_mirror_doc(
             300.,
             150.,
         ));
+        nested_tab.resource_cache_scope = tab.resource_cache_scope;
         nested_tab.js_enabled = false;
         nested_tab.frames.is_visual_mirror = true;
         nested_tab.frames.tree = tab.frames.tree.clone();
@@ -6056,5 +6062,44 @@ mod stop_loading_tests {
         assert_eq!(tab.embedded_tabs().count(), 1);
         let nav_child = tab.frames.children.get(&nav_id).unwrap();
         assert_eq!(nav_child.loaded, Some(nav_child.tab.nav_generation));
+    }
+}
+
+#[cfg(test)]
+mod resource_cache_scope_tests {
+    use super::*;
+
+    #[test]
+    fn sandboxed_frame_gets_an_isolated_scope_but_same_origin_frame_shares_it() {
+        let mut storage = BrowserStorage::in_memory();
+        let parent_scope = storage.resource_cache_scope();
+        let url = Url::parse("https://parent.example.test/parent.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 640., 480.);
+        tab.install_html_document(
+            url,
+            r#"<!doctype html><body>
+                <iframe id="sand" sandbox="" srcdoc="<p>sand</p>"></iframe>
+                <iframe id="plain" srcdoc="<p>plain</p>"></iframe>
+            </body>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        for _ in 0..20 {
+            tab.tick(&mut storage);
+            if tab.frames.children.len() == 2 && !tab.is_loading() {
+                break;
+            }
+        }
+        assert_eq!(tab.frames.children.len(), 2);
+        let sand_id = tab.doc().unwrap().get_element_by_id("sand").unwrap();
+        let plain_id = tab.doc().unwrap().get_element_by_id("plain").unwrap();
+        let sand = tab.frames.children.get(&sand_id).unwrap().tab.as_ref();
+        let plain = tab.frames.children.get(&plain_id).unwrap().tab.as_ref();
+        assert_eq!(plain.cache_scope(), parent_scope);
+        assert_ne!(sand.cache_scope(), parent_scope);
+        assert_eq!(sand.cache_scope() >> 63, 1);
+        crate::resource_cache::clear_scope(sand.cache_scope());
     }
 }

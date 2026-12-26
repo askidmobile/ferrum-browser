@@ -64,6 +64,14 @@ fn is_rgba_opaque(data: &[u8]) -> bool {
 }
 
 impl Level {
+    fn retained_bytes(&self) -> usize {
+        let mut total = self.image.data.len();
+        if let Some(smaller) = self.smaller.get() {
+            total = total.saturating_add(smaller.retained_bytes());
+        }
+        total
+    }
+
     #[inline]
     fn new(image: RgbaImage) -> Self {
         let opaque = is_rgba_opaque(&image.data);
@@ -375,6 +383,24 @@ impl ImageResource {
         match &self.inner {
             ResourceInner::Static(level) => Arc::as_ptr(level) as usize,
             ResourceInner::Animated { data, .. } => Arc::as_ptr(data) as usize,
+        }
+    }
+
+    /// Total retained decoded pixels including lazily-built mip levels
+    /// (when `prewarm_mip_pyramid` populated them), for cache accounting.
+    pub fn retained_bytes(&self) -> usize {
+        match &self.inner {
+            ResourceInner::Static(level) => level.retained_bytes(),
+            ResourceInner::Animated { data, .. } => {
+                let mut total = data
+                    .default_image
+                    .as_ref()
+                    .map_or(0, |img| img.data.len());
+                for frame in &data.frames {
+                    total = total.saturating_add(frame.level.retained_bytes());
+                }
+                total
+            }
         }
     }
 

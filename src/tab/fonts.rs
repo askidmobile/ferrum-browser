@@ -33,7 +33,7 @@ pub(super) fn decode(resp: &HttpResponse) -> Option<TrueTypeFont> {
 }
 
 /// Decodes a web font response or reuses a decoded `Arc<TrueTypeFont>` from
-/// the shared processed-resource cache (validated by URL + body fingerprint).
+/// the shared processed-resource cache (validated by URL + SHA-256 body digest).
 pub(super) fn decode_cached(
     resp: &HttpResponse,
     cache_scope: u64,
@@ -42,17 +42,25 @@ pub(super) fn decode_cached(
     if !(200..300).contains(&resp.status) || resp.body.len() > 12 * 1024 * 1024 {
         return None;
     }
-    let fingerprint = crate::resource_cache::content_fingerprint(&resp.body);
+    let digest = crate::resource_cache::content_digest(&resp.body);
+    let variant = crate::resource_cache::variant_tag(&digest, resp.body.len());
     let url = resp.final_url.to_string();
     if cacheable
         && let Some(font) =
-            crate::resource_cache::lookup_font(cache_scope, &url, fingerprint, resp.body.len())
+            crate::resource_cache::lookup_font(cache_scope, &url, variant, &digest, resp.body.len())
     {
         return Some(font);
     }
     let font = Arc::new(decode(resp)?);
     if cacheable {
-        crate::resource_cache::store_font(cache_scope, &url, fingerprint, resp.body.len(), &font);
+        crate::resource_cache::store_font(
+            cache_scope,
+            &url,
+            variant,
+            digest,
+            resp.body.len(),
+            &font,
+        );
     }
     Some(font)
 }

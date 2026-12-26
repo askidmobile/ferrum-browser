@@ -333,7 +333,11 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
         .get("/img.png")
         .expect("image decoded");
     assert_eq!(red.get_pixel(0, 0), [255, 0, 0, 255]);
-    assert_eq!(first.entries, 4, "image+style+script+font cached");
+    assert!(
+        first.entries >= 4,
+        "image+style+script+font cached, got {}",
+        first.entries
+    );
 
     // Soft reload with identical bytes: every processed resource is reused.
     page.wait_settled();
@@ -369,7 +373,12 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
             && s.style_misses > second.style_misses
             && s.script_misses > second.script_misses
     });
-    assert_eq!(third.entries, 4, "changed artifacts replace old entries");
+    assert!(
+        third.entries >= second.entries + 3,
+        "changed image/style/script add new representations (old variants stay bounded): {} -> {}",
+        second.entries,
+        third.entries
+    );
     assert_eq!(page.eval("document.documentElement.dataset.jsVersion"), "v2");
     assert_eq!(
         page.eval("getComputedStyle(document.body).color"),
@@ -399,6 +408,41 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
     assert!(server.hits("/app.js") >= 3);
     assert!(server.hits("/img.png") >= 3);
     assert!(server.hits("/font.woff2") >= 2);
+}
+
+#[test]
+fn tabs_in_one_session_share_processed_entries() {
+    let server = Server::start();
+    let url = format!("{}/", server.base);
+    let mut page = Page::open(&url);
+    let scope = page.app.storage.resource_cache_scope();
+    let first = wait_for_stats(&mut page, scope, "first tab processed entries", |s| {
+        s.image_misses >= 1
+            && s.style_misses >= 1
+            && s.script_misses >= 1
+            && s.font_misses >= 1
+    });
+    assert_eq!(page.app.tabs.len(), 1);
+
+    page.app
+        .open_new_tab(ferrum_net::Url::parse(&url).unwrap(), true);
+    page.wait_settled();
+    let second = wait_for_stats(&mut page, scope, "second tab processed hits", |s| {
+        s.image_hits > first.image_hits
+            && s.style_hits > first.style_hits
+            && s.script_hits > first.script_hits
+            && s.font_hits > first.font_hits
+    });
+    assert_eq!(second.image_misses, first.image_misses);
+    assert_eq!(second.style_misses, first.style_misses);
+    assert_eq!(second.script_misses, first.script_misses);
+    assert_eq!(second.font_misses, first.font_misses);
+    assert_eq!(
+        page.eval("document.documentElement.dataset.prior"),
+        "undefined",
+        "the second tab evaluates the cached AST in its own fresh realm"
+    );
+    assert_eq!(page.eval("globalThis.__runs"), "1");
 }
 
 #[test]

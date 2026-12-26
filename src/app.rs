@@ -1290,7 +1290,15 @@ impl BrowserApp {
         }
         self.finish_cleanup(true);
         self.flush_all_tabs_storage();
-        crate::resource_cache::clear_scope(self.storage.resource_cache_scope());
+        let profile_scope = self.storage.resource_cache_scope();
+        crate::resource_cache::clear_scope(profile_scope);
+        for tab in &self.tabs {
+            let scope = tab.cache_scope();
+            if scope != profile_scope {
+                // Opaque popup/iframe tabs own ephemeral scopes.
+                crate::resource_cache::clear_scope(scope);
+            }
+        }
         self.should_quit = true;
     }
 
@@ -1314,6 +1322,13 @@ impl BrowserApp {
             }
         }
         if self.tabs.len() <= 1 {
+            // Closing the last tab of the window: release its processed
+            // resources instead of keeping them until process exit.
+            let last_scope = self.tabs[0].cache_scope();
+            crate::resource_cache::clear_scope(self.storage.resource_cache_scope());
+            if last_scope != self.storage.resource_cache_scope() {
+                crate::resource_cache::clear_scope(last_scope);
+            }
             self.tabs[0].opener = None;
             self.tabs[0].popup_aliases.clear();
             self.tabs[0].popup_alias_origins.clear();
@@ -1328,6 +1343,13 @@ impl BrowserApp {
             return;
         }
         let mut removed = self.tabs.remove(index);
+        let removed_scope = removed.cache_scope();
+        if removed_scope != self.storage.resource_cache_scope()
+            && self.tabs.iter().all(|tab| tab.cache_scope() != removed_scope)
+        {
+            // Opaque/isolated popup scope is no longer referenced.
+            crate::resource_cache::clear_scope(removed_scope);
+        }
         for (opener_tab_id, opener_nav_gen, popup_id) in
             removed.opener.into_iter().chain(removed.popup_aliases.iter().copied())
         {

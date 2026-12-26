@@ -6,41 +6,58 @@
 //! re-decoding the same bytes after F5/revisit dominates the remaining page
 //! assembly time, so this layer stores the immutable result of that work.
 //!
-//! Every entry is validated against a 128-bit fingerprint of the freshly
-//! received bytes (plus the byte length) and a URL. Reload/bypass still runs
-//! the normal network request; only when the returned representation is
-//! byte-identical is the previous processed artifact reused. Changed content
-//! invalidates the old entry. Document-specific state (`Stylesheet::owner`/
-//! `scope`, `ComputedStyle`, animation frame cursors, JS globals/realm) is
-//! never stored here.
+//! Validation uses a cryptographic SHA-256 digest of the freshly received
+//! bytes (plus the byte length) and the representation URL, so an accidental
+//! collision cannot slip substituted content past SRI/integrity checks. The
+//! network request still runs for `reload`/`bypass_cache`; only a
+//! byte-identical representation reuses the previous processed artifact.
+//! Changed content never matches the old digest; representations of one URL
+//! stay bounded by [`MAX_VARIANTS`] and the global LRU budget.
+//!
+//! What is never cached:
+//! - document-specific state (`Stylesheet::owner`/`scope`, `ComputedStyle`,
+//!   animation frame cursors, JS globals/realm);
+//! - runtime-bound AST caches: cached scripts are handed out as
+//!   [`PreParsedScript::cold_clone`]s, so inline caches, numeric-loop
+//!   templates and lazy bytecode sites always start cold in each runtime;
+//! - animated or tainted images, `vary: *`, `private`/`no-store` responses and
+//!   responses that set cookies;
+//! - more than [`MAX_VARIANTS`] representations of one URL (Vary variants).
 //!
 //! Scope: entries are keyed by [`BrowserStorage::resource_cache_scope`], a
-//! random-ish monotonically assigned id copied to tabs of one profile. An
-//! isolated `new_isolated` session, an opaque popup (fresh `HttpCache`) and
-//! private/separate profiles therefore never observe each other's entries.
+//! monotonically assigned profile id copied to every tab of that profile.
+//! Opaque/sandboxed contexts (an isolated `HttpCache`/`CookieJar`) and separate
+//! profiles get their own scope, so they never observe each other's entries.
+//! [`clear_scope`] runs when the last tab of a window closes and
+//! [`clear_origin`] when the user clears one site's data.
 //!
 //! [`BrowserStorage::resource_cache_scope`]: crate::storage::BrowserStorage::resource_cache_scope
 
 use ferrum_css::Stylesheet;
 use ferrum_image::ImageResource;
 use ferrum_js::PreParsedScript;
-use ferrum_net::HttpResponse;
+use ferrum_net::{HttpResponse, Sha2, SiteDataScope};
 use ferrum_render::TrueTypeFont;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Total RAM budget across all scopes of this process.
-pub const MAX_TOTAL_BYTES: usize = 192 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of processed entries retained across all scopes.
 pub const MAX_ENTRIES: usize = 1024;
-/// Largest single decoded static image (RGBA bytes) accepted into the cache.
+/// Largest single decoded static image (retained RGBA + mip bytes).
 pub const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 /// Largest single parsed stylesheet (estimated AST bytes).
 pub const MAX_STYLE_BYTES: usize = 16 * 1024 * 1024;
 /// Largest single decoded web font (estimated storage bytes).
 pub const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
-/// Largest single pre-parsed classic script (estimated AST bytes, ~12x source).
+/// Largest single pre-parsed classic script (parser-charged AST bytes).
 pub const MAX_SCRIPT_BYTES: usize = 160 * 1024 * 1024;
+/// Representations retained per `(scope, kind, url)` for `Vary` variants.
+pub const MAX_VARIANTS: usize = 4;
+/// Inline scripts cached per document (each also charges the global budget).
+pub const MAX_INLINE_PER_DOCUMENT: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
@@ -80,11 +97,15 @@ impl CacheKind {
     }
 }
 
+/// `url` is the representation URL (after redirects). `variant` names the
+/// Vary-selected representation; inline scripts key on `{document_url}#inline-N`
+/// plus their content digest, so several inline blocks coexist.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     scope: u64,
     kind: CacheKind,
     url: String,
+    variant: [u8; 16],
 }
 
 #[derive(Clone)]
@@ -96,7 +117,8 @@ enum Value {
 }
 
 struct Entry {
-    fingerprint: u128,
+    /// Full SHA-256 of the representation bytes/text (integrity-grade).
+    digest: [u8; 32],
     len: usize,
     bytes: usize,
     last_used: u64,
@@ -117,6 +139,9 @@ struct ScopeCounters {
 struct Store {
     entries: HashMap<Key, Entry>,
     scopes: HashMap<u64, ScopeCounters>,
+    /// Bumped on every clear; late background parses compare the value they
+    /// captured before parsing and skip inserting stale results.
+    generations: HashMap<u64, u64>,
     seq: u64,
 }
 
@@ -135,54 +160,69 @@ fn lock_store() -> MutexGuard<'static, Store> {
     global().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Deterministic fast 128-bit content fingerprint (two independent mixed
-/// lanes). Used only to confirm that freshly received bytes are byte-identical
-/// to the cached representation; it is not an integrity/security hash.
-pub fn content_fingerprint(bytes: &[u8]) -> u128 {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        h1 ^= word.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h1 = h1.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h2 ^= word.rotate_left(31).wrapping_add(h1);
-        h2 = h2.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+static NEXT_TEMP_SCOPE: AtomicU64 = AtomicU64::new(1);
+
+/// Scope id that is never shared with a profile or another ephemeral context.
+pub fn ephemeral_scope() -> u64 {
+    (1u64 << 63) | NEXT_TEMP_SCOPE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// SHA-256 digest of the representation. Collision resistance matters here:
+/// a cached artifact must never let substituted bytes bypass SRI/`integrity`.
+pub fn content_digest(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha2::Sha256.hash(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub(crate) fn variant_tag(digest: &[u8; 32], len: usize) -> [u8; 16] {
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest[..16]);
+    tag[0] ^= (len as u8) ^ ((len >> 8) as u8) ^ ((len >> 16) as u8) ^ ((len >> 24) as u8);
+    tag
+}
+
+/// First 16 bytes of the SHA-256 digest, hex-encoded (log/`variant` display).
+fn digest_tag(digest: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = write!(out, "{byte:02x}");
     }
-    let rest = chunks.remainder();
-    let mut tail = [0u8; 8];
-    tail[..rest.len()].copy_from_slice(rest);
-    let word = u64::from_le_bytes(tail);
-    h1 ^= word ^ (rest.len() as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    h1 = h1.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
-    h2 ^= h1 ^ (bytes.len() as u64).rotate_left(17);
-    h2 = h2.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    h1 ^= h2;
-    h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h1 = h1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    (u128::from(h1) << 64) | u128::from(h2)
+    out
 }
 
 /// Whether the HTTP response may be retained in the processed cache.
-/// `Cache-Control: no-store` responses are never stored (nor reused).
+///
+/// Subresources only reach this layer from successful 2xx loads; `304`/`204`/
+/// `206` never carry the full representation, `vary: *` is uncacheable and
+/// `private`/`no-store`/`Set-Cookie` responses stay out of the shared cache.
 pub(crate) fn response_cacheable(resp: &HttpResponse) -> bool {
-    if resp.status == 0 || resp.status >= 400 {
+    if !(200..300).contains(&resp.status) || matches!(resp.status, 204 | 205 | 206) {
         return false;
     }
-    let no_store = resp.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("cache-control")
-            && value.split(',').any(|part| {
-                part.trim()
-                    .split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("no-store")
-            })
-    });
-    !no_store
+    if resp.header("set-cookie").is_some() {
+        return false;
+    }
+    for (name, value) in &resp.headers {
+        if !name.eq_ignore_ascii_case("cache-control") {
+            continue;
+        }
+        for directive in value.split(',') {
+            let key = directive.split('=').next().unwrap_or("").trim();
+            if key.eq_ignore_ascii_case("no-store") || key.eq_ignore_ascii_case("private") {
+                return false;
+            }
+        }
+    }
+    let varies_star = resp
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|field| field.trim() == "*");
+    !varies_star
 }
 
 fn clone_value(value: &Value) -> Value {
@@ -198,7 +238,8 @@ fn lookup_value(
     scope: u64,
     kind: CacheKind,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: &[u8; 32],
     len: usize,
 ) -> Option<Value> {
     let mut store = lock_store();
@@ -206,10 +247,11 @@ fn lookup_value(
         scope,
         kind,
         url: url.to_owned(),
+        variant,
     };
     let seq = store.seq.wrapping_add(1);
     let hit = store.entries.get_mut(&key).and_then(|entry| {
-        (entry.fingerprint == fingerprint && entry.len == len).then(|| {
+        (entry.digest == *digest && entry.len == len).then(|| {
             let value = clone_value(&entry.value);
             entry.last_used = seq;
             value
@@ -227,53 +269,18 @@ fn lookup_value(
     let counters = store.counters(scope);
     counters.misses = counters.misses.saturating_add(1);
     counters.kind_misses[slot] = counters.kind_misses[slot].saturating_add(1);
-    // A cached artifact for this URL whose bytes changed is invalidated now.
+    // A cached representation for this exact key whose bytes changed is
+    // invalidated now; other Vary variants of the same URL stay intact.
     store.entries.remove(&key);
     None
 }
 
-fn insert_value(
-    scope: u64,
-    kind: CacheKind,
-    url: &str,
-    fingerprint: u128,
-    len: usize,
-    value: Value,
-    bytes: usize,
-    max_entry: usize,
-) {
-    let bytes = bytes.max(1);
-    let key = Key {
-        scope,
-        kind,
-        url: url.to_owned(),
-    };
-    let mut store = lock_store();
-    // Replacing the same URL (or rejecting oversized content) drops any stale
-    // artifact so a changed resource never keeps its old processed copy.
-    let _ = store.entries.remove(&key);
-    if bytes > max_entry || bytes > MAX_TOTAL_BYTES {
-        let counters = store.counters(scope);
-        counters.inserts = counters.inserts.saturating_add(1);
-        return;
-    }
-    let seq = store.seq.wrapping_add(1);
-    store.seq = seq;
-    store.entries.insert(
-        key,
-        Entry {
-            fingerprint,
-            len,
-            bytes,
-            last_used: seq,
-            value,
-        },
-    );
-    let counters = store.counters(scope);
-    counters.inserts = counters.inserts.saturating_add(1);
+/// Drops the least recently used entries until the budgets fit again.
+fn enforce_budget(store: &mut Store) {
     loop {
         let total_bytes: usize = store.entries.values().map(|e| e.bytes).sum();
-        if store.entries.len() <= MAX_ENTRIES && total_bytes <= MAX_TOTAL_BYTES {
+        let over_entries = store.entries.len() > MAX_ENTRIES;
+        if !over_entries && total_bytes <= MAX_TOTAL_BYTES {
             break;
         }
         let Some(oldest) = store
@@ -284,11 +291,98 @@ fn insert_value(
         else {
             break;
         };
-        if let Some(old) = store.entries.remove(&oldest) {
+        if store.entries.remove(&oldest).is_some() {
             let counters = store.counters(oldest.scope);
             counters.evictions = counters.evictions.saturating_add(1);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_value(
+    scope: u64,
+    kind: CacheKind,
+    url: &str,
+    variant: [u8; 16],
+    digest: [u8; 32],
+    len: usize,
+    value: Value,
+    bytes: usize,
+    max_entry: usize,
+    guard_generation: Option<u64>,
+    inline_prefix: Option<&str>,
+) {
+    let bytes = bytes.max(1);
+    let key = Key {
+        scope,
+        kind,
+        url: url.to_owned(),
+        variant,
+    };
+    let mut store = lock_store();
+    // Under the lock: a clear that raced the background parse must win, and
+    // inline scripts from one document must stay within the per-document cap.
+    if let Some(expected) = guard_generation
+        && store.generations.get(&scope).copied().unwrap_or(0) != expected
+    {
+        return;
+    }
+    if let Some(prefix) = inline_prefix {
+        let count = store
+            .entries
+            .keys()
+            .filter(|k| {
+                k.scope == scope
+                    && k.kind == CacheKind::InlineScript
+                    && k.url.starts_with(prefix)
+            })
+            .count();
+        if count >= MAX_INLINE_PER_DOCUMENT {
+            return;
+        }
+    }
+    // Replacing this exact representation (or rejecting oversized content)
+    // drops the stale artifact. Other variants of the same URL remain.
+    store.entries.remove(&key);
+    if bytes > max_entry || bytes > MAX_TOTAL_BYTES {
+        let counters = store.counters(scope);
+        counters.inserts = counters.inserts.saturating_add(1);
+        return;
+    }
+    // Bound Vary variants per URL (oldest variant of this URL goes first).
+    let siblings: Vec<Key> = store
+        .entries
+        .keys()
+        .filter(|k| k.scope == scope && k.kind == kind && k.url == url)
+        .cloned()
+        .collect();
+    let oldest_variant = if siblings.len() >= MAX_VARIANTS {
+        siblings
+            .into_iter()
+            .min_by_key(|k| store.entries.get(k).map_or(0, |e| e.last_used))
+    } else {
+        None
+    };
+    if let Some(oldest) = oldest_variant {
+        store.entries.remove(&oldest);
+        let counters = store.counters(scope);
+        counters.evictions = counters.evictions.saturating_add(1);
+    }
+    let seq = store.seq.wrapping_add(1);
+    store.seq = seq;
+    store.entries.insert(
+        key,
+        Entry {
+            digest,
+            len,
+            bytes,
+            last_used: seq,
+            value,
+        },
+    );
+    let counters = store.counters(scope);
+    counters.inserts = counters.inserts.saturating_add(1);
+    enforce_budget(&mut store);
 }
 
 fn scope_totals(store: &Store, scope: u64) -> (usize, usize) {
@@ -360,6 +454,31 @@ pub fn clear_scope(scope: u64) {
     let mut store = lock_store();
     store.entries.retain(|key, _| key.scope != scope);
     store.scopes.remove(&scope);
+    let generation = store.generations.entry(scope).or_insert(0);
+    *generation = generation.wrapping_add(1);
+}
+
+/// Current clear generation for a scope. Background parse jobs capture this
+/// before parsing and pass it to store helpers so a clear that happens while
+/// they run cannot be undone by a late insert.
+pub fn scope_generation(scope: u64) -> u64 {
+    lock_store().generations.get(&scope).copied().unwrap_or(0)
+}
+
+fn url_matches_site(scope: &SiteDataScope, url: &str) -> bool {
+    scope.matches_storage(url.split('#').next().unwrap_or(url))
+}
+
+/// Drops every entry of `scope` whose representation URL belongs to `site`.
+/// Used when the user clears one origin's site data; counters that describe
+/// the scope stay monotonic, live byte totals are recomputed from entries.
+pub fn clear_origin(scope: u64, site: &SiteDataScope) {
+    let mut store = lock_store();
+    store
+        .entries
+        .retain(|key, _| !(key.scope == scope && url_matches_site(site, &key.url)));
+    let generation = store.generations.entry(scope).or_insert(0);
+    *generation = generation.wrapping_add(1);
 }
 
 /// Drops all processed-resource cache entries (used by tests/shutdown).
@@ -367,36 +486,40 @@ pub fn clear_all() {
     let mut store = lock_store();
     store.entries.clear();
     store.scopes.clear();
+    for generation in store.generations.values_mut() {
+        *generation = generation.wrapping_add(1);
+    }
     store.seq = 0;
 }
 
 pub(crate) fn lookup_image(
     scope: u64,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: &[u8; 32],
     len: usize,
 ) -> Option<ImageResource> {
-    match lookup_value(scope, CacheKind::Image, url, fingerprint, len) {
+    match lookup_value(scope, CacheKind::Image, url, variant, digest, len) {
         Some(Value::Image(image)) => Some(image),
         _ => None,
     }
 }
 
+/// Stores an untainted static image, charging retained pixels *and* mip levels.
 pub(crate) fn store_image(
     scope: u64,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: [u8; 32],
     len: usize,
     image: &ImageResource,
 ) {
-    // Animated images keep a per-tab playback cursor and can be very large;
-    // they are always decoded fresh instead of retained here. Tainted pixels
-    // (no-CORS cross-origin) are never stored, so a later readable response
-    // with identical bytes cannot inherit taint from another request.
+    // Animated images keep a per-tab playback cursor; tainted pixels must
+    // never be reused by a later readable response with the same bytes.
     if image.is_animated() || image.tainted() {
         return;
     }
-    let bytes = image.decoded_byte_len();
+    let bytes = image.retained_bytes() + url.len();
     if bytes > MAX_IMAGE_BYTES {
         return;
     }
@@ -404,79 +527,44 @@ pub(crate) fn store_image(
         scope,
         CacheKind::Image,
         url,
-        fingerprint,
+        variant,
+        digest,
         len,
         Value::Image(image.clone()),
         bytes,
         MAX_IMAGE_BYTES,
+        None,
+        None,
     );
 }
 
+/// Parsed stylesheet template plus its representation identity.
 pub(crate) fn lookup_style(
     scope: u64,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: &[u8; 32],
     len: usize,
 ) -> Option<Stylesheet> {
-    match lookup_value(scope, CacheKind::Style, url, fingerprint, len) {
+    match lookup_value(scope, CacheKind::Style, url, variant, digest, len) {
         Some(Value::Style(sheet)) => Some(sheet.as_ref().clone()),
         _ => None,
     }
 }
 
-fn estimate_style_bytes(sheet: &Stylesheet, source_len: usize) -> usize {
-    let mut bytes = 256usize.saturating_add(sheet.rules.len().saturating_mul(96));
-    for rule in &sheet.rules {
-        bytes = bytes
-            .saturating_add(rule.selectors.len().saturating_mul(64))
-            .saturating_add(rule.declarations.len().saturating_mul(48));
-        if let Some(media) = &rule.media_condition {
-            bytes = bytes.saturating_add(media.len());
-        }
-        for decl in &rule.declarations {
-            bytes = bytes
-                .saturating_add(decl.property.len())
-                .saturating_add(decl.value.len())
-                .saturating_add(32);
-        }
-    }
-    for face in &sheet.font_faces {
-        bytes = bytes
-            .saturating_add(face.family.len())
-            .saturating_add(64)
-            .saturating_add(face.ranges.len().saturating_mul(8));
-        for source in &face.sources {
-            bytes = bytes.saturating_add(source.len()).saturating_add(24);
-        }
-    }
-    for import in &sheet.imports {
-        bytes = bytes.saturating_add(import.len()).saturating_add(16);
-    }
-    for rule in &sheet.import_rules {
-        bytes = bytes
-            .saturating_add(rule.url.len())
-            .saturating_add(rule.layer.as_ref().map_or(0, String::len))
-            .saturating_add(rule.supports.as_ref().map_or(0, String::len))
-            .saturating_add(rule.media.as_ref().map_or(0, String::len))
-            .saturating_add(96);
-    }
-    bytes.saturating_add(sheet.keyframes.len().saturating_mul(128))
-        .saturating_add(source_len / 2)
-}
-
 pub(crate) fn store_style(
     scope: u64,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: [u8; 32],
     len: usize,
-    source_len: usize,
     sheet: &Stylesheet,
 ) {
     // Never retain document-bound owner/scope on the shared template.
     let mut template = sheet.clone();
     template.owner = None;
     template.scope = None;
-    let bytes = estimate_style_bytes(&template, source_len);
+    let bytes = template.estimated_bytes() + url.len();
     if bytes > MAX_STYLE_BYTES {
         return;
     }
@@ -484,21 +572,25 @@ pub(crate) fn store_style(
         scope,
         CacheKind::Style,
         url,
-        fingerprint,
+        variant,
+        digest,
         len,
         Value::Style(Arc::new(template)),
         bytes,
         MAX_STYLE_BYTES,
+        None,
+        None,
     );
 }
 
 pub(crate) fn lookup_font(
     scope: u64,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: &[u8; 32],
     len: usize,
 ) -> Option<Arc<TrueTypeFont>> {
-    match lookup_value(scope, CacheKind::Font, url, fingerprint, len) {
+    match lookup_value(scope, CacheKind::Font, url, variant, digest, len) {
         Some(Value::Font(font)) => Some(font),
         _ => None,
     }
@@ -507,11 +599,12 @@ pub(crate) fn lookup_font(
 pub(crate) fn store_font(
     scope: u64,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: [u8; 32],
     len: usize,
     font: &Arc<TrueTypeFont>,
 ) {
-    let bytes = font.storage_bytes();
+    let bytes = font.storage_bytes() + url.len();
     if bytes > MAX_FONT_BYTES {
         return;
     }
@@ -519,28 +612,26 @@ pub(crate) fn store_font(
         scope,
         CacheKind::Font,
         url,
-        fingerprint,
+        variant,
+        digest,
         len,
         Value::Font(Arc::clone(font)),
         bytes,
         MAX_FONT_BYTES,
+        None,
+        None,
     );
-}
-
-fn script_cache_bytes(source_len: usize) -> usize {
-    // AST allocation is roughly an order of magnitude larger than source
-    // (large real-world bundles measured ~12x in parser budget comments).
-    source_len.saturating_mul(12).saturating_add(512)
 }
 
 pub(crate) fn lookup_script(
     scope: u64,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: &[u8; 32],
     len: usize,
 ) -> Option<PreParsedScript> {
-    match lookup_value(scope, CacheKind::Script, url, fingerprint, len) {
-        Some(Value::Script(script)) => Some(script.as_ref().clone()),
+    match lookup_value(scope, CacheKind::Script, url, variant, digest, len) {
+        Some(Value::Script(script)) => Some(script.as_ref().cold_clone()),
         _ => None,
     }
 }
@@ -548,12 +639,12 @@ pub(crate) fn lookup_script(
 pub(crate) fn store_script(
     scope: u64,
     url: &str,
-    fingerprint: u128,
+    variant: [u8; 16],
+    digest: [u8; 32],
     len: usize,
-    source_len: usize,
     script: &PreParsedScript,
 ) {
-    let bytes = script_cache_bytes(source_len);
+    let bytes = script.ast_bytes() + url.len();
     if bytes > MAX_SCRIPT_BYTES {
         return;
     }
@@ -561,47 +652,66 @@ pub(crate) fn store_script(
         scope,
         CacheKind::Script,
         url,
-        fingerprint,
+        variant,
+        digest,
         len,
-        Value::Script(Arc::new(script.clone())),
+        Value::Script(Arc::new(script.cold_clone())),
         bytes,
         MAX_SCRIPT_BYTES,
+        None,
+        None,
     );
 }
 
+/// Looks up one inline script block; `key_url` is `{document_url}#inline-N`.
 pub(crate) fn lookup_inline_script(
     scope: u64,
-    url: &str,
-    fingerprint: u128,
+    key_url: &str,
+    variant: [u8; 16],
+    digest: &[u8; 32],
     len: usize,
 ) -> Option<PreParsedScript> {
-    match lookup_value(scope, CacheKind::InlineScript, url, fingerprint, len) {
-        Some(Value::Script(script)) => Some(script.as_ref().clone()),
+    match lookup_value(
+        scope,
+        CacheKind::InlineScript,
+        key_url,
+        variant,
+        digest,
+        len,
+    ) {
+        Some(Value::Script(script)) => Some(script.as_ref().cold_clone()),
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_inline_script(
     scope: u64,
-    url: &str,
-    fingerprint: u128,
+    generation: u64,
+    document_url: &str,
+    key_url: &str,
+    variant: [u8; 16],
+    digest: [u8; 32],
     len: usize,
-    source_len: usize,
     script: &PreParsedScript,
 ) {
-    let bytes = script_cache_bytes(source_len);
+    let bytes = script.ast_bytes() + key_url.len();
     if bytes > MAX_SCRIPT_BYTES {
         return;
     }
+    let prefix = format!("{document_url}#inline-");
     insert_value(
         scope,
         CacheKind::InlineScript,
-        url,
-        fingerprint,
+        key_url,
+        variant,
+        digest,
         len,
-        Value::Script(Arc::new(script.clone())),
+        Value::Script(Arc::new(script.cold_clone())),
         bytes,
         MAX_SCRIPT_BYTES,
+        Some(generation),
+        Some(&prefix),
     );
 }
 
@@ -615,10 +725,11 @@ pub(crate) fn decode_image_response(
     taint: bool,
 ) -> Option<ImageResource> {
     let len = resp.body.len();
-    let fingerprint = content_fingerprint(&resp.body);
+    let digest = content_digest(&resp.body);
+    let variant = variant_tag(&digest, len);
     let url = resp.final_url.to_string();
     if cacheable
-        && let Some(image) = lookup_image(scope, &url, fingerprint, len)
+        && let Some(image) = lookup_image(scope, &url, variant, &digest, len)
     {
         return Some(image.with_origin_taint(taint));
     }
@@ -626,70 +737,101 @@ pub(crate) fn decode_image_response(
     image.prewarm_mip_pyramid();
     if cacheable {
         // Store the untainted decode; `taint` is per-request (CORS/SOP).
-        store_image(scope, &url, fingerprint, len, &image);
+        store_image(scope, &url, variant, digest, len, &image);
     }
     Some(image.with_origin_taint(taint))
 }
 
-/// Pre-parses a classic script response or reuses the cached AST. Parse
-/// failures are returned but never cached as success.
+/// Pre-parses a classic script response or reuses the cached AST.
+/// Parse failures are never cached as success.
 pub(crate) fn parse_script_response(
     resp: &HttpResponse,
     scope: u64,
     cacheable: bool,
 ) -> Result<PreParsedScript, String> {
     let code = resp.text();
-    parse_script_text(scope, &resp.final_url.to_string(), &code, cacheable, false)
+    let url = resp.final_url.to_string();
+    parse_script_text(scope, url.clone(), &url, &code, cacheable, false, None)
 }
 
 pub(crate) fn parse_inline_script(
     scope: u64,
+    generation: u64,
     document_url: &str,
+    ordinal: u32,
     code: &str,
 ) -> Result<PreParsedScript, String> {
-    parse_script_text(scope, document_url, code, true, true)
+    // The key includes the block position so two inline scripts with the same
+    // document URL never evict each other and identical code at different
+    // positions keeps independent origins; stack traces keep the plain URL.
+    let cache_url = format!("{document_url}#inline-{ordinal}");
+    parse_script_text(scope, cache_url, document_url, code, true, true, Some(generation))
 }
 
 fn parse_script_text(
     scope: u64,
-    url: &str,
+    cache_url: String,
+    origin_url: &str,
     code: &str,
     cacheable: bool,
     inline: bool,
+    generation: Option<u64>,
 ) -> Result<PreParsedScript, String> {
     let len = code.len();
-    let fingerprint = content_fingerprint(code.as_bytes());
+    let digest = content_digest(code.as_bytes());
+    let variant = variant_tag(&digest, len);
     if cacheable {
         let cached = if inline {
-            lookup_inline_script(scope, url, fingerprint, len)
+            lookup_inline_script(scope, &cache_url, variant, &digest, len)
         } else {
-            lookup_script(scope, url, fingerprint, len)
+            lookup_script(scope, &cache_url, variant, &digest, len)
         };
         if let Some(script) = cached {
             return Ok(script);
         }
     }
-    let parsed = ferrum_js::pre_parse_script_with_url(code, Some(url));
+    let parsed = ferrum_js::pre_parse_script_with_url(code, Some(origin_url));
     if let Ok(script) = &parsed
         && cacheable
     {
         if inline {
-            store_inline_script(scope, url, fingerprint, len, len, script);
+            store_inline_script(
+                scope,
+                generation.unwrap_or_else(|| scope_generation(scope)),
+                origin_url,
+                &cache_url,
+                variant,
+                digest,
+                len,
+                script,
+            );
         } else {
-            store_script(scope, url, fingerprint, len, len, script);
+            store_script(scope, &cache_url, variant, digest, len, script);
         }
     }
     parsed
+}
+
+/// Digest tag for telemetry/tests: hex of the first 16 digest bytes.
+pub fn representation_tag(bytes: &[u8]) -> String {
+    digest_tag(&content_digest(bytes))
+}
+
+/// Serialises unit tests that inspect global cache budgets across modules.
+#[cfg(test)]
+pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ferrum_image::RgbaImage;
+    use ferrum_net::Url;
 
-    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    fn exclusive() -> MutexGuard<'static, ()> {
+        super::test_lock()
     }
 
     fn image(w: u32, h: u32, shade: u8) -> ImageResource {
@@ -700,73 +842,19 @@ mod tests {
         ImageResource::from(rgba)
     }
 
-    #[test]
-    fn fingerprint_distinguishes_content_and_length() {
-        let _guard = exclusive();
-        assert_ne!(content_fingerprint(b"abc"), content_fingerprint(b"abd"));
-        assert_ne!(content_fingerprint(b"abc"), content_fingerprint(b"abc\0"));
-        assert_ne!(
-            content_fingerprint(b"0123456789abcdef"),
-            content_fingerprint(b"0123456789abcde")
-        );
-        assert_eq!(
-            content_fingerprint(b"same bytes"),
-            content_fingerprint(b"same bytes")
-        );
+    fn store_simple_image(scope: u64, url: &str, bytes: &[u8], image: &ImageResource) {
+        let digest = content_digest(bytes);
+        store_image(scope, url, variant_tag(&digest, bytes.len()), digest, bytes.len(), image);
     }
 
-    #[test]
-    fn cache_hits_on_same_bytes_and_invalidates_on_changed_content() {
-        let _guard = exclusive();
-        let scope = 900_001;
-        let bytes = b"\x89PNG_test_body";
-        let fp = content_fingerprint(bytes);
-        assert!(lookup_image(scope, "https://cache.test/a.png", fp, bytes.len()).is_none());
-        let first = image(2, 2, 10);
-        store_image(scope, "https://cache.test/a.png", fp, bytes.len(), &first);
-        let hit = lookup_image(scope, "https://cache.test/a.png", fp, bytes.len()).unwrap();
-        assert_eq!(hit.width, 2);
-        assert!(!hit.tainted());
-
-        // Changed bytes at the same URL miss and drop the old artifact.
-        let changed = content_fingerprint(b"different");
-        assert!(lookup_image(scope, "https://cache.test/a.png", changed, 9).is_none());
-        assert_eq!(stats_for_scope(scope).entries, 0);
-        assert_eq!(stats_for_scope(scope).image_hits, 1);
-        assert_eq!(stats_for_scope(scope).image_misses, 2);
-        clear_scope(scope);
-    }
-
-    #[test]
-    fn animated_and_oversized_images_are_not_stored() {
-        let _guard = exclusive();
-        let scope = 900_002;
-        let fp = content_fingerprint(b"x");
-        let big = image(4, 4, 1);
-        store_image(scope, "https://cache.test/anim", fp, 1, &big);
-        assert!(lookup_image(scope, "https://cache.test/anim", fp, 1).is_some());
-        let animated = ImageResource::from_frames(
-            vec![
-                ferrum_image::AnimationFrame {
-                    image: RgbaImage::new(1, 1),
-                    delay_ms: 10,
-                },
-                ferrum_image::AnimationFrame {
-                    image: RgbaImage::new(1, 1),
-                    delay_ms: 10,
-                },
-            ],
-            0,
-        )
-        .unwrap();
-        store_image(scope, "https://cache.test/gif", fp, 1, &animated);
-        assert!(lookup_image(scope, "https://cache.test/gif", fp, 1).is_none());
-        clear_scope(scope);
+    fn lookup_simple_image(scope: u64, url: &str, bytes: &[u8]) -> Option<ImageResource> {
+        let digest = content_digest(bytes);
+        lookup_image(scope, url, variant_tag(&digest, bytes.len()), &digest, bytes.len())
     }
 
     fn http_response(url: &str, content_type: &str, body: &[u8], tainted: bool) -> HttpResponse {
         HttpResponse {
-            final_url: ferrum_net::Url::parse(url).unwrap(),
+            final_url: Url::parse(url).unwrap(),
             version: None,
             status: 200,
             reason: String::from("OK"),
@@ -784,6 +872,111 @@ mod tests {
     }
 
     #[test]
+    fn digest_distinguishes_content_and_length() {
+        let _guard = exclusive();
+        assert_ne!(content_digest(b"abc"), content_digest(b"abd"));
+        assert_ne!(content_digest(b"abc"), content_digest(b"abc\0"));
+        assert_ne!(
+            content_digest(b"0123456789abcdef"),
+            content_digest(b"0123456789abcde")
+        );
+        assert_eq!(content_digest(b"same bytes"), content_digest(b"same bytes"));
+        // Same length, different bytes: the SHA-256 digest differs.
+        assert_ne!(content_digest(b"aaaaaaaa"), content_digest(b"aaaaaaab"));
+        assert_eq!(representation_tag(b"x").len(), 32);
+    }
+
+    #[test]
+    fn cache_hits_on_same_bytes_and_invalidates_on_changed_content() {
+        let _guard = exclusive();
+        let scope = 900_001;
+        let bytes = b"\x89PNG_test_body";
+        assert!(lookup_simple_image(scope, "https://cache.test/a.png", bytes).is_none());
+        let first = image(2, 2, 10);
+        store_simple_image(scope, "https://cache.test/a.png", bytes, &first);
+        let hit = lookup_simple_image(scope, "https://cache.test/a.png", bytes).unwrap();
+        assert_eq!(hit.width, 2);
+        assert!(!hit.tainted());
+
+        // Same URL, changed bytes: the fresh lookup never returns the old
+        // artifact; the old variant stays addressable only by its own digest.
+        let changed = b"different_body";
+        assert!(lookup_simple_image(scope, "https://cache.test/a.png", changed).is_none());
+        assert_eq!(stats_for_scope(scope).image_hits, 1);
+        assert_eq!(stats_for_scope(scope).image_misses, 2);
+        assert_eq!(stats_for_scope(scope).entries, 1);
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn same_length_changed_bytes_never_hit() {
+        let _guard = exclusive();
+        let scope = 900_050;
+        let url = "https://cache.test/same-len.js";
+        let first = http_response(url, "application/javascript", b"var a = 1;\n", false);
+        let second = http_response(url, "application/javascript", b"var a = 2;\n", false);
+        assert_eq!(first.body.len(), second.body.len());
+        let _ = parse_script_response(&first, scope, true).unwrap();
+        let other = parse_script_response(&second, scope, true).unwrap();
+        let mut rt = ferrum_js::JsRuntime::new(
+            ferrum_html::parse_html("<!doctype html><body></body>"),
+            Url::parse("https://cache.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.eval_pre_parsed(other).unwrap();
+        let value = rt.eval_script("String(globalThis.a)").unwrap();
+        assert_eq!(rt.val_to_string(&value), "2");
+        assert_eq!(stats_for_scope(scope).script_hits, 0);
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn animated_tainted_and_oversized_images_are_not_stored() {
+        let _guard = exclusive();
+        let scope = 900_002;
+        let bytes = b"tiny";
+        let still = image(4, 4, 1);
+        store_simple_image(scope, "https://cache.test/still", bytes, &still);
+        assert!(lookup_simple_image(scope, "https://cache.test/still", bytes).is_some());
+
+        let animated = ImageResource::from_frames(
+            vec![
+                ferrum_image::AnimationFrame {
+                    image: RgbaImage::new(1, 1),
+                    delay_ms: 10,
+                },
+                ferrum_image::AnimationFrame {
+                    image: RgbaImage::new(1, 1),
+                    delay_ms: 10,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        store_simple_image(scope, "https://cache.test/gif", bytes, &animated);
+        assert!(lookup_simple_image(scope, "https://cache.test/gif", bytes).is_none());
+
+        let tainted = ImageResource::from(RgbaImage::new(2, 2)).with_origin_taint(true);
+        store_simple_image(scope, "https://cache.test/tainted", bytes, &tainted);
+        assert!(lookup_simple_image(scope, "https://cache.test/tainted", bytes).is_none());
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn oversized_image_is_rejected() {
+        let _guard = exclusive();
+        let scope = 900_060;
+        let bytes = b"huge";
+        // 2600x2600 RGBA = 27.04 MB > MAX_IMAGE_BYTES (24 MiB).
+        let oversized = ImageResource::from(RgbaImage::new(2600, 2600));
+        assert!(oversized.retained_bytes() > MAX_IMAGE_BYTES);
+        store_simple_image(scope, "https://cache.test/huge", bytes, &oversized);
+        assert_eq!(stats_for_scope(scope).entries, 0);
+        assert!(lookup_simple_image(scope, "https://cache.test/huge", bytes).is_none());
+        clear_scope(scope);
+    }
+
+    #[test]
     fn decoded_image_cache_reapplies_taint_per_response() {
         let _guard = exclusive();
         let scope = 900_010;
@@ -797,17 +990,22 @@ mod tests {
         let first = decode_image_response(&tainted, scope, true, true).unwrap();
         assert!(first.tainted(), "a no-CORS cross-origin response must taint pixels");
         // A later CORS-readable response with identical bytes must not inherit
-        // taint from the cached artifact.
+        // taint; the tainted decode was never stored.
         let readable = http_response(url, "image/png", &png, false);
         let second = decode_image_response(&readable, scope, true, false).unwrap();
-        assert!(!second.tainted(), "cache hit kept stale taint from another request");
+        assert!(!second.tainted());
         assert_eq!(second.get_pixel(0, 0), [7, 8, 9, 255]);
+        // Both readable loads hit the cached untainted decode; the taint flag
+        // is never baked into the shared pixels.
         assert_eq!(stats_for_scope(scope).image_hits, 1);
+        let third = decode_image_response(&readable, scope, true, false).unwrap();
+        assert!(!third.tainted());
+        assert_eq!(stats_for_scope(scope).image_hits, 2);
         clear_scope(scope);
     }
 
     #[test]
-    fn no_store_responses_are_not_cacheable() {
+    fn cache_control_private_no_store_and_cookies_are_not_cacheable() {
         let _guard = exclusive();
         let mut resp = http_response("https://cache.test/private.png", "image/png", b"x", false);
         assert!(response_cacheable(&resp));
@@ -816,10 +1014,25 @@ mod tests {
             String::from("private, no-store"),
         ));
         assert!(!response_cacheable(&resp));
+
+        let mut resp = http_response("https://cache.test/vary.png", "image/png", b"x", false);
+        resp.headers.push((String::from("Vary"), String::from("*")));
+        assert!(!response_cacheable(&resp));
+
+        let mut resp = http_response("https://cache.test/cookie.png", "image/png", b"x", false);
+        resp.headers
+            .push((String::from("Set-Cookie"), String::from("a=b")));
+        assert!(!response_cacheable(&resp));
+
+        for status in [204u16, 205, 206, 304, 404] {
+            let mut resp = http_response("https://cache.test/status", "image/png", b"x", false);
+            resp.status = status;
+            assert!(!response_cacheable(&resp), "status {status} must not be cached");
+        }
     }
 
     #[test]
-    fn script_cache_reuses_ast_but_each_evaluation_gets_a_fresh_realm() {
+    fn script_cache_reuses_ast_but_each_runtime_gets_cold_sites() {
         let _guard = exclusive();
         let scope = 900_011;
         let source = b"var counter = 1; globalThis.seen = counter;";
@@ -835,7 +1048,7 @@ mod tests {
 
         let mut rt1 = ferrum_js::JsRuntime::new(
             ferrum_html::parse_html("<!doctype html><body></body>"),
-            ferrum_net::Url::parse("https://cache.test/").unwrap(),
+            Url::parse("https://cache.test/").unwrap(),
             ferrum_net::HttpClient::new(),
         );
         rt1.eval_pre_parsed(first).unwrap();
@@ -845,7 +1058,7 @@ mod tests {
 
         let mut rt2 = ferrum_js::JsRuntime::new(
             ferrum_html::parse_html("<!doctype html><body></body>"),
-            ferrum_net::Url::parse("https://cache.test/").unwrap(),
+            Url::parse("https://cache.test/").unwrap(),
             ferrum_net::HttpClient::new(),
         );
         rt2.eval_pre_parsed(second).unwrap();
@@ -853,8 +1066,52 @@ mod tests {
         assert_eq!(
             rt2.val_to_string(&seen2),
             "1",
-            "cached AST must run in a fresh realm without previous globals"
+            "cached AST must run with fresh globals and cold inline caches"
         );
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn hot_loops_and_member_caches_do_not_leak_between_runtimes() {
+        let _guard = exclusive();
+        let scope = 900_070;
+        let source = br#"
+            function compute(n) {
+                var sum = 0;
+                for (var i = 0; i < n; i++) { sum += i; }
+                var arr = [{v: 1}, {v: 2}, {v: 3}];
+                for (var j = 0; j < arr.length; j++) { sum += arr[j].v; }
+                return sum;
+            }
+            globalThis.compute = compute;
+            globalThis.first = compute(5000);
+        "#;
+        let resp = http_response(
+            "https://cache.test/hot.js",
+            "application/javascript",
+            source,
+            false,
+        );
+        let first = parse_script_response(&resp, scope, true).unwrap();
+        // Second runtime gets its AST from the cache (cold clone).
+        let second = parse_script_response(&resp, scope, true).unwrap();
+        assert_eq!(stats_for_scope(scope).script_hits, 1);
+        let mut results = Vec::new();
+        for program in [first, second] {
+            let mut rt = ferrum_js::JsRuntime::new(
+                ferrum_html::parse_html("<!doctype html><body></body>"),
+                Url::parse("https://cache.test/").unwrap(),
+                ferrum_net::HttpClient::new(),
+            );
+            rt.eval_pre_parsed(program).unwrap();
+            let value = rt
+                .eval_script("String(globalThis.first + ':' + compute(5000))")
+                .unwrap();
+            results.push(rt.val_to_string(&value));
+        }
+        assert_eq!(results[0], results[1]);
+        // compute(5000) = 0..5000 exclusive (12_497_500) + 1+2+3 (6).
+        assert_eq!(results[0], "12497506:12497506", "{results:?}");
         clear_scope(scope);
     }
 
@@ -878,43 +1135,248 @@ mod tests {
     }
 
     #[test]
+    fn inline_scripts_coexist_per_document() {
+        let _guard = exclusive();
+        let scope = 900_080;
+        let doc = "https://cache.test/inline.html";
+        let a = "var inlineA = 1;";
+        let b = "var inlineB = 2;";
+        let generation = scope_generation(scope);
+        for (ordinal, code) in [a, b].into_iter().enumerate() {
+            let dig = content_digest(code.as_bytes());
+            let variant = variant_tag(&dig, code.len());
+            let _ = parse_inline_script(scope, generation, doc, ordinal as u32, code).unwrap();
+            let key_url = format!("{doc}#inline-{ordinal}");
+            assert!(
+                lookup_inline_script(scope, &key_url, variant, &dig, code.len()).is_some(),
+                "each inline block keeps its own entry"
+            );
+        }
+        let stats = stats_for_scope(scope);
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.script_misses, 2);
+        // A parse that started before a clear must not repopulate the cache.
+        let stale_generation = scope_generation(scope);
+        clear_scope(scope);
+        let _ = parse_inline_script(scope, stale_generation, doc, 2, "var late = 3;").unwrap();
+        assert_eq!(
+            stats_for_scope(scope).entries,
+            0,
+            "late inline result after clear is dropped"
+        );
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn vary_variants_share_one_url_without_evicting_each_other() {
+        let _guard = exclusive();
+        let scope = 900_090;
+        let url = "https://cache.test/vary.js";
+        let first = b"var v = 'a';";
+        let second = b"var v = 'b';";
+        for body in [first.as_slice(), second.as_slice()] {
+            let resp = http_response(url, "application/javascript", body, false);
+            let _ = parse_script_response(&resp, scope, true).unwrap();
+        }
+        // Both variants remain addressable.
+        let dig_a = content_digest(first);
+        let dig_b = content_digest(second);
+        assert!(lookup_script(scope, url, variant_tag(&dig_a, first.len()), &dig_a, first.len()).is_some());
+        assert!(lookup_script(scope, url, variant_tag(&dig_b, second.len()), &dig_b, second.len()).is_some());
+        assert_eq!(stats_for_scope(scope).entries, 2);
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn clear_origin_removes_only_that_sites_entries() {
+        let _guard = exclusive();
+        let scope = 900_100;
+        let bytes = b"body";
+        let image = image(1, 1, 3);
+        for url in [
+            "https://a.example.com/x.png",
+            "https://sub.a.example.com/y.png",
+            "https://b.example.org/z.png",
+        ] {
+            store_simple_image(scope, url, bytes, &image);
+        }
+        assert_eq!(stats_for_scope(scope).entries, 3);
+        let site = SiteDataScope::site(&Url::parse("https://a.example.com/").unwrap()).unwrap();
+        clear_origin(scope, &site);
+        let stats = stats_for_scope(scope);
+        assert_eq!(stats.entries, 1, "only the other site survives");
+        assert!(lookup_simple_image(scope, "https://a.example.com/x.png", bytes).is_none());
+        assert!(lookup_simple_image(scope, "https://sub.a.example.com/y.png", bytes).is_none());
+        assert!(lookup_simple_image(scope, "https://b.example.org/z.png", bytes).is_some());
+        // `SiteDataScope::all()` is a full scope clear.
+        clear_origin(scope, &SiteDataScope::all());
+        assert_eq!(stats_for_scope(scope).entries, 0);
+        clear_scope(scope);
+    }
+
+    #[test]
     fn lru_evicts_least_recently_used_entry_and_isolates_scopes() {
         let _guard = exclusive();
         let scope = 900_003;
         let other = 900_004;
         let key = |i: usize| format!("https://cache.test/{i}");
-        let fp = content_fingerprint(b"same tiny image");
+        let bytes = b"same tiny image";
         let tiny = image(1, 1, 3);
-        // Scope isolation.
-        store_image(scope, &key(0), fp, 16, &tiny);
-        store_image(other, &key(0), fp, 16, &tiny);
+        store_simple_image(scope, &key(0), bytes, &tiny);
+        store_simple_image(other, &key(0), bytes, &tiny);
         assert_eq!(stats_for_scope(scope).entries, 1);
         assert_eq!(stats_for_scope(other).entries, 1);
-        let _ = lookup_image(scope, &key(0), fp, 16).unwrap();
+        let _ = lookup_simple_image(scope, &key(0), bytes).unwrap();
         assert_eq!(stats_for_scope(scope).image_hits, 1);
         assert_eq!(stats_for_scope(other).image_hits, 0);
         clear_scope(scope);
         clear_scope(other);
 
-        // Fill to the entry cap, touch key 0, then overflow by one entry.
-        store_image(scope, &key(0), fp, 16, &tiny);
-        store_image(scope, &key(1), fp, 16, &tiny);
+        store_simple_image(scope, &key(0), bytes, &tiny);
+        store_simple_image(scope, &key(1), bytes, &tiny);
         for i in 2..MAX_ENTRIES {
-            store_image(scope, &key(i), fp, 16, &tiny);
+            store_simple_image(scope, &key(i), bytes, &tiny);
         }
         assert_eq!(stats_for_scope(scope).entries, MAX_ENTRIES);
-        let _ = lookup_image(scope, &key(0), fp, 16).unwrap();
-        store_image(scope, &key(MAX_ENTRIES), fp, 16, &tiny);
+        let _ = lookup_simple_image(scope, &key(0), bytes).unwrap();
+        store_simple_image(scope, &key(MAX_ENTRIES), bytes, &tiny);
         assert_eq!(stats_for_scope(scope).entries, MAX_ENTRIES);
         assert!(stats_for_scope(scope).evictions >= 1);
         assert!(
-            lookup_image(scope, &key(0), fp, 16).is_some(),
+            lookup_simple_image(scope, &key(0), bytes).is_some(),
             "recently used entry must survive LRU eviction"
         );
         assert!(
-            lookup_image(scope, &key(1), fp, 16).is_none(),
+            lookup_simple_image(scope, &key(1), bytes).is_none(),
             "least recently used entry must be evicted"
         );
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn byte_budget_counts_retained_pixels_mips_and_urls() {
+        let _guard = exclusive();
+        let scope = 900_110;
+        let bytes = b"budget";
+        let image = image(64, 64, 7);
+        image.prewarm_mip_pyramid();
+        let expected = image.retained_bytes() + "https://cache.test/mips.png".len();
+        store_simple_image(scope, "https://cache.test/mips.png", bytes, &image);
+        let stats = stats_for_scope(scope);
+        assert_eq!(
+            stats.bytes, expected,
+            "image accounting must include mip levels and the key URL"
+        );
+        assert!(image.retained_bytes() > image.decoded_byte_len());
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn inline_scripts_are_bounded_per_document() {
+        let _guard = exclusive();
+        let scope = 900_120;
+        let doc = "https://cache.test/many-inline.html";
+        let generation = scope_generation(scope);
+        let code = "var shared = 1;";
+        let digest = content_digest(code.as_bytes());
+        let variant = variant_tag(&digest, code.len());
+        // Storing the same block repeatedly must not create extra entries.
+        for _ in 0..3 {
+            let _ = parse_inline_script(scope, generation, doc, 0, code).unwrap();
+        }
+        assert_eq!(stats_for_scope(scope).entries, 1);
+        // Distinct ordinals up to the cap are kept; the cap then rejects more.
+        for ordinal in 1..(MAX_INLINE_PER_DOCUMENT as u32 + 4) {
+            let _ = parse_inline_script(scope, generation, doc, ordinal, code).unwrap();
+        }
+        let stats = stats_for_scope(scope);
+        assert_eq!(
+            stats.entries, MAX_INLINE_PER_DOCUMENT,
+            "per-document inline cache must stay bounded"
+        );
+        for ordinal in 0..MAX_INLINE_PER_DOCUMENT as u32 {
+            let key_url = format!("{doc}#inline-{ordinal}");
+            assert!(
+                lookup_inline_script(scope, &key_url, variant, &digest, code.len()).is_some(),
+                "inline block {ordinal} must stay addressable"
+            );
+        }
+        let over = format!("{doc}#inline-{}", MAX_INLINE_PER_DOCUMENT);
+        assert!(lookup_inline_script(scope, &over, variant, &digest, code.len()).is_none());
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn clear_origin_also_drops_inline_scripts_of_that_document() {
+        let _guard = exclusive();
+        let scope = 900_121;
+        let doc = "https://a.example.com/page.html";
+        let other = "https://b.example.org/page.html";
+        let generation = scope_generation(scope);
+        let code = "var marker = 1;";
+        let digest = content_digest(code.as_bytes());
+        let variant = variant_tag(&digest, code.len());
+        for url in [doc, other] {
+            let _ = parse_inline_script(scope, generation, url, 0, code).unwrap();
+        }
+        assert_eq!(stats_for_scope(scope).entries, 2);
+        let site = SiteDataScope::site(&Url::parse("https://a.example.com/").unwrap()).unwrap();
+        clear_origin(scope, &site);
+        assert_eq!(stats_for_scope(scope).entries, 1);
+        let cleared = format!("{doc}#inline-0");
+        assert!(lookup_inline_script(scope, &cleared, variant, &digest, code.len()).is_none());
+        let kept = format!("{other}#inline-0");
+        assert!(lookup_inline_script(scope, &kept, variant, &digest, code.len()).is_some());
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn pre_parsed_clone_is_cold_for_a_second_runtime() {
+        let _guard = exclusive();
+        let scope = 900_122;
+        let source = br#"
+            var sum = 0;
+            for (var i = 0; i < 200; i++) { sum += i; }
+            globalThis.total = sum;
+        "#;
+        let resp = http_response("https://cache.test/clone.js", "application/javascript", source, false);
+        let parsed = parse_script_response(&resp, scope, true).unwrap();
+        let mut first = ferrum_js::JsRuntime::new(
+            ferrum_html::parse_html("<!doctype html><body></body>"),
+            Url::parse("https://cache.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        first.eval_pre_parsed(parsed.clone()).unwrap();
+        let value = first.eval_script("String(globalThis.total)").unwrap();
+        assert_eq!(first.val_to_string(&value), "19900");
+        // `Clone` must deep-copy: the second runtime sees its own cold AST.
+        let mut second = ferrum_js::JsRuntime::new(
+            ferrum_html::parse_html("<!doctype html><body></body>"),
+            Url::parse("https://cache.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        second.eval_pre_parsed(parsed).unwrap();
+        let value = second.eval_script("String(globalThis.total)").unwrap();
+        assert_eq!(second.val_to_string(&value), "19900");
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn cacheable_false_skips_lookup_and_store() {
+        let _guard = exclusive();
+        let scope = 900_123;
+        let resp = http_response(
+            "https://cache.test/no-store.js",
+            "application/javascript",
+            b"var secret = 1;",
+            false,
+        );
+        assert!(parse_script_response(&resp, scope, false).is_ok());
+        assert!(parse_script_response(&resp, scope, false).is_ok());
+        let stats = stats_for_scope(scope);
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.script_hits, 0);
+        assert_eq!(stats.script_misses, 0);
         clear_scope(scope);
     }
 }

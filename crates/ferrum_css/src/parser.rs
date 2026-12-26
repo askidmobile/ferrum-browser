@@ -562,6 +562,78 @@ pub struct Stylesheet {
     pub keyframes: Vec<crate::motion::Keyframes>,
 }
 
+impl Stylesheet {
+    /// Approximate retained size of the parsed stylesheet (for cache budgets).
+    pub fn estimated_bytes(&self) -> usize {
+        let text_len = |s: &str| s.len().saturating_add(24);
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.owner.as_ref().map_or(0, |(_, href)| href.len().saturating_add(16)));
+        for rule in &self.rules {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<StyleRule>())
+                .saturating_add(selector_list_bytes(&rule.selectors))
+                .saturating_add(rule.media_condition.as_ref().map_or(0, |m| text_len(m)))
+                .saturating_add(rule.containers.len().saturating_mul(
+                    std::mem::size_of::<std::sync::Arc<crate::container::Query>>(),
+                ));
+            for query in &rule.containers {
+                bytes = bytes.saturating_add(query.estimated_bytes());
+            }
+            for decl in &rule.declarations {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<Declaration>())
+                    .saturating_add(text_len(&decl.property))
+                    .saturating_add(text_len(&decl.value));
+            }
+        }
+        for layer in &self.layers {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<Layer>())
+                .saturating_add(layer.media.as_ref().map_or(0, |m| text_len(m)));
+            for name in &layer.names {
+                bytes = bytes.saturating_add(text_len(name));
+            }
+        }
+        for limit in &self.scope_limits {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<ScopeLimit>())
+                .saturating_add(selector_list_bytes(&limit.roots))
+                .saturating_add(selector_list_bytes(&limit.stops));
+        }
+        for import in &self.imports {
+            bytes = bytes.saturating_add(text_len(import));
+        }
+        for rule in &self.import_rules {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<ImportRule>())
+                .saturating_add(text_len(&rule.url))
+                .saturating_add(rule.layer.as_ref().map_or(0, |s| text_len(s)))
+                .saturating_add(rule.supports.as_ref().map_or(0, |s| text_len(s)))
+                .saturating_add(rule.media.as_ref().map_or(0, |s| text_len(s)));
+        }
+        for face in &self.font_faces {
+            bytes = bytes.saturating_add(font_face_bytes(face));
+        }
+        for keyframes in &self.keyframes {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<crate::motion::Keyframes>())
+                .saturating_add(text_len(&keyframes.name))
+                .saturating_add(keyframes.media.as_ref().map_or(0, |m| text_len(m)));
+            for frame in keyframes.frames.iter() {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<crate::motion::Frame>())
+                    .saturating_add(text_len(&frame.easing));
+                for (name, value) in &frame.values {
+                    bytes = bytes
+                        .saturating_add(text_len(name))
+                        .saturating_add(text_len(value));
+                }
+            }
+        }
+        bytes
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MediaViewport {
     pub width: f32,

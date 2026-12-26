@@ -46,19 +46,49 @@ pub(crate) fn format_compile_error(err: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A thread-safe (`Send + Sync + 'static`), pre-parsed classic JavaScript program
-/// produced on a background worker thread via [`pre_parse_script`] and evaluated in
-/// O(1) handoff via [`crate::JsRuntime::eval_pre_parsed`].
-#[derive(Debug, Clone)]
+/// produced on a background worker thread via [`pre_parse_script`] and evaluated
+/// via [`crate::JsRuntime::eval_pre_parsed`].
+///
+/// The AST is stored cold. [`PreParsedScript::clone`] performs a deep
+/// [`PreParsedScript::cold_clone`] so every runtime gets fresh runtime-side AST
+/// caches (inline caches, numeric-loop templates, quick bytecode sites) and a
+/// fresh `ScriptOrigin` instead of sharing caches with the first runtime.
+#[derive(Debug)]
 pub struct PreParsedScript {
-    /// Shared immutable AST so cache hits clone in O(1) without copying the
-    /// whole program; every evaluation still gets a fresh realm/runtime.
-    pub(crate) stmts: Arc<Vec<JsStmt>>,
+    /// Deep-cloned on `Clone` so every runtime gets fresh runtime-side AST
+    /// caches (inline caches, numeric-loop templates, quick bytecode sites).
+    pub(crate) stmts: Vec<JsStmt>,
     pub(crate) origin: Arc<ScriptOrigin>,
+    /// Parser-charged AST memory estimate, used for cache accounting.
+    pub(crate) ast_bytes: usize,
+}
+
+impl Clone for PreParsedScript {
+    fn clone(&self) -> Self {
+        self.cold_clone()
+    }
 }
 
 impl PreParsedScript {
     pub fn stmts(&self) -> &[JsStmt] {
-        self.stmts.as_slice()
+        &self.stmts
+    }
+
+    /// Conservative parser-accounted AST footprint in bytes.
+    pub fn ast_bytes(&self) -> usize {
+        self.ast_bytes
+    }
+
+    /// Runtime-independent copy: deep-clones every statement/function and
+    /// resets all per-site runtime caches plus `ScriptOrigin` profile/lazy
+    /// tables. Used when handing a cached parse result to a new runtime.
+    pub fn cold_clone(&self) -> Self {
+        use crate::ast::ColdClone;
+        PreParsedScript {
+            stmts: self.stmts.cold_clone(),
+            origin: self.origin.cold_clone_origin(),
+            ast_bytes: self.ast_bytes,
+        }
     }
 }
 
@@ -79,10 +109,11 @@ pub fn pre_parse_script_with_url(
     source: &str,
     source_url: Option<&str>,
 ) -> Result<PreParsedScript, String> {
-    let (stmts, origin) = parse_script_with_origin(source, source_url)?;
+    let (stmts, origin, ast_bytes) = parse_script_with_origin_and_size(source, source_url)?;
     Ok(PreParsedScript {
-        stmts: Arc::new(stmts),
+        stmts,
         origin,
+        ast_bytes: ast_bytes.max(source.len()),
     })
 }
 
@@ -95,6 +126,13 @@ pub(crate) fn parse_script_with_origin(
     source_url: Option<&str>,
 ) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
     parse_eval_with_origin(source, false, EvalContext::default(), source_url)
+}
+
+pub(crate) fn parse_script_with_origin_and_size(
+    source: &str,
+    source_url: Option<&str>,
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>, usize), String> {
+    parse_eval_with_origin_size(source, false, EvalContext::default(), source_url)
 }
 
 pub(crate) fn parse_eval(
@@ -111,6 +149,16 @@ pub(crate) fn parse_eval_with_origin(
     context: EvalContext,
     source_url: Option<&str>,
 ) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
+    parse_eval_with_origin_size(source, inherited_strict, context, source_url)
+        .map(|(stmts, origin, _)| (stmts, origin))
+}
+
+pub(crate) fn parse_eval_with_origin_size(
+    source: &str,
+    inherited_strict: bool,
+    context: EvalContext,
+    source_url: Option<&str>,
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>, usize), String> {
     parse_eval_full(source, inherited_strict, context, MAX_AST_BYTES, source_url)
 }
 
@@ -120,7 +168,7 @@ pub(crate) fn parse_eval_with_budget(
     context: EvalContext,
     max_ast_bytes: usize,
 ) -> Result<Vec<JsStmt>, String> {
-    parse_eval_full(source, inherited_strict, context, max_ast_bytes, None).map(|(s, _)| s)
+    parse_eval_full(source, inherited_strict, context, max_ast_bytes, None).map(|(s, _, _)| s)
 }
 
 fn parse_eval_full(
@@ -129,7 +177,7 @@ fn parse_eval_full(
     context: EvalContext,
     max_ast_bytes: usize,
     source_url: Option<&str>,
-) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>, usize), String> {
     let mut p = Parser {
         origin: None,
         source_url: source_url.map(str::to_owned),
@@ -170,7 +218,7 @@ fn parse_eval_full(
     });
     let stmts = p.finish_stream(result)?;
     let origin = p.script_origin();
-    Ok((stmts, origin))
+    Ok((stmts, origin, p.ast_bytes))
 }
 
 /// Parse the parameter and body grammars with distinct boundaries. A

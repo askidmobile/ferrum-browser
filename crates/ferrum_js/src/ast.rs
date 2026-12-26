@@ -398,6 +398,30 @@ impl ScriptOrigin {
         })
     }
 
+    /// Fresh origin with the same text/URL/pragma and parent chain but no
+    /// runtime-bound `profile` or lazily computed line/offset caches.
+    pub(crate) fn cold_clone_origin(&self) -> Arc<Self> {
+        let url = std::sync::OnceLock::new();
+        if let Some(value) = self.url.get() {
+            let _ = url.set(Arc::clone(value));
+        }
+        let pragma = std::sync::OnceLock::new();
+        if let Some(value) = self.pragma.get() {
+            let _ = pragma.set(Arc::clone(value));
+        }
+        let url_parent = self.url_parent.as_ref().map(|parent| parent.cold_clone_origin());
+        Arc::new(Self {
+            text: Arc::clone(&self.text),
+            url,
+            profile: std::sync::OnceLock::new(),
+            pragma,
+            url_parent,
+            parent_byte_offset: self.parent_byte_offset,
+            resolved_base: std::sync::OnceLock::new(),
+            line_table: std::sync::OnceLock::new(),
+        })
+    }
+
     /// Binds a lexer-recorded `sourceURL` pragma (bounded, control characters removed).
     pub fn set_pragma_url(&self, raw: &str) {
         if self.url_parent.is_some() {
@@ -1380,6 +1404,450 @@ pub(crate) fn for_parts_may_capture<'a>(
         }
     }
     false
+}
+
+// --- Cold (runtime-independent) AST clone -----------------------------------
+//
+// `#[derive(Clone)]` on the AST is a *runtime* clone: it resets embedded
+// per-site caches (`MemberIc`, `LoopIc`/`LoopHot`, `IdentExpr::slot`,
+// quick/v2/numeric sites), but keeps `Arc<FunctionAst>` pointers shared. A
+// shared processed-resource cache hands the same source to several runtimes,
+// so it must not let two runtimes write through one AST's caches: numeric
+// loop templates embed `ObjId`/`EnvId`/shape indices valid only in the
+// capturing runtime. These helpers deep-copy function bodies as well and
+// start every cache cold.
+
+pub(crate) trait ColdClone: Sized {
+    fn cold_clone(&self) -> Self;
+}
+
+impl<T: ColdClone> ColdClone for Vec<T> {
+    fn cold_clone(&self) -> Self {
+        self.iter().map(ColdClone::cold_clone).collect()
+    }
+}
+
+impl<T: ColdClone> ColdClone for Box<T> {
+    fn cold_clone(&self) -> Self {
+        Box::new((**self).cold_clone())
+    }
+}
+
+impl<T: ColdClone> ColdClone for Box<[T]> {
+    fn cold_clone(&self) -> Self {
+        self.iter()
+            .map(ColdClone::cold_clone)
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }
+}
+
+impl<T: ColdClone> ColdClone for Option<T> {
+    fn cold_clone(&self) -> Self {
+        self.as_ref().map(ColdClone::cold_clone)
+    }
+}
+
+impl ColdClone for Arc<FunctionAst> {
+    fn cold_clone(&self) -> Self {
+        Arc::new(func_cold_clone(self))
+    }
+}
+
+impl ColdClone for FunctionSource {
+    fn cold_clone(&self) -> Self {
+        FunctionSource {
+            // Source text and coordinates never hold runtime state. A fresh
+            // cache-free origin keeps `profile`/lazy URL and line caches from
+            // being pinned to the first runtime that evaluated the script.
+            origin: self.origin.cold_clone_origin(),
+            needs_arguments: self.needs_arguments,
+            needs_target: self.needs_target,
+            may_eval: self.may_eval,
+            params_start: self.params_start,
+            start: self.start,
+            end: self.end,
+        }
+    }
+}
+
+impl ColdClone for ParamSpec {
+    fn cold_clone(&self) -> Self {
+        ParamSpec {
+            pattern: self.pattern.cold_clone(),
+            default: self.default.cold_clone(),
+            is_rest: self.is_rest,
+        }
+    }
+}
+
+impl ColdClone for BindingPattern {
+    fn cold_clone(&self) -> Self {
+        match self {
+            BindingPattern::Ident(name) => BindingPattern::Ident(name.clone()),
+            BindingPattern::Target(expr) => BindingPattern::Target(expr.cold_clone()),
+            BindingPattern::Array(items, rest) => BindingPattern::Array(
+                items
+                    .iter()
+                    .map(|slot| {
+                        slot.as_ref().map(|(pattern, default)| {
+                            (pattern.cold_clone(), default.cold_clone())
+                        })
+                    })
+                    .collect(),
+                rest.cold_clone(),
+            ),
+            BindingPattern::Object(fields, rest) => BindingPattern::Object(
+                fields
+                    .iter()
+                    .map(|(key, pattern, default)| {
+                        (key.cold_clone(), pattern.cold_clone(), default.cold_clone())
+                    })
+                    .collect(),
+                rest.cold_clone(),
+            ),
+        }
+    }
+}
+
+impl ColdClone for PropKey {
+    fn cold_clone(&self) -> Self {
+        match self {
+            PropKey::Static(name) => PropKey::Static(name.clone()),
+            PropKey::Computed(expr) => PropKey::Computed(expr.cold_clone()),
+        }
+    }
+}
+
+impl ColdClone for ArrayElem {
+    fn cold_clone(&self) -> Self {
+        match self {
+            ArrayElem::Single(expr) => ArrayElem::Single(expr.cold_clone()),
+            ArrayElem::Spread(expr) => ArrayElem::Spread(expr.cold_clone()),
+            ArrayElem::Hole => ArrayElem::Hole,
+        }
+    }
+}
+
+impl ColdClone for PropDef {
+    fn cold_clone(&self) -> Self {
+        match self {
+            PropDef::Prototype(expr) => PropDef::Prototype(expr.cold_clone()),
+            PropDef::KeyVal { key, val, kind } => PropDef::KeyVal {
+                key: key.cold_clone(),
+                val: val.cold_clone(),
+                kind: *kind,
+            },
+            PropDef::Spread(expr) => PropDef::Spread(expr.cold_clone()),
+        }
+    }
+}
+
+impl ColdClone for Decorator {
+    fn cold_clone(&self) -> Self {
+        Decorator {
+            expr: self.expr.cold_clone(),
+            receiver: self.receiver.cold_clone(),
+        }
+    }
+}
+
+impl ColdClone for ClassKey {
+    fn cold_clone(&self) -> Self {
+        match self {
+            ClassKey::Public(name) => ClassKey::Public(name.clone()),
+            ClassKey::Computed(expr) => ClassKey::Computed(expr.cold_clone()),
+            ClassKey::Private(name) => ClassKey::Private(name.clone()),
+        }
+    }
+}
+
+impl ColdClone for ClassElement {
+    fn cold_clone(&self) -> Self {
+        match self {
+            ClassElement::Field {
+                decorators,
+                key,
+                init,
+                is_static,
+                auto,
+            } => ClassElement::Field {
+                decorators: decorators.cold_clone(),
+                key: key.cold_clone(),
+                init: init.cold_clone(),
+                is_static: *is_static,
+                auto: *auto,
+            },
+            ClassElement::Method {
+                decorators,
+                key,
+                func,
+                is_static,
+                kind,
+            } => ClassElement::Method {
+                decorators: decorators.cold_clone(),
+                key: key.cold_clone(),
+                func: func.cold_clone(),
+                is_static: *is_static,
+                kind: *kind,
+            },
+            ClassElement::StaticBlock(body) => ClassElement::StaticBlock(body.cold_clone()),
+        }
+    }
+}
+
+impl ColdClone for ClassExpr {
+    fn cold_clone(&self) -> Self {
+        ClassExpr {
+            decorators: self.decorators.cold_clone(),
+            suspended_scope: None,
+            source: self.source.cold_clone(),
+            name: self.name.clone(),
+            super_class: self.super_class.cold_clone(),
+            constructor: self.constructor.cold_clone(),
+            elements: self.elements.cold_clone(),
+            private_names: self.private_names.clone(),
+        }
+    }
+}
+
+impl ColdClone for MemberExpr {
+    fn cold_clone(&self) -> Self {
+        MemberExpr {
+            object: self.object.cold_clone(),
+            prop: self.prop.clone(),
+            optional: self.optional,
+            pos: self.pos,
+            ic: MemberIc::new(),
+        }
+    }
+}
+
+impl ColdClone for CallExpr {
+    fn cold_clone(&self) -> Self {
+        CallExpr {
+            callee: self.callee.cold_clone(),
+            args: self.args.cold_clone(),
+            optional: self.optional,
+            pos: self.pos,
+        }
+    }
+}
+
+impl ColdClone for NewExpr {
+    fn cold_clone(&self) -> Self {
+        NewExpr {
+            callee: self.callee.cold_clone(),
+            args: self.args.cold_clone(),
+            pos: self.pos,
+        }
+    }
+}
+
+impl ColdClone for TemplateExpr {
+    fn cold_clone(&self) -> Self {
+        TemplateExpr {
+            parts: self.parts.clone(),
+            exprs: self.exprs.cold_clone(),
+        }
+    }
+}
+
+impl ColdClone for TaggedTemplateExpr {
+    fn cold_clone(&self) -> Self {
+        TaggedTemplateExpr {
+            tag: self.tag.cold_clone(),
+            parts: Arc::clone(&self.parts),
+            exprs: self.exprs.cold_clone(),
+            pos: self.pos,
+        }
+    }
+}
+
+impl ColdClone for JsExpr {
+    fn cold_clone(&self) -> Self {
+        match self {
+            JsExpr::Undefined => JsExpr::Undefined,
+            JsExpr::Null => JsExpr::Null,
+            JsExpr::Bool(value) => JsExpr::Bool(*value),
+            JsExpr::Number(value) => JsExpr::Number(*value),
+            JsExpr::BigInt(value) => JsExpr::BigInt(value.clone()),
+            JsExpr::Str(value) => JsExpr::Str(value.clone()),
+            JsExpr::Regex(pattern) => JsExpr::Regex(Arc::clone(pattern)),
+            JsExpr::This => JsExpr::This,
+            JsExpr::NewTarget => JsExpr::NewTarget,
+            JsExpr::Super => JsExpr::Super,
+            JsExpr::PrivateIn(pair) => {
+                JsExpr::PrivateIn(Box::new((pair.0.clone(), pair.1.cold_clone())))
+            }
+            JsExpr::Ident(ident) => JsExpr::Ident(IdentExpr::new(ident.name.clone(), ident.pos)),
+            JsExpr::Template(template) => JsExpr::Template(template.cold_clone()),
+            JsExpr::TaggedTemplate(template) => JsExpr::TaggedTemplate(template.cold_clone()),
+            JsExpr::Array(elements) => JsExpr::Array(elements.cold_clone()),
+            JsExpr::Object(props) => JsExpr::Object(props.cold_clone()),
+            JsExpr::Function(func) => JsExpr::Function(func.cold_clone()),
+            JsExpr::Class(class) => JsExpr::Class(class.cold_clone()),
+            JsExpr::Member(member) => JsExpr::Member(member.cold_clone()),
+            JsExpr::Index {
+                object,
+                index,
+                optional,
+                pos,
+            } => JsExpr::Index {
+                object: object.cold_clone(),
+                index: index.cold_clone(),
+                optional: *optional,
+                pos: *pos,
+            },
+            JsExpr::Call(call) => JsExpr::Call(call.cold_clone()),
+            JsExpr::New(new_expr) => JsExpr::New(new_expr.cold_clone()),
+            JsExpr::Unary(op, inner) => JsExpr::Unary(*op, inner.cold_clone()),
+            JsExpr::Delete(inner) => JsExpr::Delete(inner.cold_clone()),
+            JsExpr::OptionalChain(inner) => JsExpr::OptionalChain(inner.cold_clone()),
+            JsExpr::Await(inner) => JsExpr::Await(inner.cold_clone()),
+            JsExpr::Yield(inner, delegate) => JsExpr::Yield(inner.cold_clone(), *delegate),
+            JsExpr::Update {
+                target,
+                delta,
+                prefix,
+            } => JsExpr::Update {
+                target: target.cold_clone(),
+                delta: *delta,
+                prefix: *prefix,
+            },
+            JsExpr::Binary(op, left, right) => {
+                JsExpr::Binary(*op, left.cold_clone(), right.cold_clone())
+            }
+            JsExpr::Ternary(cond, then_expr, else_expr) => JsExpr::Ternary(
+                cond.cold_clone(),
+                then_expr.cold_clone(),
+                else_expr.cold_clone(),
+            ),
+            JsExpr::Assign {
+                op,
+                infer_name,
+                pos,
+                target,
+                value,
+            } => JsExpr::Assign {
+                op: *op,
+                infer_name: *infer_name,
+                pos: *pos,
+                target: target.cold_clone(),
+                value: value.cold_clone(),
+            },
+            JsExpr::DestructureAssign { pattern, value } => JsExpr::DestructureAssign {
+                pattern: pattern.cold_clone(),
+                value: value.cold_clone(),
+            },
+            JsExpr::Sequence(list) => JsExpr::Sequence(list.cold_clone()),
+        }
+    }
+}
+
+impl ColdClone for JsStmt {
+    fn cold_clone(&self) -> Self {
+        match self {
+            JsStmt::Empty => JsStmt::Empty,
+            JsStmt::Strict => JsStmt::Strict,
+            JsStmt::With(pair) => {
+                JsStmt::With(Box::new((pair.0.cold_clone(), pair.1.cold_clone())))
+            }
+            JsStmt::Block(list) => JsStmt::Block(list.cold_clone()),
+            JsStmt::Labeled(label, inner) => {
+                JsStmt::Labeled(label.clone(), Box::new((**inner).cold_clone()))
+            }
+            JsStmt::VarDecl { kind, decls } => JsStmt::VarDecl {
+                kind: *kind,
+                decls: decls
+                    .iter()
+                    .map(|(pattern, init)| (pattern.cold_clone(), init.cold_clone()))
+                    .collect(),
+            },
+            JsStmt::FuncDecl(func) => JsStmt::FuncDecl(func.cold_clone()),
+            JsStmt::ClassDecl(class) => JsStmt::ClassDecl(Box::new(ClassDeclStmt {
+                name: class.name.clone(),
+                expr: class.expr.cold_clone(),
+            })),
+            JsStmt::Expr(expr) => JsStmt::Expr(expr.cold_clone()),
+            JsStmt::If(if_stmt) => JsStmt::If(Box::new(IfStmt {
+                cond: if_stmt.cond.cold_clone(),
+                then_branch: if_stmt.then_branch.cold_clone(),
+                else_branch: if_stmt.else_branch.cold_clone(),
+            })),
+            JsStmt::While(while_stmt) => JsStmt::While(Box::new(WhileStmt {
+                label: while_stmt.label.clone(),
+                cond: while_stmt.cond.cold_clone(),
+                body: while_stmt.body.cold_clone(),
+                hot: LoopHot::new(),
+            })),
+            JsStmt::DoWhile(do_while) => JsStmt::DoWhile(Box::new(DoWhileStmt {
+                label: do_while.label.clone(),
+                body: do_while.body.cold_clone(),
+                cond: do_while.cond.cold_clone(),
+            })),
+            JsStmt::For(for_stmt) => JsStmt::For(Box::new(ForStmt {
+                label: for_stmt.label.clone(),
+                init: for_stmt.init.cold_clone(),
+                cond: for_stmt.cond.cold_clone(),
+                step: for_stmt.step.cold_clone(),
+                body: for_stmt.body.cold_clone(),
+                ic: LoopIc::new(),
+            })),
+            JsStmt::ForInOf(for_in_of) => JsStmt::ForInOf(Box::new(ForInOfStmt {
+                label: for_in_of.label.clone(),
+                is_of: for_in_of.is_of,
+                is_await: for_in_of.is_await,
+                var_kind: for_in_of.var_kind,
+                pattern: for_in_of.pattern.cold_clone(),
+                iterable: for_in_of.iterable.cold_clone(),
+                body: for_in_of.body.cold_clone(),
+                ic: LoopIc::new(),
+            })),
+            JsStmt::Switch(switch) => JsStmt::Switch(Box::new(SwitchStmt {
+                discriminant: switch.discriminant.cold_clone(),
+                cases: switch
+                    .cases
+                    .iter()
+                    .map(|(test, body)| (test.cold_clone(), body.cold_clone()))
+                    .collect(),
+            })),
+            JsStmt::Return(expr) => JsStmt::Return(expr.cold_clone()),
+            JsStmt::Break(label) => JsStmt::Break(label.clone()),
+            JsStmt::Continue(label) => JsStmt::Continue(label.clone()),
+            JsStmt::Throw(expr) => JsStmt::Throw(expr.cold_clone()),
+            JsStmt::Try(try_stmt) => JsStmt::Try(Box::new(TryStmt {
+                try_block: try_stmt.try_block.cold_clone(),
+                catch_param: try_stmt.catch_param.cold_clone(),
+                catch_block: try_stmt.catch_block.cold_clone(),
+                finally_block: try_stmt.finally_block.cold_clone(),
+            })),
+        }
+    }
+}
+
+fn func_cold_clone(func: &FunctionAst) -> FunctionAst {
+    FunctionAst {
+        constructor: func.constructor,
+        implicit: func.implicit,
+        strict: func.strict,
+        source: func.source.cold_clone(),
+        name: func.name.clone(),
+        params: func.params.cold_clone(),
+        body: func.body.cold_clone(),
+        is_arrow: func.is_arrow,
+        is_method: func.is_method,
+        is_async: func.is_async,
+        is_generator: func.is_generator,
+        has_declarations: func.has_declarations,
+        simple_params: func.simple_params,
+        fast_num: func.fast_num.clone(),
+        quick: Default::default(),
+        hoist_plan: std::sync::OnceLock::new(),
+        coroutine_code: std::sync::OnceLock::new(),
+        v2: std::sync::OnceLock::new(),
+        numeric_fn: Default::default(),
+    }
 }
 
 // --- Iterative Drop to prevent stack overflows on 10,000+ chained AST nodes ---
