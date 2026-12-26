@@ -582,7 +582,7 @@ fn position(rt: &JsRuntime, id: Option<NodeId>) -> (f32, f32) {
         rt.scroll_pos
     }
 }
-fn scrollable(overflow: ferrum_css::style::Overflow) -> bool {
+pub(super) fn scrollable(overflow: ferrum_css::style::Overflow) -> bool {
     use ferrum_css::style::Overflow;
     matches!(overflow, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
 }

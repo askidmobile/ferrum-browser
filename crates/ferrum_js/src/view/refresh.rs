@@ -1392,6 +1392,110 @@ impl JsRuntime {
         );
     }
 
+    fn next_layout_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+        doc.assigned_slot(node)
+            .or_else(|| doc.nodes.get(node.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(node).map(|root| root.host))
+    }
+
+    /// True when an ancestor of `node` clips or scrolls overflow (`overflow:
+    /// hidden/clip/auto/scroll`), or when `node` can contribute to the
+    /// document viewport's scrollable overflow. An absolute box extends the
+    /// scrollable overflow of its scroll container (which can clamp the saved
+    /// scroll offset when it shrinks); in the root document it also extends
+    /// the document scroll range (or participates in a shared scrollable
+    /// overflow ancestor). `fresh` is the newly computed cascade; `previous`
+    /// covers entries missing from it (e.g. detached/display:none). Malformed
+    /// or very deep chains are treated conservatively.
+    fn out_of_flow_change_can_clamp_scroll(
+        doc: &Document,
+        fresh: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        previous: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        node: NodeId,
+    ) -> bool {
+        let mut cur = Self::next_layout_parent(doc, node);
+        let mut steps = 0usize;
+        let limit = doc.nodes.len().saturating_add(8);
+        while let Some(id) = cur {
+            if let Some(style) = fresh.get(&id).or_else(|| previous.get(&id))
+                && (super::scrollable(style.overflow_x)
+                    || super::scrollable(style.overflow_y)
+                    || style.overflow_hidden)
+            {
+                return true;
+            }
+            steps += 1;
+            if steps > limit {
+                return true;
+            }
+            cur = Self::next_layout_parent(doc, id);
+        }
+        // Every root document can scroll its viewport; an out-of-flow box
+        // contributes to that scrollable overflow (unless it is viewport-fixed,
+        // which is handled separately above) and can clamp the document scroll
+        // offset when it shrinks.
+        true
+    }
+
+    /// True when an ancestor establishes a containing block for fixed
+    /// descendants (transform/filter/contain/will-change/perspective). Such a
+    /// `position: fixed` box is laid out like an absolute box and participates
+    /// in its ancestors' scrollable overflow.
+    fn has_containing_block_ancestor(
+        doc: &Document,
+        fresh: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        previous: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        node: NodeId,
+    ) -> bool {
+        let mut cur = Self::next_layout_parent(doc, node);
+        let mut steps = 0usize;
+        let limit = doc.nodes.len().saturating_add(8);
+        while let Some(id) = cur {
+            if let Some(style) = fresh.get(&id).or_else(|| previous.get(&id))
+                && style.establishes_containing_block()
+            {
+                return true;
+            }
+            steps += 1;
+            if steps > limit {
+                return true;
+            }
+            cur = Self::next_layout_parent(doc, id);
+        }
+        false
+    }
+
+    /// Whether a layout-affecting style change on an out-of-flow node can be
+    /// treated as isolated from flow siblings and scroll clamping.
+    fn out_of_flow_change_is_isolated(
+        doc: &Document,
+        fresh: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        previous: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        node: NodeId,
+        old: &ferrum_css::ComputedStyle,
+        new: &ferrum_css::ComputedStyle,
+    ) -> bool {
+        use ferrum_css::Position;
+        let both_out_of_flow = matches!(old.position, Position::Fixed | Position::Absolute)
+            && matches!(new.position, Position::Fixed | Position::Absolute);
+        if !both_out_of_flow {
+            return false;
+        }
+        if old.position == Position::Fixed
+            && new.position == Position::Fixed
+            && !Self::has_containing_block_ancestor(doc, fresh, previous, node)
+        {
+            // Viewport-fixed boxes are excluded from scroll extents and content
+            // bounds, so they cannot move flow siblings or clamp scroll offsets.
+            return true;
+        }
+        // An absolute box (or fixed inside a transformed/containment ancestor)
+        // contributes to its ancestors' scrollable overflow and to the document
+        // viewport's scroll range. Shrinking it may clamp a saved scroll offset
+        // and shift flow siblings' viewport rectangles, so never isolate it.
+        !Self::out_of_flow_change_can_clamp_scroll(doc, fresh, previous, node)
+    }
+
     /// True when pending style-only layout changes may affect `id`.
     /// In-flow layout changes set `pending_style_layout_all` because siblings
     /// and ancestors in the same formatting context can move; the per-node
@@ -1551,15 +1655,16 @@ impl JsRuntime {
                     let layout_changed =
                         !old.same_data(new) && !ferrum_layout::is_paint_only_change(old, new);
                     if layout_changed {
-                        // A fixed/absolute out-of-flow element cannot shift
-                        // flow siblings; anything in-flow can move siblings,
-                        // ancestors and arbitrary following content.
-                        let isolated = matches!(
-                            old.position,
-                            ferrum_css::Position::Fixed | ferrum_css::Position::Absolute
-                        ) && matches!(
-                            new.position,
-                            ferrum_css::Position::Fixed | ferrum_css::Position::Absolute
+                        // A viewport-fixed element cannot shift flow siblings
+                        // or scroll extents; an absolute element only stays
+                        // isolated when no ancestor scrolls/clips overflow.
+                        let isolated = Self::out_of_flow_change_is_isolated(
+                            &self.doc,
+                            &styles,
+                            previous_styles.as_ref(),
+                            nid,
+                            old,
+                            new,
                         );
                         layout_spread |= !isolated;
                     }
@@ -3450,6 +3555,68 @@ mod tests {
         assert_eq!(rt.val_to_string(&fixed_height), "40");
         assert_eq!(rt.view.pending_measurements, 2);
         assert_eq!(rt.view.pending_style_measurements, STYLE_MEASUREMENT_BUDGET);
+    }
+
+    #[test]
+    fn pending_style_layout_absolute_shrink_inside_scroll_container_clamps_and_moves_siblings() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    body { margin: 0; }
+                    #scroller { position: relative; width: 100px; height: 60px; overflow: auto; }
+                    #abs { position: absolute; top: 100px; left: 0; width: 40px; height: 200px; }
+                    #abs.short { height: 20px; }
+                    #sibling { height: 30px; width: 40px; }
+                </style><div id="scroller"><div id="abs"></div><div id="sibling"></div></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let scroller = rt.doc.get_element_by_id("scroller").unwrap();
+        let abs = rt.doc.get_element_by_id("abs").unwrap();
+        // Scroll near the bottom: the absolute child extends scrollable overflow.
+        let before = rt
+            .eval_script(
+                r#"
+                var sc = document.getElementById('scroller');
+                sc.scrollTop = 100000;
+                var sib = document.getElementById('sibling');
+                [Math.round(sc.scrollHeight), Math.round(sc.scrollTop),
+                 Math.round(sib.getBoundingClientRect().top)].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&before), "300|240|-240");
+        // Style-only shrink of the absolute child must clamp scrollTop even
+        // when the following read targets an unchanged flow sibling.
+        let after = rt
+            .eval_script(
+                r#"
+                var sc = document.getElementById('scroller');
+                var abs = document.getElementById('abs');
+                var sib = document.getElementById('sibling');
+                abs.classList.add('short');
+                getComputedStyle(abs).color;
+                [Math.round(sc.scrollHeight), Math.round(sc.scrollTop),
+                 Math.round(sib.getBoundingClientRect().top)].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&after), "120|60|-60");
+        assert!(
+            rt.view.pending_style_layout_all,
+            "an absolute change inside a scroll container is not isolated"
+        );
+        assert_eq!(rt.view.pending_measurements, 2);
+        assert_eq!(rt.view.pending_style_measurements, STYLE_MEASUREMENT_BUDGET);
+        assert_eq!(
+            rt.view.offsets.get(&scroller).copied().unwrap_or_default(),
+            60.
+        );
+        let _ = abs;
     }
 
     #[test]
