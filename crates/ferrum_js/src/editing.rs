@@ -1447,11 +1447,15 @@ fn command_copy_inner(
     if !write_clipboard_ipc(rt, &result.plain) {
         return false;
     }
+    // Explicit contract: the one-shot write grant is spent after a successful
+    // clipboard write even when a cut's default deletion is canceled later.
+    // The write already happened; keeping the grant would authorize a second
+    // clipboard operation on the next tick or within the transient window.
     consume_write_grant(rt, grant);
     if cut && !result.prevented && result.editable {
         // Explicit contract: `execCommand('cut')` returns true only when the
         // selection was actually removed. The clipboard write already
-        // happened; a canceled `beforeinput` or a selection shift keeps the
+        // happened, so a canceled `beforeinput` or a selection shift keeps the
         // content in place and reports false.
         if !clipboard_default_cut(rt) {
             return false;

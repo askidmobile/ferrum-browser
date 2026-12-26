@@ -125,13 +125,10 @@ pub(crate) fn finish(rt: &mut JsRuntime, event: ObjId, prevented: bool) {
     let Some(shortcut) = rt.events.clipboard.take_if(|s| s.event == event) else {
         return;
     };
-    // If the one-shot grant was already spent by `execCommand`, any pending
-    // request must be rejected instead of issuing a second IPC write/read.
+    // Defensive: `Shortcut::consume` already settles and clears any pending
+    // request before marking the grant `used`, so a used shortcut normally has
+    // no request left. Refuse instead of issuing a second IPC write/read.
     if shortcut.used {
-        if let Some((promise, _)) = shortcut.request {
-            let err = throw_dom_exception(rt, 0, "NotAllowedError");
-            rt.settle_promise(promise, err, true);
-        }
         return;
     }
     let Some((promise, text)) = shortcut.request else {

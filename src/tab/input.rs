@@ -966,21 +966,40 @@ impl Tab {
                             let cut = key == Key::Char('x');
                             let selected = el.input_value[range].to_owned();
                             let result = ferrum_js::clipboard_copy_event(js, cut, &selected);
+                            let mut text_to_write: Option<String> = None;
                             if !result.prevented || result.modified {
                                 let text = if result.modified || !result.plain.is_empty() {
                                     result.plain
                                 } else {
                                     selected
                                 };
-                                if !text.is_empty()
-                                    && set_clipboard(&self.http, &text)
-                                    && cut
-                                    && !result.prevented
-                                {
-                                    self.edit(id, "deleteByCut", "", false);
+                                if !text.is_empty() {
+                                    text_to_write = Some(text);
                                 }
                             }
-                            return true;
+                            let wrote = match text_to_write.as_deref() {
+                                Some(text) => set_clipboard(&self.http, text),
+                                None => false,
+                            };
+                            if !cut || result.prevented {
+                                // A canceled cut leaves the deletion to the page;
+                                // a copy only fails when it attempted a write and
+                                // the host rejected it.
+                                return text_to_write.is_none() || wrote;
+                            }
+                            // Explicit contract: Ctrl+X removes the selection only
+                            // after the clipboard write succeeded and the default
+                            // `deleteByCut` was not canceled. Otherwise the key is
+                            // reported unhandled and the text stays in place.
+                            let deleted = wrote && ferrum_js::clipboard_default_cut(js);
+                            if deleted {
+                                self.edited_field = Some(id);
+                            }
+                            self.sync_input();
+                            if deleted {
+                                self.needs_repaint = true;
+                            }
+                            return deleted;
                         }
                         Key::Char('v') => {
                             let can_edit = el.can_edit();
@@ -1595,14 +1614,29 @@ impl Tab {
                         return true;
                     }
                     Key::Char('c' | 'x') => {
-                        let copied = !is_password
-                            && !range.is_empty()
-                            && set_clipboard(&self.http, &value[range]);
+                        let eligible = !is_password && !range.is_empty();
+                        let wrote = eligible && set_clipboard(&self.http, &value[range]);
+                        let cut = key == Key::Char('x');
+                        // Same contract as the top-level text control: the cut
+                        // removes the selection only when the write succeeded
+                        // and `deleteByCut` was not canceled. The page runs in
+                        // this realm, so the default deletion uses the editing
+                        // helper instead of `mirror_edit` (which reports a
+                        // canceled `beforeinput` as handled).
+                        let deleted = cut && wrote && ferrum_js::clipboard_default_cut(js);
                         js.leave_realm(prev);
-                        if copied && key == Key::Char('x') {
-                            self.mirror_edit(realm, id, "deleteByCut", "", false);
+                        if deleted {
+                            self.edited_field = Some(id);
                         }
-                        return true;
+                        self.sync_input();
+                        if deleted {
+                            self.needs_repaint = true;
+                        }
+                        return if cut {
+                            !eligible || deleted
+                        } else {
+                            !eligible || wrote
+                        };
                     }
                     Key::Char('v') => {
                         js.leave_realm(prev);

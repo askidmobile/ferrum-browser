@@ -1587,8 +1587,9 @@ pub(crate) fn active_realm_for_node(rt: &JsRuntime, nid: NodeId) -> Option<Realm
 }
 
 /// Returns whether `doc_nid` is an active document whose in-heap iframe
-/// ancestor chain permits `feature` via container `allow` attributes
-/// (`allowfullscreen` also affects `fullscreen`).
+/// ancestor chain permits `feature` via container `allow` attributes. The
+/// in-heap chain only evaluates `allow` (`allowfullscreen` is evaluated for
+/// host-managed child `Tab`s by `PermissionsPolicy::inherit_for_iframe`).
 pub(crate) fn document_allows_feature(rt: &JsRuntime, doc_nid: NodeId, feature: &str) -> bool {
     if doc_nid == rt.doc.root() {
         return true;
@@ -1605,10 +1606,8 @@ pub(crate) fn document_allows_feature(rt: &JsRuntime, doc_nid: NodeId, feature: 
         };
         if let Some(frame) = meta.frame_node {
             let allow_attr = rt.doc.get_attribute(frame, "allow");
-            let allow_fs = rt.doc.get_attribute(frame, "allowfullscreen").is_some();
             if !crate::fullscreen::iframe_attr_allows_same_origin(
                 allow_attr.as_deref(),
-                allow_fs,
                 feature,
                 &rt.base_url.web_origin(),
             ) {
@@ -1642,7 +1641,9 @@ impl JsRuntime {
     }
 
     /// Returns whether an active realm (including its ancestor in-heap iframe
-    /// chain) permits `fullscreen` via container `allow`/`allowfullscreen`.
+    /// chain) permits `fullscreen` via container `allow` attributes. In-heap
+    /// frames do not evaluate `allowfullscreen`; child `Tab` embedding does
+    /// that through `PermissionsPolicy::inherit_for_iframe`.
     pub fn realm_allows_fullscreen(&self, realm: u16) -> bool {
         self.realm_allows_feature(realm, "fullscreen")
     }

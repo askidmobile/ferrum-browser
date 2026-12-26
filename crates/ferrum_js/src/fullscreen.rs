@@ -461,11 +461,12 @@ fn allow_tokens_match(
     })
 }
 
-/// Evaluates whether an `iframe`'s `allow` / `allowfullscreen` attributes permit
-/// `feature` for a same-origin child document at `self_origin`.
+/// Evaluates whether an `iframe`'s `allow` attribute permits `feature` for a
+/// same-origin child document at `self_origin`. The in-heap iframe chain only
+/// evaluates `allow`; `allowfullscreen` is handled by `inherit_for_iframe`
+/// when embedding a host-managed child `Tab`.
 pub(crate) fn iframe_attr_allows_same_origin(
     allow_attr: Option<&str>,
-    allow_fullscreen: bool,
     feature: &str,
     self_origin: &str,
 ) -> bool {
@@ -475,7 +476,6 @@ pub(crate) fn iframe_attr_allows_same_origin(
             return allow_tokens_match(tokens, self_origin, Some(self_origin), self_origin);
         }
     }
-    let _ = allow_fullscreen;
     true
 }
 

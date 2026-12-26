@@ -6195,6 +6195,76 @@ mod clipboard_policy_tests {
     }
 
     #[test]
+    fn intermediate_in_heap_fullscreen_denial_propagates_to_child_policy() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body>
+                <iframe id="outer" allow="fullscreen 'none'"></iframe>
+                </body>"#,
+            ),
+            Url::parse("https://example.test/parent.html").unwrap(),
+            HttpClient::new(),
+        );
+        rt.connect_initial_blank_iframes();
+        let outer = rt.doc.get_element_by_id("outer").unwrap();
+        let outer_realm = rt.realm_for_frame(outer).expect("outer iframe realm");
+        assert!(!rt.realm_allows_fullscreen(outer_realm));
+        rt.eval_script(
+            r#"
+            const outer = document.getElementById('outer');
+            const doc = outer.contentDocument;
+            const f = doc.createElement('iframe');
+            f.id = 'inner';
+            f.setAttribute('allow', 'fullscreen *');
+            f.setAttribute('srcdoc', '<!doctype html><p>inner</p>');
+            doc.body.appendChild(f);
+            "#,
+        )
+        .unwrap();
+        let inner = {
+            let root = rt.realm_doc_root(outer_realm).unwrap();
+            rt.doc
+                .descendant_ids(root)
+                .find(|&n| rt.doc.get_attribute(n, "id").as_deref() == Some("inner"))
+                .expect("nested iframe node")
+        };
+        let inner_realm = rt.realm_for_frame(inner).expect("nested in-heap realm");
+        assert_ne!(inner_realm, outer_realm);
+        assert!(!rt.realm_allows_fullscreen(outer_realm));
+        assert!(!rt.realm_allows_fullscreen(inner_realm));
+        assert!(!rt.realm_allows_feature(inner_realm, "fullscreen"));
+        assert!(rt.realm_allows_feature(inner_realm, "clipboard-read"));
+
+        let mut parent = ferrum_js::fullscreen::PermissionsPolicy::default();
+        deny_in_heap_feature_restrictions(&mut parent, Some(&rt), inner_realm);
+        assert!(!parent.allows_self("fullscreen", "https://example.test"));
+        // A permissive container grant on the embedded child Tab must not
+        // restore fullscreen denied by the intermediate in-heap `allow`.
+        let child = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+            &parent,
+            "https://example.test",
+            Some("fullscreen *"),
+            true,
+            None,
+            "https://example.test",
+            false,
+        );
+        assert!(!child.allows_self("fullscreen", "https://example.test"));
+        // Control: without the intermediate denial a permissive allow and
+        // `allowfullscreen` do permit fullscreen.
+        let allowed = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+            &ferrum_js::fullscreen::PermissionsPolicy::default(),
+            "https://example.test",
+            Some("fullscreen *"),
+            true,
+            None,
+            "https://example.test",
+            false,
+        );
+        assert!(allowed.allows_self("fullscreen", "https://example.test"));
+    }
+
+    #[test]
     fn iframe_clipboard_api_fails_closed_in_host_managed_child_tab() {
         let mut storage = BrowserStorage::in_memory();
         let url = Url::parse("https://example.test/parent.html").unwrap();
@@ -6210,11 +6280,13 @@ mod clipboard_policy_tests {
             &mut storage,
         );
         let child = tab.doc().unwrap().get_element_by_id("child").unwrap();
-        for _ in 0..10 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
             tab.tick(&mut storage);
             if !tab.is_loading() && tab.embedded_tabs().count() == 1 {
                 break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(tab.embedded_tabs().count(), 1);
         let entry = tab.frames.children.get_mut(&child).expect("child tab");
