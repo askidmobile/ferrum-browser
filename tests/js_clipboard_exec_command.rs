@@ -1106,7 +1106,7 @@ fn exec_command_write_consumes_transient_activation() {
 
     // Transient activation is not spent by an unsuccessful cut either.
     rt.note_user_input();
-    eval("field.setSelectionRange(2, 2);");
+    eval(&mut rt, "field.setSelectionRange(2, 2);");
     assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
     assert_eq!(eval(&mut rt, "field.value"), "abcdef");
     assert_eq!(writes.lock().unwrap().len(), 4);
