@@ -226,16 +226,21 @@ const _: () = {
 /// Parses a fetched JavaScript module source for background pre-parse. The
 /// raw parser message is formatted on the document thread, exactly like a
 /// local parse; BOM handling mirrors `parse_module_at`.
-fn pre_parse_module_source(body: &[u8], source_url: &str) -> Result<Module, String> {
+fn pre_parse_module_source(
+    body: &[u8],
+    source_url: &str,
+    max_ast_bytes: usize,
+) -> Result<Module, String> {
     let text = String::from_utf8_lossy(body);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    parser::parse_with_url(text, Some(source_url))
+    parser::parse_with_url_budget(text, Some(source_url), max_ast_bytes)
 }
 
 /// Delivers a fetched module to the document thread. Large JavaScript
 /// sources are pre-parsed on the embedder's parser pool (when installed) so
 /// parsing never blocks the document thread; every other kind, MIME and
 /// error path is handed over exactly as before.
+#[allow(clippy::too_many_arguments)]
 fn send_module_fetch(
     tx: &mpsc::Sender<Finished>,
     background: Option<&ModuleParsePool>,
@@ -244,6 +249,7 @@ fn send_module_fetch(
     response: Result<HttpResponse, String>,
     kind: ModuleType,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    max_ast_bytes: usize,
 ) {
     let Ok(r) = response else {
         let _ = tx.send((id, info, response, None));
@@ -280,7 +286,7 @@ fn send_module_fetch(
     let tx = tx.clone();
     let job = move || {
         let url = url.to_string();
-        let parsed = pre_parse_module_source(&r.body, &url);
+        let parsed = pre_parse_module_source(&r.body, &url, max_ast_bytes);
         let _ = tx.send((id, info, Ok(r), Some(parsed)));
         if let Some(wake) = waker {
             wake();
@@ -772,6 +778,7 @@ impl JsRuntime {
             None => self.read_module_source(id, text)?,
         };
         if let Some(origin) = &program.origin {
+            origin.set_ast_budget(self.current_ast_budget());
             self.bind_profile_source(origin, 1, 1);
         }
         self.create_record(id, program, data, None)
@@ -782,6 +789,7 @@ impl JsRuntime {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let (program, data) = self.read_module_source(id, text)?;
         if let Some(origin) = &program.origin {
+            origin.set_ast_budget(self.current_ast_budget());
             self.bind_profile_source(origin, position.0, position.1);
         }
         self.create_record(id, program, data, None)
@@ -1306,6 +1314,7 @@ impl JsRuntime {
             let tx = self.modules.tx.clone();
             let waker = self.requests.net_waker.clone();
             let background = self.module_preparse_pool.clone();
+            let max_ast_bytes = self.current_ast_budget();
             let alive = Arc::downgrade(&self.modules.owner);
             let transfer = Transfer::with_id_and_kind(
                 transfer_id,
@@ -1333,7 +1342,16 @@ impl JsRuntime {
                 },
                 move |response| {
                     let info = transfer.finish(&response, started);
-                    send_module_fetch(&tx, background.as_ref(), id, info, response, kind, waker);
+                    send_module_fetch(
+                        &tx,
+                        background.as_ref(),
+                        id,
+                        info,
+                        response,
+                        kind,
+                        waker,
+                        max_ast_bytes,
+                    );
                 },
             );
         }

@@ -19,6 +19,19 @@ enum Operation {
 
 fn detach(rt: &mut JsRuntime, node: NodeId) {
     if rt.doc.nodes[node.0].parent.is_some() {
+        rt.caret_placeholders.remove(&node);
+        rt.temporary_nbsp.remove(&node);
+        if !rt.temporary_nbsp.is_empty() {
+            let tracked: Vec<NodeId> = rt
+                .temporary_nbsp
+                .keys()
+                .copied()
+                .filter(|&id| id != node && is_descendant_of(&rt.doc, id, node))
+                .collect();
+            for id in tracked {
+                rt.temporary_nbsp.remove(&id);
+            }
+        }
         crate::frames::live::detach_in_mirror(rt, node);
         notify_dom_pre_remove(rt, node);
         rt.doc.detach(node);
@@ -375,4 +388,17 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         detach(rt, c);
         Ok(JsVal::Undefined)
     });
+}
+
+fn is_descendant_of(doc: &ferrum_html::Document, mut node: NodeId, ancestor: NodeId) -> bool {
+    for _ in 0..4096 {
+        let Some(parent) = doc.nodes.get(node.0).and_then(|n| n.parent) else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+    }
+    false
 }

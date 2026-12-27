@@ -101,9 +101,11 @@ impl JsRuntime {
         let value = match self.modules.entries[id].options.kind {
             ModuleType::JavaScript => {
                 let module_url = self.modules.entries[id].base.to_string();
-                let program = parser::parse_with_url(text, Some(&module_url)).map_err(|msg| {
-                    self.throw_str(crate::parser::format_compile_error(&msg).into_owned())
-                })?;
+                let budget = self.current_ast_budget();
+                let program = parser::parse_with_url_budget(text, Some(&module_url), budget)
+                    .map_err(|msg| {
+                        self.throw_str(crate::parser::format_compile_error(&msg).into_owned())
+                    })?;
                 return Ok((program, None));
             }
             ModuleType::Json => json_parse_str(self, text)?,

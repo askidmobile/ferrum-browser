@@ -12,11 +12,13 @@ pub(crate) enum Home {
     Initializer,
 }
 
+/// Parser context for a direct `eval()` / class-body parse. Public only so
+/// embedders and tests can drive [`super::parse_eval_with_budget`].
 #[derive(Default)]
-pub(crate) struct EvalContext {
-    pub allow_target: bool,
-    pub home: Home,
-    pub private: Vec<String>,
+pub struct EvalContext {
+    pub(crate) allow_target: bool,
+    pub(crate) home: Home,
+    pub(crate) private: Vec<String>,
 }
 
 impl Parser<'_> {
