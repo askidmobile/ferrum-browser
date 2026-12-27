@@ -5,7 +5,8 @@ pub(crate) mod modules;
 mod targets;
 mod declarations;
 mod classes;
-pub(crate) use classes::{Home,EvalContext};
+pub use classes::EvalContext;
+pub(crate) use classes::Home;
 use crate::ast::*;
 use crate::lexer::{
     Checkpoint, Keyword, LexTok, LexToken, TemplateTok, TokenStream, TOK_NEWLINE, lex_expr_slice,
@@ -17,17 +18,47 @@ use std::sync::Arc;
 /// member/assign/unary chains) are parsed iteratively with O(1) recursion depth.
 pub const MAX_NESTING_DEPTH: usize = 1024;
 
-/// Approximate memory budget (in bytes) permitted for a single script/module AST.
-/// Replaces fixed token/node count caps with a memory-aware guard that gives
-/// multi-megabyte real-world bundles (e.g. YouTube's 8.8 MB `m=late,app` at ~85 MiB
-/// AST) large headroom while rejecting pathological inputs cleanly with `RangeError`
-/// before exhausting process or 512 MiB worker Job Object memory.
-/// Soft memory budget (in estimated AST heap bytes) for a single script/module
-/// parse. Prevents OS OOM aborts inside the 512 MiB conformance worker cap on
-/// pathological multi-million-node inputs while comfortably accommodating huge
-/// real-world JavaScript bundles (e.g. YouTube's largest 8.8 MB bundle uses
-/// ~110 MiB total AST budget).
+/// Approximate memory budget (in bytes) permitted for a single script/module AST
+/// when the embedder does not provide a tab memory limit (standalone tools,
+/// examples and the 512 MiB conformance worker Job Object).
+///
+/// The budget is a soft memory cap for one parse, in estimated AST heap bytes,
+/// so pathological multi-million-node inputs fail with `RangeError` before the
+/// process or the worker cap is exhausted. Real-world bundles have a lower AST
+/// density (~12.5 MiB AST per MiB of source: YouTube's 8.8 MB bundle produces
+/// ~110 MiB of AST), while the synthetic dense corpus reaches ~24 MiB per MiB.
+/// A browser tab scales this default with its own memory limit through
+/// [`ast_budget_for_memory_limit`].
 pub const MAX_AST_BYTES: usize = 256 * 1024 * 1024;
+
+/// Largest AST budget any single parse may receive, even on a host with a very
+/// large tab memory limit. Parsing temporarily keeps the source, AST and (with
+/// the processed-resource cache) a cold clone of the AST alive; the hard cap
+/// keeps one hostile script from claiming an arbitrary share of the tab.
+pub const MAX_AST_BUDGET_CAP: usize = 1024 * 1024 * 1024;
+
+/// Derives the per-script AST budget from the renderer/tab memory limit.
+///
+/// The budget is never below [`MAX_AST_BYTES`] (256 MiB) and never above
+/// [`MAX_AST_BUDGET_CAP`] (1 GiB). Between them the budget is one quarter of
+/// the tab limit:
+///
+/// - A parse holds the source text, the AST itself and parser temporaries at
+///   the same time; the processed-resource cache (T-017) can additionally hold
+///   a cold clone of the AST while a fresh copy is handed to a runtime, so the
+///   peak is transiently about two AST copies plus the source.
+/// - A quarter of the tab limit leaves the rest for the JS heap, DOM, layout,
+///   images and the other live scripts of the document.
+///
+/// The adaptive tab limits from `src/tab.rs` (`2/3/4/6/8 GiB` for different
+/// host RAM sizes) map to 512 MiB, 768 MiB, 1 GiB (capped) at 4 GiB and above.
+/// At 4 GiB a real bundle of ~40 MiB (~12.5x density gives ~500 MiB AST)
+/// still parses.
+pub fn ast_budget_for_memory_limit(memory_limit_bytes: u64) -> usize {
+    let quarter = memory_limit_bytes / 4;
+    let clamped = quarter.clamp(MAX_AST_BYTES as u64, MAX_AST_BUDGET_CAP as u64);
+    usize::try_from(clamped).unwrap_or(MAX_AST_BYTES)
+}
 
 /// Normalizes a lexer/parser error string for JavaScript exception construction
 /// and console reporting: preserves explicit `RangeError:` and `SyntaxError:`
@@ -58,6 +89,12 @@ impl PreParsedScript {
     pub fn stmts(&self) -> &[JsStmt] {
         &self.stmts
     }
+
+    /// AST budget this script was pre-parsed with, inherited by nested
+    /// parses (`eval`, `new Function`, modules) after evaluation.
+    pub fn ast_budget(&self) -> usize {
+        self.origin.ast_budget()
+    }
 }
 
 const _: () = {
@@ -77,7 +114,19 @@ pub fn pre_parse_script_with_url(
     source: &str,
     source_url: Option<&str>,
 ) -> Result<PreParsedScript, String> {
-    let (stmts, origin) = parse_script_with_origin(source, source_url)?;
+    pre_parse_script_with_budget(source, source_url, MAX_AST_BYTES)
+}
+
+/// Lexes and parses a JavaScript classic script on any thread with an explicit
+/// AST budget (see [`ast_budget_for_memory_limit`]). The budget is recorded on
+/// the script origin so nested parses executed from the parsed program inherit
+/// the same limit.
+pub fn pre_parse_script_with_budget(
+    source: &str,
+    source_url: Option<&str>,
+    max_ast_bytes: usize,
+) -> Result<PreParsedScript, String> {
+    let (stmts, origin) = parse_script_with_budget(source, source_url, max_ast_bytes)?;
     Ok(PreParsedScript { stmts, origin })
 }
 
@@ -85,11 +134,18 @@ pub fn parse_script(source: &str) -> Result<Vec<JsStmt>, String> {
     parse_eval(source, false, EvalContext::default())
 }
 
-pub(crate) fn parse_script_with_origin(
+pub(crate) fn parse_script_with_budget(
     source: &str,
     source_url: Option<&str>,
+    max_ast_bytes: usize,
 ) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
-    parse_eval_with_origin(source, false, EvalContext::default(), source_url)
+    parse_eval_full(
+        source,
+        false,
+        EvalContext::default(),
+        max_ast_bytes,
+        source_url,
+    )
 }
 
 pub(crate) fn parse_eval(
@@ -100,16 +156,19 @@ pub(crate) fn parse_eval(
     parse_eval_with_budget(source, inherited_strict, context, MAX_AST_BYTES)
 }
 
-pub(crate) fn parse_eval_with_origin(
+pub(crate) fn parse_eval_with_origin_budget(
     source: &str,
     inherited_strict: bool,
     context: EvalContext,
     source_url: Option<&str>,
+    max_ast_bytes: usize,
 ) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
-    parse_eval_full(source, inherited_strict, context, MAX_AST_BYTES, source_url)
+    parse_eval_full(source, inherited_strict, context, max_ast_bytes, source_url)
 }
 
-pub(crate) fn parse_eval_with_budget(
+/// Parses a classic script (or eval) with an explicit AST budget. Kept `pub`
+/// for embedders and tests that need to exercise a concrete budget without a tab.
+pub fn parse_eval_with_budget(
     source: &str,
     inherited_strict: bool,
     context: EvalContext,
@@ -165,6 +224,7 @@ fn parse_eval_full(
     });
     let stmts = p.finish_stream(result)?;
     let origin = p.script_origin();
+    origin.set_ast_budget(max_ast_bytes);
     Ok((stmts, origin))
 }
 
@@ -189,9 +249,12 @@ pub(crate) fn dynamic_function(
     is_async: bool,
     is_generator: bool,
     origin_url: Option<&str>,
+    max_ast_bytes: usize,
 ) -> Result<FunctionAst, String> {
-    let mut p = Parser::expression(source)?;
+    let mut p = Parser::expression(source, max_ast_bytes)?;
     p.source_url = Some(origin_url.unwrap_or("<anonymous>").to_owned());
+    let origin = p.script_origin();
+    origin.set_ast_budget(max_ast_bytes);
     // are parsed under the goal corresponding to this constructor.
     let skip = 2 + usize::from(is_async) + usize::from(is_generator);
     for _ in 0..skip {
@@ -237,7 +300,7 @@ pub(crate) fn dynamic_function(
 }
 
 pub fn parse_single_expr(source: &str) -> Result<JsExpr, String> {
-    let mut p = Parser::expression(source)?;
+    let mut p = Parser::expression(source, MAX_AST_BYTES)?;
     let result = (|| {
         let expr = p.parse_expr()?;
         p.expect(&LexTok::Eof)?;
@@ -270,7 +333,7 @@ struct Parser<'src> {
 }
 
 impl<'src> Parser<'src> {
-    fn expression(source: &'src str) -> Result<Self, String> {
+    fn expression(source: &'src str, max_ast_bytes: usize) -> Result<Self, String> {
         Ok(Parser {
             origin: None,
             source_url: None,
@@ -289,7 +352,7 @@ impl<'src> Parser<'src> {
             private_refs: Vec::new(),
             allow_return: false,
             ast_bytes: 0,
-            max_ast_bytes: MAX_AST_BYTES,
+            max_ast_bytes,
             no_in: false,
         })
     }
@@ -2958,5 +3021,74 @@ mod tests {
         assert_eq!(std::mem::size_of::<LexToken>(), 32);
         assert!(std::mem::size_of::<JsExpr>() <= 32);
         assert!(std::mem::size_of::<JsStmt>() <= 40);
+    }
+
+    #[test]
+    fn ast_budget_scales_with_tab_memory_limit() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(ast_budget_for_memory_limit(0), MAX_AST_BYTES);
+        assert_eq!(ast_budget_for_memory_limit(GIB / 2), MAX_AST_BYTES);
+        assert_eq!(ast_budget_for_memory_limit(2 * GIB), 512 * MIB);
+        assert_eq!(ast_budget_for_memory_limit(3 * GIB), 768 * MIB);
+        assert_eq!(ast_budget_for_memory_limit(4 * GIB), MAX_AST_BUDGET_CAP);
+        assert_eq!(ast_budget_for_memory_limit(6 * GIB), MAX_AST_BUDGET_CAP);
+        assert_eq!(ast_budget_for_memory_limit(8 * GIB), MAX_AST_BUDGET_CAP);
+        assert_eq!(ast_budget_for_memory_limit(u64::MAX), MAX_AST_BUDGET_CAP);
+        assert!(ast_budget_for_memory_limit(4 * GIB) >= 512 * MIB);
+    }
+
+    /// Deterministic dense-source generator matching the ~24x AST density
+    /// measured by `examples/resource_cache_probe` (the same repeated
+    /// functions/classes/tables/loops shape) without external fixtures. Each
+    /// unit is a complete script fragment, so the generated source always
+    /// parses; the last unit may overshoot `target_bytes` by under 1 KiB.
+    fn dense_script(target_bytes: usize) -> String {
+        let mut out = String::with_capacity(target_bytes + 1024);
+        let mut n = 0usize;
+        while out.len() < target_bytes {
+            let unit = format!(
+                "function helper{n}(a, b) {{ let total = a + b * {n}; \
+                 if (total > 1000) {{ total = total % 977; }} \
+                 return total + 'row-{n}'.length; }}\n\
+                 class Widget{n} {{ constructor(value) {{ this.value = value ?? {n}; this.items = []; }} \
+                 push(x) {{ this.items.push(x * {n}); return this.items.length; }} \
+                 render(scale) {{ const label = 'widget-{n}-' + this.value; \
+                 return label.slice(0, 8) + (this.value * scale).toFixed(2); }} }}\n\
+                 const table{n} = {{ id: {n}, name: 'entry-{n}', flags: {n} | 1, \
+                 ratio: 0.{n:03}, values: [{n}, {n} + 1, {n} * 2, {n} - 3] }};\n\
+                 function dispatch{n}(op, left, right) {{ switch (op) {{ \
+                 case 'add': return left + right; case 'sub': return left - right; \
+                 case 'mul': return left * right; default: return (left ?? 0) + {n}; }} }}\n\
+                 let acc{n} = 0; for (let i = 0; i < 4; i++) {{ acc{n} += (i * {n}) & 255; }}\n"
+            );
+            out.push_str(&unit);
+            n += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn dense_14mib_script_parses_with_4gib_budget_and_fails_with_default() {
+        const MIB: usize = 1024 * 1024;
+        let source = dense_script(14 * MIB);
+        assert!(
+            source.len() >= 14 * MIB && source.len() < 14 * MIB + 2048,
+            "generated source must be 14 MiB rounded up to one unit, got {}",
+            source.len()
+        );
+        let err = parse_with_budget(&source, MAX_AST_BYTES)
+            .expect_err("14 MiB dense source must exceed the 256 MiB default budget");
+        assert!(
+            err.starts_with("RangeError: JavaScript AST memory limit exceeded"),
+            "expected the AST budget RangeError, got: {err}"
+        );
+        assert!(!err.contains("SyntaxError:"), "unexpected SyntaxError prefix: {err}");
+        let budget = ast_budget_for_memory_limit(4 * 1024 * 1024 * 1024);
+        assert_eq!(budget, MAX_AST_BUDGET_CAP);
+        let parsed = parse_with_budget(&source, budget)
+            .expect("14 MiB dense source must parse with the 4 GiB tab budget");
+        assert!(!parsed.is_empty());
+        drop(parsed);
     }
 }

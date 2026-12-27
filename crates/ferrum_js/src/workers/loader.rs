@@ -25,6 +25,7 @@ pub(super) struct Init {
     pub source: String,
     pub transfer_id: u64,
     pub started_at: Instant,
+    pub ast_budget: usize,
     failure: Option<String>,
 }
 fn option(
@@ -148,6 +149,7 @@ impl Init {
             source: text,
             transfer_id,
             started_at,
+            ast_budget: rt.current_ast_budget(),
             failure,
         })
     }
@@ -300,8 +302,9 @@ pub(super) fn import_scripts(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Re
             .checked_sub(text.len())
             .ok_or_else(|| throw_dom_exception(rt, 22, "QuotaExceededError"))?;
         let imported_url = response.final_url.to_string();
+        let budget = rt.current_ast_budget();
         let (code, origin) =
-            crate::parser::parse_script_with_origin(&text, Some(&imported_url))
+            crate::parser::parse_script_with_budget(&text, Some(&imported_url), budget)
                 .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
         if !response.origin_tainted {
             rt.bind_profile_source(&origin, 1, 1);

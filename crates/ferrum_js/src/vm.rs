@@ -97,7 +97,7 @@ pub(crate) mod array;
 use crate::ast::*;
 #[cfg(test)]
 use crate::parser::parse_script;
-use crate::parser::{parse_script_with_origin, PreParsedScript};
+use crate::parser::{MAX_AST_BYTES, parse_script_with_budget, PreParsedScript};
 use crate::value::*;
 use ferrum_html::{Document, NodeId};
 use ferrum_image::ImageResource;
@@ -446,6 +446,10 @@ pub struct JsRuntime {
     /// Embedder-provided parser pool for background module pre-parse jobs.
     /// When unset, module sources parse on the document thread as before.
     pub(crate) module_preparse_pool: Option<crate::vm::modules::ModuleParsePool>,
+    /// Per-script AST memory budget. Tabs derive it from the renderer memory
+    /// limit via [`crate::parser::ast_budget_for_memory_limit`]; standalone
+    /// embedders keep the [`MAX_AST_BYTES`] default.
+    pub(crate) ast_budget: usize,
     pub focused_node: Option<NodeId>,
     pub focus_changed: bool,
     /// Last visual X-goal for Up/Down caret movement inside an editing host.
@@ -973,6 +977,7 @@ impl JsRuntime {
             navigator_languages_obj: None,
             csp: None,
             module_preparse_pool: None,
+            ast_budget: MAX_AST_BYTES,
             scripting_enabled: true,
             step_budget: 1_500_000,
             granted_catch_grace: false,
@@ -2168,6 +2173,39 @@ impl JsRuntime {
     /// module sources parse on the document thread as before.
     pub fn set_module_preparse_pool(&mut self, pool: crate::vm::modules::ModuleParsePool) {
         self.module_preparse_pool = Some(pool);
+    }
+
+    /// Sets the per-script AST budget for this runtime. Each tab derives it
+    /// from its renderer memory limit (`ferrum_js::parser::ast_budget_for_memory_limit`);
+    /// the default is [`MAX_AST_BYTES`]. The budget applies to every classic
+    /// script, `eval`, `new Function` and ES module parsed by this runtime and
+    /// is inherited by nested parses via the active script origin.
+    pub fn set_ast_budget(&mut self, budget: usize) {
+        self.ast_budget = budget;
+    }
+
+    /// Returns the per-script AST budget currently configured on this runtime.
+    pub fn ast_budget(&self) -> usize {
+        self.ast_budget
+    }
+
+    /// Returns the AST budget of the innermost active script/eval/function
+    /// frame (`ScriptOrigin` recorded by the outer parser), or the runtime
+    /// default when no parsed frame is active.
+    pub(crate) fn current_ast_budget(&self) -> usize {
+        for frame in self.active_calls.iter().rev() {
+            if let Some(origin) = frame.origin.as_deref() {
+                return origin.ast_budget();
+            }
+            if let Some(id) = frame.fn_obj
+                && let Some(obj) = self.heap.get(id.0)
+                && let ObjectKind::Function(JsFunction::User { ast, .. }) = &obj.kind
+                && let Some(src) = &ast.source
+            {
+                return src.origin.ast_budget();
+            }
+        }
+        self.ast_budget
     }
 
     /// Updates the set of live host-managed named windows reachable in this
@@ -4256,7 +4294,8 @@ impl JsRuntime {
                 (!fallback_url.is_empty()).then_some(fallback_url.as_str())
             }
         };
-        let (stmts, origin) = match parse_script_with_origin(source, effective_url) {
+        let (stmts, origin) = match parse_script_with_budget(source, effective_url, self.ast_budget)
+        {
             Ok(s) => s,
             Err(e) => {
                 self.log_script_compile_error(&e);
@@ -4277,7 +4316,7 @@ impl JsRuntime {
         self.ident_cache.clear();
         let src = format!("(function(event) {{ {code}\n}})");
         let default_url = self.current_default_script_url();
-        let (stmts, _) = match parse_script_with_origin(&src, Some(&default_url)) {
+        let (stmts, _) = match parse_script_with_budget(&src, Some(&default_url), self.ast_budget) {
             Ok(s) => s,
             Err(e) => {
                 self.log_script_compile_error(&e);
