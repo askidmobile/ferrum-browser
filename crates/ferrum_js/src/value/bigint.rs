@@ -107,6 +107,17 @@ fn shr(a: &[u32], n: usize) -> Vec<u32> {
 }
 
 impl BigInt {
+    /// Canonical `(negative, little-endian limbs)` view for the AST wire codec.
+    pub(crate) fn wire_limbs(&self) -> (bool, &[u32]) {
+        (self.negative, self.words.as_slice())
+    }
+
+    /// Rebuilds a BigInt from wire limbs with the same canonicalisation and
+    /// size bound as every parser-produced value (`negative && !zero`, trimmed).
+    pub(crate) fn from_wire_limbs(negative: bool, words: Vec<u32>) -> Fallible<Self> {
+        Self::checked(negative, words)
+    }
+
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
         // Arc header + Vec<u32> struct + limb backing capacity + allocator overhead.
         64usize.saturating_add(self.words.capacity().saturating_mul(std::mem::size_of::<u32>()))

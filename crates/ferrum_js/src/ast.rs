@@ -440,6 +440,65 @@ impl ScriptOrigin {
         self.scope_budget.load(Ordering::Relaxed)
     }
 
+    /// Explicit URL stored in the origin (before the `sourceURL` pragma wins),
+    /// exposed for the AST wire codec.
+    pub(crate) fn wire_url(&self) -> Option<Arc<str>> {
+        self.url.get().cloned()
+    }
+
+    /// Lexer-recorded `sourceURL` pragma value, exposed for the AST wire codec.
+    pub(crate) fn wire_pragma(&self) -> Option<Arc<str>> {
+        self.pragma.get().cloned()
+    }
+
+    /// Parent origin of a template-interpolation subslice, exposed for the
+    /// AST wire codec.
+    pub(crate) fn wire_url_parent(&self) -> Option<Arc<ScriptOrigin>> {
+        self.url_parent.clone()
+    }
+
+    /// Byte offset of a template-interpolation subslice in its parent origin.
+    pub(crate) fn wire_parent_byte_offset(&self) -> u32 {
+        self.parent_byte_offset
+    }
+
+    /// AST budget recorded on this origin.
+    pub(crate) fn wire_scope_budget(&self) -> usize {
+        self.scope_budget.load(Ordering::Relaxed)
+    }
+
+    /// Rebuilds an origin from the exact cold fields serialized by the AST wire
+    /// codec. Runtime profile and lazy line/offset caches start empty, as in a
+    /// fresh parse or a cold clone.
+    pub(crate) fn from_wire(
+        text: Arc<str>,
+        url: Option<Arc<str>>,
+        pragma: Option<Arc<str>>,
+        url_parent: Option<Arc<ScriptOrigin>>,
+        parent_byte_offset: u32,
+        scope_budget: usize,
+    ) -> Arc<Self> {
+        let url_lock = std::sync::OnceLock::new();
+        if let Some(value) = url {
+            let _ = url_lock.set(value);
+        }
+        let pragma_lock = std::sync::OnceLock::new();
+        if let Some(value) = pragma {
+            let _ = pragma_lock.set(value);
+        }
+        Arc::new(Self {
+            text,
+            url: url_lock,
+            profile: std::sync::OnceLock::new(),
+            pragma: pragma_lock,
+            url_parent,
+            parent_byte_offset,
+            resolved_base: std::sync::OnceLock::new(),
+            line_table: std::sync::OnceLock::new(),
+            scope_budget: AtomicUsize::new(scope_budget),
+        })
+    }
+
     /// Binds a lexer-recorded `sourceURL` pragma (bounded, control characters removed).
     pub fn set_pragma_url(&self, raw: &str) {
         if self.url_parent.is_some() {
