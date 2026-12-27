@@ -9,7 +9,7 @@
 
 - `crates/ferrum_js/src/vm.rs`: `deliver_selectionchange` выходит до дренажа микрозадач, если очередь `selectionchange` пуста; тик без задач `selectionchange` больше не расходует дополнительный срез микрозадач, а при наличии задачи микрозадачи по-прежнему выполняются до события. Регрессионные unit-тесты в `crates/ferrum_js/src/vm/checkpoints.rs`: длинная цепочка микрозадач отдаёт управление по одной работе за тик без задач `selectionchange`, а с задачей событие приходит после микрозадач.
 - `tests/resource_cache_reuse.rs`: `wait_for_stats` в сценариях, проверяющих `entries`, теперь ждёт сами записи (счётчики миссов растут при lookup до сохранения артефакта воркером); проверяемое свойство не ослаблено.
-- Прогон: координатор дополнит.
+- Прогон (79a12a1, дерево с `main` `a516894`): `cargo check --workspace --locked` — чисто; `cargo test -p ferrum_js --locked --lib` — 421/421; `--test js_scheduling` — 24/24 в трёх прогонах; `--test js_selection_and_character_data` — 20/20; `--test content_editable` — 43/43; `--test resource_cache_reuse` — 4/4 в пяти прогонах. Без раннего выхода новый unit-тест падает (`completed` = 3 уже на втором тике). Полный `cargo test --workspace` под параллельной нагрузкой — после слияния текущей волны.
 
 ### Кодеки изображений и шрифтов для L2-кэша (T030-2a)
 
