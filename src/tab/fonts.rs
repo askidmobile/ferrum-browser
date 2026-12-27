@@ -68,6 +68,10 @@ pub(super) fn decode_cached(
 }
 
 impl FontSet {
+    /// Approximate byte footprint of loaded web fonts (accounted at decode time).
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.bytes
+    }
     /// Drops in-flight `Loading` entries while preserving already-decoded
     /// `Ready` web fonts across visual mirror re-snapshots.
     pub(super) fn retain_ready(&mut self) {

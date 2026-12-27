@@ -78,7 +78,7 @@ pub struct CacheStats {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum CacheKind {
+pub enum CacheKind {
     Image,
     Style,
     Font,
@@ -87,7 +87,7 @@ enum CacheKind {
 }
 
 impl CacheKind {
-    fn slot(self) -> usize {
+    pub(crate) fn slot(self) -> usize {
         match self {
             Self::Image => 0,
             Self::Style => 1,
@@ -101,11 +101,11 @@ impl CacheKind {
 /// Vary-selected representation; inline scripts key on `{document_url}#inline-N`
 /// plus their content digest, so several inline blocks coexist.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
-    scope: u64,
-    kind: CacheKind,
-    url: String,
-    variant: [u8; 16],
+pub(crate) struct Key {
+    pub(crate) scope: u64,
+    pub(crate) kind: CacheKind,
+    pub(crate) url: String,
+    pub(crate) variant: [u8; 16],
 }
 
 #[derive(Clone)]
@@ -163,17 +163,127 @@ fn lock_store() -> MutexGuard<'static, Store> {
     global().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-static NEXT_TEMP_SCOPE: AtomicU64 = AtomicU64::new(1);
+/// High bit reserved for ephemeral opaque contexts (never a profile scope).
+/// The host issues each document process a unique base in the ephemeral
+/// range: `EPHEMERAL_FLAG | (index << 32)`; the renderer derives per-context
+/// scopes as `base | offset`. The legacy `(1<<63)|n` layout is block 0,
+/// which the host allocator never issues (`index` starts at 1), so ranges of
+/// different processes never intersect.
+pub(crate) const EPHEMERAL_FLAG: u64 = 1 << 63;
+/// Low 32 bits of an ephemeral scope hold an offset inside the process base.
+const EPHEMERAL_OFFSET_BITS: u32 = 32;
+const EPHEMERAL_OFFSET_MASK: u64 = (1u64 << EPHEMERAL_OFFSET_BITS) - 1;
+const EPHEMERAL_BASE_MASK: u64 = !EPHEMERAL_OFFSET_MASK;
+const EPHEMERAL_INDEX_BITS_MASK: u64 = ((1u64 << 31) - 1) << EPHEMERAL_OFFSET_BITS;
 
-/// Scope id that is never shared with a profile or another ephemeral context.
-pub fn ephemeral_scope() -> u64 {
-    (1u64 << 63) | NEXT_TEMP_SCOPE.fetch_add(1, Ordering::Relaxed)
+/// Whether `scope` is a host-issued ephemeral base: high bit set, offset
+/// bits cleared, and a non-zero block index (block 0 is the legacy layout).
+pub(crate) fn is_ephemeral_base(base: u64) -> bool {
+    base & EPHEMERAL_FLAG != 0
+        && base & EPHEMERAL_OFFSET_MASK == 0
+        && base & EPHEMERAL_INDEX_BITS_MASK != 0
+}
+
+/// The host-issued base part of an ephemeral scope (low offset bits dropped).
+pub(crate) fn ephemeral_base_part(scope: u64) -> u64 {
+    scope & EPHEMERAL_BASE_MASK
+}
+
+/// Builds an ephemeral base for host allocator index `index`. Returns `None`
+/// for index 0/modulo wrap so block 0 (the legacy `(1<<63)|n` layout) is
+/// never issued as a range.
+pub(crate) fn ephemeral_base_for_index(index: u64) -> Option<u64> {
+    let index = index & ((1u64 << 31) - 1);
+    (index != 0).then(|| EPHEMERAL_FLAG | (index << EPHEMERAL_OFFSET_BITS))
+}
+
+static INSTALLED_EPHEMERAL_BASE: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_EPHEMERAL_BASE: AtomicU64 = AtomicU64::new(0);
+static EPHEMERAL_OFFSETS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+
+/// Installs the host-issued base this renderer process derives ephemeral
+/// scopes from (`Init::ephemeral_scope_base`). Rejects a value outside the
+/// ephemeral base layout so a bad frame cannot turn an ephemeral scope into
+/// a profile scope.
+pub(crate) fn set_ephemeral_scope_base(base: u64) -> bool {
+    if !is_ephemeral_base(base) {
+        return false;
+    }
+    INSTALLED_EPHEMERAL_BASE.store(base, Ordering::Relaxed);
+    true
+}
+
+/// Base installed from `Init` in a renderer process, if any.
+pub(crate) fn installed_ephemeral_base() -> Option<u64> {
+    let base = INSTALLED_EPHEMERAL_BASE.load(Ordering::Relaxed);
+    (base != 0).then_some(base)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_ephemeral_scope_base() {
+    INSTALLED_EPHEMERAL_BASE.store(0, Ordering::Relaxed);
+}
+
+fn next_ephemeral_offset(base: u64) -> u64 {
+    let offsets = EPHEMERAL_OFFSETS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = offsets.lock().unwrap_or_else(|e| e.into_inner());
+    let next = map.entry(base).or_insert(0);
+    loop {
+        *next = next.wrapping_add(1);
+        let offset = *next & EPHEMERAL_OFFSET_MASK;
+        if offset != 0 {
+            return offset;
+        }
+    }
+}
+
+/// Scope id inside the host-issued `base` range. Scopes of different bases
+/// never collide because base ranges are disjoint and offsets are unique per
+/// base within the owning process. A caller without a base (0) gets a scope
+/// from the process fallback base, never from the `Init`-installed base of a
+/// different owner.
+pub(crate) fn ephemeral_scope_for(base: u64) -> u64 {
+    let base = if is_ephemeral_base(base) {
+        base
+    } else {
+        fallback_ephemeral_base()
+    };
+    base | next_ephemeral_offset(base)
+}
+
+fn fallback_ephemeral_base() -> u64 {
+    let mut base = FALLBACK_EPHEMERAL_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        let fresh = crate::resource_cache_host::allocate_ephemeral_scope_base(0);
+        match FALLBACK_EPHEMERAL_BASE.compare_exchange(
+            0,
+            fresh,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => base = fresh,
+            Err(existing) => base = existing,
+        }
+    }
+    base
 }
 
 /// Whether `scope` belongs to an ephemeral opaque context rather than a
 /// profile. Ephemeral scopes are owned by one tab tree and released with it.
 pub(crate) fn is_ephemeral_scope(scope: u64) -> bool {
     scope >> 63 == 1
+}
+
+/// Scope id that is never shared with a profile or another ephemeral context.
+/// In a renderer process it derives from the base installed by
+/// [`set_ephemeral_scope_base`]; elsewhere it uses a lazily allocated
+/// host base for this process.
+pub fn ephemeral_scope() -> u64 {
+    let base = match installed_ephemeral_base() {
+        Some(base) => base,
+        None => fallback_ephemeral_base(),
+    };
+    ephemeral_scope_for(base)
 }
 
 /// Releases ephemeral scopes in `retired` that no surviving tab references
@@ -1563,6 +1673,47 @@ mod tests {
         assert_eq!(stats_for_scope(retired).entries, 0);
         clear_scope(profile);
         clear_scope(live);
+    }
+
+    #[test]
+    fn installed_init_base_derives_unique_scopes_without_process_collisions() {
+        let _guard = exclusive();
+        // Two independent document processes get distinct host-issued bases,
+        // as after Init in two renderer processes; `ephemeral_scope_for` must
+        // yield B|1, B|2 within each base and never collide across bases.
+        let base_a = crate::resource_cache_host::allocate_ephemeral_scope_base(0);
+        let base_b = crate::resource_cache_host::allocate_ephemeral_scope_base(0);
+        assert_ne!(base_a, base_b);
+        assert!(is_ephemeral_base(base_a));
+        assert!(is_ephemeral_base(base_b));
+        let a1 = ephemeral_scope_for(base_a);
+        let a2 = ephemeral_scope_for(base_a);
+        let b1 = ephemeral_scope_for(base_b);
+        let b2 = ephemeral_scope_for(base_b);
+        assert_eq!(a1, base_a | 1);
+        assert_eq!(a2, base_a | 2);
+        assert_eq!(b1, base_b | 1);
+        assert_eq!(b2, base_b | 2);
+        assert_ne!(a1, b1);
+        assert_ne!(a2, b2);
+        assert_ne!(a1, a2);
+        assert_ne!(b1, b2);
+        // The legacy layout `(1<<63)|1` is not reached by any of them.
+        assert_ne!(a1, (1u64 << 63) | 1);
+        assert_ne!(b1, (1u64 << 63) | 1);
+        clear_scope(a1);
+        clear_scope(a2);
+        clear_scope(b1);
+        clear_scope(b2);
+        // `set_ephemeral_scope_base` installs the Init base for this process
+        // and `ephemeral_scope()` derives B|1, B|2 from it.
+        let base_c = crate::resource_cache_host::allocate_ephemeral_scope_base(0);
+        assert!(set_ephemeral_scope_base(base_c));
+        assert_eq!(ephemeral_scope(), base_c | 1);
+        assert_eq!(ephemeral_scope(), base_c | 2);
+        assert!(!set_ephemeral_scope_base(0));
+        assert!(!set_ephemeral_scope_base(42));
+        clear_ephemeral_scope_base();
     }
 
     #[test]

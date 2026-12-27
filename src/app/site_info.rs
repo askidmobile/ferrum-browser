@@ -142,11 +142,13 @@ fn apply_site_removal(
             let cookies = http.cookies.clear_scope(target);
             http.client_hints.clear_scope(target);
             crate::resource_cache::clear_origin(cache_scope, target);
+            crate::resource_cache_host::clear_origin(cache_scope, target);
             let stored = clear(target);
             cookies && stored
         }
         Removal::Cache => {
             crate::resource_cache::clear_origin(cache_scope, target);
+            crate::resource_cache_host::clear_origin(cache_scope, target);
             if target.domain().is_none() {
                 http.http3.clear()
             }

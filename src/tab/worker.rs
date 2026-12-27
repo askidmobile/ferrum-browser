@@ -2099,6 +2099,15 @@ impl Client {
             tab.title = status.title;
             tab.window_name = status.window_name;
             tab.nav_generation = status.generation;
+            // The worker-thread renderer may restore a parked document from
+            // its in-process page cache and publish an older generation. Keep
+            // this shell's allocator above every generation already published
+            // by the renderer. The Windows process renderer never serves that
+            // cache (one fresh process per document), so this is a safety
+            // high-water mark for threaded tabs only.
+            tab.next_document_generation = tab
+                .next_document_generation
+                .max(status.generation.wrapping_add(1));
             tab.url = status.url;
             tab.resolve_base_url = status.base;
             tab.tls_info = status.tls;
@@ -3212,9 +3221,14 @@ impl Tab {
     ) -> Self {
         let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        // A top-level tab owns its ephemeral base range in the UI process;
+        // the same base goes to the renderer document process and threaded
+        // renderer, so opaque contexts of the tab never collide with others.
+        shell.ensure_ephemeral_base();
         if popup.sandbox.is_some_and(|sb| !sb.allow_same_origin) {
             // Opaque sandbox: isolate this tab's processed-resource cache.
-            shell.resource_cache_scope = crate::resource_cache::ephemeral_scope();
+            shell.resource_cache_scope =
+                crate::resource_cache::ephemeral_scope_for(shell.ephemeral_scope_base);
         }
         if let Some(session) = session_storage {
             shell.session_storage = session;
@@ -3242,12 +3256,19 @@ impl Tab {
         let pipe = Pipe::with_waker(view, ui_wake);
         let mut profile = store.for_tab();
         profile.resource_cache_scope = shell.resource_cache_scope;
+        profile.ephemeral_scope_base = shell.ephemeral_scope_base;
+        profile.ephemeral_owner = shell.ephemeral_owner();
         let target = url.clone();
         let endpoint = pipe.clone();
         let task = thread::Builder::new()
             .name(format!("Ferrum tab {id}"))
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
+                // Windows desktop production uses one AppContainer process
+                // per document. That path does not use the in-process page
+                // cache; its cross-document history always reloads through
+                // the host history broker. Address-bar navigation and reload
+                // replace the child without dispatching pagehide.
                 #[cfg(windows)]
                 if process::enabled() {
                     process::start(

@@ -147,6 +147,11 @@ pub struct BrowserStorage {
     shared: shared::Profile,
     /// Isolates processed-resource cache entries between profiles/sessions.
     pub(crate) resource_cache_scope: u64,
+    /// Host-issued ephemeral base range for the owning tab (0 in the UI
+    /// process until a tab is created; set for the renderer's tab copy).
+    pub(crate) ephemeral_scope_base: u64,
+    /// UI-process token owning this tab's ephemeral cache ranges.
+    pub(crate) ephemeral_owner: u64,
 }
 
 impl Default for BrowserStorage {
@@ -184,6 +189,8 @@ impl BrowserStorage {
             replica: false,
             shared: Default::default(),
             resource_cache_scope: next_resource_cache_scope(),
+            ephemeral_scope_base: 0,
+            ephemeral_owner: 0,
         }
     }
 
@@ -268,6 +275,8 @@ impl BrowserStorage {
             replica: false,
             shared: Default::default(),
             resource_cache_scope: next_resource_cache_scope(),
+            ephemeral_scope_base: 0,
+            ephemeral_owner: 0,
             bookmarks,
             history,
             downloads,
