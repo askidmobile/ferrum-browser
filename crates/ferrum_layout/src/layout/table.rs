@@ -2264,6 +2264,65 @@ mod tests {
     }
 
     #[test]
+    fn fixed_layout_col_and_first_row_width_conflicts_match_chrome() {
+        // Chrome 159 reference widths (probe `table_fixed_probe.py`,
+        // `out-table-fixed.txt`): 400px `table-layout:fixed`, `border-spacing:0`,
+        // default 1px cell padding. A first-row percentage cell overrides a
+        // percentage `<col>` (t1), a length `<col>` wins over a cell (t2/t6), a
+        // percentage `<col>` wins over a length cell (t3), and all-zero
+        // percentage columns split the remainder in equal shares (t4).
+        check(
+            r#"<!doctype html><body style="margin:0;width:800px;font:16px monospace">
+            <table id="t1" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:25%"><col><tr><td id="t1a" style="width:75%">a</td><td id="t1b">b</td></tr></table>
+            <table id="t2" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:100px"><col><tr><td id="t2a" style="width:75%">a</td><td id="t2b">b</td></tr></table>
+            <table id="t3" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:25%"><col><tr><td id="t3a" style="width:300px">a</td><td id="t3b">b</td></tr></table>
+            <table id="t4" style="table-layout:fixed;width:400px;border-spacing:0"><tr><td id="t4a" style="width:0%">a</td><td id="t4b" style="width:0%">b</td><td id="t4c" style="width:0%">c</td></tr></table>
+            <table id="t4b" style="table-layout:fixed;width:400px;border-spacing:0"><tr><td id="t4ba" style="width:0%">a</td><td id="t4bb" style="width:50%">b</td><td id="t4bc" style="width:0%">c</td></tr></table>
+            <table id="t5" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:25%"><col style="width:25%"><col><tr><td id="t5a">a</td><td id="t5b">b</td><td id="t5c">c</td></tr></table>
+            <table id="t6" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:50%"><col><tr><td id="t6a" style="width:100px">a</td><td id="t6b" style="width:200px">b</td></tr></table>
+            <table id="t7" style="table-layout:fixed;width:400px;border-spacing:0"><tr><td id="t7a" style="width:25%">a</td><td id="t7b" style="width:75%">b</td><td id="t7c">c</td></tr></table>
+            <table id="t8" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:0%"><col><tr><td id="t8a" style="width:100px">a</td><td id="t8b">b</td></tr></table>
+            <table id="t9" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:25%"><col><tr><td id="t9a" colspan="2" style="width:100%">a</td></tr><tr><td id="t9b">b</td><td id="t9c">c</td></tr></table>
+            </body>"#,
+            |b| {
+                let close = |got: f32, want: f32, what: &str| {
+                    assert!(
+                        (got - want).abs() < 0.2,
+                        "{what}: got {got}, want {want}"
+                    );
+                };
+                close(b("t1a").width, 302., "t1 percent cell over percent col");
+                close(b("t1b").width, 98., "t1 auto cell");
+                close(b("t2a").width, 100., "t2 length col over percent cell");
+                close(b("t2b").width, 300., "t2 auto cell");
+                close(b("t3a").width, 100., "t3 percent col over length cell");
+                close(b("t3b").width, 300., "t3 auto cell");
+                close(b("t4a").width, 133.33, "t4 first zero percent");
+                close(b("t4b").width, 133.33, "t4 second zero percent");
+                close(b("t4c").width, 133.33, "t4 third zero percent");
+                close(b("t4ba").width, 3.88, "t4b zero percent");
+                close(b("t4bb").width, 392.22, "t4b scaled half");
+                close(b("t4bc").width, 3.88, "t4b trailing zero percent");
+                close(b("t5a").width, 100., "t5 first quarter col");
+                close(b("t5b").width, 100., "t5 second quarter col");
+                close(b("t5c").width, 200., "t5 auto column");
+                close(b("t6a").width, 198., "t6 half col");
+                close(b("t6b").width, 202., "t6 length cell");
+                // t7's auto column gets no leftover in Chrome (1/64px cell,
+                // narrower than its padding); only the two percentage cells
+                // are compared here.
+                close(b("t7a").width, 100.98, "t7 quarter cell");
+                close(b("t7b").width, 299., "t7 three-quarter cell");
+                close(b("t8a").width, 102., "t8 length cell under zero col");
+                close(b("t8b").width, 298., "t8 auto cell");
+                close(b("t9a").width, 400., "t9 spanning full-width cell");
+                close(b("t9b").width, 133.33, "t9 first spanned column");
+                close(b("t9c").width, 266.67, "t9 second spanned column");
+            },
+        );
+    }
+
+    #[test]
     fn column_groups_border_spacing_padding_and_rtl_match_chrome() {
         // Chrome 159 reference widths (probe 15/16).
         check(
