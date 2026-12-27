@@ -98,9 +98,9 @@ pub use web_apis::{
     is_js_mime_essence_exact, script_source_attr, wrap_dom_node,
 };
 pub use editing::{
-    ClipboardCopyResult, ClipboardPasteResult, clipboard_copy_event, clipboard_default_cut,
-    clipboard_default_paste, clipboard_input_transfer, clipboard_paste_action,
-    clipboard_paste_event,
+    ClipboardCopyResult, ClipboardCutTarget, ClipboardPasteResult, clipboard_copy_event,
+    clipboard_default_cut, clipboard_default_cut_for, clipboard_default_paste,
+    clipboard_input_transfer, clipboard_paste_action, clipboard_paste_event,
 };
 
 /// Active execution backend for compiled numeric-loop bytecode.

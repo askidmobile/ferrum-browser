@@ -1,7 +1,9 @@
 //! T-008c2: ClipboardEvent/DataTransfer and Document.execCommand support.
+mod common;
 use ferrum_browser::app::BrowserApp;
+use ferrum_browser::storage::BrowserStorage;
 use ferrum_html::parse_html;
-use ferrum_js::{JsRuntime, clipboard_copy_event, clipboard_paste_action};
+use ferrum_js::{DomEventInit, JsRuntime, clipboard_copy_event, clipboard_paste_action, dispatch_dom_event};
 use ferrum_net::{HttpClient, Url};
 use ferrum_platform::ipc::{Peer, Service, Wire};
 use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
@@ -34,8 +36,35 @@ fn eval_block(rt: &mut JsRuntime, body: &str) -> String {
     eval(rt, &source)
 }
 
-fn clipboard_client(
+/// Dispatches a keydown the way the embedder does for real input.
+/// `allow_clipboard` mirrors the host-side Permissions-Policy decision.
+fn keydown(rt: &mut JsRuntime, key: &str, key_code: u32, allow_clipboard: bool) {
+    let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
+    let _ = dispatch_dom_event(
+        rt,
+        Some(target),
+        DomEventInit {
+            event_type: "keydown".into(),
+            key: key.into(),
+            code: format!("Key{}", key.to_ascii_uppercase()),
+            key_code,
+            ctrl_key: true,
+            bubbles: true,
+            cancelable: true,
+            allow_clipboard,
+            ..Default::default()
+        },
+    );
+}
+
+/// Mirrors a trusted Ctrl+<key> shortcut (e.g. Ctrl+V for paste).
+fn trusted_keydown(rt: &mut JsRuntime, key: &str, key_code: u32) {
+    keydown(rt, key, key_code, true);
+}
+
+fn clipboard_client_with(
     read_reply: Option<String>,
+    accept_write: bool,
 ) -> (HttpClient, Arc<Mutex<Vec<Option<String>>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -45,7 +74,8 @@ fn clipboard_client(
         assert_eq!(document, 71);
         log2.lock().unwrap().push(text.clone());
         let answer = match text {
-            Some(_) => Some(String::new()),
+            Some(_) if accept_write => Some(String::new()),
+            Some(_) => None,
             None => read_reply.clone(),
         };
         answer.encode()
@@ -54,11 +84,25 @@ fn clipboard_client(
     (client, log)
 }
 
+fn clipboard_client(
+    read_reply: Option<String>,
+) -> (HttpClient, Arc<Mutex<Vec<Option<String>>>>) {
+    clipboard_client_with(read_reply, true)
+}
+
 fn install_clipboard_peer(
     rt: &mut JsRuntime,
     read_reply: Option<String>,
 ) -> Arc<Mutex<Vec<Option<String>>>> {
-    let (mut client, log) = clipboard_client(read_reply);
+    install_clipboard_peer_with(rt, read_reply, true)
+}
+
+fn install_clipboard_peer_with(
+    rt: &mut JsRuntime,
+    read_reply: Option<String>,
+    accept_write: bool,
+) -> Arc<Mutex<Vec<Option<String>>>> {
+    let (mut client, log) = clipboard_client_with(read_reply, accept_write);
     rt.http_client.renderer = client.renderer.take();
     log
 }
@@ -570,15 +614,6 @@ fn exec_command_copy_cut_paste_use_authorized_clipboard_ipc() {
     let mut rt = runtime(
         r#"<!doctype html><body>
         <input id="field" value="hello world">
-        <script>
-          window.log = [];
-          window.field = document.getElementById('field');
-          field.addEventListener('copy', e => log.push('copy:' + e.isTrusted + ':' + e.clipboardData.getData('text/plain')));
-          field.addEventListener('cut', e => log.push('cut:' + e.isTrusted + ':' + e.clipboardData.getData('text/plain')));
-          field.addEventListener('paste', e => log.push('paste:' + e.isTrusted + ':' + e.clipboardData.getData('text/plain')));
-          field.addEventListener('beforeinput', e => log.push('b:' + e.inputType + ':' + e.data + ':' + (e.dataTransfer ? e.dataTransfer.getData('text/plain') : 'null')));
-          field.addEventListener('input', e => log.push('i:' + e.inputType + ':' + e.data + ':' + (e.dataTransfer ? e.dataTransfer.getData('text/plain') : 'null')));
-        </script>
         </body>"#,
     );
     let writes = install_clipboard_peer(&mut rt, Some("PASTED".to_owned()));
@@ -592,23 +627,27 @@ fn exec_command_copy_cut_paste_use_authorized_clipboard_ipc() {
         field.addEventListener('paste', e => log.push('paste:' + e.isTrusted + ':' + e.clipboardData.getData('text/plain')));
         field.addEventListener('beforeinput', e => log.push('b:' + e.inputType + ':' + e.data + ':' + (e.dataTransfer ? e.dataTransfer.getData('text/plain') : 'null')));
         field.addEventListener('input', e => log.push('i:' + e.inputType + ':' + e.data + ':' + (e.dataTransfer ? e.dataTransfer.getData('text/plain') : 'null')));
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'v') window.lastPaste = document.execCommand('paste');
+        });
         "#,
     );
 
-    // Without transient activation/secure shortcut the command is refused.
+    // Without activation or a trusted shortcut the commands are refused.
     assert_eq!(
         eval(
             &mut rt,
             r#"
             field.focus();
             field.setSelectionRange(0, 5);
-            document.execCommand('copy') + '|' + document.execCommand('paste');
+            document.execCommand('copy') + '|' + document.execCommand('cut') + '|' + document.execCommand('paste');
             "#,
         ),
-        "false|false"
+        "false|false|false"
     );
     assert!(writes.lock().unwrap().is_empty());
 
+    // A click's transient activation permits one write and is spent by it.
     rt.note_user_input();
     assert_eq!(
         eval(
@@ -616,15 +655,23 @@ fn exec_command_copy_cut_paste_use_authorized_clipboard_ipc() {
             r#"
             field.setSelectionRange(0, 5);
             const copy = document.execCommand('copy');
-            field.setSelectionRange(0, 5);
-            copy + '|' + field.value;
+            const second = document.execCommand('copy');
+            copy + '|' + second + '|' + field.value;
             "#,
         ),
-        "true|hello world"
+        "true|false|hello world"
     );
     assert_eq!(*writes.lock().unwrap(), vec![Some("hello".to_owned())]);
 
-    // Paste reads the clipboard IPC and inserts text with beforeinput/input.
+    // A fresh click activation still does not authorize reading: paste is
+    // refused until the trusted paste shortcut is dispatched.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('paste')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "hello world");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    // Trusted Ctrl+V authorizes one synchronous paste which reads the
+    // clipboard IPC and inserts text with beforeinput/input.
     eval(
         &mut rt,
         r#"
@@ -632,17 +679,22 @@ fn exec_command_copy_cut_paste_use_authorized_clipboard_ipc() {
         field.value = '';
         field.focus();
         field.setSelectionRange(0, 0);
+        window.lastPaste = null;
         "#,
     );
-    assert_eq!(eval(&mut rt, "document.execCommand('paste')"), "true");
+    trusted_keydown(&mut rt, "v", 86);
+    assert_eq!(eval(&mut rt, "lastPaste"), "true");
     assert_eq!(eval(&mut rt, "field.value"), "PASTED");
     assert_eq!(
         eval(&mut rt, "log.join('|')"),
         "paste:true:PASTED|b:insertFromPaste:PASTED:PASTED|i:insertFromPaste:PASTED:PASTED"
     );
     assert_eq!(writes.lock().unwrap().last().unwrap(), &None);
+    // The paste grant is one-shot.
+    assert_eq!(eval(&mut rt, "document.execCommand('paste')"), "false");
 
     // A copy handler may replace the clipboard payload.
+    rt.note_user_input();
     eval(
         &mut rt,
         r#"
@@ -660,7 +712,8 @@ fn exec_command_copy_cut_paste_use_authorized_clipboard_ipc() {
     assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "true");
     assert_eq!(writes.lock().unwrap().last().unwrap().as_deref(), Some("CUSTOM"));
 
-    // Cut deletes the selection after a non-canceled cut event.
+    // Cut writes the payload and only then deletes the selection.
+    rt.note_user_input();
     eval(
         &mut rt,
         r#"
@@ -685,13 +738,16 @@ fn exec_command_copy_cut_paste_use_authorized_clipboard_ipc() {
         log = [];
         field.value = '';
         field.focus();
+        field.setSelectionRange(0, 0);
+        window.lastPaste = null;
         field.addEventListener('paste', e => {
             log.push('blocked');
             e.preventDefault();
         }, { once: true });
         "#,
     );
-    assert_eq!(eval(&mut rt, "document.execCommand('paste')"), "true");
+    trusted_keydown(&mut rt, "v", 86);
+    assert_eq!(eval(&mut rt, "lastPaste"), "true");
     assert_eq!(eval(&mut rt, "field.value"), "");
     assert_eq!(eval(&mut rt, "log.join('|')"), "paste:true:PASTED|blocked");
 
@@ -708,6 +764,67 @@ fn exec_command_copy_cut_paste_use_authorized_clipboard_ipc() {
         "pending"
     );
     assert_eq!(eval(&mut rt, "state"), "NotAllowedError");
+
+    // Ctrl+C + writeText + execCommand('copy') must not issue a second IPC
+    // write; the pending writeText promise is rejected with NotAllowedError.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.pendingState = 'pending';
+        window.copyResults = [];
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'c') {
+            e.preventDefault();
+            navigator.clipboard.writeText('PENDING').then(
+              () => pendingState = 'ok',
+              err => pendingState = err.name
+            );
+            copyResults.push(document.execCommand('copy'));
+            copyResults.push(document.execCommand('copy'));
+          }
+        }, { once: true });
+        "#,
+    );
+    let before_pending = writes.lock().unwrap().len();
+    trusted_keydown(&mut rt, "c", 67);
+    // `finish` rejects the pending promise once the keydown dispatch returns.
+    assert_eq!(eval(&mut rt, "pendingState"), "NotAllowedError");
+    assert_eq!(eval(&mut rt, "copyResults.join('|')"), "true|false");
+    assert_eq!(writes.lock().unwrap().len(), before_pending + 1);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+
+    // Same direction check for execCommand('copy') followed by a pending
+    // writeText without changing the grant: only the execCommand write occurs.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.pendingState = 'pending';
+        window.copyResult = null;
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'c') {
+            copyResult = document.execCommand('copy');
+            navigator.clipboard.writeText('LATE').then(
+              () => pendingState = 'ok',
+              err => pendingState = err.name
+            );
+          }
+        }, { once: true });
+        "#,
+    );
+    let before_late = writes.lock().unwrap().len();
+    trusted_keydown(&mut rt, "c", 67);
+    assert_eq!(eval(&mut rt, "copyResult"), "true");
+    assert_eq!(eval(&mut rt, "pendingState"), "NotAllowedError");
+    assert_eq!(writes.lock().unwrap().len(), before_late + 1);
 }
 
 #[test]
@@ -735,6 +852,715 @@ fn exec_command_clipboard_requires_secure_context() {
     assert_eq!(eval(&mut rt, "isSecureContext"), "false");
 }
 
+#[test]
+fn exec_command_paste_requires_trusted_paste_gesture_not_click_or_timer() {
+    let mut rt = runtime(
+        r#"<!doctype html><body>
+        <input id="field" value="">
+        </body>"#,
+    );
+    let requests = install_clipboard_peer(&mut rt, Some("SECRET".to_owned()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 0);
+        window.results = [];
+        document.addEventListener('keydown', e => {
+          if (!e.ctrlKey) return;
+          if (e.key === 'v') results.push('v:' + document.execCommand('paste'));
+          if (e.key === 'c') results.push('c:' + document.execCommand('paste'));
+        });
+        "#,
+    );
+
+    // No gesture at all: refused without touching the clipboard IPC.
+    assert_eq!(eval(&mut rt, "document.execCommand('paste')"), "false");
+    assert!(requests.lock().unwrap().is_empty());
+
+    // A click's transient activation is not a paste gesture.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('paste')"), "false");
+    // Nor is a timer callback running inside that activation window.
+    eval(
+        &mut rt,
+        r#"
+        window.timerResult = 'pending';
+        setTimeout(() => { window.timerResult = document.execCommand('paste'); }, 0);
+        "#,
+    );
+    let _ = rt.tick_timers_and_raf();
+    assert_eq!(eval(&mut rt, "window.timerResult"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "");
+    assert!(requests.lock().unwrap().is_empty());
+
+    // A script-dispatched keydown is untrusted and grants nothing.
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            results = [];
+            document.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'v', ctrlKey: true, bubbles: true, cancelable: true
+            }));
+            results.join('|');
+            "#,
+        ),
+        "v:false"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    // A trusted copy shortcut is the wrong direction for reading.
+    eval(&mut rt, "results = []");
+    trusted_keydown(&mut rt, "c", 67);
+    assert_eq!(eval(&mut rt, "results.join('|')"), "c:false");
+    assert!(requests.lock().unwrap().is_empty());
+
+    // Only the trusted paste shortcut authorizes a single synchronous read.
+    eval(&mut rt, "results = []");
+    trusted_keydown(&mut rt, "v", 86);
+    assert_eq!(eval(&mut rt, "results.join('|')"), "v:true");
+    assert_eq!(eval(&mut rt, "field.value"), "SECRET");
+    assert_eq!(*requests.lock().unwrap(), vec![None::<String>]);
+    assert_eq!(eval(&mut rt, "document.execCommand('paste')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "SECRET");
+}
+
+#[test]
+fn exec_command_paste_denied_by_clipboard_policy_and_opaque_frame() {
+    use ferrum_js::fullscreen::PermissionsPolicy;
+
+    // Cross-origin iframe without `allow`: default allowlist `self` denies clipboard.
+    let parent = PermissionsPolicy::default();
+    let cross = PermissionsPolicy::inherit_for_iframe(
+        &parent,
+        "https://app.example",
+        None,
+        false,
+        Some("https://ads.example"),
+        "https://ads.example",
+        false,
+    );
+    assert!(!cross.allows_self("clipboard-read", "https://ads.example"));
+    assert!(!cross.allows_self("clipboard-write", "https://ads.example"));
+    // Same-origin child keeps the default self allowance.
+    let same = PermissionsPolicy::inherit_for_iframe(
+        &parent,
+        "https://app.example",
+        None,
+        false,
+        None,
+        "https://app.example",
+        false,
+    );
+    assert!(same.allows_self("clipboard-read", "https://app.example"));
+    assert!(same.allows_self("clipboard-write", "https://app.example"));
+    // Container `allow` delegates the feature explicitly (`'src'` default).
+    let delegated = PermissionsPolicy::inherit_for_iframe(
+        &parent,
+        "https://app.example",
+        Some("clipboard-read"),
+        false,
+        Some("https://ads.example"),
+        "https://ads.example",
+        false,
+    );
+    assert!(delegated.allows_self("clipboard-read", "https://ads.example"));
+
+    // A runtime restricted by the document policy refuses even a trusted
+    // shortcut, and never calls the clipboard IPC for a denied read.
+    let mut rt = runtime_url(
+        r#"<!doctype html><body><input id="field" value="abc"></body>"#,
+        "https://ads.example/frame",
+    );
+    let requests = install_clipboard_peer(&mut rt, Some("SECRET".to_owned()));
+    rt.restrict_clipboard(false, false);
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 2);
+        window.pasteResult = null;
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'v') window.pasteResult = document.execCommand('paste');
+        });
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.execCommand('copy') + '|' + document.execCommand('cut') + '|' + document.execCommand('paste')",
+        ),
+        "false|false|false"
+    );
+    trusted_keydown(&mut rt, "v", 86);
+    assert_eq!(eval(&mut rt, "window.pasteResult"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abc");
+    assert!(requests.lock().unwrap().is_empty());
+
+    // An opaque frame (sandboxed / cross-origin realm model) is also refused.
+    let mut rt = runtime(
+        r#"<!doctype html><body><input id="field" value="abc"></body>"#,
+    );
+    let requests = install_clipboard_peer(&mut rt, Some("SECRET".to_owned()));
+    rt.frames.opaque = true;
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 2);
+        window.pasteResult = null;
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'v') window.pasteResult = document.execCommand('paste');
+        });
+        "#,
+    );
+    trusted_keydown(&mut rt, "v", 86);
+    assert_eq!(eval(&mut rt, "window.pasteResult"), "false");
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn exec_command_write_consumes_transient_activation() {
+    let mut rt = runtime(
+        r#"<!doctype html><body><input id="field" value="abcdef"></body>"#,
+    );
+    let writes = install_clipboard_peer(&mut rt, Some(String::new()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        "#,
+    );
+
+    // No activation: refused.
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "false");
+    assert!(writes.lock().unwrap().is_empty());
+
+    // One transient activation authorizes one write, then is spent.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "true");
+    assert_eq!(*writes.lock().unwrap(), vec![Some("abc".to_owned())]);
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "false");
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    // A new gesture allows one more write.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "true");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+
+    // A trusted Ctrl+C grant is likewise one-shot.
+    eval(
+        &mut rt,
+        r#"
+        window.copyResults = [];
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'c') {
+            copyResults.push(document.execCommand('copy'));
+            copyResults.push(document.execCommand('copy'));
+          }
+        });
+        field.setSelectionRange(0, 3);
+        "#,
+    );
+    trusted_keydown(&mut rt, "c", 67);
+    assert_eq!(eval(&mut rt, "copyResults.join('|')"), "true|false");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+
+    // An unsuccessful copy (no selection) must not spend the transient
+    // activation: the following successful copy can still write once.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(2, 2);
+        window.emptyCopy = null;
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "false");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            field.setSelectionRange(0, 3);
+            field.value.slice(0, 3);
+            document.execCommand('copy');
+            "#,
+        ),
+        "true"
+    );
+    assert_eq!(writes.lock().unwrap().len(), 4);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+
+    // Transient activation is not spent by an unsuccessful cut either.
+    rt.note_user_input();
+    eval(&mut rt, "field.setSelectionRange(2, 2);");
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn clipboard_handler_spending_transient_activation_blocks_later_write() {
+    let mut rt = runtime(
+        r#"<!doctype html><body><input id="field" value="abcdef"></body>"#,
+    );
+    let writes = install_clipboard_peer(&mut rt, Some(String::new()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.copyActivationAfter = null;
+        window.cutActivationAfter = null;
+        field.addEventListener('copy', e => {
+            document.body.requestFullscreen();
+            copyActivationAfter = navigator.userActivation.isActive;
+        }, { once: true });
+        field.addEventListener('cut', e => {
+            document.body.requestFullscreen();
+            cutActivationAfter = navigator.userActivation.isActive;
+        }, { once: true });
+        "#,
+    );
+
+    // `execCommand('copy')` is authorized only by transient activation; its
+    // handler spends that activation via requestFullscreen(). The write must
+    // not use the already-consumed grant.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "false");
+    assert_eq!(eval(&mut rt, "copyActivationAfter"), "false");
+    assert!(writes.lock().unwrap().is_empty());
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+
+    // Same for cut: the handler spends activation after the copy event was
+    // dispatched, so neither the IPC write nor the deletion may happen.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "cutActivationAfter"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert!(writes.lock().unwrap().is_empty());
+
+    // A fresh gesture still authorizes its own one-shot write.
+    eval(&mut rt, "field.focus(); field.setSelectionRange(0, 3);");
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "true");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    // A trusted shortcut is not spent by a handler consuming transient
+    // activation: the captured Shortcut grant stays valid and the write is
+    // still performed with the shortcut grant.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.trustedCopy = null;
+        field.addEventListener('copy', e => {
+            document.body.requestFullscreen();
+        }, { once: true });
+        document.addEventListener('keydown', e => {
+            if (e.ctrlKey && e.key === 'c') {
+                trustedCopy = document.execCommand('copy');
+            }
+        }, { once: true });
+        "#,
+    );
+    rt.note_user_input();
+    trusted_keydown(&mut rt, "c", 67);
+    assert_eq!(eval(&mut rt, "trustedCopy"), "true");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+}
+
+#[test]
+fn exec_command_clipboard_grants_follow_direction_and_mixed_shortcuts() {
+    let mut rt = runtime(
+        r#"<!doctype html><body>
+        <input id="field" value="abcdef">
+        </body>"#,
+    );
+    let writes = install_clipboard_peer(&mut rt, Some("PASTED".to_owned()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        window.copyResult = null;
+        window.pasteResult = null;
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'v') {
+            copyResult = document.execCommand('copy');
+            pasteResult = document.execCommand('paste');
+          }
+        }, { once: true });
+        "#,
+    );
+
+    // Ctrl+V with transient activation: execCommand('copy') consumes only the
+    // transient grant (the Ctrl+V read shortcut must stay intact), then
+    // execCommand('paste') spends the read shortcut. Both operations succeed
+    // with their own direction's IPC request.
+    rt.note_user_input();
+    trusted_keydown(&mut rt, "v", 86);
+    assert_eq!(eval(&mut rt, "copyResult"), "true");
+    assert_eq!(eval(&mut rt, "pasteResult"), "true");
+    assert_eq!(eval(&mut rt, "field.value"), "PASTEDdef");
+    let requests = writes.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], Some("abc".to_owned()));
+    assert_eq!(requests[1], None);
+
+    // Ctrl+C followed by execCommand('paste') inside the same handler: the
+    // write grant is spent by copy; paste has no read grant, so it returns
+    // false without issuing a clipboard read.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.copyResult = null;
+        window.pasteResult = null;
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'c') {
+            copyResult = document.execCommand('copy');
+            pasteResult = document.execCommand('paste');
+          }
+        }, { once: true });
+        "#,
+    );
+    trusted_keydown(&mut rt, "c", 67);
+    assert_eq!(eval(&mut rt, "copyResult"), "true");
+    assert_eq!(eval(&mut rt, "pasteResult"), "false");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+
+    // A pending navigator.clipboard.writeText shares the one-shot write grant:
+    // execCommand('copy') rejects it and suppresses finish's second IPC write.
+    eval(
+        &mut rt,
+        r#"
+        window.pendingState = 'pending';
+        window.cmdResult = null;
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'c') {
+            navigator.clipboard.writeText('PENDING').then(
+              () => pendingState = 'ok',
+              err => pendingState = err.name
+            );
+            cmdResult = document.execCommand('copy');
+          }
+        }, { once: true });
+        "#,
+    );
+    trusted_keydown(&mut rt, "c", 67);
+    assert_eq!(eval(&mut rt, "cmdResult"), "true");
+    assert_eq!(eval(&mut rt, "pendingState"), "NotAllowedError");
+    assert_eq!(writes.lock().unwrap().len(), 4);
+
+    // A pending readText shares the one-shot read grant: execCommand('paste')
+    // consumes it, rejecting the pending promise without a second IPC read.
+    eval(
+        &mut rt,
+        r#"
+        field.value = '';
+        field.focus();
+        field.setSelectionRange(0, 0);
+        window.pendingState = 'pending';
+        window.cmdResult = null;
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'v') {
+            navigator.clipboard.readText().then(
+              v => pendingState = 'ok:' + v,
+              err => pendingState = err.name
+            );
+            cmdResult = document.execCommand('paste');
+          }
+        }, { once: true });
+        "#,
+    );
+    trusted_keydown(&mut rt, "v", 86);
+    assert_eq!(eval(&mut rt, "cmdResult"), "true");
+    assert_eq!(eval(&mut rt, "pendingState"), "NotAllowedError");
+    assert_eq!(eval(&mut rt, "field.value"), "PASTED");
+    assert_eq!(writes.lock().unwrap().len(), 5);
+    assert_eq!(writes.lock().unwrap().last().unwrap(), &None);
+}
+
+#[test]
+fn exec_command_cut_keeps_selection_when_write_fails_or_nothing_to_write() {
+    let mut rt = runtime(
+        r#"<!doctype html><body>
+        <input id="field" value="abcdef">
+        <div id="ce" contenteditable="true"><img id="pic" alt="pic"></div>
+        </body>"#,
+    );
+    // The host rejects clipboard writes.
+    let requests = install_clipboard_peer_with(&mut rt, None, false);
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        window.ce = document.getElementById('ce');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        "#,
+    );
+
+    // Text selection: the failed write leaves the input intact.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(eval(&mut rt, "field.selectionStart + ':' + field.selectionEnd"), "0:3");
+    assert_eq!(*requests.lock().unwrap(), vec![Some("abc".to_owned())]);
+    let after_failed_write = requests.lock().unwrap().len();
+
+    // `<img>`-only selection has no text payload: nothing is written or cut.
+    eval(
+        &mut rt,
+        r#"
+        ce.focus();
+        getSelection().setBaseAndExtent(ce, 0, ce, 1);
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "document.getElementById('pic') !== null"), "true");
+    assert_eq!(requests.lock().unwrap().len(), after_failed_write);
+
+    // Direct default cut on an image selection also refuses to delete.
+    assert!(!ferrum_js::clipboard_default_cut(&mut rt));
+    assert_eq!(eval(&mut rt, "document.getElementById('pic') !== null"), "true");
+
+    // Empty selection: nothing to write, nothing to delete.
+    eval(
+        &mut rt,
+        r#"
+        getSelection().collapse(ce, 0);
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "document.getElementById('pic') !== null"), "true");
+    assert_eq!(requests.lock().unwrap().len(), after_failed_write);
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+}
+
+#[test]
+fn exec_command_cut_reports_false_when_default_deletion_is_canceled_or_moved() {
+    let mut rt = runtime(
+        r#"<!doctype html><body>
+        <input id="field" value="abcdef">
+        <div id="ce" contenteditable="true">Hello world</div>
+        </body>"#,
+    );
+    let writes = install_clipboard_peer(&mut rt, Some(String::new()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        window.ce = document.getElementById('ce');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        "#,
+    );
+
+    // beforeinput cancels the default deleteByCut: clipboard write succeeds,
+    // but execCommand('cut') reports false and keeps content/selection.
+    eval(
+        &mut rt,
+        r#"
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') e.preventDefault();
+        }, { once: true });
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(eval(&mut rt, "field.selectionStart + ':' + field.selectionEnd"), "0:3");
+    assert_eq!(*writes.lock().unwrap(), vec![Some("abc".to_owned())]);
+    // The clipboard write succeeded, so transient activation was spent even
+    // though the deletion was canceled and `execCommand('cut')` is false.
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "false");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+
+    // cut event handler shifts/collapses the selection without preventDefault:
+    // clipboard write succeeds, default cut cannot remove a collapsed range.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('cut', () => field.setSelectionRange(0, 0), { once: true });
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(writes.lock().unwrap().last().unwrap().as_deref(), Some("abc"));
+
+    // beforeinput handler collapses the selection to a nonzero offset without
+    // canceling the event: the copied text is `abc`, so the default cut must
+    // not expand the collapsed caret backward and delete `d`.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') field.setSelectionRange(4, 4);
+        }, { once: true });
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(eval(&mut rt, "field.selectionStart + ':' + field.selectionEnd"), "4:4");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(writes.lock().unwrap().last().unwrap().as_deref(), Some("abc"));
+
+    // Contenteditable selection with canceled beforeinput keeps content and
+    // reports false after the write.
+    eval(
+        &mut rt,
+        r#"
+        ce.focus();
+        var text = ce.firstChild;
+        getSelection().setBaseAndExtent(text, 0, text, 5);
+        ce.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') e.preventDefault();
+        }, { once: true });
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('cut')"), "false");
+    assert_eq!(eval(&mut rt, "ce.textContent"), "Hello world");
+    assert_eq!(
+        eval(&mut rt, "getSelection().toString()"),
+        "Hello"
+    );
+    assert_eq!(writes.lock().unwrap().len(), 4);
+
+    // The same contract holds for a trusted Ctrl+X shortcut: the successful
+    // write spends the shortcut grant even though the canceled deletion makes
+    // `execCommand('cut')` return false, so an immediate retry fails without
+    // another IPC write.
+    eval(
+        &mut rt,
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.trustedCut = null;
+        window.trustedRetry = null;
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') e.preventDefault();
+        }, { once: true });
+        document.addEventListener('keydown', e => {
+            if (e.ctrlKey && e.key === 'x') {
+                trustedCut = document.execCommand('cut');
+                trustedRetry = document.execCommand('cut');
+            }
+        }, { once: true });
+        "#,
+    );
+    trusted_keydown(&mut rt, "x", 88);
+    assert_eq!(eval(&mut rt, "trustedCut"), "false");
+    assert_eq!(eval(&mut rt, "trustedRetry"), "false");
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 5);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+}
+
+#[test]
+fn editing_and_clipboard_helpers_do_not_leak_temporary_ranges() {
+    let mut rt = runtime(
+        r#"<!doctype html><body>
+        <div id="ce" contenteditable="true"><p id="p">Hello <b id="b">big</b> world</p></div>
+        </body>"#,
+    );
+    eval(
+        &mut rt,
+        r#"
+        window.ce = document.getElementById('ce');
+        ce.focus();
+        var text = document.querySelector('p').firstChild;
+        getSelection().setBaseAndExtent(text, 5, text, 5);
+        "#,
+    );
+    let baseline = rt.ranges.len();
+    assert_eq!(eval(&mut rt, "document.execCommand('insertParagraph')"), "true");
+    assert_eq!(
+        rt.ranges.len(),
+        baseline,
+        "split_block_tail left temporary RangeState entries in rt.ranges"
+    );
+    for _ in 0..3 {
+        let _ = eval(&mut rt, "document.execCommand('insertParagraph')");
+        assert_eq!(
+            rt.ranges.len(),
+            baseline,
+            "split_block_tail left temporary RangeState entries in rt.ranges"
+        );
+    }
+
+    eval(
+        &mut rt,
+        r#"
+        ce.innerHTML = 'Hello <b id="b">big</b> world';
+        ce.focus();
+        var t = ce.firstChild;
+        var bt = ce.querySelector('b').firstChild;
+        getSelection().setBaseAndExtent(t, 2, bt, 2);
+        "#,
+    );
+    let before_copy = rt.ranges.len();
+    for _ in 0..4 {
+        let copy = clipboard_copy_event(&mut rt, false, "");
+        assert!(copy.handled && !copy.prevented);
+        assert_eq!(copy.plain, "llo bi");
+        assert!(copy.html.is_some());
+    }
+    assert_eq!(
+        rt.ranges.len(),
+        before_copy,
+        "clone_range_fragment left temporary RangeState entries in rt.ranges"
+    );
+}
+
 struct Page {
     app: BrowserApp,
     window: PlatformWindow,
@@ -744,12 +1570,16 @@ impl Page {
     fn new(html: &str) -> Self {
         let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
         let url = format!("data:text/html;charset=utf-8,{encoded}");
+        Self::open(&url)
+    }
+
+    fn open(url: &str) -> Self {
         let window = PlatformWindow::new_headless(WindowConfig {
             width: 1000,
             height: 760,
             ..Default::default()
         });
-        let app = BrowserApp::new_isolated(1000, 760, Some(&url));
+        let app = BrowserApp::new_isolated(1000, 760, Some(url));
         let mut page = Self { app, window };
         page.load();
         page
@@ -940,6 +1770,351 @@ fn keyboard_clipboard_events_reach_page_handlers_and_use_existing_ipc() {
 }
 
 #[test]
+fn keyboard_cut_keeps_content_when_clipboard_write_fails_or_only_image() {
+    let mut page = Page::new(
+        r#"<!doctype html><body>
+        <input id="field" value="hello">
+        <div id="ce" contenteditable="true"><img id="pic" alt="pic"></div>
+        <div id="textce" contenteditable="true">Hello world</div>
+        </body>"#,
+    );
+    // The host rejects every clipboard write.
+    let (mut client, requests) = clipboard_client_with(Some(String::new()), false);
+    let renderer = client.renderer.take().unwrap();
+    let tab = page.app.cur_tab_mut();
+    tab.http.renderer = Some(renderer.clone());
+    tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+
+    // Ctrl+X with a rejected write leaves the input untouched.
+    page.eval(
+        "var f = document.getElementById('field'); f.focus(); f.setSelectionRange(0, 3);",
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("document.getElementById('field').value"), "hello");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    // Ctrl+X on an `<img>`-only selection has nothing to write, so the
+    // element stays and no clipboard IPC is attempted.
+    page.eval(
+        r#"
+        var ce = document.getElementById('ce');
+        ce.focus();
+        getSelection().setBaseAndExtent(ce, 0, ce, 1);
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("document.getElementById('pic') !== null"), "true");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    // Contenteditable text selection + rejected write: content and selection
+    // stay intact with a single clipboard IPC attempt.
+    page.eval(
+        r#"
+        var textce = document.getElementById('textce');
+        textce.focus();
+        var t = textce.firstChild;
+        getSelection().setBaseAndExtent(t, 0, t, 5);
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("document.getElementById('textce').textContent"), "Hello world");
+    assert_eq!(
+        page.eval("getSelection().toString() + ':' + getSelection().anchorOffset + ':' + getSelection().focusOffset"),
+        "Hello:0:5"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn exec_command_clipboard_commands_are_not_reentrant() {
+    let mut rt = runtime(
+        r#"<!doctype html><body><input id="field" value="abcdef"></body>"#,
+    );
+    let writes = install_clipboard_peer(&mut rt, Some("PASTED".to_owned()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.innerCopy = null;
+        window.innerCut = null;
+        field.addEventListener('copy', e => {
+          innerCopy = document.execCommand('copy');
+          innerCut = document.execCommand('cut');
+        }, { once: true });
+        "#,
+    );
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "true");
+    assert_eq!(eval(&mut rt, "innerCopy + '|' + innerCut"), "false|false");
+    // Only the outer command wrote to the clipboard; the reentrant calls were
+    // refused before any second IPC request.
+    assert_eq!(*writes.lock().unwrap(), vec![Some("abc".to_owned())]);
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+
+    // Trusted Ctrl+C grant: a copy handler that reenters execCommand sees
+    // false and the single granted IPC write is still the only one.
+    eval(
+        &mut rt,
+        r#"
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.outerCopy = null;
+        window.innerCopy = null;
+        window.innerCut = null;
+        field.addEventListener('copy', e => {
+          innerCopy = document.execCommand('copy');
+          innerCut = document.execCommand('cut');
+        }, { once: true });
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'c') {
+            outerCopy = document.execCommand('copy');
+          }
+        }, { once: true });
+        "#,
+    );
+    trusted_keydown(&mut rt, "c", 67);
+    assert_eq!(
+        eval(&mut rt, "outerCopy + '|' + innerCopy + '|' + innerCut"),
+        "true|false|false"
+    );
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+
+    // Paste handler reentrancy: one read, inner execCommand('paste') is false.
+    eval(
+        &mut rt,
+        r#"
+        field.value = '';
+        field.focus();
+        field.setSelectionRange(0, 0);
+        window.innerPaste = null;
+        document.addEventListener('keydown', e => {
+          if (e.ctrlKey && e.key === 'v') {
+            field.addEventListener('paste', e => {
+              innerPaste = document.execCommand('paste');
+            }, { once: true });
+            window.outerPaste = document.execCommand('paste');
+          }
+        }, { once: true });
+        "#,
+    );
+    trusted_keydown(&mut rt, "v", 86);
+    assert_eq!(eval(&mut rt, "outerPaste + '|' + innerPaste"), "true|false");
+    assert_eq!(eval(&mut rt, "field.value"), "PASTED");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(writes.lock().unwrap().last().unwrap(), &None);
+}
+
+#[test]
+fn keyboard_cut_focused_text_control_reports_write_and_cancel_failures() {
+    let mut page = Page::new(
+        r#"<!doctype html><body>
+        <input id="field" value="abcdef">
+        <textarea id="area">abcdef</textarea>
+        </body>"#,
+    );
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    // Reject every clipboard write.
+    let (mut client, requests) = clipboard_client_with(None, false);
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    let mut storage = BrowserStorage::in_memory();
+    page.eval("field.focus(); field.setSelectionRange(0, 3);");
+    let handled = page.app.cur_tab_mut().handle_key_down(
+        Key::Char('x'),
+        "KeyX",
+        88,
+        ctrl,
+        false,
+        &mut storage,
+    );
+    assert!(!handled, "failed clipboard write must report Ctrl+X unhandled");
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "0:3");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    // Same contract in a textarea.
+    page.eval("area.focus(); area.setSelectionRange(1, 4);");
+    let handled = page.app.cur_tab_mut().handle_key_down(
+        Key::Char('x'),
+        "KeyX",
+        88,
+        ctrl,
+        false,
+        &mut storage,
+    );
+    assert!(!handled, "failed write in textarea must report Ctrl+X unhandled");
+    assert_eq!(page.eval("area.value"), "abcdef");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    // Accepting host: the write succeeds, but `beforeinput` cancels the
+    // default deleteByCut, so Ctrl+X still reports false and keeps content.
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    page.eval(
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') e.preventDefault();
+        }, { once: true });
+        "#,
+    );
+    let handled = page.app.cur_tab_mut().handle_key_down(
+        Key::Char('x'),
+        "KeyX",
+        88,
+        ctrl,
+        false,
+        &mut storage,
+    );
+    assert!(!handled, "canceled default cut must report Ctrl+X unhandled");
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "0:3");
+    assert_eq!(*writes.lock().unwrap(), vec![Some("abc".to_owned())]);
+
+    // A `beforeinput` handler that collapses the selection to a nonzero
+    // offset without canceling must not let Ctrl+X delete the character
+    // before the new caret (the copied text was `abc`, not `d`).
+    page.eval(
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') field.setSelectionRange(4, 4);
+        }, { once: true });
+        "#,
+    );
+    let handled = page.app.cur_tab_mut().handle_key_down(
+        Key::Char('x'),
+        "KeyX",
+        88,
+        ctrl,
+        false,
+        &mut storage,
+    );
+    assert!(!handled, "collapsed selection after beforeinput must report Ctrl+X unhandled");
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "4:4");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+}
+
+#[test]
+fn keyboard_native_cut_failure_preserves_transient_activation() {
+    let (base, server) = common::server(1, |_| {
+        common::response(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            "<!doctype html><body><input id='field' value='abcdef'></body>",
+        )
+    });
+    let mut page = Page::open(&base);
+    server.join().unwrap();
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    page.eval(
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') e.preventDefault();
+        }, { once: true });
+        "#,
+    );
+    {
+        let js = page.app.cur_tab_mut().js.as_mut().unwrap();
+        js.note_user_input();
+    }
+    let mut storage = BrowserStorage::in_memory();
+    let handled = page.app.cur_tab_mut().handle_key_down(
+        Key::Char('x'),
+        "KeyX",
+        88,
+        ctrl,
+        false,
+        &mut storage,
+    );
+    assert!(!handled);
+    // A failed native cut does not spend the page's transient activation: the
+    // write it already performed came from the host shortcut path.
+    assert_eq!(page.eval("document.execCommand('copy')"), "true");
+    assert_eq!(
+        *writes.lock().unwrap(),
+        vec![Some("abc".to_owned()), Some("abc".to_owned())]
+    );
+}
+
+#[test]
+fn keyboard_cut_canceled_by_beforeinput_keeps_content_and_selection() {
+    let mut page = Page::new(
+        r#"<!doctype html><body>
+        <div id="ce" contenteditable="true">Hello world</div>
+        </body>"#,
+    );
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    let tab = page.app.cur_tab_mut();
+    tab.http.renderer = Some(renderer.clone());
+    tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    page.eval(
+        r#"
+        var ce = document.getElementById('ce');
+        ce.focus();
+        var t = ce.firstChild;
+        getSelection().setBaseAndExtent(t, 0, t, 5);
+        ce.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') e.preventDefault();
+        });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("ce.textContent"), "Hello world");
+    assert_eq!(page.eval("getSelection().toString()"), "Hello");
+    assert_eq!(*writes.lock().unwrap(), vec![Some("Hello".to_owned())]);
+}
+
+#[test]
 fn selection_html_copy_cross_node_editing_and_design_mode() {
     let mut rt = runtime(
         r#"<!doctype html><body>
@@ -1059,4 +2234,278 @@ fn selection_html_copy_cross_node_editing_and_design_mode() {
         ),
         "true;true;aXbc;true;2;false"
     );
+}
+
+#[test]
+fn native_cut_rejects_collapsed_or_shifted_selection_after_beforeinput() {
+    let mut page = Page::new(
+        r#"<!doctype html><body>
+        <input id="field" value="abcdef">
+        <textarea id="area">abcdef</textarea>
+        </body>"#,
+    );
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    // A handler that collapses the selection to a nonzero offset without
+    // canceling must not let Ctrl+X expand backward and delete the character
+    // before the new caret (the copied text was `abc`, not `d`).
+    page.eval(
+        r#"
+        window.field = document.getElementById('field');
+        window.area = document.getElementById('area');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') field.setSelectionRange(4, 4);
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "4:4");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(writes.lock().unwrap()[0].as_deref(), Some("abc"));
+
+    // A handler that moves the selection to another non-collapsed range must
+    // not delete text beyond the copied range either.
+    page.eval(
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') field.setSelectionRange(2, 5);
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "2:5");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(writes.lock().unwrap()[1].as_deref(), Some("abc"));
+
+    // Same refusal for a textarea.
+    page.eval(
+        r#"
+        area.value = 'abcdef';
+        area.focus();
+        area.setSelectionRange(0, 3);
+        area.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') area.setSelectionRange(1, 4);
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("area.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(writes.lock().unwrap()[2].as_deref(), Some("abc"));
+}
+
+#[test]
+fn exec_command_copy_popup_handler_spending_activation_blocks_write() {
+    let mut rt = runtime(
+        r#"<!doctype html><body><input id="field" value="abcdef"></body>"#,
+    );
+    let writes = install_clipboard_peer(&mut rt, Some(String::new()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.activationAfter = null;
+        field.addEventListener('copy', e => {
+            window.open('https://example.test/popup', '_blank');
+            activationAfter = navigator.userActivation.isActive;
+        }, { once: true });
+        "#,
+    );
+    // `execCommand('copy')` authorized only by transient activation; the copy
+    // handler opens a popup, spending that activation. The captured transient
+    // grant must not authorize the clipboard IPC write.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "false");
+    assert_eq!(eval(&mut rt, "activationAfter"), "false");
+    assert!(writes.lock().unwrap().is_empty());
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+
+    // A fresh gesture still authorizes its own one-shot write.
+    eval(&mut rt, "field.focus(); field.setSelectionRange(0, 3);");
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "true");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+}
+
+#[test]
+fn native_cut_handler_running_in_child_iframe_links_runtime() {
+    let (base, server) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("204 No Content", "", "");
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body>
+        <input id="field" value="abcdef">
+        <iframe id="child" srcdoc="<!doctype html><body><script>
+          window.calls = 0;
+          window.ping = function() { window.calls++; return true; };
+        </script></body>"></iframe>
+        </body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    server.join().unwrap();
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    page.eval(
+        r#"
+        window.field = document.getElementById('field');
+        window.child = document.getElementById('child');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.beforeinputChildCalls = null;
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType !== 'deleteByCut') return;
+            const pinged = child.contentWindow.ping();
+            beforeinputChildCalls = child.contentWindow.calls;
+            // The handler calls the child before deciding whether to cancel.
+            if (pinged) e.preventDefault();
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("beforeinputChildCalls"), "1");
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(writes.lock().unwrap()[0].as_deref(), Some("abc"));
+
+    // Default deletion that is not canceled also runs the `input` handler with
+    // the child runtime linked.
+    page.eval(
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.beforeinputChildCalls = null;
+        window.inputChildCalls = null;
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType !== 'deleteByCut') return;
+            child.contentWindow.ping();
+            beforeinputChildCalls = child.contentWindow.calls;
+        }, { once: true });
+        field.addEventListener('input', e => {
+            if (e.inputType !== 'deleteByCut') return;
+            child.contentWindow.ping();
+            inputChildCalls = child.contentWindow.calls;
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("field.value"), "def");
+    assert_eq!(page.eval("beforeinputChildCalls"), "2");
+    assert_eq!(page.eval("inputChildCalls"), "3");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn native_cut_handler_focusing_another_control_keeps_original_target() {
+    let (base, server) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("204 No Content", "", "");
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body>
+            <input id="first" value="abcdef">
+            <input id="second" value="ghijkl">
+            </body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    server.join().unwrap();
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    page.eval(
+        r#"
+        window.first = document.getElementById('first');
+        window.second = document.getElementById('second');
+        first.focus();
+        first.setSelectionRange(0, 3);
+        first.addEventListener('cut', e => {
+            second.focus();
+            second.setSelectionRange(1, 4);
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    // Clipboard holds the original input's selection, but the default deletion
+    // must not remove the second control's selection or the original text.
+    assert_eq!(page.eval("first.value"), "abcdef");
+    assert_eq!(page.eval("second.value"), "ghijkl");
+    assert_eq!(
+        page.eval("second.selectionStart + ':' + second.selectionEnd"),
+        "1:4"
+    );
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(writes.lock().unwrap()[0].as_deref(), Some("abc"));
+
+    // Same refusal through execCommand('cut').
+    page.eval(
+        r#"
+        first.value = 'abcdef';
+        second.value = 'ghijkl';
+        first.focus();
+        first.setSelectionRange(0, 3);
+        first.addEventListener('cut', e => {
+            second.focus();
+            second.setSelectionRange(1, 4);
+        }, { once: true });
+        "#,
+    );
+    {
+        let js = page.app.cur_tab_mut().js.as_mut().unwrap();
+        js.note_user_input();
+    }
+    assert_eq!(page.eval("document.execCommand('cut')"), "false");
+    assert_eq!(page.eval("first.value"), "abcdef");
+    assert_eq!(page.eval("second.value"), "ghijkl");
+    assert_eq!(
+        page.eval("second.selectionStart + ':' + second.selectionEnd"),
+        "1:4"
+    );
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(writes.lock().unwrap()[1].as_deref(), Some("abc"));
 }

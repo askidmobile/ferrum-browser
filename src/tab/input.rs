@@ -254,6 +254,11 @@ impl Tab {
             Key::Char('c' | 'x') => Some("clipboard-write"),
             _ => None,
         };
+        // Top-level document only: iframes (host-managed child Tabs with a
+        // frame context, and in-heap realms mirrored without `allow_clipboard`)
+        // never receive a trusted clipboard shortcut grant. Permissions-Policy
+        // inheritance only propagates denials as defense in depth; it never
+        // delegates the page-visible clipboard API into a frame.
         let allow_clipboard = kind == "keydown" && mods.ctrl && !mods.alt && !repeat
             && self.frames.context.is_none() && self.popup_sandbox.is_none()
             && !js.doc.get_attribute(target, "type").is_some_and(|s| s.eq_ignore_ascii_case("password"))
@@ -878,7 +883,9 @@ impl Tab {
         if mods.ctrl && !mods.alt && key == Key::Char('c') && !self.selected_text_str().is_empty() {
             let fallback = self.selected_text_str().to_owned();
             if let Some(js) = &mut self.js {
-                let result = ferrum_js::clipboard_copy_event(js, false, &fallback);
+                let result = self.frames.with_children(js, |js| {
+                    ferrum_js::clipboard_copy_event(js, false, &fallback)
+                });
                 if !result.prevented || result.modified {
                     let text = if result.modified || !result.plain.is_empty() {
                         result.plain
@@ -965,22 +972,50 @@ impl Tab {
                             }
                             let cut = key == Key::Char('x');
                             let selected = el.input_value[range].to_owned();
-                            let result = ferrum_js::clipboard_copy_event(js, cut, &selected);
+                            let result = self.frames.with_children(js, |js| {
+                                ferrum_js::clipboard_copy_event(js, cut, &selected)
+                            });
+                            let cut_target = result.cut_target;
+                            let mut text_to_write: Option<String> = None;
                             if !result.prevented || result.modified {
                                 let text = if result.modified || !result.plain.is_empty() {
                                     result.plain
                                 } else {
                                     selected
                                 };
-                                if !text.is_empty()
-                                    && set_clipboard(&self.http, &text)
-                                    && cut
-                                    && !result.prevented
-                                {
-                                    self.edit(id, "deleteByCut", "", false);
+                                if !text.is_empty() {
+                                    text_to_write = Some(text);
                                 }
                             }
-                            return true;
+                            let wrote = match text_to_write.as_deref() {
+                                Some(text) => set_clipboard(&self.http, text),
+                                None => false,
+                            };
+                            if !cut || result.prevented {
+                                // A canceled cut leaves the deletion to the page;
+                                // a copy only fails when it attempted a write and
+                                // the host rejected it.
+                                return text_to_write.is_none() || wrote;
+                            }
+                            // Explicit contract: Ctrl+X removes the selection only
+                            // after the clipboard write succeeded and the default
+                            // `deleteByCut` was not canceled. Otherwise the key is
+                            // reported unhandled and the text stays in place.
+                            // The deletion is bound to the target captured before
+                            // the `cut` event and runs with child runtimes linked
+                            // so event handlers can call same-origin iframes.
+                            let deleted = wrote
+                                && self.frames.with_children(js, |js| {
+                                    ferrum_js::clipboard_default_cut_for(js, cut_target)
+                                });
+                            if deleted {
+                                self.edited_field = Some(id);
+                            }
+                            self.sync_input();
+                            if deleted {
+                                self.needs_repaint = true;
+                            }
+                            return deleted;
                         }
                         Key::Char('v') => {
                             let can_edit = el.can_edit();
@@ -1172,10 +1207,15 @@ impl Tab {
             }
             }
         }
+        // Native Ctrl+C/X/V defaults are browser-level user actions and are
+        // intentionally NOT gated by Permissions-Policy clipboard-read/write:
+        // that policy only governs the page-visible clipboard API (tested by
+        // tests/page_input.rs::native_clipboard_shortcuts_are_not_blocked_by_permissions_policy).
         if mods.ctrl && !mods.alt && matches!(key, Key::Char('c' | 'x' | 'v')) {
             let fallback = self.selected_text_str().to_owned();
             let mut handled = false;
             let mut repaint = false;
+            let mut cut_failed = false;
             if key == Key::Char('v') {
                 if let Some(text) = get_clipboard(&self.http)
                     && let Some(js) = &mut self.js
@@ -1188,8 +1228,12 @@ impl Tab {
                 let cut = key == Key::Char('x');
                 let mut write_text = None;
                 let mut should_delete = false;
+                let mut cut_target = None;
                 if let Some(js) = &mut self.js {
-                    let result = ferrum_js::clipboard_copy_event(js, cut, &fallback);
+                    let result = self.frames.with_children(js, |js| {
+                        ferrum_js::clipboard_copy_event(js, cut, &fallback)
+                    });
+                    cut_target = result.cut_target;
                     handled = if cut {
                         result.editable || result.prevented || result.modified
                     } else {
@@ -1213,13 +1257,25 @@ impl Tab {
                     }
                 }
                 if handled {
-                    if let Some(text) = write_text {
-                        set_clipboard(&self.http, &text);
-                    }
-                    if should_delete
-                        && let Some(js) = &mut self.js
-                    {
-                        ferrum_js::clipboard_default_cut(js);
+                    // A cut removes the selection only after the clipboard
+                    // write succeeded; a failed write must keep the content.
+                    let wrote = match write_text {
+                        Some(text) => set_clipboard(&self.http, &text),
+                        None => false,
+                    };
+                    if should_delete {
+                        // Explicit contract: Ctrl+X reports handled only if the
+                        // cut completed. When the write failed or `beforeinput`
+                        // canceled / moved the selection, the clipboard may
+                        // already hold the text but the key is reported false.
+                        // The deletion stays bound to the target captured before
+                        // the `cut` event and runs with child runtimes linked.
+                        cut_failed = !wrote;
+                        if wrote && let Some(js) = &mut self.js {
+                            cut_failed = !self.frames.with_children(js, |js| {
+                                ferrum_js::clipboard_default_cut_for(js, cut_target)
+                            });
+                        }
                     }
                     repaint = true;
                 }
@@ -1229,7 +1285,7 @@ impl Tab {
                 if repaint {
                     self.needs_repaint = true;
                 }
-                return true;
+                return !cut_failed;
             }
         }
         if mods.ctrl || mods.alt {
@@ -1297,6 +1353,9 @@ impl Tab {
             return false;
         };
         let cancelled = if let Some(target) = Self::mirror_key_target(js, realm) {
+            // Deliberately leaves `allow_clipboard` false: in-heap iframe realms
+            // must fail closed for the page-visible clipboard API even when the
+            // parent document's policy would allow clipboard features.
             dispatch_dom_event(
                 js,
                 Some(target),
@@ -1579,14 +1638,41 @@ impl Tab {
                         return true;
                     }
                     Key::Char('c' | 'x') => {
-                        let copied = !is_password
-                            && !range.is_empty()
-                            && set_clipboard(&self.http, &value[range]);
+                        let eligible = !is_password && !range.is_empty();
+                        let wrote = eligible && set_clipboard(&self.http, &value[range.clone()]);
+                        let cut = key == Key::Char('x');
+                        // Same contract as the top-level text control: the cut
+                        // removes the selection only when the write succeeded
+                        // and `deleteByCut` was not canceled. The page runs in
+                        // this realm, so the default deletion uses the editing
+                        // helper instead of `mirror_edit` (which reports a
+                        // canceled `beforeinput` as handled). Bind the deletion
+                        // to the target captured before the `cut` event.
+                        let cut_target = if cut && eligible {
+                            Some(ferrum_js::ClipboardCutTarget::Text {
+                                node: id,
+                                start: range.start,
+                                end: range.end,
+                            })
+                        } else {
+                            None
+                        };
+                        let deleted = cut
+                            && wrote
+                            && ferrum_js::clipboard_default_cut_for(js, cut_target);
                         js.leave_realm(prev);
-                        if copied && key == Key::Char('x') {
-                            self.mirror_edit(realm, id, "deleteByCut", "", false);
+                        if deleted {
+                            self.edited_field = Some(id);
                         }
-                        return true;
+                        self.sync_input();
+                        if deleted {
+                            self.needs_repaint = true;
+                        }
+                        return if cut {
+                            !eligible || deleted
+                        } else {
+                            !eligible || wrote
+                        };
                     }
                     Key::Char('v') => {
                         js.leave_realm(prev);
