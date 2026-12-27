@@ -3,6 +3,12 @@
 
 /// Call before opening any profile, files or windows in a desktop binary.
 /// The same executable hosts the restricted child on Windows.
+///
+/// On Windows this enables the process-per-document renderer: every
+/// document lives in a restricted child process, so `Tab::bfcache` is not
+/// used. Address-bar navigation and reload replace the child without
+/// dispatching `pagehide`; full page-cache lifecycle support for that
+/// renderer is a separate task.
 pub fn initialize_desktop(){
     #[cfg(windows)]
     worker::process::enter();
@@ -61,6 +67,7 @@ mod fonts;
 mod images;
 mod startup;
 mod history;
+mod bfcache;
 mod frames;
 mod view;
 use std::rc::Rc;
@@ -992,6 +999,24 @@ pub struct Tab {
     active_downloads: usize,
     queue: startup::Downloads,
     pub nav_generation: u64,
+    /// Next never-reused document generation after a page-cache restore.
+    pub(super) next_document_generation: u64,
+    /// HTTP method of the request that loaded the committed document.
+    pub(super) document_method: String,
+    /// True when the committed document's response carried
+    /// `Cache-Control: no-store`; such a document must not enter the page cache.
+    pub(super) document_no_store: bool,
+    /// HTTP method of the navigation request being installed right now.
+    navigation_method: String,
+    /// True when the response for the navigation request being installed
+    /// carried `Cache-Control: no-store`; applied to `document_no_store` once
+    /// the new document commits.
+    navigation_no_store: bool,
+    /// Document generation for which pagehide was already dispatched.
+    pub(super) pagehide_emitted_gen: Option<u64>,
+    /// True when the current document was restored from the in-process page
+    /// cache (distinct from HTTP cache provenance in `loaded_from_cache`).
+    restored_from_bfcache: bool,
     pub(super) doc_committed_gen: Option<u64>,
     pub(super) synced_parent_doc_gen: Option<u64>,
     fetch_generation: u64,
@@ -1176,6 +1201,7 @@ pub struct Tab {
     pending_open_tabs: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
+    bfcache: bfcache::Store,
 }
 
 /// Fingerprint of the current pass inputs for incremental layout.
@@ -1711,6 +1737,13 @@ impl Tab {
             active_downloads: 0,
             queue: startup::Downloads::default(),
             nav_generation: 0,
+            next_document_generation: 0,
+            document_method: String::from("GET"),
+            document_no_store: false,
+            navigation_no_store: false,
+            navigation_method: String::from("GET"),
+            pagehide_emitted_gen: None,
+            restored_from_bfcache: false,
             doc_committed_gen: None,
             synced_parent_doc_gen: None,
             fetch_generation: 0,
@@ -1844,6 +1877,7 @@ impl Tab {
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
             pending_popup_messages: VecDeque::new(),
+            bfcache: Default::default(),
         }
     }
 
@@ -2655,6 +2689,7 @@ impl Tab {
     }
 
     pub fn reload(&mut self, storage: &mut BrowserStorage) {
+        self.clear_page_cache();
         let mut req = HttpRequest::get(self.url.clone());
         // An ordinary reload must revalidate a stored response instead of
         // showing a fresh cache copy without asking the server.
@@ -2664,6 +2699,7 @@ impl Tab {
     }
 
     pub fn reload_bypass_cache(&mut self, storage: &mut BrowserStorage) {
+        self.clear_page_cache();
         let mut req = HttpRequest::get(self.url.clone());
         req.cache_mode = ferrum_net::CacheMode::Reload;
         req.bypass_cache = true;
@@ -2888,12 +2924,9 @@ impl Tab {
         from_history: bool,
     ) {
         if !from_history { self.apply_history_changes(); }
-        if self.frames.context.is_none()
-            && let Some(js) = &self.js
-        {
-            let cur_name = ferrum_js::frames::window_name(js);
-            self.window_name = (!cur_name.is_empty()).then_some(cur_name);
-        }
+        // Capture the current browsing-context name and mirror it into the
+        // history entry before the outgoing document is replaced.
+        self.capture_window_name_from_js();
         let url = req.url.clone();
 
         // `javascript:...` URL execution (blocked if CSP forbids inline scripts)
@@ -2953,6 +2986,23 @@ impl Tab {
         }
 
         #[cfg(windows)]
+        if self.frames.context.is_none()
+            && self
+                .http
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.document != 0)
+        {
+            // A script-initiated cross-document navigation inside a process
+            // renderer replaces the child process on handoff. Notify the
+            // current document that this unload is not persisted before the
+            // host kills its process. Address-bar navigation and reload are
+            // intercepted by the host and replace the child without this
+            // event (documented limitation in `tab::bfcache`).
+            self.emit_pagehide(false);
+        }
+
+        #[cfg(windows)]
         if self.frames.context.is_none() && let Some(renderer) = &self.http.renderer {
             if renderer.document != 0 {
                 req.referrer_policy.get_or_insert(self.http.referrer_policy);
@@ -2971,11 +3021,50 @@ impl Tab {
             self.http.set_document_id(self.nav_generation.wrapping_add(1));
         }
 
+        self.navigation_method = req.method.clone();
+        self.navigation_no_store = false;
         if !from_history { self.save_history_scroll(); }
 
-        storage.flush_local_storage();
+        if !from_history {
+            let entry_document = self
+                .entries
+                .get(self.history_idx)
+                .map_or(self.nav_generation, |entry| entry.document);
+            let same_url = self.history.get(self.history_idx) == Some(&url);
+            // Reload / hard reload (including commands forwarded to the
+            // worker-thread renderer) drops the whole tab page cache.
+            if same_url
+                && (req.cache_mode != ferrum_net::CacheMode::Default || req.bypass_cache)
+            {
+                self.clear_page_cache();
+            }
+            let can_park = !self.frames.is_visual_mirror
+                && self.frames.context.is_none()
+                && self.js.is_some()
+                && req.method == "GET"
+                && !req.bypass_cache
+                && req.cache_mode == ferrum_net::CacheMode::Default
+                && push_history
+                && !same_url;
+            if !(can_park && self.park_current_page()) {
+                self.discard_cached_document(entry_document);
+                if self.nav_generation != entry_document {
+                    self.discard_cached_document(self.nav_generation);
+                }
+            }
+        }
 
-        self.nav_generation = self.nav_generation.wrapping_add(1);
+        // Normal (non-cached) document replacement notifies the outgoing
+        // document with pagehide(persisted=false). A parked document already
+        // received pagehide(true) and its JS runtime is gone.
+        if self.js.is_some() {
+            self.emit_pagehide(false);
+        }
+        storage.flush_local_storage();
+        self.pagehide_emitted_gen = None;
+        self.restored_from_bfcache = false;
+
+        self.nav_generation = self.allocate_nav_generation();
         self.doc_committed_gen = None;
         self.synced_parent_doc_gen = None;
         if !self.frames.is_visual_mirror
@@ -3941,6 +4030,14 @@ impl Tab {
     ) {
         self.font_set = fonts::FontSet::default();
         self.redirect_entry(&final_url);
+        self.document_method = self.navigation_method.clone();
+        self.document_no_store = self.navigation_no_store;
+        let document_method = self.document_method.clone();
+        if let Some(entry) = self.entries.get_mut(self.history_idx) {
+            entry.method = document_method;
+        }
+        self.pagehide_emitted_gen = None;
+        self.restored_from_bfcache = false;
         self.url = final_url.clone();
         let mut csp=csp;
         if let Some(head)=doc.head() {
@@ -5167,6 +5264,12 @@ impl Tab {
                     self.http_version = resp.version;
                     self.navigation_network = Some((resp.timing, resp.status));
                     self.loaded_from_cache = resp.from_cache;
+                    // `Cache-Control: no-store` forbids retaining the document
+                    // for the back/forward page cache, like Chrome. Inspect
+                    // every `Cache-Control` field because repeated fields are
+                    // preserved by the parsers. Store it on the pending
+                    // navigation; `install_document` commits it.
+                    self.navigation_no_store = resp.cache_control_no_store();
                     let final_url = resp.final_url.clone();
                     let doc_origin = final_url.web_origin();
                     let mut policy = if let Some(ctx) = &self.frames.context {
@@ -6230,6 +6333,10 @@ impl Tab {
             action = TabAction::OpenNewTab(open_req);
         }
 
+        // Timer, rAF, and scroll handlers may rename the browsing context;
+        // keep the host field and current history record aligned with the
+        // document after JS work in this tick.
+        self.capture_window_name_from_js();
         action
     }
 
@@ -6527,6 +6634,8 @@ impl Tab {
         }
         self.drain_js_transfers();
         self.harvest_js_telemetry();
+        // Input and scroll-frame handlers may also rename the browsing context.
+        self.capture_window_name_from_js();
         action
     }
 
@@ -9444,6 +9553,9 @@ impl Tab {
                 );
             });
             js.navigation_event("loadEventEnd");
+            self.frames.with_children(js, |js| {
+                js.dispatch_page_transition_event("pageshow", false);
+            });
             ran_any = true;
         }
 
@@ -9458,6 +9570,10 @@ impl Tab {
         }
         if ran_any {
             self.bump_paint_epoch();
+            // A freshly loaded document's `pageshow` listener may rename the
+            // browsing context; capture it after the lifecycle handler so the
+            // host field and the history record stay in sync with `window.name`.
+            self.capture_window_name_from_js();
         }
     }
 
@@ -11308,6 +11424,10 @@ impl Tab {
             }
 
             let paint_rect = effective_dirty.unwrap_or(vp_rect);
+            // The real focused node: an editor inside a shadow root is
+            // retargeted to its host in `interaction.focused`, while the
+            // caret colour is resolved from the editing host.
+            let paint_focused = input::editing_focus_in(js, self.interaction.focused);
             paint_webpage_rects_fast(
                 Some(&self.svg_sprites),
                 painter,
@@ -11323,7 +11443,7 @@ impl Tab {
                     scroll_x: self.scroll_x,
                     scroll_y: self.scroll_y,
                     zoom: self.zoom,
-                    focused_node: self.interaction.focused,
+                    focused_node: paint_focused,
                     caret_visible,
                     caret_rect: content_editable_caret,
                     search_matches: &self.search_matches,

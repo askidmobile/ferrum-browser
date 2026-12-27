@@ -265,6 +265,13 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
+    /// True when any `Cache-Control` response field carries the `no-store`
+    /// directive. Every repeated field is inspected because [`Self::header`]
+    /// returns only the first matching value.
+    pub fn cache_control_no_store(&self) -> bool {
+        cache_control_no_store(&self.headers)
+    }
+
     pub fn content_type(&self) -> Option<&str> {
         self.header("content-type")
     }
@@ -272,6 +279,17 @@ impl HttpResponse {
     pub fn text(&self) -> String {
         charset::decode_text(&self.body, self.content_type())
     }
+}
+
+fn cache_control_no_store(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("cache-control"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|part| {
+            let (key, _) = part.split_once('=').unwrap_or((part, ""));
+            key.trim().eq_ignore_ascii_case("no-store")
+        })
 }
 
 /// Per-origin opt-in state for high-entropy Client Hints (RFC 8942 / WICG
@@ -897,6 +915,24 @@ fn load_sandboxed_file(url: &Url, duration_ms: u64) -> Result<HttpResponse, Stri
         csp: None,
         nosniff: false,
     })
+}
+
+#[test]
+fn cache_control_no_store_scans_repeated_fields() {
+    let field = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    assert!(cache_control_no_store(&[
+        field("Cache-Control", "private"),
+        field("cache-control", "no-store"),
+    ]));
+    assert!(cache_control_no_store(&[field(
+        "Cache-Control",
+        "private, max-age=0, no-store",
+    )]));
+    assert!(!cache_control_no_store(&[
+        field("Cache-Control", "private"),
+        field("Cache-Control", "no-cache"),
+    ]));
+    assert!(!cache_control_no_store(&[]));
 }
 
 #[test]

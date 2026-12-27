@@ -1973,7 +1973,10 @@ impl JsRuntime {
                 && obj.alive
                 && let ObjectKind::ArrayBuffer(buf) = &obj.kind
             {
-                acc.other_bytes = acc.other_bytes.saturating_add(buf.len() as u64);
+                // Registry-backed ArrayBuffers and standalone typed arrays
+                // share `add_buffer`'s pointer dedup, so aliases and wrappers
+                // materialized through `.buffer` are charged exactly once.
+                acc.add_buffer(buf.key(), buf.len());
             }
         }
         for c in self.canvas2d_map.values() {
@@ -5020,6 +5023,26 @@ impl JsRuntime {
             let secs = (rem_ms / 1000.0).min(86_400.0 * 365.0);
             Some(std::time::Duration::from_secs_f64(secs))
         }
+    }
+
+    /// Background work that makes a document unsafe to park in the
+    /// back/forward page cache. Timers, rAF callbacks and running animations
+    /// are deliberately allowed here: the host freezes them by parking the
+    /// runtime and shifting its monotonic clock on restore.
+    pub fn bfcache_blocked_by_background_work(&self) -> bool {
+        self.web_storage.busy()
+            || self.timeline.busy()
+            || self.realms.any_timeline_busy()
+            || self.events.busy()
+            || self.scheduling.busy()
+            || self.gc_reclaim.busy()
+            || !self.cleanups.is_empty()
+            || self.view.observers.pending()
+            || self.queries.pending(self)
+            || self.realms.busy()
+            || self.doc.mutations.busy()
+            || self.doc.pending_reactions()
+            || !self.frames.pending_child_ops.is_empty()
     }
 
     fn has_non_timer_active_work(&self) -> bool {
