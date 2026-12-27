@@ -983,9 +983,30 @@ struct Session {
     zoom: f32,
     user_activated: bool,
     popup: TabPopupInit,
+    /// Ephemeral base range handed to the current document process.
+    document_ephemeral_base: u64,
+}
+impl Session {
+    /// Allocates a fresh ephemeral base range for the next document process,
+    /// owned by this tab's UI-process token. Every document process gets its
+    /// own base (a reload spawns a new process), so ranges of previous
+    /// processes never collide with the new one. The previous document's
+    /// ephemeral artifacts are released before the new process starts.
+    fn allocate_ephemeral_scope_base(&mut self) -> u64 {
+        let owner = self.profile.ephemeral_owner;
+        if self.document_ephemeral_base != 0 {
+            crate::resource_cache_host::release_ephemeral_base(self.document_ephemeral_base);
+        }
+        let base = crate::resource_cache_host::allocate_ephemeral_scope_base(owner);
+        self.document_ephemeral_base = base;
+        base
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.document_ephemeral_base != 0 {
+            crate::resource_cache_host::release_ephemeral_base(self.document_ephemeral_base);
+        }
         self.profile.flush_local_storage();
     }
 }
@@ -1048,6 +1069,7 @@ pub(super) fn launch(
         zoom: init.zoom,
         user_activated: init.user_activated,
         popup: init.popup.clone(),
+        document_ephemeral_base: 0,
     };
     loop {
         if pipe.lock().closed {
@@ -1077,6 +1099,9 @@ pub(super) fn launch(
         init.net_epoch_id = next_child_net_epoch_id();
         init.net_clock_base_ms = crate::tab::net_now_ms();
         init.resource_cache_scope = session.profile.resource_cache_scope();
+        // Each document process gets its own ephemeral range, owned by this
+        // tab; opaque frames inside it derive scopes as `base | offset`.
+        init.ephemeral_scope_base = session.allocate_ephemeral_scope_base();
         // Do not expose the previous URL, a form's body or the addresses
         // behind the Back/Forward buttons to this fresh process.
         let initial_blank = (init.popup.creator_base_url.is_some()

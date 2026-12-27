@@ -146,6 +146,9 @@ pub(super) struct Init {
     pub net_clock_base_ms: u64,
     /// Profile-scoped key for the shared processed-resource cache.
     pub resource_cache_scope: u64,
+    /// Host-issued ephemeral base range for this document process; the
+    /// renderer derives opaque-context scopes as `base | offset`.
+    pub ephemeral_scope_base: u64,
 }
 wire_fields!(Init {
     tab,
@@ -159,7 +162,8 @@ wire_fields!(Init {
     popup,
     net_epoch_id,
     net_clock_base_ms,
-    resource_cache_scope
+    resource_cache_scope,
+    ephemeral_scope_base
 });
 wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance});
 wire_enum!(NetReqState{0=>Queued,1=>Pending,2=>Streaming,3=>Done,4=>Failed,5=>Canceled,6=>Opaque});

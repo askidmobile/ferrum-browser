@@ -767,6 +767,14 @@ fn paint(
     let http = HttpClient::for_renderer(link.peer());
     let mut store = BrowserStorage::in_memory();
     store.resource_cache_scope = init.resource_cache_scope;
+    // Host-issued ephemeral base for this document process: scopes of opaque
+    // sandboxed frames derive from it as `base | offset`, so renderers never
+    // collide and never share artifacts. The base travels with the tab so
+    // every opaque frame of this document draws offsets from the same range.
+    if !crate::resource_cache::set_ephemeral_scope_base(init.ephemeral_scope_base) {
+        return Err(ipc::invalid());
+    }
+    store.ephemeral_scope_base = init.ephemeral_scope_base;
     store.settings.js_enabled = init.js;
     store.settings.search_template = init.search_template;
     store.settings.default_zoom = init.zoom;

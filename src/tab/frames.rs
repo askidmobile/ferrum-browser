@@ -143,6 +143,10 @@ impl Host {
         self.ancestor_microtasks_pending = false;
         self.denied = false;
         crate::resource_cache::release_ephemeral_scopes(&retired_scopes, &[owner_scope]);
+        crate::resource_cache_host::release_retired_ephemeral_scopes(
+            &retired_scopes,
+            &[owner_scope],
+        );
     }
 
     fn is_committed_same_origin_child(
@@ -667,13 +671,20 @@ impl Tab {
         // context's descendants stay inside its isolation; an opaque
         // sandboxed frame gets a fresh ephemeral scope of its own.
         tab.resource_cache_scope = self.resource_cache_scope;
+        tab.ephemeral_owner = self.ephemeral_owner;
+        tab.ephemeral_scope_base = self.ephemeral_scope_base;
         // srcdoc/written frames inherit the embedder's document cache policy;
         // remote children replace it from their own MainDocument response.
         tab.document_cacheable = self.document_cacheable;
         if opaque {
             // Opaque sandboxed frame: never share processed artifacts with
-            // the embedding document or its profile.
-            tab.resource_cache_scope = crate::resource_cache::ephemeral_scope();
+            // the embedding document or its profile. Its scopes draw offsets
+            // from the parent tab's host-issued base range.
+            self.ensure_ephemeral_base();
+            tab.ephemeral_owner = self.ephemeral_owner;
+            tab.ephemeral_scope_base = self.ephemeral_scope_base;
+            tab.resource_cache_scope =
+                crate::resource_cache::ephemeral_scope_for(self.ephemeral_scope_base);
         }
         tab.preserve_net_log = self.preserve_net_log;
         if let Some(waker) = &self.net_waker {
@@ -4803,6 +4814,8 @@ fn install_mirror_doc(
             150.,
         ));
         nested_tab.resource_cache_scope = tab.resource_cache_scope;
+        nested_tab.ephemeral_owner = tab.ephemeral_owner;
+        nested_tab.ephemeral_scope_base = tab.ephemeral_scope_base;
         nested_tab.js_enabled = false;
         nested_tab.frames.is_visual_mirror = true;
         nested_tab.frames.tree = tab.frames.tree.clone();

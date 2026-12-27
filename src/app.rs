@@ -1292,12 +1292,21 @@ impl BrowserApp {
         self.flush_all_tabs_storage();
         let profile_scope = self.storage.resource_cache_scope();
         crate::resource_cache::clear_scope(profile_scope);
+        // The host (L2) store holds processed artifact blobs of the same
+        // scopes: clear the profile scope there too before releasing
+        // ephemeral ranges of the closing tabs.
+        crate::resource_cache_host::clear_scope(profile_scope);
         let mut scopes = Vec::new();
+        let mut owners = Vec::new();
         for tab in &self.tabs {
             tab.collect_cache_scopes(&mut scopes);
+            owners.push(tab.ephemeral_owner());
         }
         // Opaque popup/iframe tabs and their embedded frames own ephemeral scopes.
         crate::resource_cache::release_ephemeral_scopes(&scopes, &[profile_scope]);
+        for owner in owners {
+            crate::resource_cache_host::release_ephemeral_scopes(owner);
+        }
         self.should_quit = true;
     }
 
@@ -1325,9 +1334,17 @@ impl BrowserApp {
             // resources instead of keeping them until process exit.
             let profile_scope = self.storage.resource_cache_scope();
             crate::resource_cache::clear_scope(profile_scope);
+            crate::resource_cache_host::clear_scope(profile_scope);
             let mut last_scopes = Vec::new();
             self.tabs[0].collect_cache_scopes(&mut last_scopes);
             crate::resource_cache::release_ephemeral_scopes(&last_scopes, &[profile_scope]);
+            // The tab keeps running (navigates home): release the host (L2)
+            // artifacts of its ephemeral scopes but keep the tab's base range
+            // mapped to its owner so later opaque contexts stay releasable.
+            crate::resource_cache_host::release_retired_ephemeral_scopes(
+                &last_scopes,
+                &[profile_scope],
+            );
             self.tabs[0].opener = None;
             self.tabs[0].popup_aliases.clear();
             self.tabs[0].popup_alias_origins.clear();
@@ -1352,6 +1369,9 @@ impl BrowserApp {
         // Opaque popup scopes and the removed tab's embedded-frame scopes are
         // released once no live tab owns them.
         crate::resource_cache::release_ephemeral_scopes(&retired_scopes, &live_scopes);
+        // The host (L2) ranges of the removed tab tree are owned by the tab's
+        // UI-process token; drop all of its ephemeral artifacts now.
+        crate::resource_cache_host::release_ephemeral_scopes(removed.ephemeral_owner());
         for (opener_tab_id, opener_nav_gen, popup_id) in
             removed.opener.into_iter().chain(removed.popup_aliases.iter().copied())
         {

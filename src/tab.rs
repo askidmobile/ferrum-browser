@@ -971,6 +971,10 @@ pub struct Tab {
     pub http: HttpClient,
     /// Profile-scoped key for the shared processed-resource cache.
     resource_cache_scope: u64,
+    /// UI-process owner token for this tab tree's ephemeral cache ranges.
+    ephemeral_owner: u64,
+    /// Host-issued ephemeral base range for opaque contexts of this tab.
+    ephemeral_scope_base: u64,
     tx: Sender<NetWorkerMsg>,
     rx: Receiver<NetWorkerMsg>,
     loading: Arc<()>,
@@ -1356,7 +1360,9 @@ impl Tab {
         if opaque {
             // A sandboxed opaque popup has its own cookies/cache; it must not
             // share processed artifacts with the embedding profile either.
-            tab.resource_cache_scope = crate::resource_cache::ephemeral_scope();
+            tab.ensure_ephemeral_base();
+            tab.resource_cache_scope =
+                crate::resource_cache::ephemeral_scope_for(tab.ephemeral_scope_base);
         }
         tab.send_request_with_blank_creator(initial_request, true, initial_blank, storage);
         tab
@@ -1366,6 +1372,24 @@ impl Tab {
     #[cfg(test)]
     pub(crate) fn cache_scope(&self) -> u64 {
         self.resource_cache_scope
+    }
+
+    /// UI-process token owning this tab tree's ephemeral cache ranges.
+    pub(crate) fn ephemeral_owner(&self) -> u64 {
+        self.ephemeral_owner
+    }
+
+    /// Allocates a host ephemeral base range for this tab when it has none
+    /// (top-level tabs in the UI/headless process). Renderer document tabs
+    /// already carry the base installed from `Init`.
+    pub(crate) fn ensure_ephemeral_base(&mut self) {
+        if self.ephemeral_scope_base == 0 {
+            if self.ephemeral_owner == 0 {
+                self.ephemeral_owner = crate::resource_cache_host::next_ephemeral_owner();
+            }
+            self.ephemeral_scope_base =
+                crate::resource_cache_host::allocate_ephemeral_scope_base(self.ephemeral_owner);
+        }
     }
 
     /// Appends this tab's and every embedded descendant's processed-resource
@@ -1383,6 +1407,7 @@ impl Tab {
         let mut live = Vec::new();
         self.collect_cache_scopes(&mut live);
         crate::resource_cache::release_ephemeral_scopes(retired, &live);
+        crate::resource_cache_host::release_retired_ephemeral_scopes(retired, &live);
     }
 
     pub(super) fn apply_popup_init(&mut self, popup: TabPopupInit) {
@@ -1605,6 +1630,12 @@ impl Tab {
             restore_scroll: None,
             http,
             resource_cache_scope,
+            ephemeral_owner: if storage.ephemeral_owner != 0 {
+                storage.ephemeral_owner
+            } else {
+                crate::resource_cache_host::next_ephemeral_owner()
+            },
+            ephemeral_scope_base: storage.ephemeral_scope_base,
             tx,
             rx,
             loading: Arc::new(()),
