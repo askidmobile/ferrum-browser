@@ -2473,6 +2473,7 @@ impl JsRuntime {
 
     /// Override the `FERRUM_V2` execution-path switch for this runtime
     /// (differential testing and the coverage harness).
+    #[cfg(test)]
     pub(crate) fn set_v2_mode(&mut self, on: bool) {
         self.v2_mode = on;
     }

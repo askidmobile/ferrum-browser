@@ -80,10 +80,11 @@ fn text_prop_mask(name: &str) -> u16 {
 
 pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
     let name = crate::shorthand::canonical_property_alias(name);
+    let explicit_inherit = value.eq_ignore_ascii_case("inherit");
     let unset = value.eq_ignore_ascii_case("unset")
         || value.eq_ignore_ascii_case("revert")
         || value.eq_ignore_ascii_case("revert-layer");
-    let inherit = value.eq_ignore_ascii_case("inherit") || unset && inherited(name);
+    let inherit = explicit_inherit || unset && inherited(name);
     if name == "all" {
         let mut reset = if inherit {
             parent.clone()
@@ -93,6 +94,9 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
             ComputedStyle::default()
         };
         reset.explicit_decoration_inherit = inherit;
+        // `all: inherit` copies non-inherited parent values too; remember the
+        // parent dependency for incremental deltas (unlike `all: unset`).
+        reset.parent_dependent = explicit_inherit;
         reset.own_text_props = if inherit || unset {
             0
         } else {
@@ -118,10 +122,19 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
     let mask = text_prop_mask(name);
     if inherit {
         copy(st, parent, name);
+        // `outline-color` stores `currentcolor` as `None`; `copy` preserves the
+        // `Option`, and CSS Color 4 §6.4 resolves `currentcolor` against the
+        // inheriting element's own `color` (not the parent's resolved color).
         st.own_text_props &= !mask;
     } else {
         INITIAL.with(|initial| copy(st, initial, name));
         st.own_text_props |= mask;
+    }
+    if explicit_inherit && !inherited(name) {
+        // Explicitly inherited non-inherited property: its computed value
+        // mirrors the parent's current value and can change without any
+        // inherited property differing.
+        st.parent_dependent = true;
     }
     if mask == super::text_prop_bits::TEXT_DECORATION {
         st.explicit_decoration_inherit = inherit;

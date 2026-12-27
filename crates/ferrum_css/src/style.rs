@@ -902,6 +902,12 @@ pub struct StyleData {
     /// `revert-layer` (or an unresolved inline override): the result may or may
     /// not depend on the inherited color, so the delta must recompute.
     pub color_ambiguous: bool,
+    /// True when a declaration explicitly inherits a non-inherited property
+    /// (`background-color: inherit`, `background: inherit`, `all: inherit`).
+    /// Such a value tracks the parent's non-inherited computed style, so the
+    /// delta must recompute when its parent's style changes even if every
+    /// inherited property is unchanged.
+    pub(crate) parent_dependent: bool,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
     pub vector: Option<std::sync::Arc<VectorStyle>>,
@@ -1214,6 +1220,7 @@ impl Default for StyleData {
             object_fit: ObjectFit::Fill,
             object_position: [LengthVal::Percent(50.),LengthVal::Percent(50.)],
             custom_props: Default::default(),
+            parent_dependent: false,
             var_deps: None,
         }
     }
@@ -2999,6 +3006,7 @@ fn compute_node<'a, 'b>(
                 apply_declaration(&mut bar, &style, prop, value.trim(), bar_ctx, unit_ctx);
             }
         }
+        style.parent_dependent |= bar.parent_dependent;
         let hidden = bar.display == Display::None;
         // The horizontal bar's thickness is its height, the vertical one's its width.
         (hidden || bar.height == LengthVal::zero(), hidden || bar.width == LengthVal::zero())
@@ -3034,6 +3042,9 @@ fn compute_node<'a, 'b>(
                 apply_declaration(&mut hint, &style, &decl.property, value.trim(), hint_ctx, unit_ctx);
             }
         }
+        // Explicit `inherit`/`all: inherit` on a pseudo-element makes the
+        // originating element depend on its parent's non-inherited style too.
+        style.parent_dependent |= hint.parent_dependent;
         hint.finish_line_height();
         style.placeholder = Some(Box::new(hint));
     }
@@ -3076,6 +3087,7 @@ fn compute_node<'a, 'b>(
             }
             apply_declaration(&mut bst, &style, &decl.property, val.trim(), b_ctx, unit_ctx);
         }
+        style.parent_dependent |= bst.parent_dependent;
         if style.before_content.is_some() {
             // CSS Display 3: `math`/`block math` on pseudo-elements computes to `inline`/`block`.
             if matches!(bst.display, Display::Math | Display::BlockMath) {
@@ -3142,6 +3154,7 @@ fn compute_node<'a, 'b>(
             }
             apply_declaration(&mut ast, &style, &decl.property, val.trim(), a_ctx, unit_ctx);
         }
+        style.parent_dependent |= ast.parent_dependent;
         if style.after_content.is_some() {
             if matches!(ast.display, Display::Math | Display::BlockMath) {
                 ast.display = if ast.display == Display::BlockMath {
@@ -3223,6 +3236,7 @@ fn compute_node<'a, 'b>(
             let val = fl.custom_props.substitute(&decl.value);
             apply_declaration(&mut fl, &style, &decl.property, val.trim(), fl_ctx, unit_ctx);
         }
+        style.parent_dependent |= fl.parent_dependent;
         // CSS Display 3 §2.7: ::first-letter is always `inline`, blockified to `block` when floated.
         fl.display = if fl.float != FloatMode::None {
             Display::Block
@@ -3259,6 +3273,7 @@ fn compute_node<'a, 'b>(
             let val = fl.custom_props.substitute(&decl.value);
             apply_declaration(&mut fl, &style, &decl.property, val.trim(), fl_ctx, unit_ctx);
         }
+        style.parent_dependent |= fl.parent_dependent;
         // CSS Display 3 / CSS Pseudo 4: ::first-line is always `inline` and never floated.
         fl.display = Display::Inline;
         fl.float = FloatMode::None;
