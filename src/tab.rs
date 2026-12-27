@@ -7947,6 +7947,12 @@ impl Tab {
                 Rc::make_mut(&mut self.styles).extend(motion_only_updates);
                 js.view.styles = Rc::clone(&self.styles);
             }
+            js.view
+                .cascade
+                .note_hover_committed(&js.doc, &js.view.sources.interaction);
+            let visual = js.doc.visual_generation;
+            let layout = js.doc.layout_generation;
+            js.view.mark_interaction_styles_synced(visual, layout);
             return;
         }
         if tree.affects_typographic_pseudo_runs(&changed) {
@@ -8122,6 +8128,12 @@ impl Tab {
             js.view.styles = Rc::clone(&self.styles);
         }
         js.view.layout = Some(Rc::clone(tree));
+        js.view
+            .cascade
+            .note_hover_committed(&js.doc, &js.view.sources.interaction);
+        let visual = js.doc.visual_generation;
+        let layout = js.doc.layout_generation;
+        js.view.mark_interaction_styles_synced(visual, layout);
         self.video_only_nodes.clear();
         if localized_hover_ok {
             let new_styles_ptr = Rc::as_ptr(&self.styles) as usize;
