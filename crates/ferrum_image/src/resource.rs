@@ -676,8 +676,25 @@ mod tests {
             .unwrap();
         assert_eq!(ok.has_intrinsic_size(), (false, true));
         assert_eq!((ok.width, ok.height), (4, 4));
-        assert_eq!(ok.for_display(1., 1.).width, 2);
-        assert_eq!(ok.for_display(1., 1.).height, 2);
+        // `for_display` targets `width * 1.75`: for 2x2 the threshold is 3.5, so
+        // 4x4 descends once and stops at 2x2; for 1x1 the threshold is 1.75, so
+        // it descends through 2x2 to 1x1 (2 >= 1.75 still qualifies). A fresh
+        // 4x4 decode with the same flags makes the identical choices.
+        let fresh = ImageResource::from(RgbaImage::new(4, 4)).with_intrinsic_size_flags(false, true);
+        let restored_2 = ok.for_display(2., 2.);
+        let fresh_2 = fresh.for_display(2., 2.);
+        assert_eq!((restored_2.width, restored_2.height), (2, 2));
+        assert_eq!(
+            (restored_2.width, restored_2.height),
+            (fresh_2.width, fresh_2.height)
+        );
+        let restored_1 = ok.for_display(1., 1.);
+        let fresh_1 = fresh.for_display(1., 1.);
+        assert_eq!((restored_1.width, restored_1.height), (1, 1));
+        assert_eq!(
+            (restored_1.width, restored_1.height),
+            (fresh_1.width, fresh_1.height)
+        );
     }
 
     #[test]
