@@ -201,14 +201,8 @@ pub fn lookup(
         variant,
     };
     let mut store = lock_store();
-    let seq = store.seq.wrapping_add(1);
-    let hit = store
-        .entries
-        .get_mut(&key)
-        .map(|entry| (entry.kind, Arc::clone(&entry.blob)));
     let slot = kind.slot();
-    if let Some(hit) = hit {
-        store.seq = seq;
+    if let Some(hit) = lookup_in(&mut store, &key) {
         let counters = store.counters(scope);
         counters.hits = counters.hits.saturating_add(1);
         counters.kind_hits[slot] = counters.kind_hits[slot].saturating_add(1);
@@ -218,6 +212,18 @@ pub fn lookup(
     counters.misses = counters.misses.saturating_add(1);
     counters.kind_misses[slot] = counters.kind_misses[slot].saturating_add(1);
     None
+}
+
+/// Finds `key` in `store` and makes the entry the most recently used one, so
+/// budget and per-URL variant eviction follow real reuse, not insertion
+/// order.
+fn lookup_in(store: &mut Store, key: &Key) -> Option<(CacheKind, Arc<[u8]>)> {
+    let seq = store.seq.wrapping_add(1);
+    store.entries.get_mut(key).map(|entry| {
+        entry.last_used = seq;
+        store.seq = seq;
+        (entry.kind, Arc::clone(&entry.blob))
+    })
 }
 
 /// Drops least recently used entries until both budgets fit again.
@@ -541,6 +547,73 @@ mod tests {
         );
         assert!(lookup_bytes(scope, &key(MAX_ENTRIES), bytes).is_some());
         clear_scope(scope);
+    }
+
+    #[test]
+    fn hit_refreshes_lru_stamp_for_budget_and_variant_eviction() {
+        // Insert A, insert B, read A, then overflow the budget: B is the least
+        // recently used entry and goes first, not the older-but-reused A.
+        let scope = 8_000_030;
+        let mut store = Store::default();
+        let max_total = 1300usize;
+        let max_entries = 16usize;
+        let generation = store.epoch;
+        let a = vec![1u8; 600];
+        let b = vec![2u8; 500];
+        let c = vec![3u8; 400];
+        let put = |store: &mut Store, url: &str, bytes: &[u8]| {
+            assert!(insert_into(
+                store,
+                max_total,
+                max_entries,
+                scope,
+                generation,
+                CacheKind::Image,
+                url,
+                variant_for(bytes),
+                Arc::from(bytes),
+            ));
+        };
+        put(&mut store, "https://cache.test/a.bin", &a);
+        put(&mut store, "https://cache.test/b.bin", &b);
+        let key = |url: &str, bytes: &[u8]| Key {
+            scope,
+            kind: CacheKind::Image,
+            url: url.to_owned(),
+            variant: variant_for(bytes),
+        };
+        assert!(lookup_in(&mut store, &key("https://cache.test/a.bin", &a)).is_some());
+        put(&mut store, "https://cache.test/c.bin", &c);
+        assert!(
+            store.entries.contains_key(&key("https://cache.test/a.bin", &a)),
+            "the entry read after B must survive the overflow"
+        );
+        assert!(
+            !store.entries.contains_key(&key("https://cache.test/b.bin", &b)),
+            "the least recently used entry is evicted"
+        );
+        assert!(store.entries.contains_key(&key("https://cache.test/c.bin", &c)));
+
+        // The same for Vary variants of one URL: reading the oldest variant
+        // keeps it when the next variant pushes the per-URL bound.
+        let url = "https://cache.test/variants.bin";
+        let variants: Vec<Vec<u8>> = (0..=MAX_VARIANTS).map(|i| vec![10 + i as u8; 40]).collect();
+        for bytes in &variants[..MAX_VARIANTS] {
+            put(&mut store, url, bytes);
+        }
+        assert!(lookup_in(&mut store, &key(url, &variants[0])).is_some());
+        put(&mut store, url, &variants[MAX_VARIANTS]);
+        assert!(
+            store.entries.contains_key(&key(url, &variants[0])),
+            "the oldest variant must survive once it has been read again"
+        );
+        assert!(
+            !store.entries.contains_key(&key(url, &variants[1])),
+            "the least recently used variant is evicted"
+        );
+        for bytes in &variants[2..] {
+            assert!(store.entries.contains_key(&key(url, bytes)));
+        }
     }
 
     #[test]
