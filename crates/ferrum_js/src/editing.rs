@@ -101,25 +101,14 @@ fn focused_node(rt: &JsRuntime) -> Option<NodeId> {
         .filter(|&n| rt.doc.nodes.get(n.0).is_some())
 }
 
-/// Parent in the editing tree used by commands: ordinary DOM parents within
-/// one tree, then the host at a shadow root boundary (the pre-flat
-/// `composed_parent`). Unlike `Document::flat_parent`, a distributed node
-/// never continues through its `<slot>`, so an editable node distributed into
-/// a component keeps its mutations inside its own DOM children. Editability
-/// is still resolved through the flat tree by `is_content_editable`.
+/// Parent in the editing tree used by commands: the ordinary DOM parent only.
+/// Unlike `Document::flat_parent`, the walk never continues through a
+/// `<slot>` or from a shadow root to its host, so a node distributed into a
+/// component, or an editor inside a shadow tree, keeps its mutations inside
+/// its own tree. Editability is still resolved through the flat tree by
+/// `is_content_editable`.
 fn mutation_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
-    let Some(parent) = rt.doc.nodes.get(node.0).and_then(|n| n.parent) else {
-        if !rt.doc.has_shadow_trees() {
-            return None;
-        }
-        return rt.doc.shadow(node).map(|shadow| shadow.host);
-    };
-    if rt.doc.has_shadow_trees()
-        && let Some(shadow) = rt.doc.shadow(parent)
-    {
-        return Some(shadow.host);
-    }
-    Some(parent)
+    rt.doc.nodes.get(node.0).and_then(|n| n.parent)
 }
 
 fn document_root_for_node(rt: &JsRuntime, node: NodeId) -> NodeId {

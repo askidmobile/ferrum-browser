@@ -263,26 +263,15 @@ fn parent_of(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     rt.doc.nodes.get(node.0).and_then(|n| n.parent)
 }
 
-/// Parent in the editing tree used by mutations: ordinary DOM parents within
-/// one tree, then the host at a shadow root boundary (the pre-flat
-/// `composed_parent`). Unlike `Document::flat_parent`, a distributed node
-/// never continues through its `<slot>`: a light-DOM node stays in its own
-/// DOM chain, so select-all, delete and insert only touch real DOM children
-/// of its editing host. Editability itself is still resolved through the flat
-/// tree by `is_content_editable`.
+/// Parent in the editing tree used by mutations: the ordinary DOM parent
+/// only. Unlike `Document::flat_parent`, the walk never continues through a
+/// `<slot>` or from a shadow root to its host, so an editor stays inside its
+/// own tree: select-all, delete and insert only touch real DOM children of
+/// the editing host, never a slotted light-DOM editor or the light-DOM
+/// children of an editable shadow host. Editability itself is still resolved
+/// through the flat tree by `is_content_editable`.
 fn mutation_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
-    let Some(parent) = parent_of(rt, node) else {
-        if !rt.doc.has_shadow_trees() {
-            return None;
-        }
-        return rt.doc.shadow(node).map(|shadow| shadow.host);
-    };
-    if rt.doc.has_shadow_trees()
-        && let Some(shadow) = rt.doc.shadow(parent)
-    {
-        return Some(shadow.host);
-    }
-    Some(parent)
+    parent_of(rt, node)
 }
 
 fn child_index(rt: &JsRuntime, parent: NodeId, child: NodeId) -> Option<usize> {
@@ -4713,6 +4702,94 @@ mod tests {
             rt.doc.children(light).iter().all(|&c| is_br(&rt, c)),
             "no text remains inside the slotted editor"
         );
+    }
+
+    #[test]
+    fn shadow_tree_editor_keeps_mutations_inside_its_shadow_tree() {
+        // An editable shadow host with an explicit editor in its shadow tree:
+        // the editor owns its own tree, and the host's light-DOM children
+        // must survive select-all and deletion in the shadow editor.
+        let mut rt = runtime(
+            "<!doctype html><body>\
+             <div id='host' contenteditable='true'><span id='light'>keep</span></div>\
+             </body>",
+        );
+        let host = rt.doc.get_element_by_id("host").unwrap();
+        let light = rt.doc.get_element_by_id("light").unwrap();
+        let shadow = rt
+            .doc
+            .attach_shadow(ShadowRoot {
+                host,
+                closed: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+                declarative: false,
+            })
+            .expect("shadow root");
+        let editor = rt.doc.create_element(
+            "div",
+            Namespace::Html,
+            vec![("contenteditable".into(), "true".into())],
+        );
+        let text = rt.doc.create_text("hello");
+        rt.doc.append_child(editor, text);
+        rt.doc.append_child(shadow, editor);
+        assert_eq!(
+            editing_host(&rt, text),
+            Some(editor),
+            "the shadow-tree editor, not its host, owns the editing host"
+        );
+        assert!(is_editing_host(&rt, host) && is_editing_host(&rt, editor));
+
+        // Ctrl+A then Backspace through the native key pipeline.
+        rt.focused_node = Some(editor);
+        assert!(handle_key(
+            &mut rt,
+            editor,
+            Key::Char('a'),
+            Modifiers { ctrl: true, ..Default::default() },
+            false,
+        ));
+        let (sn, so, en, eo) = selection_bounds(&rt).expect("selection after select-all");
+        assert_eq!(
+            (sn, so, en, eo),
+            (editor, 0, editor, 1),
+            "select-all must cover the shadow editor's own DOM children"
+        );
+        assert!(handle_key(
+            &mut rt,
+            editor,
+            Key::Backspace,
+            Modifiers::default(),
+            false,
+        ));
+        assert!(
+            rt.doc.children(editor).iter().all(|&c| is_br(&rt, c)),
+            "the shadow editor's text must be gone (empty or placeholder <br>)"
+        );
+
+        // The same boundary for `execCommand`: the command host is resolved
+        // through the same walk.
+        let text = rt.doc.create_text("again");
+        rt.doc.append_child(editor, text);
+        set_doc_selection(&mut rt, (text, 2), (text, 2));
+        let value = rt
+            .eval_script("document.execCommand('selectAll');")
+            .expect("execCommand selectAll");
+        assert_eq!(rt.val_to_string(&value), "true");
+        let (sn, so, en, eo) = selection_bounds(&rt).expect("selection after exec selectAll");
+        assert_eq!((sn, so, en, eo), (editor, 0, editor, 1));
+        let value = rt.eval_script("document.execCommand('delete')").expect("execCommand delete");
+        assert_eq!(rt.val_to_string(&value), "true");
+        assert!(rt.doc.children(editor).is_empty(), "shadow editor content removed");
+        assert_eq!(
+            rt.doc.inner_html(host),
+            "<span id=\"light\">keep</span>",
+            "the host's light-DOM children are untouched"
+        );
+        assert_eq!(rt.doc.children(shadow), vec![editor], "editor stays in its shadow tree");
     }
 
     #[test]
