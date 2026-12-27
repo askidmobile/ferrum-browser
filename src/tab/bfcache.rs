@@ -839,7 +839,8 @@ impl Tab {
             self.owned_popup_ids.clear();
         }
         self.js = None;
-        self.frames.reset();
+        let frame_owner_scope = self.resource_cache_scope;
+        self.frames.reset(frame_owner_scope);
         self.raw_html.clear();
         self.cancel_pointer_drag();
         self.select_popup = None;
