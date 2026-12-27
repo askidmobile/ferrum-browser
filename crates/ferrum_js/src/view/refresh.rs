@@ -4187,10 +4187,11 @@ mod tests {
     }
 
     #[test]
-    fn in_heap_about_blank_and_srcdoc_inherit_parent_compat_mode_in_js_and_mirror_css() {
-        // A standards parent gives its in-heap blank child a standards mode
-        // override; the cloned visual-mirror document must preserve that
-        // override so CSS on the mirror agrees with document.compatMode.
+    fn about_blank_and_srcdoc_resolve_own_compat_mode_in_js_and_mirror_css() {
+        // An initial about:blank document has no DOCTYPE and is quirks mode in
+        // both standards and quirks parents (mode is never inherited). The
+        // cloned visual-mirror document must preserve that resolved mode so
+        // CSS on the mirror agrees with document.compatMode.
         let mut standards = JsRuntime::new(
             parse_html("<!doctype html><body></body>"),
             Url::parse("https://layout.example/").unwrap(),
@@ -4218,7 +4219,7 @@ mod tests {
                 "#
             )
             .unwrap();
-        assert_eq!(standards.val_to_string(&v), "CSS1Compat|center");
+        assert_eq!(standards.val_to_string(&v), "BackCompat|start");
         let frame = standards
             .doc
             .descendant_ids(standards.doc.root())
@@ -4234,11 +4235,10 @@ mod tests {
         let ct = mirror.doc.doc_content_type(mirror.doc.root()).to_owned();
         assert_eq!(
             mirror.doc.compat_mode(mirror.doc.root(), &ct),
-            ferrum_html::CompatMode::Standards
+            ferrum_html::CompatMode::Quirks
         );
 
-        // In a quirks parent the same blank child inherits quirks mode, so the
-        // quirks `table { text-align: start }` rule applies on both JS/mirror.
+        // A quirks parent yields the same child mode and CSS result.
         let mut quirks = JsRuntime::new(
             parse_html("<body></body>"),
             Url::parse("https://layout.example/").unwrap(),
@@ -4285,7 +4285,8 @@ mod tests {
             ferrum_html::CompatMode::Quirks
         );
 
-        // srcdoc children follow the parent's mode as well.
+        // srcdoc documents are fixed to no-quirks even without a DOCTYPE,
+        // regardless of the parent's mode.
         let v = standards
             .eval_script(
                 r#"
@@ -4315,7 +4316,7 @@ mod tests {
         assert_eq!(quirks.val_to_string(&v), "");
         quirks.tick_timers_and_raf();
         let v = quirks.eval_script("window.__g.contentDocument.compatMode").unwrap();
-        assert_eq!(quirks.val_to_string(&v), "BackCompat");
+        assert_eq!(quirks.val_to_string(&v), "CSS1Compat");
     }
 
     #[test]

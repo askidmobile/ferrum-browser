@@ -3777,6 +3777,29 @@ impl Tab {
         self.install_document(final_url, html, doc, fallback_title, csp, storage);
     }
 
+    /// Installs an `about:srcdoc` document; its compatibility mode is fixed to
+    /// no-quirks regardless of doctype or `document.open()/write()/close()`.
+    fn install_srcdoc_document(
+        &mut self,
+        final_url: Url,
+        html: String,
+        fallback_title: Option<String>,
+        csp: Option<CspPolicy>,
+        storage: &mut BrowserStorage,
+    ) {
+        let mut doc = parse_html(&html);
+        let url_str = final_url.to_string();
+        doc.set_doc_meta(
+            doc.root(),
+            "text/html",
+            &url_str,
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
+        doc.set_fixed_no_quirks(doc.root(), true);
+        self.install_document(final_url, html, doc, fallback_title, csp, storage);
+    }
+
     fn install_document(
         &mut self,
         final_url: Url,
@@ -16838,6 +16861,82 @@ mod scroll_blit_tests {
             js.val_to_string(&v)
         };
         assert_eq!(doctype_mode, "CSS1Compat");
+
+        // Host-managed `about:srcdoc` is fixed to no-quirks even without a
+        // DOCTYPE and survives document.open()/write()/close().
+        let mut srcdoc_tab = Tab::empty(
+            3,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        srcdoc_tab.install_srcdoc_document(
+            blank_url.clone(),
+            String::from("<p>no doctype</p>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let srcdoc_mode = {
+            let js = srcdoc_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(srcdoc_mode, "CSS1Compat");
+        let srcdoc_after_open = {
+            let js = srcdoc_tab.js.as_mut().unwrap();
+            let v = js
+                .eval_script(
+                    "document.open(); document.write('<p>x</p>'); document.close(); document.compatMode",
+                )
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(srcdoc_after_open, "CSS1Compat");
+
+        // A top-level about:blank resets to no-quirks on document.open(), and
+        // close() decides mode from the written DOCTYPE.
+        let mut open_blank = Tab::empty(
+            4,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        open_blank.install_html_document(
+            blank_url.clone(),
+            String::from("<html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let open_mode = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js.eval_script("document.open(); document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(open_mode, "CSS1Compat");
+        let closed_no_doctype = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js
+                .eval_script("document.write('<p>y</p>'); document.close(); document.compatMode")
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(closed_no_doctype, "BackCompat");
+        let closed_doctype = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js
+                .eval_script(
+                    "document.open(); document.write('<!doctype html><p>z</p>'); document.close(); document.compatMode",
+                )
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(closed_doctype, "CSS1Compat");
     }
 
     #[test]

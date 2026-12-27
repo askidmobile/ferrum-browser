@@ -7576,11 +7576,11 @@ mod stacking_and_bg_tests {
         let xml_table = xml_doc.get_element_by_id("xml").unwrap();
         assert_eq!(xml_styles[&xml_table].text_align, TextAlign::Center);
 
-        // A subdocument root resolves its own doctype unless an explicit mode
-        // override is present: in-heap about:blank/srcdoc child documents
-        // follow their parent's resolved mode, so a standards parent keeps a
-        // no-doctype subdocument in standards (quirks table reset inactive)
-        // while a quirks parent keeps it in quirks (reset active).
+        // A subdocument root resolves its own doctype/fixed mode: a
+        // no-doctype subdocument is quirks (table reset active), an explicit
+        // no-quirks override or a DOCTYPE keeps it in standards (reset
+        // inactive), and a fixed about:srcdoc root stays standards even with
+        // no DOCTYPE.
         let mut doc = Document::new();
         let sub = doc.alloc_node(ferrum_html::NodeKind::Document);
         doc.set_doc_meta(
@@ -7619,6 +7619,20 @@ mod stacking_and_bg_tests {
         );
         assert_eq!(standards_styles[&table].text_align, TextAlign::Center);
         doc.set_compat_override(sub, None);
+        doc.set_fixed_no_quirks(sub, true);
+        let fixed_styles = compute_styles_from_root(
+            &doc,
+            sub,
+            std::iter::empty::<&Stylesheet>(),
+            viewport,
+            &InteractionState::default(),
+        );
+        assert_eq!(
+            fixed_styles[&table].text_align,
+            TextAlign::Center,
+            "an about:srcdoc document stays in standards mode without a DOCTYPE"
+        );
+        doc.set_fixed_no_quirks(sub, false);
         let dt = doc.alloc_node(ferrum_html::NodeKind::Doctype(Box::new(
             ferrum_html::DoctypeData {
                 name: "html".into(),

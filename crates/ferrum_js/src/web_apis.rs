@@ -2897,11 +2897,28 @@ fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
     for c in rt.doc.children(doc_nid) {
         crate::realms::detach_subtree(rt, c);
     }
+    if doc_nid == rt.doc.root() {
+        // Top-level `document.open()` resets the document to no-quirks until
+        // the written markup's DOCTYPE decides on `document.close()`.
+        rt.doc.set_compat_override(
+            doc_nid,
+            Some(ferrum_html::CompatMode::Standards),
+        );
+        if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
+            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
+        }
+        rt.open_doc_buffers.insert(doc_nid, String::new());
+        rt.design_mode_docs.remove(&doc_nid);
+        rt.doc.clear_children(doc_nid);
+        return;
+    }
     if let Some(realm) = realm {
         rt.realms.mark_lifecycle_open(realm);
         if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
             // HTML `document.open()` resets the document to no-quirks mode;
-            // `document.close()` then lets the written DOCTYPE decide.
+            // `document.write()`/`document.close()` then let the DOCTYPE of
+            // the parsed markup decide. An `about:srcdoc` fixed no-quirks
+            // flag outranks this override.
             rt.doc.set_compat_override(
                 doc_nid,
                 Some(ferrum_html::CompatMode::Standards),
@@ -2915,6 +2932,59 @@ fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
     if let Some(realm) = realm {
         crate::realms::update_child_csp_and_base_url(rt, realm);
     }
+}
+
+/// While `document.open()` buffers markup, the parser's compatibility mode
+/// follows the doctype already present in the written prefix. An empty open
+/// document stays in the no-quirks state set by `document.open()` itself.
+fn update_open_doc_compat(rt: &mut JsRuntime, doc_nid: NodeId) {
+    if rt.doc.is_fixed_no_quirks(doc_nid) {
+        return;
+    }
+    let Some(buf) = rt.open_doc_buffers.get(&doc_nid) else {
+        return;
+    };
+    if buf.is_empty() {
+        return;
+    }
+    let parsed = ferrum_html::parse_html(buf);
+    let mode = parsed.compat_mode(parsed.root(), "text/html");
+    rt.doc.set_compat_override(doc_nid, Some(mode));
+}
+
+/// Replaces the current realm document's children with markup produced by a
+/// `javascript:` URL string result. The document keeps its own URL and origin;
+/// its compatibility mode is resolved from the new markup's DOCTYPE unless
+/// the document is an `about:srcdoc` fixed no-quirks document.
+pub(crate) fn replace_document_with_javascript_html(rt: &mut JsRuntime, markup: &str) {
+    let doc_nid = rt.current_doc_root();
+    for c in rt.doc.children(doc_nid) {
+        crate::realms::detach_subtree(rt, c);
+    }
+    rt.open_doc_buffers.remove(&doc_nid);
+    rt.doc.set_compat_override(doc_nid, None);
+    rt.doc.clear_children(doc_nid);
+    let parsed = ferrum_html::parse_html(markup);
+    for child in parsed.children(parsed.root()) {
+        let imp = rt.doc.import_subtree(&parsed, child);
+        rt.doc.set_subtree_owner_doc(imp, doc_nid);
+        rt.doc.append_child(doc_nid, imp);
+    }
+    if doc_nid != rt.doc.root() {
+        if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+            crate::realms::update_child_csp_and_base_url(rt, realm);
+            crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
+            if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
+                crate::realms::finish_child_document_lifecycle(rt, realm);
+            }
+        }
+    } else {
+        for c in rt.doc.children(doc_nid) {
+            process_connected_nodes(rt, c);
+        }
+    }
+    rt.doc.mark_dirty();
+    rt.dom_mutated = true;
 }
 
 pub(crate) fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
@@ -4811,18 +4881,22 @@ pub(crate) fn install_document_prototype_methods(
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
         let html = crate::trusted::document_write(rt, args, "Document write")?;
+        if rt.open_doc_buffers.contains_key(&doc_nid) {
+            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
+            update_open_doc_compat(rt, doc_nid);
+            rt.dom_mutated = true;
+            return Ok(JsVal::Undefined);
+        }
         if doc_nid != rt.doc.root() {
-            if !rt.open_doc_buffers.contains_key(&doc_nid)
-                && let Some(sid) = rt.current_script
+            if let Some(sid) = rt.current_script
                 && rt.doc.nodes[sid.0].owner_doc == doc_nid
             {
                 insert_child_write(rt, doc_nid, sid, &html);
                 return Ok(JsVal::Undefined);
             }
-            if !rt.open_doc_buffers.contains_key(&doc_nid) {
-                reopen_child_document(rt, doc_nid);
-            }
+            reopen_child_document(rt, doc_nid);
             rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
+            update_open_doc_compat(rt, doc_nid);
             rt.dom_mutated = true;
             return Ok(JsVal::Undefined);
         }
@@ -4836,18 +4910,22 @@ pub(crate) fn install_document_prototype_methods(
         }
         let mut html = crate::trusted::document_write(rt, args, "Document writeln")?;
         html.push('\n');
+        if rt.open_doc_buffers.contains_key(&doc_nid) {
+            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
+            update_open_doc_compat(rt, doc_nid);
+            rt.dom_mutated = true;
+            return Ok(JsVal::Undefined);
+        }
         if doc_nid != rt.doc.root() {
-            if !rt.open_doc_buffers.contains_key(&doc_nid)
-                && let Some(sid) = rt.current_script
+            if let Some(sid) = rt.current_script
                 && rt.doc.nodes[sid.0].owner_doc == doc_nid
             {
                 insert_child_write(rt, doc_nid, sid, &html);
                 return Ok(JsVal::Undefined);
             }
-            if !rt.open_doc_buffers.contains_key(&doc_nid) {
-                reopen_child_document(rt, doc_nid);
-            }
+            reopen_child_document(rt, doc_nid);
             rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
+            update_open_doc_compat(rt, doc_nid);
             rt.dom_mutated = true;
             return Ok(JsVal::Undefined);
         }
@@ -4859,11 +4937,8 @@ pub(crate) fn install_document_prototype_methods(
         if !rt.doc.is_html_doc(doc_nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
-        if doc_nid != rt.doc.root() {
-            reopen_child_document(rt, doc_nid);
-            rt.dom_mutated = true;
-            return Ok(this);
-        }
+        reopen_child_document(rt, doc_nid);
+        rt.dom_mutated = true;
         Ok(this)
     });
     rt.set_native_method(doc_proto, "close", |rt, this, _| {
@@ -4871,14 +4946,13 @@ pub(crate) fn install_document_prototype_methods(
         if !rt.doc.is_html_doc(doc_nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
-        if doc_nid != rt.doc.root()
-            && let Some(buf) = rt.open_doc_buffers.remove(&doc_nid)
-        {
+        if let Some(buf) = rt.open_doc_buffers.remove(&doc_nid) {
             for c in rt.doc.children(doc_nid) {
                 crate::realms::detach_subtree(rt, c);
             }
             // The document.open() no-quirks override ends here; the parsed
-            // markup (DOCTYPE presence/value) decides the final mode.
+            // markup (DOCTYPE presence/value) decides the final mode, while
+            // an `about:srcdoc` fixed no-quirks flag remains in effect.
             rt.doc.set_compat_override(doc_nid, None);
             let parsed = ferrum_html::parse_html(&buf);
             rt.doc.clear_children(doc_nid);
@@ -4887,22 +4961,29 @@ pub(crate) fn install_document_prototype_methods(
                 rt.doc.set_subtree_owner_doc(imp, doc_nid);
                 rt.doc.append_child(doc_nid, imp);
             }
-            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-                crate::realms::update_child_csp_and_base_url(rt, realm);
-                crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
-                if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
-                    crate::realms::finish_child_document_lifecycle(rt, realm);
+            if doc_nid != rt.doc.root() {
+                if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+                    crate::realms::update_child_csp_and_base_url(rt, realm);
+                    crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
+                    if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
+                        crate::realms::finish_child_document_lifecycle(rt, realm);
+                    }
                 }
-            }
-            if let Some(iframe_nid) = rt
-                .iframe_docs
-                .iter()
-                .find_map(|(&fid, &did)| (did == doc_nid).then_some(fid))
-            {
-                if !rt.realms.owns_frame(iframe_nid) {
-                    rt.frames.write_seq = rt.frames.write_seq.wrapping_add(1).max(1);
-                    let seq = rt.frames.write_seq;
-                    rt.frames.written_docs.insert(iframe_nid, (seq, buf));
+                if let Some(iframe_nid) = rt
+                    .iframe_docs
+                    .iter()
+                    .find_map(|(&fid, &did)| (did == doc_nid).then_some(fid))
+                {
+                    if !rt.realms.owns_frame(iframe_nid) {
+                        rt.frames.write_seq = rt.frames.write_seq.wrapping_add(1).max(1);
+                        let seq = rt.frames.write_seq;
+                        rt.frames.written_docs.insert(iframe_nid, (seq, buf));
+                    }
+                    rt.doc.mark_dirty();
+                }
+            } else {
+                if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
+                    rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
                 }
                 rt.doc.mark_dirty();
             }

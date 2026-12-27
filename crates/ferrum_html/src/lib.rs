@@ -99,7 +99,7 @@ mod tests {
     }
 
     #[test]
-    fn compat_mode_handles_legacy_doctypes_xml_blank_and_subdocuments() {
+    fn compat_mode_handles_legacy_doctypes_xml_fixed_mode_and_subdocuments() {
         let mode = |html: &str| {
             let doc = parse_html(html);
             doc.compat_mode(doc.root(), "text/html")
@@ -163,24 +163,30 @@ mod tests {
             svg.compat_mode(svg.root(), "image/svg+xml"),
             CompatMode::Standards
         );
-        // Explicit mode overrides replace the doctype-derived mode: in-heap
-        // about:blank/srcdoc child documents follow their parent's resolved
-        // mode, and mirrored documents copy the source document's mode.
-        let mut blank = parse_html("<p>x");
-        assert_eq!(blank.compat_mode(blank.root(), "text/html"), CompatMode::Quirks);
-        blank.set_compat_override(blank.root(), Some(CompatMode::Standards));
+        // An about:srcdoc document is fixed to no-quirks regardless of its
+        // content, and document.open() can temporarily force no-quirks on an
+        // otherwise quirks document. Neither inherits from another document.
+        let mut srcdoc = parse_html("<p>x");
+        srcdoc.set_fixed_no_quirks(srcdoc.root(), true);
         assert_eq!(
-            blank.compat_mode(blank.root(), "text/html"),
+            srcdoc.compat_mode(srcdoc.root(), "text/html"),
             CompatMode::Standards
         );
-        blank.set_compat_override(blank.root(), Some(CompatMode::Quirks));
+        srcdoc.set_fixed_no_quirks(srcdoc.root(), false);
         assert_eq!(
-            blank.compat_mode(blank.root(), "text/html"),
+            srcdoc.compat_mode(srcdoc.root(), "text/html"),
             CompatMode::Quirks
         );
-        blank.set_compat_override(blank.root(), None);
+        let mut opened = parse_html("<p>x");
+        assert_eq!(opened.compat_mode(opened.root(), "text/html"), CompatMode::Quirks);
+        opened.set_compat_override(opened.root(), Some(CompatMode::Standards));
         assert_eq!(
-            blank.compat_mode(blank.root(), "text/html"),
+            opened.compat_mode(opened.root(), "text/html"),
+            CompatMode::Standards
+        );
+        opened.set_compat_override(opened.root(), None);
+        assert_eq!(
+            opened.compat_mode(opened.root(), "text/html"),
             CompatMode::Quirks
         );
         // A standalone subdocument has its own doctype despite a standards

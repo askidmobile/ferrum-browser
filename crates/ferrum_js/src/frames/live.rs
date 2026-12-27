@@ -130,8 +130,12 @@ impl Mirror {
             inner.is_html_doc(inner.root()),
             inner.doc_wrapper_kind(inner.root()),
         );
-        // Mirrored documents keep their own document's resolved compatibility
-        // mode instead of recomputing it from the parent's doctype context.
+        // Mirrored documents keep their own source document's resolved
+        // compatibility mode instead of recomputing it from the parent's
+        // doctype context. The source `about:srcdoc` fixed-mode flag is
+        // copied too so `document.open()/write()/close()` on the mirror
+        // cannot downgrade it to quirks.
+        outer.set_fixed_no_quirks(sub, inner.is_fixed_no_quirks(inner.root()));
         let content_type = inner.doc_content_type(inner.root()).to_owned();
         outer.set_compat_override(
             sub,
@@ -237,7 +241,9 @@ pub(super) fn install(
         doc.is_html_doc(doc.root()),
         doc.doc_wrapper_kind(doc.root()),
     );
-    // Mirror keeps the source document's resolved compatibility mode.
+    // Mirror keeps the source document's own resolved compatibility mode and
+    // `about:srcdoc` fixed-mode flag.
+    rt.doc.set_fixed_no_quirks(sub, doc.is_fixed_no_quirks(doc.root()));
     let content_type = doc.doc_content_type(doc.root()).to_owned();
     rt.doc.set_compat_override(
         sub,
@@ -2138,6 +2144,44 @@ mod tests {
             CompatMode::Quirks,
             "mirrored child keeps its own quirks mode while parent is standards"
         );
+        // A mirrored srcdoc source is fixed to no-quirks even without a DOCTYPE
+        // and even under a quirks parent; its fixed flag is copied with it.
+        let mut srcdoc_inner = parse_html("<p>no doctype</p>");
+        srcdoc_inner.set_doc_meta(
+            srcdoc_inner.root(),
+            "text/html",
+            "about:srcdoc",
+            true,
+            DocWrapperKind::HtmlDocument,
+        );
+        srcdoc_inner.set_fixed_no_quirks(srcdoc_inner.root(), true);
+        let mut srcdoc_mirror = Mirror {
+            frame,
+            child: Parent::new(),
+            realm: None,
+            url,
+            local: HashMap::new(),
+            remote: HashMap::new(),
+            generation: None,
+            focused: None,
+            methods: HashMap::new(),
+        };
+        // Parent document is standards here, srcdoc stays standards, and after
+        // clearing the mirror's source-doctype override the fixed flag remains.
+        srcdoc_mirror.remember(inner.root(), sub);
+        srcdoc_mirror.sync(&mut outer, &srcdoc_inner, sub);
+        outer.set_compat_override(sub, None);
+        assert_eq!(
+            outer.compat_mode(sub, "text/html"),
+            CompatMode::Standards,
+            "mirrored about:srcdoc keeps fixed no-quirks after its override is cleared"
+        );
+        // Parent document mode itself is unchanged by mirror metadata.
+        assert_eq!(
+            standards_outer.compat_mode(standards_outer.root(), "text/html"),
+            CompatMode::Standards
+        );
+    }
         // Parent document mode itself is unchanged by mirror metadata.
         assert_eq!(
             standards_outer.compat_mode(standards_outer.root(), "text/html"),

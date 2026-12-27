@@ -1680,7 +1680,7 @@ pub(crate) fn is_restricted_iframe(rt: &JsRuntime, frame: NodeId) -> bool {
         return false;
     }
     let src = el.get_attr("src").unwrap_or("").trim();
-    if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
+    if src.is_empty() || crate::frames::normalize_about_blank_url(src).is_some() {
         return false;
     }
     match rt.node_base_url(frame).join_subresource(src) {
@@ -1693,7 +1693,7 @@ pub(crate) fn is_restricted_iframe(rt: &JsRuntime, frame: NodeId) -> bool {
 }
 
 /// Returns `true` if `frame` is an `<iframe>` with no `srcdoc` and empty or
-/// `about:blank` `src` (ignoring `sandbox`).
+/// `about:blank`-like `src` (ignoring `sandbox`).
 pub(crate) fn is_blank_iframe_spec(doc: &Document, frame: NodeId) -> bool {
     let Some(el) = doc.as_element(frame) else {
         return false;
@@ -1702,7 +1702,7 @@ pub(crate) fn is_blank_iframe_spec(doc: &Document, frame: NodeId) -> bool {
         return false;
     }
     let src = el.get_attr("src").unwrap_or("").trim();
-    src.is_empty() || src.eq_ignore_ascii_case("about:blank")
+    src.is_empty() || crate::frames::normalize_about_blank_url(src).is_some()
 }
 
 /// Returns the active realm owning `node`'s connected document root, if any.
@@ -2729,19 +2729,10 @@ fn create_child_realm_named(
         id
     };
 
-    // `about:blank` and `srcdoc` child documents follow the resolved
-    // compatibility mode of the document that owns the `<iframe>` (HTML
-    // §13.2.6.4.1; nested child realms inherit the already-resolved parent
-    // mode through its stored override).
-    let parent_doc_root = rt
-        .realms
-        .meta(parent_realm)
-        .map_or(rt.doc.root(), |m| m.document_root);
-    let parent_compat_mode = rt
-        .doc
-        .compat_mode(parent_doc_root, rt.doc.doc_content_type(parent_doc_root));
-
-    // Allocate the child Document root and populate its initial tree.
+    // Compatibility mode never inherits from the embedding document: the
+    // child document resolves it from its own content/origin (Chrome model).
+    // An `about:srcdoc` document is always no-quirks (HTML §13.2.6.4.1); an
+    // initial `about:blank` has no DOCTYPE and is therefore quirks.
     let sub_doc = if let Some(html) = initial_html {
         let doc_nid = rt.doc.alloc_node(NodeKind::Document);
         rt.doc.set_doc_meta(
@@ -2751,6 +2742,7 @@ fn create_child_realm_named(
             true,
             ferrum_html::DocWrapperKind::HtmlDocument,
         );
+        rt.doc.set_fixed_no_quirks(doc_nid, true);
         let parsed = ferrum_html::parse_html(html);
         for child in parsed.children(parsed.root()) {
             let imp = rt.doc.import_subtree(&parsed, child);
@@ -2769,7 +2761,6 @@ fn create_child_realm_named(
         );
         doc_nid
     };
-    rt.doc.set_compat_override(sub_doc, Some(parent_compat_mode));
 
     let parent_global = rt
         .realms
@@ -4385,8 +4376,13 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
         rt.doc.is_html_doc(live_root),
         rt.doc.doc_wrapper_kind(live_root),
     );
-    // Preserve the source document's resolved compatibility mode (including
-    // any inherited override) so CSS in the mirror matches the live document.
+    // Preserve the source document's own resolved compatibility mode and its
+    // `about:srcdoc` fixed-mode flag so CSS in the mirror matches the live
+    // document (never the embedding document).
+    out.set_fixed_no_quirks(
+        out.root(),
+        rt.doc.is_fixed_no_quirks(live_root),
+    );
     out.set_compat_override(
         out.root(),
         Some(

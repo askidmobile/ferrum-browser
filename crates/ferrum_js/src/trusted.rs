@@ -592,6 +592,8 @@ impl JsRuntime {
             return;
         };
         let decoded = ferrum_net::url::percent_decode(&checked);
-        let _ = self.eval_script(&String::from_utf8_lossy(&decoded));
+        if let Ok(JsVal::Str(text)) = self.eval_script(&String::from_utf8_lossy(&decoded)) {
+            crate::web_apis::replace_document_with_javascript_html(self, text.as_ref());
+        }
     }
 }

@@ -8776,3 +8776,187 @@ fn discarding_child_iframe_cancels_pending_indexeddb_opens_and_blocks_inactive_w
         "canceled child indexedDB.open() must not create a database visible in the parent catalog"
     );
 }
+
+#[test]
+fn compat_mode_is_computed_from_child_document_content_not_parent_mode() {
+    for parent_html in ["<!doctype html><body></body>", "<body></body>"] {
+        let mut rt = runtime(parent_html);
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const mkFrame = (src, srcdoc) => {
+                    const f = document.createElement('iframe');
+                    if (src !== undefined) f.src = src;
+                    if (srcdoc !== undefined) f.srcdoc = srcdoc;
+                    document.body.appendChild(f);
+                    return f;
+                };
+                const blank = mkFrame(undefined, undefined);
+                const blankSrc = mkFrame('about:blank', undefined);
+                const blankQuery = mkFrame('about:blank?x=1', undefined);
+                window.__cmFrames = {
+                    blank,
+                    blankSrc,
+                    blankQuery,
+                    srcdocDoctype: mkFrame(undefined, '<!doctype html><p>x</p>'),
+                    srcdocNoDoctype: mkFrame(undefined, '<p>x</p>'),
+                    srcdocEmpty: mkFrame(undefined, ''),
+                    srcdocComment: mkFrame(undefined, '<!-- c -->\n<p>x</p>'),
+                };
+                return [
+                    blank.contentDocument.compatMode,
+                    blankSrc.contentDocument.compatMode,
+                    blankQuery.contentDocument.compatMode,
+                ].join('|');
+            })()
+            "#,
+        );
+        assert_eq!(
+            res, "BackCompat|BackCompat|BackCompat",
+            "initial and navigated about:blank are BackCompat"
+        );
+        tick_rt(&mut rt, 12);
+
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const f = window.__cmFrames;
+                return [
+                    f.srcdocDoctype.contentDocument.compatMode,
+                    f.srcdocNoDoctype.contentDocument.compatMode,
+                    f.srcdocEmpty.contentDocument.compatMode,
+                    f.srcdocComment.contentDocument.compatMode,
+                ].join('|');
+            })()
+            "#,
+        );
+        assert_eq!(
+            res, "CSS1Compat|CSS1Compat|CSS1Compat|CSS1Compat",
+            "srcdoc is always CSS1Compat"
+        );
+
+        // srcdoc after open()/write()/close() without DOCTYPE stays CSS1Compat.
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const d = window.__cmFrames.srcdocNoDoctype.contentDocument;
+                d.open();
+                d.write('<p>q</p>');
+                d.close();
+                return d.compatMode;
+            })()
+            "#,
+        );
+        assert_eq!(res, "CSS1Compat");
+
+        // about:blank open() -> CSS1Compat immediately; close() without DOCTYPE
+        // returns to BackCompat; write('<!doctype html>...') -> CSS1Compat.
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const d = f.contentDocument;
+                d.open();
+                const openMode = d.compatMode;
+                d.write('<p>y</p>');
+                const writeMode = d.compatMode;
+                d.close();
+                const closedMode = d.compatMode;
+                d.open();
+                d.write('<!doctype html><p>z</p>');
+                const doctypeWrittenMode = d.compatMode;
+                d.close();
+                return [openMode, writeMode, closedMode, doctypeWrittenMode, d.compatMode].join('|');
+            })()
+            "#,
+        );
+        assert_eq!(
+            res,
+            "CSS1Compat|BackCompat|BackCompat|CSS1Compat|CSS1Compat",
+            "about:blank open/write/close mode transitions"
+        );
+
+        // Nested initial about:blank inside a srcdoc document is BackCompat.
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const f = document.createElement('iframe');
+                f.srcdoc = '<iframe id="n"></iframe>';
+                document.body.appendChild(f);
+                window.__cmOuter = f;
+                return f.contentDocument.compatMode;
+            })()
+            "#,
+        );
+        assert_eq!(res, "CSS1Compat");
+        tick_rt(&mut rt, 12);
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const outer = window.__cmOuter;
+                const inner = outer.contentDocument.getElementById('n');
+                return outer.contentDocument.compatMode + '|' + inner.contentDocument.compatMode;
+            })()
+            "#,
+        );
+        assert_eq!(res, "CSS1Compat|BackCompat");
+    }
+}
+
+#[test]
+fn quirks_parent_srcdoc_table_css_uses_child_own_mode() {
+    let mut rt = runtime("<body></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const f = document.createElement('iframe');
+            f.srcdoc = '<body style="text-align:center"><table id="t"><tr><td id="c">x</td></tr></table></body>';
+            document.body.appendChild(f);
+            window.__cssFrame = f;
+            return '';
+        })()
+        "#,
+    );
+    assert_eq!(res, "");
+    tick_rt(&mut rt, 12);
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => {
+                const cd = window.__cssFrame.contentDocument;
+                return [cd.compatMode, getComputedStyle(cd.getElementById('c')).textAlign].join('|');
+            })()
+            "#,
+        ),
+        "CSS1Compat|center",
+        "srcdoc without DOCTYPE in quirks parent must not apply quirks table text-align reset"
+    );
+
+    // The same table markup in the quirks parent document itself does apply it.
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const t = document.createElement('table');
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.id = 'c';
+            document.body.style.textAlign = 'center';
+            tr.appendChild(td);
+            t.appendChild(tr);
+            document.body.appendChild(t);
+            return document.compatMode + '|' + getComputedStyle(td).textAlign;
+        })()
+        "#,
+    );
+    assert_eq!(res, "BackCompat|start");
+}

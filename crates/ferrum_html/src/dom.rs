@@ -332,10 +332,14 @@ pub struct DocNodeMeta {
     pub url: String,
     pub is_html: bool,
     pub wrapper_kind: DocWrapperKind,
-    /// Explicit compatibility-mode override for a document root. Used by
-    /// in-heap `about:blank`/`srcdoc` child documents (which follow their
-    /// parent document's resolved mode) and by mirrored documents (which copy
-    /// the resolved mode of their source document).
+    /// True for an `about:srcdoc` document: its compatibility mode is fixed
+    /// to no-quirks and the parser/`document.open()` cannot change it
+    /// (WHATWG HTML §13.2.6.4.1).
+    pub fixed_no_quirks: bool,
+    /// Explicit compatibility-mode override for a document root. Used while
+    /// `document.open()` resets a document to no-quirks until the parser sees
+    /// a DOCTYPE, and by mirrored documents copying the resolved mode of
+    /// their source document.
     pub compat_override: Option<CompatMode>,
 }
 
@@ -1164,15 +1168,42 @@ impl Document {
                 url: url.into(),
                 is_html,
                 wrapper_kind,
+                fixed_no_quirks: false,
                 compat_override: None,
             },
         );
     }
 
+    /// Marks or unmarks an `about:srcdoc` document root. Its mode is fixed to
+    /// no-quirks regardless of its DOM or `document.open()` state.
+    pub fn set_fixed_no_quirks(&mut self, doc_id: NodeId, fixed: bool) {
+        if let Some(meta) = self.doc_meta.get_mut(&doc_id) {
+            meta.fixed_no_quirks = fixed;
+        } else if fixed {
+            self.doc_meta.insert(
+                doc_id,
+                DocNodeMeta {
+                    content_type: "text/html".into(),
+                    url: "about:blank".into(),
+                    is_html: true,
+                    wrapper_kind: DocWrapperKind::HtmlDocument,
+                    fixed_no_quirks: true,
+                    compat_override: None,
+                },
+            );
+        }
+    }
+
+    /// Returns true when the document root is an `about:srcdoc` document whose
+    /// compatibility mode is fixed to no-quirks.
+    pub fn is_fixed_no_quirks(&self, doc_id: NodeId) -> bool {
+        self.doc_meta
+            .get(&doc_id)
+            .is_some_and(|meta| meta.fixed_no_quirks)
+    }
+
     /// Sets or clears an explicit compatibility-mode override for a document
-    /// root. Used for child documents whose mode follows the parent document
-    /// (`about:blank`/`srcdoc` in-heap realms) and for mirrored documents
-    /// copying the resolved mode of their source document.
+    /// root (`document.open()` no-quirks state and mirrored source modes).
     pub fn set_compat_override(&mut self, doc_id: NodeId, mode: Option<CompatMode>) {
         if let Some(meta) = self.doc_meta.get_mut(&doc_id) {
             meta.compat_override = mode;
@@ -1184,6 +1215,7 @@ impl Document {
                     url: "about:blank".into(),
                     is_html: true,
                     wrapper_kind: DocWrapperKind::HtmlDocument,
+                    fixed_no_quirks: false,
                     compat_override: mode,
                 },
             );
@@ -1196,9 +1228,13 @@ impl Document {
     }
 
     /// Computes HTML compatibility mode for a document root according to the
-    /// WHATWG DOCTYPE quirks rules, content type and explicit mode override.
+    /// `about:srcdoc` fixed mode, explicit mode override and WHATWG DOCTYPE
+    /// quirks rules. Never inherits from an embedding document.
     pub fn compat_mode(&self, doc_root: NodeId, content_type: &str) -> CompatMode {
         if content_type.to_ascii_lowercase().contains("xml") {
+            return CompatMode::Standards;
+        }
+        if self.is_fixed_no_quirks(doc_root) {
             return CompatMode::Standards;
         }
         if let Some(mode) = self.compat_override(doc_root) {
