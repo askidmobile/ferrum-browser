@@ -4365,6 +4365,11 @@ impl Tab {
         }
         if !self.frames.is_visual_mirror {
             rt.restrict_fullscreen(self.allow_fullscreen);
+            let doc_origin = final_url.web_origin();
+            rt.restrict_clipboard(
+                self.permissions_policy.allows_self("clipboard-read", &doc_origin),
+                self.permissions_policy.allows_self("clipboard-write", &doc_origin),
+            );
         }
         rt.images.clone_from(&self.images);
         let top = self
