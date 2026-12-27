@@ -316,7 +316,7 @@ fn mouse_drag_inside_shadow_input_changes_selection() {
     };
     let (left, top, height) = (rect(&mut p, "left"), rect(&mut p, "top"), rect(&mut p, "height"));
     let y = vp.y + top + height * 0.5;
-    let x0 = vp.x + left + 1.0;
+    let x0 = vp.x + left + 2.0;
     let x1 = vp.x + left + 120.0;
     p.mouse_down(x0, y);
     p.mouse_move(x1, y);
