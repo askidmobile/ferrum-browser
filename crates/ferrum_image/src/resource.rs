@@ -15,6 +15,15 @@ pub const MAX_ANIMATION_FRAMES: usize = 2048;
 /// Maximum total decoded RGBA bytes across all frames of a single animated image (64 MiB).
 pub const MAX_ANIMATION_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
+/// Largest width or height accepted for a serialized static image artifact.
+/// Matches the widest decoder bound in this crate (WebP and WIC accept up to
+/// 16384 per side; PNG/JPEG/GIF/BMP cap at 8192).
+pub const MAX_IMAGE_DIMENSION: u32 = 16384;
+
+/// Largest pixel count accepted for a serialized static image artifact.
+/// Matches the WebP decoder bound (64 megapixels).
+pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+
 /// A single pre-composited frame of an animated image.
 #[derive(Debug, Clone)]
 pub struct AnimationFrame {
@@ -477,6 +486,84 @@ impl ImageResource {
             }
         }
     }
+
+    /// Materialized mip-pyramid levels of a static image, largest first.
+    /// Returns `None` for animated images, which hold a per-tab playback
+    /// cursor and are never serialized (mirroring the L1 cache rules).
+    pub(crate) fn mip_levels(&self) -> Option<Vec<&RgbaImage>> {
+        match &self.inner {
+            ResourceInner::Static(level) => {
+                let mut levels = Vec::new();
+                let mut current: &Level = level;
+                loop {
+                    levels.push(&current.image);
+                    match current.smaller.get() {
+                        Some(next) => current = &**next,
+                        None => break,
+                    }
+                }
+                Some(levels)
+            }
+            ResourceInner::Animated { .. } => None,
+        }
+    }
+
+    /// Rebuilds an untainted static image from a complete mip-pyramid list
+    /// (largest first). Every smaller level must have the `div_ceil(2)`
+    /// dimensions of its parent and every level must carry `width * height * 4`
+    /// bytes; pixel data is taken as-is (the key-level representation digest
+    /// guards content integrity). Missing smaller levels are rebuilt lazily
+    /// exactly like a freshly decoded image.
+    pub(crate) fn from_mip_levels(
+        levels: Vec<RgbaImage>,
+        intrinsic: (bool, bool),
+    ) -> Result<Self, String> {
+        if levels.is_empty() {
+            return Err(String::from("Image pyramid is empty"));
+        }
+        for (i, level) in levels.iter().enumerate() {
+            let expected = (level.width as usize)
+                .checked_mul(level.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| String::from("Image pyramid dimensions overflow"))?;
+            if level.data.len() != expected {
+                return Err(String::from("Image pyramid level length mismatch"));
+            }
+            if i > 0 {
+                let parent = &levels[i - 1];
+                if parent.width < 2
+                    || parent.height < 2
+                    || level.width != parent.width.div_ceil(2)
+                    || level.height != parent.height.div_ceil(2)
+                {
+                    return Err(String::from("Image pyramid level dimensions do not match"));
+                }
+            }
+        }
+        let mut built: Option<Level> = None;
+        for image in levels.into_iter().rev() {
+            built = Some(match built {
+                None => Level::new(image),
+                Some(smaller) => {
+                    let cell = OnceLock::new();
+                    let _ = cell.set(Box::new(smaller));
+                    Level {
+                        opaque: is_rgba_opaque(&image.data),
+                        image,
+                        smaller: cell,
+                    }
+                }
+            });
+        }
+        let Some(root) = built else {
+            return Err(String::from("Image pyramid is empty"));
+        };
+        Ok(Self {
+            inner: ResourceInner::Static(Arc::new(root)),
+            tainted: false,
+            has_intrinsic_size: intrinsic,
+        })
+    }
 }
 
 fn half_size(src: &RgbaImage, src_opaque: bool) -> (RgbaImage, bool) {
@@ -559,6 +646,56 @@ fn half_size(src: &RgbaImage, src_opaque: bool) -> (RgbaImage, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_mip_levels_validates_dimensions_and_lengths() {
+        let base = RgbaImage::new(4, 4);
+        let half = RgbaImage::new(2, 2);
+        let quarter = RgbaImage::new(1, 1);
+        // Empty list and mismatched dimensions are rejected.
+        assert!(ImageResource::from_mip_levels(Vec::new(), (true, true)).is_err());
+        assert!(ImageResource::from_mip_levels(vec![base.clone()], (true, true)).is_ok());
+        assert!(
+            ImageResource::from_mip_levels(
+                vec![base.clone(), RgbaImage::new(3, 2)],
+                (true, true)
+            )
+            .is_err(),
+            "a smaller level must be div_ceil(2) of its parent"
+        );
+        // A 1x1 parent cannot have a smaller level.
+        assert!(
+            ImageResource::from_mip_levels(vec![quarter.clone(), quarter], (true, true)).is_err()
+        );
+        // Level data lengths must match the declared dimensions.
+        let mut broken = base.clone();
+        broken.data.pop();
+        assert!(ImageResource::from_mip_levels(vec![broken], (true, true)).is_err());
+        // A complete pyramid restores pixels, flags and lazy mip agreement.
+        let ok = ImageResource::from_mip_levels(vec![base, half, RgbaImage::new(1, 1)], (false, true))
+            .unwrap();
+        assert_eq!(ok.has_intrinsic_size(), (false, true));
+        assert_eq!((ok.width, ok.height), (4, 4));
+        // `for_display` targets `width * 1.75`: for 2x2 the threshold is 3.5, so
+        // 4x4 descends once and stops at 2x2; for 1x1 the threshold is 1.75, so
+        // it descends through 2x2 to 1x1 (2 >= 1.75 still qualifies). A fresh
+        // 4x4 decode with the same flags makes the identical choices.
+        let fresh = ImageResource::from(RgbaImage::new(4, 4)).with_intrinsic_size_flags(false, true);
+        let restored_2 = ok.for_display(2., 2.);
+        let fresh_2 = fresh.for_display(2., 2.);
+        assert_eq!((restored_2.width, restored_2.height), (2, 2));
+        assert_eq!(
+            (restored_2.width, restored_2.height),
+            (fresh_2.width, fresh_2.height)
+        );
+        let restored_1 = ok.for_display(1., 1.);
+        let fresh_1 = fresh.for_display(1., 1.);
+        assert_eq!((restored_1.width, restored_1.height), (1, 1));
+        assert_eq!(
+            (restored_1.width, restored_1.height),
+            (fresh_1.width, fresh_1.height)
+        );
+    }
 
     #[test]
     fn filtered_thumbnails_share_pixels_and_ignore_transparent_rgb() {

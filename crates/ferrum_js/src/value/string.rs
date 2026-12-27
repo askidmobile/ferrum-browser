@@ -77,6 +77,20 @@ pub(crate) fn utf16_len_str(s: &str) -> usize {
 }
 
 impl JsString {
+    /// Canonical view for the AST wire codec: `Some((lossy_view, raw_units))`
+    /// for ill-formed UTF-16 (`Wide`) storage, `None` for valid UTF-8 storage.
+    pub(crate) fn wire_wide(&self) -> Option<(&str, &[u16])> {
+        match &self.0 {
+            Storage::Wide(data) => Some((data.0.as_str(), data.1.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// Rebuilds ill-formed UTF-16 storage from wire data.
+    pub(crate) fn from_wire_wide(text: String, units: Vec<u16>) -> Self {
+        Self(Storage::Wide(Arc::new((text, units))))
+    }
+
     /// Owned allocation sizes for bounded deferred destruction. Shared
     /// allocations are counted per reference, including the Arc counters.
     #[inline]

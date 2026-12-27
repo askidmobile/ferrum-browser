@@ -38,6 +38,14 @@ impl SvgSprites {
         self.requested.insert(url)
     }
 
+    /// Conservative byte footprint of cached sprite scenes for host page
+    /// accounting. Parsed geometry can exceed the source XML size.
+    pub fn storage_bytes(&self) -> usize {
+        self.bytes
+            .saturating_add(self.nodes.saturating_mul(256))
+            .saturating_add(self.aliases.len().saturating_mul(64))
+    }
+
     pub fn insert(&mut self, url: &str, bytes: &[u8]) -> bool {
         let Some(url) = self.requested.get(url) else { return false };
         if self.documents.contains_key(url) || bytes.len() > 2 << 20 || self.bytes + bytes.len() > 12 << 20 {

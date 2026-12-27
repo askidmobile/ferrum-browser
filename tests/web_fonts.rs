@@ -82,6 +82,18 @@ fn variable_woff2_reconstructs_glyphs_metrics_and_cached_instances() {
     let font = TrueTypeFont::from_bytes(bytes.clone()).unwrap();
     assert_eq!(font.glyph_index('A'), 1);
     assert_eq!(font.glyph_index('B'), 0);
+    // The unpacked sfnt buffer is exposed and reparses identically without
+    // going through WOFF2 decompression again (T030-2 artifact format).
+    let sfnt: std::sync::Arc<[u8]> = std::sync::Arc::from(font.sfnt_data());
+    let reparsed = TrueTypeFont::from_sfnt_data(sfnt.clone()).unwrap();
+    assert_eq!(reparsed.glyph_index('A'), 1);
+    assert_eq!(reparsed.glyph_index('B'), 0);
+    assert_eq!(reparsed.sfnt_data(), font.sfnt_data());
+    assert_eq!(reparsed.units_per_em, font.units_per_em);
+    assert_eq!(reparsed.glyph_h_metrics(1), font.glyph_h_metrics(1));
+    // A WOFF2 container is not accepted by the sfnt-only constructor.
+    let woff2: std::sync::Arc<[u8]> = bytes.clone().into();
+    assert!(TrueTypeFont::from_sfnt_data(woff2).is_err());
     let mut system = FontSystem::new();
     assert!(system.register_web_font("Test", bytes));
     let mut ink = 0;

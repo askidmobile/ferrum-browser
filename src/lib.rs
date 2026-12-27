@@ -5,6 +5,7 @@ pub mod app;
 pub mod i18n;
 pub mod pages;
 pub mod resource_cache;
+pub mod resource_cache_artifact;
 pub mod resource_cache_host;
 pub mod storage;
 pub mod tab;
