@@ -2873,6 +2873,11 @@ struct Entry {
     element: ElementData,
     children: Vec<NodeId>,
     children_populated: bool,
+    /// Complete element-child list of a hidden container whose `children`
+    /// keeps only styled SVG-resource paths. Ordinary hidden siblings still
+    /// shift the retained paths' positions and relationships, so order
+    /// detection must compare the complete list.
+    hidden_children: Vec<NodeId>,
     sibling_mask: u8,
     sibling_trigger: u8,
     own_changed: bool,
@@ -2908,6 +2913,7 @@ impl Entry {
             element: el.clone(),
             children: Vec::new(),
             children_populated: false,
+            hidden_children: Vec::new(),
             sibling_mask,
             sibling_trigger: sibling_mask,
             own_changed: true,
@@ -3188,6 +3194,11 @@ impl Elements {
                 visit.extend(scratch.iter().rev().copied());
                 std::mem::swap(&mut entry.children, &mut scratch);
                 entry.children_populated = true;
+                if is_hidden {
+                    entry.hidden_children.extend(
+                        doc.child_ids(node).filter(|&id| doc.as_element(id).is_some()),
+                    );
+                }
             }
             self.entries.insert(node, entry);
         }
@@ -3337,6 +3348,7 @@ impl Elements {
                 && e.svg_descendants == Some(false);
             if skip_children {
                 e.children.clear();
+                e.hidden_children.clear();
                 e.children_populated = false;
                 e.order_changed = false;
                 e.order_shape = OrderShape::Same;
@@ -3345,19 +3357,30 @@ impl Elements {
                 e.order_shape = OrderShape::Same;
             } else {
                 scratch.clear();
-                if hidden_before && e.svg_descendants != Some(false) {
+                // A hidden container keeps the complete element-child list
+                // separately from the styled-SVG-path subset in `children`:
+                // inserting, removing, or moving an ordinary sibling shifts
+                // the retained paths' positions and sibling relationships
+                // without changing the styled subset. Compare the complete
+                // list so those paths are invalidated exactly.
+                let hidden_list = hidden_before && e.svg_descendants != Some(false);
+                let mut full_now: Vec<NodeId> = Vec::new();
+                if hidden_list {
                     // A hidden subtree keeps only SVG-resource paths styled;
                     // mirror the full pass so ordinary siblings never create
                     // style-less Entries that miss `summary.count`. `None`
                     // above means the cached no-SVG result was invalidated by
                     // a subtree mutation and must be rescanned.
+                    full_now.extend(
+                        doc.child_ids(node).filter(|&id| doc.as_element(id).is_some()),
+                    );
                     let mut svg_paths = HashSet::new();
                     let found = super::mark_svg_paths(doc, node, &mut svg_paths);
                     e.svg_descendants = Some(found);
                     if found {
-                        scratch.extend(doc.child_ids(node).filter(|&id| {
-                            doc.as_element(id).is_some() && svg_paths.contains(&id)
-                        }));
+                        scratch.extend(
+                            full_now.iter().copied().filter(|id| svg_paths.contains(id)),
+                        );
                     }
                 } else {
                     scratch.extend(
@@ -3367,31 +3390,43 @@ impl Elements {
                 }
                 // Compare against the cached list positionally: a pure append
                 // or truncate keeps every surviving sibling's index, preceding
-                // set, and neighbours unchanged.
-                let common = e
-                    .children
-                    .iter()
-                    .zip(scratch.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count();
+                // set, and neighbours unchanged. Hidden containers compare the
+                // complete element-child list, not just the styled subset, so
+                // an insertion of an ordinary sibling before a retained SVG
+                // path still invalidates that path's positional match.
+                let (common, old_len, new_len) = {
+                    let old_list: &[NodeId] = if hidden_list {
+                        &e.hidden_children
+                    } else {
+                        &e.children
+                    };
+                    let new_list: &[NodeId] = if hidden_list { &full_now } else { &scratch };
+                    let common = old_list
+                        .iter()
+                        .zip(new_list.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    (common, old_list.len(), new_list.len())
+                };
                 e.order_changed = !e.children_populated
-                    || common != e.children.len()
-                    || scratch.len() != e.children.len();
+                    || common != old_len
+                    || new_len != old_len;
                 if e.order_changed {
                     structural_changed = true;
                 }
-                e.order_shape = if !e.children_populated {
+                // When the complete hidden child list changes, the retained
+                // SVG subset indices no longer describe the full sibling list;
+                // conservatively treat every retained path as potentially
+                // shifted (`diverged: 0`) rather than mapping append/truncate
+                // offsets from the full list onto the styled subset.
+                let full_hidden_changed = hidden_list && e.children_populated && e.order_changed;
+                e.order_shape = if !e.children_populated || full_hidden_changed {
                     OrderShape::Other { diverged: 0 }
-                } else if scratch.len() > e.children.len() && common == e.children.len() {
-                    OrderShape::Append {
-                        from: e.children.len(),
-                    }
-                } else if scratch.len() < e.children.len()
-                    && common == scratch.len()
-                    && !scratch.is_empty()
-                {
+                } else if new_len > old_len && common == old_len {
+                    OrderShape::Append { from: old_len }
+                } else if new_len < old_len && common == new_len && new_len != 0 {
                     OrderShape::Truncate {
-                        last_kept: scratch.len() - 1,
+                        last_kept: new_len - 1,
                     }
                 } else if e.order_changed {
                     OrderShape::Other { diverged: common }
@@ -3400,6 +3435,11 @@ impl Elements {
                 };
                 std::mem::swap(&mut e.children, &mut scratch);
                 e.children_populated = true;
+                if hidden_list {
+                    e.hidden_children = full_now;
+                } else {
+                    e.hidden_children.clear();
+                }
             }
             e.seen = true;
             e.own_changed = changed
@@ -8501,5 +8541,53 @@ mod tests {
         );
         assert_eq!(cache.nodes.entries[&hide].svg_descendants, Some(true));
         assert_eq!(cache.nodes.entries.len(), after.len());
+    }
+
+    /// A hidden container whose styled children are only SVG resources must
+    /// still observe insertions of ordinary siblings: `svg:nth-child(2)` flips
+    /// when an unrelated `<span>` is inserted before the retained SVG path.
+    #[test]
+    fn hidden_svg_container_tracks_ordinary_sibling_insertions() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='hide' style='display:none'><svg id='s'><path id='p' d='M0 0'/></svg></div>\
+             </body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet("svg:nth-child(2) { color: rgb(200, 5, 5); }"));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let hide = doc.get_element_by_id("hide").unwrap();
+        let svg = doc.get_element_by_id("s").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "hidden sibling init");
+        assert_eq!(cache.nodes.entries[&hide].svg_descendants, Some(true));
+        assert_ne!(
+            initial[&svg].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "first child SVG must not match :nth-child(2)"
+        );
+
+        let span = doc.create_element("span", Namespace::Html, vec![]);
+        doc.insert_before(hide, span, Some(svg));
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "hidden sibling insert");
+        assert_eq!(
+            after[&svg].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "retained SVG path must pick up :nth-child(2) after an ordinary sibling insertion"
+        );
+        assert_eq!(cache.nodes.entries.len(), after.len());
+
+        doc.detach(span);
+        let removed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &removed, "hidden sibling removal");
+        assert_ne!(
+            removed[&svg].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "retained SVG path must drop :nth-child(2) after the ordinary sibling is removed"
+        );
+        assert_eq!(cache.nodes.entries.len(), removed.len());
     }
 }
