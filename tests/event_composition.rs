@@ -243,3 +243,123 @@ fn details_toggle_is_async_and_coalesces_like_chrome_159() {
     p.settle();
     assert_eq!(p.eval("log.join(' | ')"), "after-click:true | e:closed>open");
 }
+
+#[test]
+fn dialog_lifecycle_events_match_chrome_159_order() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <dialog id="d"></dialog>
+        <dialog id="d2"></dialog>
+        <dialog id="d3"></dialog>
+        <dialog id="d4"></dialog>
+        <dialog id="d5"></dialog>
+        <script>
+          window.log = [];
+          const mk = (id) => {
+            const d = document.getElementById(id);
+            for (const ty of ['beforetoggle', 'toggle', 'close', 'cancel']) {
+              d.addEventListener(ty, e => log.push(id + ':' + ty + '(k=' + e.cancelable + ',old=' + e.oldState + ',new=' + e.newState + ',b=' + e.bubbles + ',c=' + e.composed + ',t=' + (e instanceof ToggleEvent) + ')'));
+            }
+            return d;
+          };
+          window.d = mk('d'); window.d2 = mk('d2'); window.d3 = mk('d3'); window.d4 = mk('d4'); window.d5 = mk('d5');
+          window.show1 = () => { d.show(); log.push('after-show'); };
+          window.close1 = () => { d.close(); log.push('after-close'); };
+          window.showClose = () => { d2.show(); log.push('s'); d2.close(); log.push('c'); };
+          window.rc = () => { d3.show(); log.push('s3'); d3.requestClose('rv'); log.push('after-rc'); };
+          window.rcPrevent = () => {
+            const e = document.getElementById('d4');
+            e.addEventListener('cancel', (ev) => { ev.preventDefault(); log.push('prevented'); });
+            e.show(); log.push('s4'); e.requestClose(); log.push('after-rc4');
+          };
+          window.preventShow = () => {
+            const e = document.getElementById('d5');
+            e.addEventListener('beforetoggle', (ev) => { if (ev.cancelable) { ev.preventDefault(); log.push('bt-prevented'); } });
+            e.show(); log.push('s5-open=' + e.open);
+          };
+          window.show2 = () => { d2.show(); log.push('s2'); };
+          window.close2 = () => { d2.close(); log.push('c2'); };
+        </script></body>"#,
+    );
+    // show(): beforetoggle(cancelable) synchronously, toggle as a task.
+    assert_eq!(p.eval("show1(); log.join(' | ')"), "after-show");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        "after-show | d:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | d:toggle(k=false,old=closed,new=open,b=false,c=false,t=true)"
+    );
+    // close(): beforetoggle(not cancelable) sync, then close and toggle queued.
+    p.eval("log.length = 0; close1(); log.push('sync')");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        "d:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | after-close | sync | d:toggle(k=false,old=open,new=closed,b=false,c=false,t=true) | d:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)"
+    );
+    // show(); close() same task: beforetoggle(open), then beforetoggle(closed), then toggle, close.
+    p.eval("log.length = 0; showClose(); log.push('sync')");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "d2:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | s ",
+            "| d2:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | c | sync ",
+            "| d2:toggle(k=false,old=closed,new=closed,b=false,c=false,t=true) ",
+            "| d2:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)"
+        )
+    );
+    // requestClose(): cancel(cancelable) sync, beforetoggle(not cancelable) sync, toggle+close tasks.
+    p.eval("log.length = 0; rc(); log.push('sync')");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "d3:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | s3 ",
+            "| d3:cancel(k=true,old=undefined,new=undefined,b=false,c=false,t=false) ",
+            "| d3:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | after-rc | sync ",
+            "| d3:toggle(k=false,old=open,new=closed,b=false,c=false,t=true) ",
+            "| d3:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)"
+        )
+    );
+    assert_eq!(p.eval("d3.open + ':' + d3.returnValue"), "false:rv");
+    // requestClose() prevented on cancel: dialog stays open, no beforetoggle/close/toggle.
+    p.eval("log.length = 0; rcPrevent(); log.push('sync')");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "d4:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | s4 ",
+            "| d4:cancel(k=true,old=undefined,new=undefined,b=false,c=false,t=false) | prevented ",
+            "| after-rc4 | sync"
+        )
+    );
+    assert_eq!(p.eval("d4.open"), "true");
+    // beforetoggle preventDefault on show(): dialog stays closed, no toggle.
+    p.eval("log.length = 0; preventShow(); log.push('sync')");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        "d5:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | bt-prevented | s5-open=false | sync"
+    );
+}
+
+#[test]
+fn dialog_open_property_does_not_fire_events_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <dialog id="d"></dialog>
+        <script>
+          window.log = [];
+          const d = document.getElementById('d');
+          for (const ty of ['beforetoggle', 'toggle', 'close', 'cancel'])
+            d.addEventListener(ty, e => log.push(ty));
+          d.open = true; log.push('t:' + d.open + ':' + d.hasAttribute('open'));
+          d.open = false; log.push('f:' + d.open + ':' + d.hasAttribute('open'));
+          window.after = () => log.join(' | ');
+        </script></body>"#,
+    );
+    p.settle();
+    assert_eq!(
+        p.eval("after()"),
+        "t:true:true | f:false:false"
+    );
+}

@@ -1939,6 +1939,7 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         ] {
             if (k == "dataTransfer" && interface != "InputEvent")
                 || (k == "clipboardData" && interface != "ClipboardEvent")
+                || (k == "state" && interface == "ToggleEvent")
             {
                 continue;
             }
@@ -2145,11 +2146,22 @@ pub(crate) fn ctx_toggle(
     rt.set_prop_raw(ev, "cancelable", JsVal::Bool(false));
     rt.set_prop_raw(ev, "composed", JsVal::Bool(false));
     if kind != "close" {
-        set_event_field(rt, ev, "state", JsVal::str(new_state));
-        set_event_field(rt, ev, "oldState", JsVal::str(old_state));
-        set_event_field(rt, ev, "newState", JsVal::str(new_state));
+        set_event_state(rt, ev, old_state, new_state);
     }
     dispatch_dom(rt, Some(node), ev)
+}
+
+/// Fills the `oldState`/`newState` ToggleEvent fields on `ev`. Chrome 159
+/// leaves the deprecated `state` property undefined.
+pub(crate) fn set_event_state(
+    rt: &mut JsRuntime,
+    ev: ObjId,
+    old_state: &'static str,
+    new_state: &'static str,
+) {
+    set_event_field(rt, ev, "state", JsVal::Undefined);
+    set_event_field(rt, ev, "oldState", JsVal::str(old_state));
+    set_event_field(rt, ev, "newState", JsVal::str(new_state));
 }
 
 pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
@@ -2230,7 +2242,8 @@ fn event_attr_default(interface: &str, name: &str) -> JsVal {
         ("StorageEvent", "key" | "oldValue" | "newValue") => return JsVal::Null,
         ("StorageEvent", "url") => return JsVal::str(""),
         ("PageTransitionEvent", "persisted") => return JsVal::Bool(false),
-        ("ToggleEvent", "state" | "oldState" | "newState") => return JsVal::str("closed"),
+        ("ToggleEvent", "state") => return JsVal::Undefined,
+        ("ToggleEvent", "oldState" | "newState") => return JsVal::str(""),
         ("ToggleEvent", "source") => return JsVal::Null,
         _ => {}
     }

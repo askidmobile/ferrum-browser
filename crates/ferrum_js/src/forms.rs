@@ -218,6 +218,69 @@ pub fn changed(rt: &mut JsRuntime, id: NodeId) {
     emit(rt, id, "change", false);
 }
 
+/// Dispatches the synchronous `beforetoggle` event that precedes opening a
+/// dialog (`show`/`showModal`). Chrome 159 marks it cancelable; returning
+/// `false` means `preventDefault()` aborted the open.
+pub fn dialog_before_show(rt: &mut JsRuntime, id: NodeId) -> bool {
+    let ev = crate::events::create(rt, "beforetoggle", true);
+    rt.set_prop_raw(ev, "bubbles", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
+    rt.set_prop_raw(ev, "composed", JsVal::Bool(false));
+    crate::events::set_event_state(rt, ev, "closed", "open");
+    !crate::events::dispatch_dom(rt, Some(id), ev)
+}
+
+/// Dispatches the synchronous, non-cancelable `beforetoggle` event that
+/// precedes closing a dialog.
+pub fn dialog_before_close(rt: &mut JsRuntime, id: NodeId) -> bool {
+    let ev = crate::events::create(rt, "beforetoggle", true);
+    rt.set_prop_raw(ev, "bubbles", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "cancelable", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "composed", JsVal::Bool(false));
+    crate::events::set_event_state(rt, ev, "open", "closed");
+    !crate::events::dispatch_dom(rt, Some(id), ev)
+}
+
+/// Dispatches the cancelable `cancel` event of `requestClose()`; returning
+/// `false` means `preventDefault()` kept the dialog open.
+pub fn dialog_cancel(rt: &mut JsRuntime, id: NodeId) -> bool {
+    !dispatch_dom_event(
+        rt,
+        Some(id),
+        DomEventInit {
+            event_type: "cancel".into(),
+            bubbles: false,
+            cancelable: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// Escape on the topmost open modal dialog: dispatches `cancel` (cancelable)
+/// and, when not prevented, closes the dialog with `beforetoggle` and queued
+/// `toggle`/`close`. Returns true when a dialog was closed or consumed the key.
+pub fn request_close_topmost_dialog(rt: &mut JsRuntime) -> bool {
+    let Some(&id) = rt.doc.modal_dialogs.last() else {
+        return false;
+    };
+    if rt.doc.get_attribute(id, "open").is_none() {
+        return false;
+    }
+    let realm = crate::realms::active_realm_for_node(rt, id).unwrap_or(rt.realms.current);
+    rt.with_realm(realm, |rt| {
+        if !dialog_cancel(rt, id) {
+            return;
+        }
+        dialog_before_close(rt, id);
+        rt.doc.remove_attribute(id, "open");
+        rt.doc.close_modal_dialog(id);
+        rt.dom_mutated = true;
+        rt.queue_toggle_event(id, "toggle", "open", "closed");
+        rt.queue_toggle_event(id, "close", "open", "closed");
+    });
+    true
+}
+
 /// Called after an attribute mutation so `<details>` that changed its `open`
 /// state queues the asynchronous `toggle` task (Chrome 159). Other elements
 /// and attributes are ignored.

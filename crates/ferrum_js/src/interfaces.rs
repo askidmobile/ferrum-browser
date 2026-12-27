@@ -389,12 +389,33 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     });
     rt.heap[dialog_proto.0].accessor("returnValue", rv_get, true, true);
     rt.heap[dialog_proto.0].accessor("returnValue", rv_set, false, true);
+    // Dialog lifecycle events (Chrome 159):
+    // show()/showModal()/requestClose(): `beforetoggle` (cancelable, synchronous)
+    //   before the state change; a prevented beforetoggle aborts the action.
+    // close(): `beforetoggle` (not cancelable) synchronously, then after the
+    //   state change the `close` and `toggle` events are queued as tasks.
+    // requestClose(): `cancel` (cancelable) synchronously first; when it is not
+    //   prevented, `beforetoggle` (not cancelable) follows synchronously and
+    //   `close`/`toggle` are queued.
+    // The event is opened at the HTMLDialogElement.prototype methods below.
     rt.set_native_method(dialog_proto, "showModal", |rt, this, _| {
         let Some(id) = crate::web_apis::unwrap_dom_node(rt, &this) else {
             return Err(rt.throw_str("TypeError: expected HTMLDialogElement"));
         };
+        let was_open = rt.doc.get_attribute(id, "open").is_some();
+        let was_modal = rt.doc.is_modal_dialog(id);
+        if was_open && !was_modal {
+            return Err(crate::web_apis::throw_dom_exception(rt, 11, "InvalidStateError"));
+        }
+        if was_open && was_modal {
+            return Ok(JsVal::Undefined);
+        }
+        if !crate::forms::dialog_before_show(rt, id) {
+            return Ok(JsVal::Undefined);
+        }
         rt.doc.set_attribute(id, "open", "");
         rt.doc.show_modal_dialog(id);
+        rt.queue_toggle_event(id, "toggle", "closed", "open");
         rt.dom_mutated = true;
         Ok(JsVal::Undefined)
     });
@@ -402,7 +423,19 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         let Some(id) = crate::web_apis::unwrap_dom_node(rt, &this) else {
             return Err(rt.throw_str("TypeError: expected HTMLDialogElement"));
         };
+        let was_open = rt.doc.get_attribute(id, "open").is_some();
+        let was_modal = rt.doc.is_modal_dialog(id);
+        if was_open && was_modal {
+            return Err(crate::web_apis::throw_dom_exception(rt, 11, "InvalidStateError"));
+        }
+        if was_open {
+            return Ok(JsVal::Undefined);
+        }
+        if !crate::forms::dialog_before_show(rt, id) {
+            return Ok(JsVal::Undefined);
+        }
         rt.doc.set_attribute(id, "open", "");
+        rt.queue_toggle_event(id, "toggle", "closed", "open");
         rt.dom_mutated = true;
         Ok(JsVal::Undefined)
     });
@@ -410,7 +443,10 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         let Some(id) = crate::web_apis::unwrap_dom_node(rt, &this) else {
             return Err(rt.throw_str("TypeError: expected HTMLDialogElement"));
         };
-        let was_open = rt.doc.get_attribute(id, "open").is_some();
+        if rt.doc.get_attribute(id, "open").is_none() {
+            return Ok(JsVal::Undefined);
+        }
+        crate::forms::dialog_before_close(rt, id);
         rt.doc.remove_attribute(id, "open");
         rt.doc.close_modal_dialog(id);
         if let Some(rv) = args.first()
@@ -421,18 +457,33 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             rt.set_prop_raw(oid, "__dialog_return_value", JsVal::str(text));
         }
         rt.dom_mutated = true;
-        if was_open {
-            crate::web_apis::dispatch_dom_event(
-                rt,
-                Some(id),
-                crate::web_apis::DomEventInit {
-                    event_type: String::from("close"),
-                    bubbles: false,
-                    cancelable: false,
-                    ..Default::default()
-                },
-            );
+        rt.queue_toggle_event(id, "toggle", "open", "closed");
+        rt.queue_toggle_event(id, "close", "open", "closed");
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dialog_proto, "requestClose", |rt, this, args| {
+        let Some(id) = crate::web_apis::unwrap_dom_node(rt, &this) else {
+            return Err(rt.throw_str("TypeError: expected HTMLDialogElement"));
+        };
+        if rt.doc.get_attribute(id, "open").is_none() {
+            return Ok(JsVal::Undefined);
         }
+        if !crate::forms::dialog_cancel(rt, id) {
+            return Ok(JsVal::Undefined);
+        }
+        crate::forms::dialog_before_close(rt, id);
+        rt.doc.remove_attribute(id, "open");
+        rt.doc.close_modal_dialog(id);
+        if let Some(rv) = args.first()
+            && !matches!(rv, JsVal::Undefined)
+            && let JsVal::Object(oid) = this
+        {
+            let text = rt.val_to_string(rv);
+            rt.set_prop_raw(oid, "__dialog_return_value", JsVal::str(text));
+        }
+        rt.dom_mutated = true;
+        rt.queue_toggle_event(id, "toggle", "open", "closed");
+        rt.queue_toggle_event(id, "close", "open", "closed");
         Ok(JsVal::Undefined)
     });
     // HTMLDetailsElement.prototype.{open} — reflects the `open` attribute and

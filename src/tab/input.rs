@@ -893,6 +893,16 @@ impl Tab {
         if self.handle_select_popup_key_down(key) {
             return true;
         }
+        if key == Key::Escape
+            && !mods.ctrl
+            && !mods.alt
+            && let Some(js) = &mut self.js
+            && ferrum_js::forms::request_close_topmost_dialog(js)
+        {
+            self.needs_repaint = true;
+            self.sync_input();
+            return true;
+        }
         if !mods.ctrl && !mods.alt && self.js.as_mut().is_some_and(|js|js.media_key(code)) {
             self.suppress_char=matches!(key,Key::Char(_)|Key::Space);
             self.needs_repaint=true;
