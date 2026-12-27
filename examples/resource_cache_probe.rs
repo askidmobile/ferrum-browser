@@ -109,16 +109,6 @@ fn measure<T>(rounds: usize, mut work: impl FnMut() -> T) -> (f64, T) {
     (median(samples), kept.expect("warmup result must exist"))
 }
 
-/// Truncates at a UTF-8 char boundary so corpus files with non-ASCII text do
-/// not panic on a byte slice.
-fn truncate_to(text: &str, max: usize) -> &str {
-    let mut end = max.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
 fn read_text(path: &Path) -> String {
     match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -145,13 +135,22 @@ fn collect_files(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
 }
 
 /// Reads a file or recursively concatenates matching files up to
-/// `target_bytes`. A directory stops before the next file that would exceed
-/// the target so concatenated JS is never cut in the middle of a statement;
-/// a `--js` file is truncated at the target.
-fn load_corpus(root: &Path, extension: &str, target_bytes: usize, separator: &str) -> String {
+/// `target_bytes`. A single file is used whole, whatever its size, so a real
+/// bundle is never cut in the middle of a statement; a directory stops before
+/// the next file that would exceed the target. Returns `None` when the path is
+/// missing, unreadable or holds no matching file: an explicitly requested
+/// corpus is never silently replaced by synthetic data.
+fn load_corpus(
+    root: &Path,
+    extension: &str,
+    target_bytes: usize,
+    separator: &str,
+) -> Option<String> {
     if root.is_file() {
-        let text = read_text(root);
-        return truncate_to(&text, target_bytes).to_string();
+        return Some(read_text(root));
+    }
+    if !root.is_dir() {
+        return None;
     }
     let mut files = Vec::new();
     collect_files(root, extension, &mut files);
@@ -170,7 +169,7 @@ fn load_corpus(root: &Path, extension: &str, target_bytes: usize, separator: &st
         out.push_str(&text);
         out.push_str(separator);
     }
-    out
+    (!out.is_empty()).then_some(out)
 }
 
 /// Synthetic JS bundle: repeated functions, classes, strings and numeric
@@ -727,27 +726,23 @@ fn main() {
     let mut summary = Vec::new();
 
     let js = match &inputs.js {
-        Some(root) => {
-            let corpus = load_corpus(root, "js", target_bytes, "\n;\n");
-            if corpus.is_empty() {
-                synthetic_js(target_bytes)
-            } else {
-                corpus
-            }
-        }
+        Some(root) => load_corpus(root, "js", target_bytes, "\n;\n").unwrap_or_else(|| {
+            fail(&format!(
+                "--js {}: no such file or no readable .js files under the directory",
+                root.display()
+            ))
+        }),
         None => synthetic_js(target_bytes),
     };
     measure_js(&js, rounds, &mut report, &mut summary);
 
     let css = match &inputs.css {
-        Some(root) => {
-            let corpus = load_corpus(root, "css", target_bytes, "\n");
-            if corpus.is_empty() {
-                synthetic_css(target_bytes)
-            } else {
-                corpus
-            }
-        }
+        Some(root) => load_corpus(root, "css", target_bytes, "\n").unwrap_or_else(|| {
+            fail(&format!(
+                "--css {}: no such file or no readable .css files under the directory",
+                root.display()
+            ))
+        }),
         None => synthetic_css(target_bytes),
     };
     measure_css(&css, rounds, &mut report, &mut summary);
