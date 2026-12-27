@@ -1730,6 +1730,7 @@ impl StyleCache {
         // always recompute fresh (never_reuse), while pure light-DOM subtrees
         // safely reuse cached styles even when the document has shadow roots.
         let dirty_containers = std::mem::take(&mut self.dirty_containers);
+        let interaction_changed = !self.interaction_matches(interaction);
         let t_prepare = dbg.then(std::time::Instant::now);
         let prepared_ok = self.nodes.prepare(
             doc,
@@ -1737,6 +1738,7 @@ impl StyleCache {
             &self.index.relational,
             &self.siblings,
             &dirty_containers,
+            interaction_changed,
         );
         if let Some(t) = t_prepare {
             eprintln!(
@@ -2999,11 +3001,11 @@ struct Entry {
     /// shift the retained paths' positions and relationships, so order
     /// detection must compare the complete list.
     hidden_children: Vec<NodeId>,
-    /// Attribute snapshots for the ordinary (non-SVG) element children in
-    /// `hidden_children`. These children are pruned from the traversal, so
-    /// their own attribute mutations never reach an `Entry`; comparing the
-    /// snapshots in `prepare` detects a `+` / `~` / `:has()` style dependency
-    /// on a retained SVG path.
+    /// Attribute/state snapshots for the ordinary (non-SVG) element children
+    /// in `hidden_children`. These children are pruned from the traversal, so
+    /// their own attribute and interaction changes never reach an `Entry`;
+    /// comparing the snapshots in `prepare` detects a `+` / `~` / `:has()`
+    /// style dependency on a retained SVG path.
     hidden_attr_stamps: Vec<HiddenAttrStamp>,
     sibling_mask: u8,
     sibling_trigger: u8,
@@ -3075,25 +3077,34 @@ impl Entry {
     }
 
     /// True when an ordinary (non-SVG) child of this hidden container changed
-    /// its attributes, class, style or subtree since the cached pass while a
-    /// retained SVG path or a sibling-sensitive selector can observe it. The
-    /// pruned sibling is not visited by `detect_attribute_changes` and has no
-    /// `Entry`, so its snapshot is the only place the delta is observed.
+    /// its attributes, class, style, subtree or interaction state since the
+    /// cached pass while a retained SVG path or a sibling-sensitive selector
+    /// can observe it. The pruned sibling is not visited by
+    /// `detect_attribute_changes` and has no `Entry`, so its snapshot is the
+    /// only place the delta is observed.
     fn hidden_sibling_attributes_changed(
         &self,
         doc: &Document,
         siblings: &SiblingIndex,
         has_relational: bool,
         lookup: &InteractionLookup<'_>,
+        interaction_changed: bool,
     ) -> bool {
         if self.hidden_attr_stamps.is_empty() {
             return false;
+        }
+        // A `:has()` argument can test interaction state on any descendant of
+        // a pruned sibling (not just the snapshot's direct node), which no
+        // per-node state comparison would see. Conservatively treat every
+        // interaction change as significant while relational selectors exist.
+        if interaction_changed && has_relational {
+            return true;
         }
         for stamp in &self.hidden_attr_stamps {
             let Some(el) = doc.as_element(stamp.node) else {
                 return true;
             };
-            if stamp.matches(doc, el, lookup) {
+            if stamp.matches(doc, el, lookup, interaction_changed) {
                 continue;
             }
             // Only a selector that can observe this sibling (`+`/`~` LHS
@@ -3115,7 +3126,9 @@ impl Entry {
 /// Attribute/class/style/state snapshot of a pruned hidden sibling. Mirrors
 /// the `element_same` + `state` comparison used for styled entries and also
 /// records the subtree mutation stamp so text/`:empty` changes inside the
-/// pruned sibling are observed as well.
+/// pruned sibling are observed as well. The interaction part of `state`
+/// (`:visited`, `:hover`, `:focus`, `:active`, `:focus-within`) is compared
+/// whenever the cache's interaction snapshot changed.
 struct HiddenAttrStamp {
     node: NodeId,
     element: ElementData,
@@ -3138,23 +3151,30 @@ impl HiddenAttrStamp {
         }
     }
 
-    fn matches(&self, doc: &Document, el: &ElementData, lookup: &InteractionLookup<'_>) -> bool {
+    fn matches(
+        &self,
+        doc: &Document,
+        el: &ElementData,
+        lookup: &InteractionLookup<'_>,
+        interaction_changed: bool,
+    ) -> bool {
         if self.subtree_stamp != doc.subtree_mutation(self.node) {
             // Any stamped mutation below the pruned sibling (attributes,
             // text, descendants) can flip a sibling or `:has()` dependency;
             // the caller decides whether a selector observes it.
             return false;
         }
-        if self.element.ptr_eq(el) {
-            // An unchanged subtree stamp with the shared Arc proves neither
-            // attributes nor state changed. An unmarked in-place write detaches
-            // the Arc first, so it falls through to the field/state checks.
+        if !interaction_changed && self.element.ptr_eq(el) {
+            // An unchanged subtree stamp with the shared Arc and a stable
+            // interaction state proves nothing changed. An unmarked in-place
+            // write detaches the Arc first, so it falls through below.
             return true;
         }
-        let element_same = self.element.tag_name == el.tag_name
-            && self.element.attributes == el.attributes
-            && self.element.attr_ns == el.attr_ns
-            && self.element.cssom_style == el.cssom_style;
+        let element_same = self.element.ptr_eq(el)
+            || (self.element.tag_name == el.tag_name
+                && self.element.attributes == el.attributes
+                && self.element.attr_ns == el.attr_ns
+                && self.element.cssom_style == el.cssom_style);
         element_same && self.state == element_state(doc, self.node, el, lookup)
     }
 }
@@ -3461,12 +3481,7 @@ impl Elements {
                         .filter(|&id| doc.as_element(id).is_some())
                         .collect();
                     let lookup = InteractionLookup::new(doc, interaction);
-                    let stamps = hidden_sibling_stamps(
-                        doc,
-                        &full,
-                        &entry.children,
-                        &lookup,
-                    );
+                    let stamps = hidden_sibling_stamps(doc, &full, &entry.children, &lookup);
                     entry.hidden_attr_stamps = stamps;
                     entry.hidden_children = full;
                 }
@@ -3484,6 +3499,7 @@ impl Elements {
         relational: &[Relation],
         siblings: &SiblingIndex,
         dirty_containers: &HashSet<NodeId>,
+        interaction_changed: bool,
     ) -> bool {
         let Some(root) = doc.document_element() else {
             return false;
@@ -3601,15 +3617,16 @@ impl Elements {
             // pruned siblings through sibling combinators, positional
             // pseudos, `:has()` and inherited custom properties. Those
             // siblings never receive an `Entry`, so compare their cached
-            // attribute snapshots here and invalidate the container's
+            // attribute/state snapshots here and invalidate the container's
             // retained paths conservatively when any snapshot differs.
             let hidden_sibling_changed = hidden_before
-                && subtree_mutated
+                && (subtree_mutated || interaction_changed)
                 && e.hidden_sibling_attributes_changed(
                     doc,
                     siblings,
                     !relational.is_empty(),
                     &lookup,
+                    interaction_changed,
                 );
             if !hidden_before && e.svg_descendants == Some(false) {
                 e.svg_descendants = None;
@@ -3729,9 +3746,12 @@ impl Elements {
                 e.children_populated = true;
                 if hidden_list {
                     // Rebuilding the snapshots is only needed when the hidden
-                    // subtree mutated or its child list changed; an unrelated
-                    // mutation elsewhere leaves all stamps valid.
-                    if e.order_changed || subtree_mutated {
+                    // subtree mutated, its child list changed, or interaction
+                    // state changed; an unrelated mutation leaves them valid.
+                    if e.order_changed
+                        || subtree_mutated
+                        || (interaction_changed && hidden_sibling_changed)
+                    {
                         let stamps =
                             hidden_sibling_stamps(doc, &full_now, &e.children, &lookup);
                         e.hidden_attr_stamps = stamps;
@@ -3748,9 +3768,16 @@ impl Elements {
                 || rescan_hidden_svg
                 || hidden_sibling_changed
                 || (!shadow_affected && e.style.is_none());
+            // Interaction-only changes (visited hrefs, hover/focus/active)
+            // bypass DOM mutation stamps: a pruned hidden subtree can still
+            // flip a relational (`:has()`) match on a visible ancestor, so
+            // conservatively mark it changed and re-evaluate relations.
             e.subtree_changed = e.own_changed
                 || e.order_changed
-                || (subtree_mutated && !relational.is_empty() && (skip_children || hidden_before));
+                || (subtree_mutated && !relational.is_empty() && (skip_children || hidden_before))
+                || (interaction_changed
+                    && !relational.is_empty()
+                    && (skip_children || hidden_before));
             e.later_changed = false;
             e.earlier_changed = false;
             e.container_changed = false;
@@ -9436,6 +9463,278 @@ mod tests {
             "emptying the pruned span must activate span:empty + svg"
         );
         assert_eq!(cache.nodes.entries.len(), after_text.len());
+    }
+
+    /// Interaction-only changes (visited hrefs) can flip a visible ancestor's
+    /// `:has()` relation through a pruned hidden subtree without any DOM
+    /// mutation. The hidden container must propagate the interaction change
+    /// so the visible card recomputes exactly like the full cascade.
+    #[test]
+    fn hidden_subtree_pruning_tracks_visited_interaction_changes() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='card' class='card'>\
+               <div id='hide' style='display:none'>\
+                 <a id='link' href='visited'>x</a><span id='ord'>o</span>\
+               </div>\
+               <svg id='s'><path id='p' d='M0 0'/></svg>\
+             </div>\
+             <div id='other' class='other'>o</div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".card { color: rgb(10, 20, 30); }\
+             .card:has(a:visited) { color: rgb(200, 5, 5); }\
+             .other { color: rgb(1, 2, 3); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let mut state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let card = doc.get_element_by_id("card").unwrap();
+        let link = doc.get_element_by_id("link").unwrap();
+        let other = doc.get_element_by_id("other").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "visited hidden init");
+        assert_eq!(initial[&card].color, crate::CssColor::rgb(10, 20, 30));
+        assert!(!initial.contains_key(&link));
+        assert_eq!(cache.nodes.entries.len(), initial.len());
+
+        // Adding the URL to visited_hrefs flips `.card:has(a:visited)` without
+        // any DOM mutation; the card must recompute and stay exact.
+        state.visited_hrefs.insert("visited".to_owned());
+        assert!(
+            cache.node_style_stale(&doc, card, &state),
+            "visited_hrefs change must make the visible :has() anchor stale"
+        );
+        let visited = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &visited, "visited hidden add");
+        assert_eq!(
+            visited[&card].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "visible ancestor :has(a:visited) must flip when visited_hrefs gains the href"
+        );
+        assert_eq!(visited[&other].color, crate::CssColor::rgb(1, 2, 3));
+        assert_eq!(cache.nodes.entries.len(), visited.len());
+        assert!(!visited.contains_key(&link));
+        assert!(
+            cache.fresh_nodes().contains(&card)
+                && !cache.fresh_nodes().contains(&other)
+                && cache.fresh_nodes().len() < visited.len(),
+            "visited-only change must recompute the flipped ancestor, not unrelated nodes: fresh={:?} total={}",
+            cache.fresh_nodes(),
+            visited.len()
+        );
+
+        // Removing the href restores the unvisited match equally exactly.
+        state.visited_hrefs.remove("visited");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &restored, "visited hidden remove");
+        assert_eq!(restored[&card].color, crate::CssColor::rgb(10, 20, 30));
+        assert_eq!(cache.nodes.entries.len(), restored.len());
+    }
+
+    /// A pruned sibling's own `:visited` state must also invalidate a
+    /// retained sibling SVG path when `visited_hrefs` changes without a DOM
+    /// mutation, and restore cleanly when the href is removed.
+    #[test]
+    fn hidden_subtree_pruning_tracks_pruned_visited_sibling_state() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='hide' style='display:none'>\
+               <a id='link' href='v2'></a><svg id='s'><path id='p' d='M0 0'/></svg>\
+             </div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "a:visited + svg { color: rgb(7, 8, 9); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let mut state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let link = doc.get_element_by_id("link").unwrap();
+        let svg = doc.get_element_by_id("s").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &initial,
+            "pruned visited sibling init",
+        );
+        assert_ne!(initial[&svg].color, crate::CssColor::rgb(7, 8, 9));
+        assert_eq!(cache.nodes.entries.len(), initial.len());
+        assert!(!initial.contains_key(&link));
+
+        state.visited_hrefs.insert("v2".to_owned());
+        let visited = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &visited,
+            "pruned visited sibling visited",
+        );
+        assert_eq!(
+            visited[&svg].color,
+            crate::CssColor::rgb(7, 8, 9),
+            "pruned sibling becoming :visited must invalidate `a:visited + svg`"
+        );
+        assert_eq!(cache.nodes.entries.len(), visited.len());
+        assert!(
+            cache.fresh_nodes().contains(&svg),
+            "retained SVG path must recompute after the pruned sibling flips :visited"
+        );
+
+        state.visited_hrefs.remove("v2");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &restored,
+            "pruned visited sibling restored",
+        );
+        assert_ne!(
+            restored[&svg].color,
+            crate::CssColor::rgb(7, 8, 9),
+            "pruned sibling losing :visited must restore the unvisited SVG style"
+        );
+        assert_eq!(cache.nodes.entries.len(), restored.len());
+    }
+
+    /// Hover/focus interaction changes on a pruned hidden element must flip
+    /// both a visible ancestor's `:has(:hover/:focus)` relation and the
+    /// retained sibling SVG paths (`span:hover + svg`).
+    #[test]
+    fn hidden_subtree_pruning_tracks_hover_and_focus_interactions() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='card' class='card'>\
+               <div id='hide' style='display:none'>\
+                 <span id='flag' class='flag'></span>\
+                 <svg id='s'><path id='p' d='M0 0'/></svg>\
+               </div>\
+             </div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".card { color: rgb(10, 20, 30); }\
+             .card:has(.flag:hover) { color: rgb(200, 5, 5); }\
+             .card:has(.flag:focus) { width: 42px; }\
+             .flag:hover + svg { color: rgb(30, 40, 50); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let mut state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let card = doc.get_element_by_id("card").unwrap();
+        let flag = doc.get_element_by_id("flag").unwrap();
+        let svg = doc.get_element_by_id("s").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "hover hidden init");
+        assert_ne!(initial[&card].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(initial[&card].width, LengthVal::Auto);
+        assert_ne!(initial[&svg].color, crate::CssColor::rgb(30, 40, 50));
+        assert_eq!(cache.nodes.entries.len(), initial.len());
+
+        state.hovered.insert(flag);
+        let hovered = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &hovered, "hover hidden hovered");
+        assert_eq!(hovered[&card].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(
+            hovered[&svg].color,
+            crate::CssColor::rgb(30, 40, 50),
+            "hover on the pruned sibling must invalidate `.flag:hover + svg`"
+        );
+        assert_eq!(cache.nodes.entries.len(), hovered.len());
+        assert!(!hovered.contains_key(&flag));
+        assert!(
+            cache.fresh_nodes().contains(&card)
+                && cache.fresh_nodes().contains(&svg)
+                && cache.fresh_nodes().len() < hovered.len(),
+            "hover interaction must recompute the affected ancestor and SVG, not the document: fresh={:?} total={}",
+            cache.fresh_nodes(),
+            hovered.len()
+        );
+
+        state.hovered.remove(&flag);
+        state.focused = Some(flag);
+        let focused = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &focused, "hover hidden focused");
+        assert_ne!(focused[&card].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(focused[&card].width, LengthVal::Px(42.0));
+        assert_ne!(
+            focused[&svg].color,
+            crate::CssColor::rgb(30, 40, 50),
+            "unhovering the pruned sibling must clear `.flag:hover + svg`"
+        );
+        assert_eq!(cache.nodes.entries.len(), focused.len());
+
+        state.focused = None;
+        let cleared = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &cleared, "hover hidden cleared");
+        assert_eq!(cleared[&card].width, LengthVal::Auto);
+        assert_ne!(cleared[&card].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(cache.nodes.entries.len(), cleared.len());
+    }
+
+    /// An appended sheet re-evaluates existing `:has()` bits: a DOM flip
+    /// inside a pruned hidden subtree before the append must mark the visible
+    /// anchor stale via `RelationBits::same_prefix`, even when the added
+    /// sheet does not match that anchor.
+    #[test]
+    fn hidden_subtree_pruning_tracks_appended_sheet_relation_flip() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='card' class='card'>\
+               <div id='hide' style='display:none'>\
+                 <a id='link' class='active' href='#x'>x</a>\
+                 <span id='ord'>o</span>\
+               </div>\
+             </div>\
+             <div id='other' class='other'>o</div></body></html>",
+        );
+        let s1 = Rc::new(parse_stylesheet(
+            ".card { color: rgb(10, 20, 30); }\
+             .card:has(.active) { color: rgb(200, 5, 5); }\
+             .other { color: rgb(1, 2, 3); }",
+        ));
+        let mut sheets = vec![Rc::clone(&s1)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let card = doc.get_element_by_id("card").unwrap();
+        let link = doc.get_element_by_id("link").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "append hidden relation init");
+        assert_eq!(initial[&card].color, crate::CssColor::rgb(200, 5, 5));
+        assert!(!cache.nodes.entries.contains_key(&link));
+
+        // Drop the class inside the pruned subtree, then append a sheet whose
+        // rule matches nothing. Reindex must notice the existing relation bit
+        // flipped before it refreshes the cache, and recompute the card.
+        doc.remove_attribute(link, "class");
+        sheets.push(Rc::new(parse_stylesheet(
+            ".never:has(.absent) { color: rgb(1, 2, 3); }",
+        )));
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "append hidden relation flip");
+        assert_eq!(
+            after[&card].color,
+            crate::CssColor::rgb(10, 20, 30),
+            "pruned-subtree :has flip before the append must survive reindex"
+        );
+        assert_eq!(cache.nodes.entries.len(), after.len());
+        assert!(
+            cache.fresh_nodes().contains(&card) && cache.fresh_nodes().len() < after.len(),
+            "the flipped visible anchor must recompute after append: fresh={:?} total={}",
+            cache.fresh_nodes(),
+            after.len()
+        );
+        assert!(!cache.nodes.entries.contains_key(&link));
+        assert!(!cache.nodes.entries.contains_key(&doc.get_element_by_id("ord").unwrap()));
     }
 
     #[test]
