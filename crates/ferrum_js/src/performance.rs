@@ -85,6 +85,13 @@ impl Timeline {
     pub fn busy(&self) -> bool {
         self.queued || self.profilers.busy()
     }
+    /// Advances the wall-clock time origin across a parked interval so
+    /// `timeOrigin + performance.now()` keeps tracking `Date.now()`.
+    pub(crate) fn shift_origin_ms(&mut self, ms: f64) {
+        if ms.is_finite() && ms > 0.0 {
+            self.origin += ms;
+        }
+    }
     pub(crate) fn is_platform_object(&self, id: ObjId) -> bool {
         Some(id) == self.performance || Some(id) == self.timing || Some(id) == self.old_navigation
     }

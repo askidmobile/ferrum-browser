@@ -62,6 +62,73 @@ fn observers_resume_once_in_registration_order_after_interrupt() {
     assert_eq!(execute(&mut rt, "counts.join(',')"), "1:2,2:2");
 }
 
+fn advance_clock_20ms(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    rt.start_instant -= std::time::Duration::from_millis(20);
+    Ok(JsVal::Undefined)
+}
+
+#[test]
+fn absent_selectionchange_does_not_drain_the_next_microtask_slice() {
+    let mut rt = runtime();
+    rt.set_global_fn("advanceClock", advance_clock_20ms);
+    rt.eval_script(
+        r#"
+        var completed = 0, seen = [];
+        requestAnimationFrame(() => seen.push(completed));
+        function next() {
+            advanceClock();
+            if (++completed < 4) queueMicrotask(next);
+        }
+        queueMicrotask(next);
+        "#,
+    )
+    .unwrap();
+    assert!(!rt.has_pending_selectionchange());
+    for expected in 1..=4 {
+        let count = rt
+            .get_prop(&JsVal::Object(rt.global_obj), "completed")
+            .unwrap();
+        assert!(
+            matches!(count, JsVal::Number(v) if v == expected as f64),
+            "each tick must run exactly one microtask slice, got {count:?} at step {expected}"
+        );
+        rt.tick_timers_and_raf();
+    }
+    assert_eq!(execute(&mut rt, "seen.join()"), "4");
+}
+
+#[test]
+fn pending_selectionchange_still_drains_microtasks_before_the_event() {
+    let mut rt = runtime();
+    rt.set_global_fn("advanceClock", advance_clock_20ms);
+    rt.eval_script(
+        r#"
+        var completed = 0, log = [];
+        requestAnimationFrame(() => {});
+        var text = document.createTextNode("abc");
+        document.body.appendChild(text);
+        document.addEventListener("selectionchange", () => {
+            log.push("event:" + completed);
+            Promise.resolve().then(() => log.push("settled"));
+        });
+        window.getSelection().collapse(text, 1);
+        function step() {
+            advanceClock();
+            completed++;
+            if (completed < 3) queueMicrotask(step);
+        }
+        queueMicrotask(step);
+        "#,
+    )
+    .unwrap();
+    assert!(rt.has_pending_selectionchange());
+    assert!(rt.tick_timers_and_raf());
+    assert!(!rt.has_pending_selectionchange());
+    assert!(!rt.has_pending_microtasks());
+    assert_eq!(execute(&mut rt, "log.join('|')"), "event:3|settled");
+    assert_eq!(execute(&mut rt, "completed"), "3");
+}
+
 #[test]
 fn queued_custom_element_callbacks_survive_an_exhausted_script() {
     let mut rt = runtime();

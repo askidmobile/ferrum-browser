@@ -58,6 +58,11 @@ impl Queries {
     pub fn sweep(&mut self, marked: &[bool]) {
         self.changes.retain(|q| marked.get(q.id.0) == Some(&true));
     }
+    /// Clears throttling state after a parked interval so the first restored
+    /// tick re-evaluates live `matchMedia` queries against the host viewport.
+    pub(crate) fn resume_after_pause(&mut self) {
+        self.last_preferences_check = None;
+    }
     pub fn pending(&self, rt: &JsRuntime) -> bool {
         if self.orientation_flip_pending(rt) {
             return true;

@@ -15,6 +15,16 @@ pub struct Change {
     pub replace: bool,
     pub fragment_scroll: Option<String>,
 }
+
+/// Deferred `popstate`/`hashchange` delivery for a prepared history traversal.
+#[derive(Clone)]
+pub struct PendingTraversal {
+    pop: bool,
+    old_url: String,
+    new_url: String,
+    hash_changed: bool,
+    pop_state: JsVal,
+}
 #[derive(Default)]
 pub(crate) struct Session {
     pub(crate) object: Option<ObjId>,
@@ -126,6 +136,15 @@ impl JsRuntime {
             self.set_hidden(o, "length", JsVal::Number(self.history.length as f64));
         }
     }
+    /// Updates session-history position/length for a restored page-cache realm
+    /// without recreating the existing `history.state` object.
+    pub fn sync_history_position(&mut self, length: usize, cursor: usize) {
+        self.history.length = length.max(1);
+        self.history.cursor = cursor.min(self.history.length - 1);
+        if let Some(o) = self.history.object {
+            self.set_hidden(o, "length", JsVal::Number(self.history.length as f64));
+        }
+    }
     pub(crate) fn record_child_fragment(&mut self, old_url: &str, new_url: &str, replace: bool) {
         if self.realms.current == 0 {
             return;
@@ -200,26 +219,61 @@ impl JsRuntime {
         state: Option<&Snapshot>,
         pop: bool,
     ) {
-        let old = self.base_url.clone();
+        let pending = self.prepare_history_traversal(url, length, cursor, state, pop);
+        self.dispatch_traversal_events(&pending);
+    }
+
+    /// Applies URL/cursor/state for a history traversal without dispatching
+    /// `popstate`/`hashchange`. Used by the back/forward page cache to publish
+    /// the restored URL and state before `pageshow(persisted=true)` while the
+    /// traversal events still arrive after `pageshow`, matching the browser
+    /// lifecycle order.
+    pub fn prepare_history_traversal(
+        &mut self,
+        url: Url,
+        length: usize,
+        cursor: usize,
+        state: Option<&Snapshot>,
+        pop: bool,
+    ) -> PendingTraversal {
+        let old_url = self.base_url.to_string();
         let new_url = url.to_string();
-        let changed = old.fragment != url.fragment;
+        let hash_changed = self.base_url.fragment != url.fragment;
         self.update_document_url(url);
         self.init_history(length, cursor, state);
-        if pop {
-            let ev = events::create(self, "popstate", true);
-            let state = self
-                .history
+        // Capture the state value produced by `init_history` now so a later
+        // `pageshow` handler cannot change what the queued popstate carries.
+        let pop_state = if pop {
+            self.history
                 .object
                 .and_then(|o| self.heap[o.0].props.get("state"))
                 .map(|s| s.value.clone())
-                .unwrap_or(JsVal::Null);
-            self.set_prop_raw(ev, "state", state);
+                .unwrap_or(JsVal::Null)
+        } else {
+            JsVal::Undefined
+        };
+        PendingTraversal {
+            pop,
+            old_url,
+            new_url,
+            hash_changed,
+            pop_state,
+        }
+    }
+
+    /// Dispatches the `popstate`/`hashchange` events captured by
+    /// [`Self::prepare_history_traversal`] after a restored page has received
+    /// its `pageshow`.
+    pub fn dispatch_traversal_events(&mut self, pending: &PendingTraversal) {
+        if pending.pop {
+            let ev = events::create(self, "popstate", true);
+            self.set_prop_raw(ev, "state", pending.pop_state.clone());
             events::dispatch_dom(self, None, ev);
         }
-        if changed {
+        if pending.hash_changed {
             let ev = events::create(self, "hashchange", true);
-            self.set_prop_raw(ev, "oldURL", JsVal::str(old.to_string()));
-            self.set_prop_raw(ev, "newURL", JsVal::str(new_url));
+            self.set_prop_raw(ev, "oldURL", JsVal::str(pending.old_url.as_str()));
+            self.set_prop_raw(ev, "newURL", JsVal::str(pending.new_url.as_str()));
             events::dispatch_dom(self, None, ev);
         }
     }

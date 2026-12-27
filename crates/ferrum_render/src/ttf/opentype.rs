@@ -577,6 +577,7 @@ mod tests {
             offset: 0,
             length: data.len(),
         };
+        let data: std::sync::Arc<[u8]> = data.into();
         TrueTypeFont {
             layout: Tables::read(&data, &HashMap::from([(tag, r)])),
             data,
