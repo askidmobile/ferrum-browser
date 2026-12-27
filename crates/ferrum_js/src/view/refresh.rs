@@ -2979,4 +2979,136 @@ mod tests {
         );
     }
 
+    #[test]
+    fn in_heap_about_blank_and_srcdoc_inherit_parent_compat_mode_in_js_and_mirror_css() {
+        // A standards parent gives its in-heap blank child a standards mode
+        // override; the cloned visual-mirror document must preserve that
+        // override so CSS on the mirror agrees with document.compatMode.
+        let mut standards = JsRuntime::new(
+            parse_html("<!doctype html><body></body>"),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        standards.connect_initial_blank_iframes();
+        let v = standards
+            .eval_script(
+                r#"
+                const f = document.createElement('iframe');
+                window.__f = f;
+                document.body.appendChild(f);
+                const cd = f.contentDocument;
+                cd.body.style.textAlign = 'center';
+                const t = cd.createElement('table');
+                const tb = cd.createElement('tbody');
+                const tr = cd.createElement('tr');
+                const td = cd.createElement('td');
+                td.id = 'c';
+                tr.appendChild(td);
+                tb.appendChild(tr);
+                t.appendChild(tb);
+                cd.body.appendChild(t);
+                [cd.compatMode, getComputedStyle(td).textAlign].join('|')
+                "#
+            )
+            .unwrap();
+        assert_eq!(standards.val_to_string(&v), "CSS1Compat|center");
+        let frame = standards
+            .doc
+            .descendant_ids(standards.doc.root())
+            .into_iter()
+            .find(|&id| {
+                standards
+                    .doc
+                    .as_element(id)
+                    .is_some_and(|e| e.tag_name == "iframe")
+            })
+            .unwrap();
+        let mirror = standards.clone_in_heap_frame_doc(frame).unwrap();
+        let ct = mirror.doc.doc_content_type(mirror.doc.root()).to_owned();
+        assert_eq!(
+            mirror.doc.compat_mode(mirror.doc.root(), &ct),
+            ferrum_html::CompatMode::Standards
+        );
+
+        // In a quirks parent the same blank child inherits quirks mode, so the
+        // quirks `table { text-align: start }` rule applies on both JS/mirror.
+        let mut quirks = JsRuntime::new(
+            parse_html("<body></body>"),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        quirks.connect_initial_blank_iframes();
+        let v = quirks
+            .eval_script(
+                r#"
+                const f = document.createElement('iframe');
+                window.__f = f;
+                document.body.appendChild(f);
+                const cd = f.contentDocument;
+                cd.body.style.textAlign = 'center';
+                const t = cd.createElement('table');
+                const tb = cd.createElement('tbody');
+                const tr = cd.createElement('tr');
+                const td = cd.createElement('td');
+                td.id = 'c';
+                tr.appendChild(td);
+                tb.appendChild(tr);
+                t.appendChild(tb);
+                cd.body.appendChild(t);
+                [cd.compatMode, getComputedStyle(td).textAlign].join('|')
+                "#
+            )
+            .unwrap();
+        assert_eq!(quirks.val_to_string(&v), "BackCompat|start");
+        let frame = quirks
+            .doc
+            .descendant_ids(quirks.doc.root())
+            .into_iter()
+            .find(|&id| {
+                quirks
+                    .doc
+                    .as_element(id)
+                    .is_some_and(|e| e.tag_name == "iframe")
+            })
+            .unwrap();
+        let mirror = quirks.clone_in_heap_frame_doc(frame).unwrap();
+        let ct = mirror.doc.doc_content_type(mirror.doc.root()).to_owned();
+        assert_eq!(
+            mirror.doc.compat_mode(mirror.doc.root(), &ct),
+            ferrum_html::CompatMode::Quirks
+        );
+
+        // srcdoc children follow the parent's mode as well.
+        let v = standards
+            .eval_script(
+                r#"
+                const g = document.createElement('iframe');
+                g.srcdoc = '<p id="p">x</p>';
+                document.body.appendChild(g);
+                window.__g = g;
+                ''
+                "#
+            )
+            .unwrap();
+        assert_eq!(standards.val_to_string(&v), "");
+        standards.tick_timers_and_raf();
+        let v = standards.eval_script("window.__g.contentDocument.compatMode").unwrap();
+        assert_eq!(standards.val_to_string(&v), "CSS1Compat");
+        let v = quirks
+            .eval_script(
+                r#"
+                const g = document.createElement('iframe');
+                g.srcdoc = '<p id="p">x</p>';
+                document.body.appendChild(g);
+                window.__g = g;
+                ''
+                "#
+            )
+            .unwrap();
+        assert_eq!(quirks.val_to_string(&v), "");
+        quirks.tick_timers_and_raf();
+        let v = quirks.eval_script("window.__g.contentDocument.compatMode").unwrap();
+        assert_eq!(quirks.val_to_string(&v), "BackCompat");
+    }
+
 }

@@ -163,13 +163,25 @@ mod tests {
             svg.compat_mode(svg.root(), "image/svg+xml"),
             CompatMode::Standards
         );
-        // Initial about:blank iframe documents are forced to standards.
+        // Explicit mode overrides replace the doctype-derived mode: in-heap
+        // about:blank/srcdoc child documents follow their parent's resolved
+        // mode, and mirrored documents copy the source document's mode.
         let mut blank = parse_html("<p>x");
         assert_eq!(blank.compat_mode(blank.root(), "text/html"), CompatMode::Quirks);
-        blank.set_no_quirks_blank(blank.root(), true);
+        blank.set_compat_override(blank.root(), Some(CompatMode::Standards));
         assert_eq!(
             blank.compat_mode(blank.root(), "text/html"),
             CompatMode::Standards
+        );
+        blank.set_compat_override(blank.root(), Some(CompatMode::Quirks));
+        assert_eq!(
+            blank.compat_mode(blank.root(), "text/html"),
+            CompatMode::Quirks
+        );
+        blank.set_compat_override(blank.root(), None);
+        assert_eq!(
+            blank.compat_mode(blank.root(), "text/html"),
+            CompatMode::Quirks
         );
         // A standalone subdocument has its own doctype despite a standards
         // main document.

@@ -27,7 +27,7 @@ fn contains_sibling_fn(value: &str) -> bool {
     contains_ascii_ci(value, "sibling-index") || contains_ascii_ci(value, "sibling-count")
 }
 
-use ferrum_html::{CompatMode, Document, NodeId, NodeKind};
+use ferrum_html::{CompatMode, Document, NodeId};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -7561,10 +7561,11 @@ mod stacking_and_bg_tests {
         let xml_table = xml_doc.get_element_by_id("xml").unwrap();
         assert_eq!(xml_styles[&xml_table].text_align, TextAlign::Center);
 
-        // A subdocument root resolves its own doctype/blank mode: a blank
-        // iframe-style document without a DOCTYPE is forced to standards when
-        // its `no_quirks_blank` flag is set, and a regular doctype makes the
-        // same subdocument standards.
+        // A subdocument root resolves its own doctype unless an explicit mode
+        // override is present: in-heap about:blank/srcdoc child documents
+        // follow their parent's resolved mode, so a standards parent keeps a
+        // no-doctype subdocument in standards (quirks table reset inactive)
+        // while a quirks parent keeps it in quirks (reset active).
         let mut doc = Document::new();
         let sub = doc.alloc_node(ferrum_html::NodeKind::Document);
         doc.set_doc_meta(
@@ -7593,16 +7594,16 @@ mod stacking_and_bg_tests {
             &InteractionState::default(),
         );
         assert_eq!(sub_styles[&table].text_align, TextAlign::Start);
-        doc.set_no_quirks_blank(sub, true);
-        let blank_styles = compute_styles_from_root(
+        doc.set_compat_override(sub, Some(ferrum_html::CompatMode::Standards));
+        let standards_styles = compute_styles_from_root(
             &doc,
             sub,
             std::iter::empty::<&Stylesheet>(),
             viewport,
             &InteractionState::default(),
         );
-        assert_eq!(blank_styles[&table].text_align, TextAlign::Center);
-        doc.set_no_quirks_blank(sub, false);
+        assert_eq!(standards_styles[&table].text_align, TextAlign::Center);
+        doc.set_compat_override(sub, None);
         let dt = doc.alloc_node(ferrum_html::NodeKind::Doctype(Box::new(
             ferrum_html::DoctypeData {
                 name: "html".into(),

@@ -2714,9 +2714,28 @@ fn create_child_realm_named(
         id
     };
 
+    // `about:blank` and `srcdoc` child documents follow the resolved
+    // compatibility mode of the document that owns the `<iframe>` (HTML
+    // §13.2.6.4.1; nested child realms inherit the already-resolved parent
+    // mode through its stored override).
+    let parent_doc_root = rt
+        .realms
+        .meta(parent_realm)
+        .map_or(rt.doc.root(), |m| m.document_root);
+    let parent_compat_mode = rt
+        .doc
+        .compat_mode(parent_doc_root, rt.doc.doc_content_type(parent_doc_root));
+
     // Allocate the child Document root and populate its initial tree.
     let sub_doc = if let Some(html) = initial_html {
         let doc_nid = rt.doc.alloc_node(NodeKind::Document);
+        rt.doc.set_doc_meta(
+            doc_nid,
+            "text/html",
+            doc_url,
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
         let parsed = ferrum_html::parse_html(html);
         for child in parsed.children(parsed.root()) {
             let imp = rt.doc.import_subtree(&parsed, child);
@@ -2725,8 +2744,17 @@ fn create_child_realm_named(
         }
         doc_nid
     } else {
-        create_blank_html_subdoc(rt, "")
+        let doc_nid = create_blank_html_subdoc(rt, "");
+        rt.doc.set_doc_meta(
+            doc_nid,
+            "text/html",
+            doc_url,
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
+        doc_nid
     };
+    rt.doc.set_compat_override(sub_doc, Some(parent_compat_mode));
 
     let parent_global = rt
         .realms
@@ -2828,14 +2856,8 @@ fn create_child_realm_named(
         JsVal::Object(id) => id,
         _ => ObjId::new(0),
     };
-    if doc_obj.0 != 0 {
-        if initial_html.is_some() {
-            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
-        } else {
-            // HTML §7.5.2: the initial `about:blank` document is always in no-quirks mode.
-            rt.set_hidden(doc_obj, "@@no_quirks_blank", JsVal::Bool(true));
-            rt.doc.set_no_quirks_blank(sub_doc, true);
-        }
+    if doc_obj.0 != 0 && initial_html.is_some() {
+        rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
     }
 
     if let Some(Some(slot)) = rt.realms.slots.get_mut(new_id as usize) {
@@ -4196,6 +4218,18 @@ pub(crate) fn location_set_prop(
 
 pub(crate) fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) -> u64 {
     let mut hash = rt.doc.tree_mutation_generation(sub_doc);
+    // document.open()/close() changes the resolved compatibility mode without
+    // a tree mutation (e.g. document.open() on an empty document), so include
+    // the mode in mirrored layout/style cache keys.
+    let compat_bits: u64 = match rt
+        .doc
+        .compat_mode(sub_doc, rt.doc.doc_content_type(sub_doc))
+    {
+        ferrum_html::CompatMode::Quirks => 0x1,
+        ferrum_html::CompatMode::LimitedQuirks => 0x2,
+        ferrum_html::CompatMode::Standards => 0x4,
+    };
+    hash ^= compat_bits.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     if !rt.doc.canvas_versions.is_empty() {
         for (&nid, &ver) in &rt.doc.canvas_versions {
             if rt.doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == sub_doc) {
@@ -4328,6 +4362,23 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
     let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
     let src_iframes = connected_iframes_in(&rt.doc, meta.document_root);
     let mut out = Document::new();
+    let live_root = meta.document_root;
+    out.set_doc_meta(
+        out.root(),
+        rt.doc.doc_content_type(live_root),
+        rt.doc.doc_url(live_root).unwrap_or("about:blank"),
+        rt.doc.is_html_doc(live_root),
+        rt.doc.doc_wrapper_kind(live_root),
+    );
+    // Preserve the source document's resolved compatibility mode (including
+    // any inherited override) so CSS in the mirror matches the live document.
+    out.set_compat_override(
+        out.root(),
+        Some(
+            rt.doc
+                .compat_mode(live_root, rt.doc.doc_content_type(live_root)),
+        ),
+    );
     let mut mirror_to_live = HashMap::new();
     mirror_to_live.insert(out.root(), meta.document_root);
     for c in rt.doc.children(meta.document_root) {

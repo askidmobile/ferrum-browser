@@ -294,9 +294,11 @@ pub struct DocNodeMeta {
     pub url: String,
     pub is_html: bool,
     pub wrapper_kind: DocWrapperKind,
-    /// True for an initial `about:blank` iframe document, which is always in
-    /// no-quirks mode (HTML §7.5.2).
-    pub no_quirks_blank: bool,
+    /// Explicit compatibility-mode override for a document root. Used by
+    /// in-heap `about:blank`/`srcdoc` child documents (which follow their
+    /// parent document's resolved mode) and by mirrored documents (which copy
+    /// the resolved mode of their source document).
+    pub compat_override: Option<CompatMode>,
 }
 
 #[derive(Debug, Clone)]
@@ -1095,17 +1097,19 @@ impl Document {
                 url: url.into(),
                 is_html,
                 wrapper_kind,
-                no_quirks_blank: false,
+                compat_override: None,
             },
         );
     }
 
-    /// Marks/unmarks an initial `about:blank` document root. Kept in sync
-    /// with the JS document wrapper's `@@no_quirks_blank` flag.
-    pub fn set_no_quirks_blank(&mut self, doc_id: NodeId, blank: bool) {
+    /// Sets or clears an explicit compatibility-mode override for a document
+    /// root. Used for child documents whose mode follows the parent document
+    /// (`about:blank`/`srcdoc` in-heap realms) and for mirrored documents
+    /// copying the resolved mode of their source document.
+    pub fn set_compat_override(&mut self, doc_id: NodeId, mode: Option<CompatMode>) {
         if let Some(meta) = self.doc_meta.get_mut(&doc_id) {
-            meta.no_quirks_blank = blank;
-        } else if blank {
+            meta.compat_override = mode;
+        } else if mode.is_some() {
             self.doc_meta.insert(
                 doc_id,
                 DocNodeMeta {
@@ -1113,20 +1117,25 @@ impl Document {
                     url: "about:blank".into(),
                     is_html: true,
                     wrapper_kind: DocWrapperKind::HtmlDocument,
-                    no_quirks_blank: true,
+                    compat_override: mode,
                 },
             );
         }
     }
 
+    /// Returns the explicit compatibility-mode override for a document root.
+    pub fn compat_override(&self, doc_id: NodeId) -> Option<CompatMode> {
+        self.doc_meta.get(&doc_id).and_then(|meta| meta.compat_override)
+    }
+
     /// Computes HTML compatibility mode for a document root according to the
-    /// WHATWG DOCTYPE quirks rules, content type and blank-document flag.
+    /// WHATWG DOCTYPE quirks rules, content type and explicit mode override.
     pub fn compat_mode(&self, doc_root: NodeId, content_type: &str) -> CompatMode {
         if content_type.to_ascii_lowercase().contains("xml") {
             return CompatMode::Standards;
         }
-        if self.doc_meta.get(&doc_root).is_some_and(|meta| meta.no_quirks_blank) {
-            return CompatMode::Standards;
+        if let Some(mode) = self.compat_override(doc_root) {
+            return mode;
         }
         let children = self.children(doc_root);
         // Standalone SVG documents render in standards mode even without a DOCTYPE.

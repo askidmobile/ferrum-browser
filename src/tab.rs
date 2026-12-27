@@ -16562,4 +16562,56 @@ mod scroll_blit_tests {
             assert!(spans.iter().any(|&(a, b)| a <= row && row < b), "row {row} dropped");
         }
     }
+
+    #[test]
+    fn blank_top_level_and_host_managed_documents_follow_doctype_for_compat_mode() {
+        let mut storage = BrowserStorage::in_memory();
+        let blank_url = Url::parse("about:blank").unwrap();
+
+        // Top-level / host-managed `about:blank` without a DOCTYPE is quirks.
+        let mut blank_tab = Tab::empty(
+            1,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        blank_tab.install_html_document(
+            blank_url.clone(),
+            String::from("<html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let blank_mode = {
+            let js = blank_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(blank_mode, "BackCompat");
+
+        // With a DOCTYPE it resolves to standards.
+        let mut doctype_tab = Tab::empty(
+            2,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        doctype_tab.install_html_document(
+            blank_url,
+            String::from("<!doctype html><html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let doctype_mode = {
+            let js = doctype_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(doctype_mode, "CSS1Compat");
+    }
 }

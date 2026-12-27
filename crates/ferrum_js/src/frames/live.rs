@@ -130,6 +130,13 @@ impl Mirror {
             inner.is_html_doc(inner.root()),
             inner.doc_wrapper_kind(inner.root()),
         );
+        // Mirrored documents keep their own document's resolved compatibility
+        // mode instead of recomputing it from the parent's doctype context.
+        let content_type = inner.doc_content_type(inner.root()).to_owned();
+        outer.set_compat_override(
+            sub,
+            Some(inner.compat_mode(inner.root(), &content_type)),
+        );
         if self.generation == Some(inner.dirty_generation) {
             return;
         }
@@ -229,6 +236,12 @@ pub(super) fn install(
         url.to_string(),
         doc.is_html_doc(doc.root()),
         doc.doc_wrapper_kind(doc.root()),
+    );
+    // Mirror keeps the source document's resolved compatibility mode.
+    let content_type = doc.doc_content_type(doc.root()).to_owned();
+    rt.doc.set_compat_override(
+        sub,
+        Some(doc.compat_mode(doc.root(), &content_type)),
     );
     let realm = crate::realms::create_mirror_realm(rt, sub, url, base_url);
     let mut mirror = Mirror {
@@ -1888,4 +1901,124 @@ pub(super) fn location_reload(rt: &mut JsRuntime, frame: NodeId) -> Result<(), J
             .push_back((frame, super::ChildLocationOp::Reload));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_html::{CompatMode, DocWrapperKind, parse_html};
+    use ferrum_net::{HttpClient, Url};
+
+    #[test]
+    fn mirrored_document_keeps_source_compat_mode_instead_of_parent_context() {
+        // A host-managed same-origin iframe document with its own doctype must
+        // keep its own resolved mode in the parent-side mirror, even when the
+        // parent document is in a different mode.
+        let mut inner = parse_html("<!doctype html><html><body><p>x</p></body></html>");
+        inner.set_doc_meta(
+            inner.root(),
+            "text/html",
+            "https://example.test/child.html",
+            true,
+            DocWrapperKind::HtmlDocument,
+        );
+        let url = Url::parse("https://example.test/child.html").unwrap();
+        let mut outer = parse_html("<html><body></body></html>");
+        let frame = outer.create_element("iframe", ferrum_html::Namespace::Html, Vec::new());
+        let outer_body = outer.body().unwrap();
+        outer.append_child(outer_body, frame);
+        let sub = outer.alloc_node(ferrum_html::NodeKind::Document);
+        let mut mirror = Mirror {
+            frame,
+            child: Parent::new(),
+            realm: None,
+            url: url.clone(),
+            local: HashMap::new(),
+            remote: HashMap::new(),
+            generation: None,
+            focused: None,
+            methods: HashMap::new(),
+        };
+        mirror.remember(inner.root(), sub);
+        mirror.sync(&mut outer, &inner, sub);
+        assert_eq!(
+            outer.compat_mode(sub, "text/html"),
+            CompatMode::Standards,
+            "mirrored child keeps its own standards doctype mode while parent is quirks"
+        );
+
+        // A quirks child document (no doctype) mirrored into a standards
+        // parent must stay quirks, not inherit the parent's standards mode.
+        let mut quirks_inner = parse_html("<html><body><p>x</p></body></html>");
+        quirks_inner.set_doc_meta(
+            quirks_inner.root(),
+            "text/html",
+            "https://example.test/quirks.html",
+            true,
+            DocWrapperKind::HtmlDocument,
+        );
+        let mut standards_outer = parse_html("<!doctype html><html><body></body></html>");
+        let frame2 = standards_outer.create_element("iframe", ferrum_html::Namespace::Html, Vec::new());
+        let outer_body2 = standards_outer.body().unwrap();
+        standards_outer.append_child(outer_body2, frame2);
+        let sub2 = standards_outer.alloc_node(ferrum_html::NodeKind::Document);
+        let mut mirror2 = Mirror {
+            frame: frame2,
+            child: Parent::new(),
+            realm: None,
+            url: Url::parse("https://example.test/quirks.html").unwrap(),
+            local: HashMap::new(),
+            remote: HashMap::new(),
+            generation: None,
+            focused: None,
+            methods: HashMap::new(),
+        };
+        mirror2.remember(quirks_inner.root(), sub2);
+        mirror2.sync(&mut standards_outer, &quirks_inner, sub2);
+        assert_eq!(
+            standards_outer.compat_mode(sub2, "text/html"),
+            CompatMode::Quirks,
+            "mirrored child keeps its own quirks mode while parent is standards"
+        );
+        // Parent document mode itself is unchanged by mirror metadata.
+        assert_eq!(
+            standards_outer.compat_mode(standards_outer.root(), "text/html"),
+            CompatMode::Standards
+        );
+    }
+
+    #[test]
+    fn install_copies_source_compat_mode_into_parent_mirror() {
+        let mut rt = JsRuntime::new(
+            parse_html("<html><body></body></html>"),
+            Url::parse("https://example.test/parent.html").unwrap(),
+            HttpClient::new(),
+        );
+        let frame = rt.doc.create_element("iframe", ferrum_html::Namespace::Html, Vec::new());
+        let body = rt.doc.body().unwrap();
+        rt.doc.append_child(body, frame);
+        let mut child = parse_html("<!doctype html><html><body><p>child</p></body></html>");
+        child.set_doc_meta(
+            child.root(),
+            "text/html",
+            "https://example.test/child.html",
+            true,
+            DocWrapperKind::HtmlDocument,
+        );
+        let url = Url::parse("https://example.test/child.html").unwrap();
+        crate::frames::set_document_with_base(
+            &mut rt,
+            frame,
+            Some((&child, &url, &url)),
+        );
+        let sub = *rt.iframe_docs.get(&frame).expect("mirror sub document");
+        assert_eq!(
+            rt.doc.compat_mode(sub, "text/html"),
+            CompatMode::Standards,
+            "contentDocument.compatMode in the parent reflects the child's own doctype"
+        );
+        // `null` document passed to set_document clears the mirror cleanly.
+        crate::frames::set_document_with_base(&mut rt, frame, None);
+        assert!(rt.iframe_docs.get(&frame).is_none());
+    }
 }

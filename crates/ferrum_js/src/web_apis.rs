@@ -2896,8 +2896,12 @@ fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
     if let Some(realm) = realm {
         rt.realms.mark_lifecycle_open(realm);
         if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
-            rt.heap[doc_obj.0].props.remove("@@no_quirks_blank");
-            rt.doc.set_no_quirks_blank(doc_nid, false);
+            // HTML `document.open()` resets the document to no-quirks mode;
+            // `document.close()` then lets the written DOCTYPE decide.
+            rt.doc.set_compat_override(
+                doc_nid,
+                Some(ferrum_html::CompatMode::Standards),
+            );
             rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
         }
     }
@@ -4863,6 +4867,9 @@ pub(crate) fn install_document_prototype_methods(
             for c in rt.doc.children(doc_nid) {
                 crate::realms::detach_subtree(rt, c);
             }
+            // The document.open() no-quirks override ends here; the parsed
+            // markup (DOCTYPE presence/value) decides the final mode.
+            rt.doc.set_compat_override(doc_nid, None);
             let parsed = ferrum_html::parse_html(&buf);
             rt.doc.clear_children(doc_nid);
             for child in parsed.children(parsed.root()) {

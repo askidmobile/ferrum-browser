@@ -167,6 +167,11 @@ impl DistColumn {
     }
 }
 
+/// Constraint of a cell spanning multiple columns. `percent_border_padding`
+/// is intentionally absent: Blink's `DistributeColspanCellToColumnsFixed`
+/// divides only the spanning cell's percentage among the spanned columns and
+/// never propagates its content-box border/padding, so a spanning cell's
+/// border/padding must not be applied once per spanned column.
 #[derive(Clone)]
 struct SpanCell {
     cols: Range<usize>,
@@ -475,6 +480,10 @@ fn encompass_cell(
     }
     column.max = column.max.max(column.min);
     if let Some(p) = cell_percent {
+        // Strict `>` matches Blink's `Column::Encompass` (`cell->percent > percent`):
+        // equal percentages keep the earlier cell's border padding. Fixed layout
+        // only collects first-row cells, so each column receives at most one
+        // single-column percentage constraint there.
         if !column.is_percent || p > column.percent {
             column.percent = p;
             column.is_percent = true;
@@ -587,6 +596,10 @@ fn distribute_span_fixed(
     let new_percent = span
         .has_percent
         .then(|| span.percent / effective_span as f32);
+    // Only the percentage is distributed by `effective_span`. Blink does not
+    // copy the spanning cell's `percent_border_padding` to the spanned columns;
+    // propagating it here would apply content-box border/padding once per
+    // spanned column instead of ignoring it for spanning cells.
     let mut rounding_min = cell_min;
     let mut rounding_max = cell_max;
     let mut last_column = None;
@@ -2345,6 +2358,55 @@ mod tests {
                 close(b("it3").width, 200., "inline-table width");
                 close(b("it3a").width, 100., "inline-table first");
                 close(b("it3b").width, 100., "inline-table second");
+            },
+        );
+    }
+
+    #[test]
+    fn fixed_colspan_percent_padding_is_not_applied_per_spanned_column() {
+        // Chrome 159 reference widths (probes pbp_final/colspan2/my_colspan):
+        // fixed-layout spanning cells contribute their percentage divided by
+        // the effective span, but Blink does not propagate a content-box
+        // border/padding to the spanned columns, so padding/border of a
+        // colspan cell must never be added once per spanned column.
+        check(
+            r#"<!doctype html><body style="margin:0;width:800px;font:16px monospace">
+            <table id="cs_pad" style="table-layout:fixed;width:400px;border-spacing:0"><tr><td id="cs_pad_a" style="padding:0"><div style="width:20px;height:10px"></div></td><td colspan="2" id="cs_pad_bc" style="width:50%;padding:10px;border:5px solid;box-sizing:content-box"><div style="width:20px;height:10px"></div></td></tr></table>
+            <table id="cs_lead" style="table-layout:fixed;width:400px;border-spacing:0"><tr><td colspan="2" id="cs_lead_bc" style="width:50%;padding:10px;border:5px solid;box-sizing:content-box"><div style="width:20px;height:10px"></div></td><td id="cs_lead_c" style="padding:0"><div style="width:20px;height:10px"></div></td></tr></table>
+            <table id="cs_bs" style="table-layout:fixed;width:400px;border-spacing:10px 0"><tr><td id="cs_bs_a" style="padding:0"><div style="width:20px;height:10px"></div></td><td colspan="2" id="cs_bs_bc" style="width:50%;padding:10px;border:5px solid;box-sizing:content-box"><div style="width:20px;height:10px"></div></td></tr></table>
+            <table id="cs_mix" style="table-layout:fixed;width:400px;border-spacing:0"><tr><td id="cs_mix_a" style="width:25%;padding:10px;box-sizing:content-box"><div style="width:20px;height:10px"></div></td><td colspan="2" id="cs_mix_bc" style="width:50%;padding:10px;box-sizing:content-box"><div style="width:20px;height:10px"></div></td></tr></table>
+            <table id="cs_sp" style="table-layout:fixed;width:400px;border-spacing:10px 0"><tr><td id="cs_sp_a" style="width:50%;padding:10px;border:5px solid;box-sizing:content-box"><div style="width:20px;height:10px"></div></td><td id="cs_sp_b" style="padding:0"><div style="width:20px;height:10px"></div></td></tr></table>
+            <table id="cs_single" style="table-layout:fixed;width:400px;border-spacing:0"><tr><td id="cs_single_a" style="padding:0"><div style="width:20px;height:10px"></div></td><td id="cs_single_b" style="width:50%;padding:10px;border:5px solid;box-sizing:content-box"><div style="width:20px;height:10px"></div></td></tr></table>
+            </body>"#,
+            |b| {
+                let close = |got: f32, want: f32, what: &str| {
+                    assert!(
+                        (got - want).abs() < 0.2,
+                        "{what}: got {got}, want {want}"
+                    );
+                };
+                close(b("cs_pad").width, 400., "cs_pad table");
+                close(b("cs_pad_a").width, 200., "cs_pad auto cell");
+                close(b("cs_pad_bc").width, 200., "cs_pad spanning cell");
+                close(b("cs_lead").width, 400., "cs_lead table");
+                close(b("cs_lead_bc").width, 200., "cs_lead spanning cell");
+                close(b("cs_lead_c").width, 200., "cs_lead auto cell");
+                close(b("cs_bs").width, 400., "cs_bs table");
+                close(b("cs_bs_a").x, 10., "cs_bs auto cell x");
+                close(b("cs_bs_a").width, 180., "cs_bs auto cell width");
+                close(b("cs_bs_bc").x, 200., "cs_bs spanning cell x");
+                close(b("cs_bs_bc").width, 190., "cs_bs spanning cell width");
+                close(b("cs_mix").width, 400., "cs_mix table");
+                close(b("cs_mix_a").width, 150., "cs_mix 25% cell");
+                close(b("cs_mix_bc").width, 250., "cs_mix spanning cell");
+                close(b("cs_sp").width, 400., "cs_spacing table");
+                close(b("cs_sp_a").x, 10., "cs_spacing percent cell x");
+                close(b("cs_sp_a").width, 215., "cs_spacing percent cell width");
+                close(b("cs_sp_b").x, 235., "cs_spacing auto cell x");
+                close(b("cs_sp_b").width, 155., "cs_spacing auto cell width");
+                close(b("cs_single").width, 400., "cs_single table");
+                close(b("cs_single_a").width, 170., "cs_single auto cell");
+                close(b("cs_single_b").width, 230., "cs_single percent cell");
             },
         );
     }
