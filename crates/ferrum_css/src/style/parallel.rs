@@ -308,7 +308,7 @@ impl<'a> Pass<'a> {
             if parent.depth < 512 {
                 // Hidden SVG resources may be referenced by visible siblings.
                 // Keep their path set local to the branch that discovered it.
-                if hides && !hidden && !cache.is_some_and(|c| c.known_no_svg(node)) {
+                if hides && !hidden && !cache.is_some_and(|c| c.known_no_svg(node, doc)) {
                     svg = Some(mark_svg_paths(doc, node, &mut svg_paths));
                 }
                 if !hidden && !hides {
