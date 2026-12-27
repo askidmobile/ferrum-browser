@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### Фокус и клавиатура для элементов внутри shadow DOM
+
+- `crates/ferrum_js/src/realms.rs`, `crates/ferrum_js/src/vm.rs`: новые `focused_node_in_main_realm` и `focused_node_for_root_unretargeted` — `interaction.focused` (и состояние CSS-каскада) хранит реальный сфокусированный узел, если он в главном документе вместе с shadow-деревьями; ретаргетинг к `<iframe>` остаётся только на границе in-heap фреймов. `focused_node_in_main_doc` сохранён для потребителям ретаргетированного узла.
+- `src/tab.rs`, `src/tab/input.rs`, `src/tab/frames.rs`, `crates/ferrum_js/src/view/refresh.rs`, `crates/ferrum_js/src/web_apis.rs`, `crates/ferrum_js/src/web_apis/selectors.rs`: все присваивания `interaction.focused` переведены на `focused_node_in_main_realm`; клавиатурные `keydown`/`keyup`/`char` уходят на реальный `<input>`/редактор, параметры отрисовки (`focused_node`, каретка, выделение, focus-ring) получают реальный узел, `text_control_offset`/drag-выделение и scroll-into-view при Tab работают по его границам. Удалены временные обходы из PR #171 (`Tab::editing_focus`, `editing_focus_in`, `paint_focused`).
+- `crates/ferrum_css/src/selector.rs`, `crates/ferrum_css/src/style/reuse.rs`: `:focus` и `:focus-within` считаются по composed-цепочке (slot → shadow root → host); хост матчит `:focus`/`:host(:focus)`, когда сфокусирован сам или когда его shadow root имеет `delegatesFocus` и фокус внутри; инкрементальная проверка состояния (`element_state`/`InteractionLookup`) использует те же правила.
+- `crates/ferrum_html/src/component.rs`, `src/tab.rs`, `src/tab/frames.rs`: `Document::composed_parent`/`composed_ancestors` (переход shadow root → host без `<slot>`); по ним идут разрешение цели клика для фокуса, target зеркального pointer и цепочка hover в зеркале.
+- Тесты: `tests/shadow_focus.rs` — ретаргетинг `keydown`/`keyup` на input и host (с отменой скролла), отрисовка выделения/каретки внутри shadow-input без focus-ring вокруг host, `:focus`/`:focus-within`/`:host(:focus)` и `delegatesFocus`, drag-выделение мышью в shadow-input, scroll-into-view при Tab на shadow-input в высоком host.
+- Прогон: координатор дополнит.
+
 ### Каретка и редактирование contenteditable в shadow DOM, `text-transform` (T-021, #148a)
 
 - `crates/ferrum_layout/src/content_editable.rs`, `crates/ferrum_js/src/content_editable.rs`: соответствие «смещение в DOM ↔ позиция в строке» при `text-transform` и многокодовых символах строится по окну DOM-диапазона; layout и JS идут по composed-цепочке (`composed_parent`/`composed_ancestors`, переход `shadow root → host`), так что редактируемый хост внутри shadow tree не обрезается при прунинге; цвет каретки вычисляется один раз за кадр; Up/Down (`content_editable_vertical_step`) обходят геометрию одним проходом, в том числе в зеркальном iframe (`move_caret_vertical_mirror`).
