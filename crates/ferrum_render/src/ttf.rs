@@ -170,7 +170,10 @@ impl TrueTypeFont {
     }
 
     pub fn storage_bytes(&self) -> usize {
-        self.data.len() + 16 * self.kern_pairs.capacity() + self.layout.memory()
+        self.data.len()
+            + 16 * self.kern_pairs.capacity()
+            + self.layout.memory()
+            + self.variations.as_ref().map_or(0, |variations| variations.memory())
     }
 
     #[inline]

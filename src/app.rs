@@ -1290,6 +1290,23 @@ impl BrowserApp {
         }
         self.finish_cleanup(true);
         self.flush_all_tabs_storage();
+        let profile_scope = self.storage.resource_cache_scope();
+        crate::resource_cache::clear_scope(profile_scope);
+        // The host (L2) store holds processed artifact blobs of the same
+        // scopes: clear the profile scope there too before releasing
+        // ephemeral ranges of the closing tabs.
+        crate::resource_cache_host::clear_scope(profile_scope);
+        let mut scopes = Vec::new();
+        let mut owners = Vec::new();
+        for tab in &self.tabs {
+            tab.collect_cache_scopes(&mut scopes);
+            owners.push(tab.ephemeral_owner());
+        }
+        // Opaque popup/iframe tabs and their embedded frames own ephemeral scopes.
+        crate::resource_cache::release_ephemeral_scopes(&scopes, &[profile_scope]);
+        for owner in owners {
+            crate::resource_cache_host::release_ephemeral_scopes(owner);
+        }
         self.should_quit = true;
     }
 
@@ -1313,6 +1330,21 @@ impl BrowserApp {
             }
         }
         if self.tabs.len() <= 1 {
+            // Closing the last tab of the window: release its processed
+            // resources instead of keeping them until process exit.
+            let profile_scope = self.storage.resource_cache_scope();
+            crate::resource_cache::clear_scope(profile_scope);
+            crate::resource_cache_host::clear_scope(profile_scope);
+            let mut last_scopes = Vec::new();
+            self.tabs[0].collect_cache_scopes(&mut last_scopes);
+            crate::resource_cache::release_ephemeral_scopes(&last_scopes, &[profile_scope]);
+            // The tab keeps running (navigates home): release the host (L2)
+            // artifacts of its ephemeral scopes but keep the tab's base range
+            // mapped to its owner so later opaque contexts stay releasable.
+            crate::resource_cache_host::release_retired_ephemeral_scopes(
+                &last_scopes,
+                &[profile_scope],
+            );
             self.tabs[0].opener = None;
             self.tabs[0].popup_aliases.clear();
             self.tabs[0].popup_alias_origins.clear();
@@ -1327,6 +1359,19 @@ impl BrowserApp {
             return;
         }
         let mut removed = self.tabs.remove(index);
+        let mut retired_scopes = Vec::new();
+        removed.collect_cache_scopes(&mut retired_scopes);
+        let profile_scope = self.storage.resource_cache_scope();
+        let mut live_scopes = vec![profile_scope];
+        for tab in &self.tabs {
+            tab.collect_cache_scopes(&mut live_scopes);
+        }
+        // Opaque popup scopes and the removed tab's embedded-frame scopes are
+        // released once no live tab owns them.
+        crate::resource_cache::release_ephemeral_scopes(&retired_scopes, &live_scopes);
+        // The host (L2) ranges of the removed tab tree are owned by the tab's
+        // UI-process token; drop all of its ephemeral artifacts now.
+        crate::resource_cache_host::release_ephemeral_scopes(removed.ephemeral_owner());
         for (opener_tab_id, opener_nav_gen, popup_id) in
             removed.opener.into_iter().chain(removed.popup_aliases.iter().copied())
         {
@@ -3930,5 +3975,125 @@ impl BrowserApp {
         self.top_chrome_dirty = false;
         self.last_loading_redraw = Instant::now();
         self.needs_redraw = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_cache;
+
+    fn seed_image(scope: u64, url: &str) {
+        let body = b"scope-image";
+        let digest = resource_cache::content_digest(body);
+        let image = ferrum_image::ImageResource::from(ferrum_image::RgbaImage::new(1, 1));
+        resource_cache::store_image(
+            scope,
+            resource_cache::scope_generation(scope),
+            url,
+            resource_cache::variant_tag(&digest, body.len()),
+            digest,
+            body.len(),
+            &image,
+        );
+    }
+
+    #[test]
+    fn reported_renderer_scopes_follow_tab_close_and_last_tab_cleanup() {
+        let _guard = resource_cache::test_lock();
+        // Avoid an internal home page with scripts on the last-tab path: this
+        // test only checks scope ownership.
+        let mut storage = BrowserStorage::in_memory();
+        storage.settings.home_url = String::from("about:blank");
+        let mut app = BrowserApp::with_profile(
+            400,
+            300,
+            Some("about:blank"),
+            storage,
+            HttpClient::new(),
+            false,
+        );
+        let profile = app.storage.resource_cache_scope();
+
+        // A dropped scope reported earlier is released as soon as a newer
+        // report replaces it.
+        let removed = resource_cache::ephemeral_scope();
+        seed_image(removed, "https://ephemeral.example/dropped.png");
+        app.tabs[0].replace_worker_cache_scopes(vec![removed]);
+        app.tabs[0].replace_worker_cache_scopes(Vec::new());
+        assert_eq!(resource_cache::stats_for_scope(removed).entries, 0);
+
+        // A renderer reports the scopes of its sandboxed descendant frames to
+        // the UI shell. Closing a tab must release them once no surviving tab
+        // references them, including on the last-tab path.
+        app.open_new_tab(Url::parse("about:blank").unwrap(), false);
+        assert_eq!(app.tabs.len(), 2);
+        let scope = resource_cache::ephemeral_scope();
+        app.tabs[0].replace_worker_cache_scopes(vec![scope]);
+        app.tabs[1].replace_worker_cache_scopes(vec![scope]);
+        seed_image(scope, "https://ephemeral.example/frame.png");
+        seed_image(profile, "https://profile.example/page.png");
+        assert_eq!(resource_cache::stats_for_scope(scope).entries, 1);
+
+        // One tab still owns the scope: it survives the sibling's close.
+        app.close_tab(1);
+        assert_eq!(resource_cache::stats_for_scope(scope).entries, 1);
+
+        // Closing the last tab releases its reported ephemeral scopes and the
+        // profile scope.
+        app.close_tab(0);
+        assert_eq!(resource_cache::stats_for_scope(scope).entries, 0);
+        assert_eq!(resource_cache::stats_for_scope(profile).entries, 0);
+        resource_cache::clear_scope(scope);
+        resource_cache::clear_scope(profile);
+    }
+
+    #[test]
+    fn closing_threaded_tab_releases_reported_sandboxed_iframe_scope() {
+        let _guard = resource_cache::test_lock();
+        let html = "<!doctype html><body><iframe sandbox=\"\" srcdoc=\"<p>sand</p>\"></iframe></body>";
+        let url = format!(
+            "data:text/html;charset=utf-8,{}",
+            ferrum_net::url::percent_encode_query(html).replace('+', "%20")
+        );
+        let mut window = ferrum_platform::PlatformWindow::new_headless(
+            ferrum_platform::WindowConfig {
+                width: 800,
+                height: 600,
+                ..Default::default()
+            },
+        );
+        let mut app = BrowserApp::new_isolated_desktop(800, 600, Some(&url));
+        let profile = app.storage.resource_cache_scope();
+        let start = Instant::now();
+        let ephemeral = loop {
+            app.tick(&mut window);
+            let mut scopes = Vec::new();
+            app.tabs[0].collect_cache_scopes(&mut scopes);
+            if let Some(scope) = scopes
+                .iter()
+                .copied()
+                .find(|&scope| resource_cache::is_ephemeral_scope(scope))
+            {
+                break scope;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "threaded renderer did not report its sandboxed iframe scope"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        seed_image(ephemeral, "https://ephemeral.example/frame.png");
+        assert_eq!(resource_cache::stats_for_scope(ephemeral).entries, 1);
+        // A second tab keeps the window open so closing tab 0 takes the
+        // regular removal path; the shell has no renderer frame tree of its
+        // own and must rely on the reported scope.
+        app.open_new_tab(Url::parse("about:blank").unwrap(), false);
+        assert_eq!(app.tabs.len(), 2);
+        app.close_tab(0);
+        assert_eq!(resource_cache::stats_for_scope(ephemeral).entries, 0);
+        app.shutdown();
+        resource_cache::clear_scope(ephemeral);
+        resource_cache::clear_scope(profile);
     }
 }

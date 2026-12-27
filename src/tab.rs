@@ -3,6 +3,12 @@
 
 /// Call before opening any profile, files or windows in a desktop binary.
 /// The same executable hosts the restricted child on Windows.
+///
+/// On Windows this enables the process-per-document renderer: every
+/// document lives in a restricted child process, so `Tab::bfcache` is not
+/// used. Address-bar navigation and reload replace the child without
+/// dispatching `pagehide`; full page-cache lifecycle support for that
+/// renderer is a separate task.
 pub fn initialize_desktop(){
     #[cfg(windows)]
     worker::process::enter();
@@ -61,6 +67,7 @@ mod fonts;
 mod images;
 mod startup;
 mod history;
+mod bfcache;
 mod frames;
 mod view;
 use std::rc::Rc;
@@ -507,9 +514,12 @@ struct PreloadedResource {
     response: Option<HttpResponse>,
     stylesheet: Option<Stylesheet>,
     decoded_image: Option<ImageResource>,
-    decoded_font: Option<ferrum_render::TrueTypeFont>,
+    decoded_font: Option<Arc<ferrum_render::TrueTypeFont>>,
     parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
     ok: bool,
+    /// The preload itself was fetched with `cache_mode: no-store` or
+    /// credentials, so a consumer must not cache a re-parse of its bytes.
+    no_store: bool,
 }
 
 fn rel_has_token(rel: &str, token: &str) -> bool {
@@ -575,10 +585,12 @@ struct NetWorkerMsg {
     result: Result<HttpResponse, String>,
     decoded: Option<ImageResource>,
     favicon: Option<RgbaImage>,
-    font: Option<ferrum_render::TrueTypeFont>,
+    font: Option<Arc<ferrum_render::TrueTypeFont>>,
     stylesheet: Option<Stylesheet>,
     parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
     from_preload: bool,
+    /// Request used `cache_mode: no-store`; processed results are not cached.
+    no_store: bool,
 }
 
 pub enum TabAction {
@@ -959,6 +971,9 @@ pub struct Tab {
     pub csp: Option<CspPolicy>,
     cross_origin_isolated: bool,
     js_profiling_allowed: bool,
+    /// Whether the current document response permits caching processed
+    /// results of its inline scripts (`no-store`/`private`/credentials forbid it).
+    document_cacheable: bool,
     pub loaded_from_cache: bool,
 
     pub history: Vec<Url>,
@@ -967,12 +982,41 @@ pub struct Tab {
     pub(crate) restore_scroll: Option<(f32,f32)>,
 
     pub http: HttpClient,
+    /// Profile-scoped key for the shared processed-resource cache.
+    resource_cache_scope: u64,
+    /// UI-process owner token for this tab tree's ephemeral cache ranges.
+    ephemeral_owner: u64,
+    /// Host-issued ephemeral base range for opaque contexts of this tab.
+    ephemeral_scope_base: u64,
+    /// Ephemeral descendant scopes reported by this tab's renderer thread.
+    /// A UI shell has no iframe tree of its own; sandboxed iframes live in
+    /// the renderer's `Tab`, so the renderer reports their scopes for the
+    /// shell's tab-close and last-tab cleanup.
+    worker_cache_scopes: Vec<u64>,
     tx: Sender<NetWorkerMsg>,
     rx: Receiver<NetWorkerMsg>,
     loading: Arc<()>,
     active_downloads: usize,
     queue: startup::Downloads,
     pub nav_generation: u64,
+    /// Next never-reused document generation after a page-cache restore.
+    pub(super) next_document_generation: u64,
+    /// HTTP method of the request that loaded the committed document.
+    pub(super) document_method: String,
+    /// True when the committed document's response carried
+    /// `Cache-Control: no-store`; such a document must not enter the page cache.
+    pub(super) document_no_store: bool,
+    /// HTTP method of the navigation request being installed right now.
+    navigation_method: String,
+    /// True when the response for the navigation request being installed
+    /// carried `Cache-Control: no-store`; applied to `document_no_store` once
+    /// the new document commits.
+    navigation_no_store: bool,
+    /// Document generation for which pagehide was already dispatched.
+    pub(super) pagehide_emitted_gen: Option<u64>,
+    /// True when the current document was restored from the in-process page
+    /// cache (distinct from HTTP cache provenance in `loaded_from_cache`).
+    restored_from_bfcache: bool,
     pub(super) doc_committed_gen: Option<u64>,
     pub(super) synced_parent_doc_gen: Option<u64>,
     fetch_generation: u64,
@@ -1157,6 +1201,7 @@ pub struct Tab {
     pending_open_tabs: VecDeque<(u64, ferrum_js::OpenTabRequest, bool)>,
     pending_popup_ops: VecDeque<(u64, u64, ferrum_js::PopupOp)>,
     pending_popup_messages: VecDeque<(ferrum_js::PopupSource, Vec<u8>, String, String)>,
+    bfcache: bfcache::Store,
 }
 
 /// Fingerprint of the current pass inputs for incremental layout.
@@ -1347,9 +1392,116 @@ impl Tab {
                 base_url: popup.creator_base_url.clone(),
                 origin: popup.creator_origin.clone(),
             });
+        let opaque = popup.sandbox.is_some_and(|sb| !sb.allow_same_origin);
         tab.apply_popup_init(popup);
+        if opaque {
+            // A sandboxed opaque popup has its own cookies/cache; it must not
+            // share processed artifacts with the embedding profile either.
+            tab.ensure_ephemeral_base();
+            tab.resource_cache_scope =
+                crate::resource_cache::ephemeral_scope_for(tab.ephemeral_scope_base);
+        }
         tab.send_request_with_blank_creator(initial_request, true, initial_blank, storage);
         tab
+    }
+
+    /// Profile or ephemeral scope that owns this tab's processed-resource cache.
+    #[cfg(test)]
+    pub(crate) fn cache_scope(&self) -> u64 {
+        self.resource_cache_scope
+    }
+
+    /// UI-process token owning this tab tree's ephemeral cache ranges.
+    pub(crate) fn ephemeral_owner(&self) -> u64 {
+        self.ephemeral_owner
+    }
+
+    /// Allocates a host ephemeral base range for this tab when it has none
+    /// (top-level tabs in the UI/headless process). Renderer document tabs
+    /// already carry the base installed from `Init`.
+    pub(crate) fn ensure_ephemeral_base(&mut self) {
+        if self.ephemeral_scope_base == 0 {
+            if self.ephemeral_owner == 0 {
+                self.ephemeral_owner = crate::resource_cache_host::next_ephemeral_owner();
+            }
+            self.ephemeral_scope_base =
+                crate::resource_cache_host::allocate_ephemeral_scope_base(self.ephemeral_owner);
+        }
+    }
+
+    /// Appends this tab's and every embedded descendant's processed-resource
+    /// cache scope to `out`.
+    pub(crate) fn collect_cache_scopes(&self, out: &mut Vec<u64>) {
+        out.push(self.resource_cache_scope);
+        out.extend_from_slice(&self.worker_cache_scopes);
+        for child in self.frames.child_tabs() {
+            child.collect_cache_scopes(out);
+        }
+    }
+
+    /// Appends the ephemeral scopes owned by this tab's descendant frame
+    /// tree (including the tab's own scope when it is an opaque context).
+    /// A renderer reports this list to the UI shell for tab-close cleanup.
+    pub(crate) fn ephemeral_cache_scopes(&self) -> Vec<u64> {
+        // Fast path for the common page with no sandboxed frames: skip the
+        // allocation on every rendered frame.
+        if !crate::resource_cache::is_ephemeral_scope(self.resource_cache_scope)
+            && self.frames.child_tabs().next().is_none()
+        {
+            return Vec::new();
+        }
+        let mut all = Vec::new();
+        self.collect_cache_scopes(&mut all);
+        let mut out: Vec<u64> = all
+            .into_iter()
+            .filter(|&scope| crate::resource_cache::is_ephemeral_scope(scope))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Replaces the ephemeral scopes reported by this tab's background
+    /// renderer. Scopes no longer referenced by any tab of this tree are
+    /// released immediately.
+    pub(crate) fn replace_worker_cache_scopes(&mut self, scopes: Vec<u64>) {
+        let mut next: Vec<u64> = scopes
+            .into_iter()
+            .filter(|&scope| crate::resource_cache::is_ephemeral_scope(scope))
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        let retired = std::mem::replace(&mut self.worker_cache_scopes, next);
+        if retired.is_empty() {
+            return;
+        }
+        let mut live = Vec::new();
+        self.collect_cache_scopes(&mut live);
+        crate::resource_cache::release_ephemeral_scopes(&retired, &live);
+        crate::resource_cache_host::release_retired_ephemeral_scopes(&retired, &live);
+    }
+
+    /// Releases the ephemeral scopes of this tab and all descendants when
+    /// its renderer thread is torn down (the renderer owns the actual frame
+    /// tree of a worker tab). The host (L2) store of the same process is
+    /// cleared of the same ephemeral scopes; when this runs in a renderer
+    /// process, that is only the renderer-local unused store (the host
+    /// process releases the document base range through
+    /// `resource_cache_host::release_ephemeral_base` instead).
+    pub(crate) fn release_ephemeral_cache_scopes(&self) {
+        let mut scopes = Vec::new();
+        self.collect_cache_scopes(&mut scopes);
+        crate::resource_cache::release_ephemeral_scopes(&scopes, &[]);
+        crate::resource_cache_host::release_retired_ephemeral_scopes(&scopes, &[]);
+    }
+
+    /// Releases ephemeral scopes of dropped child tabs that no surviving tab
+    /// of this tree references. Profile scopes are shared and stay.
+    pub(crate) fn release_dropped_child_scopes(&self, retired: &[u64]) {
+        let mut live = Vec::new();
+        self.collect_cache_scopes(&mut live);
+        crate::resource_cache::release_ephemeral_scopes(retired, &live);
+        crate::resource_cache_host::release_retired_ephemeral_scopes(retired, &live);
     }
 
     pub(super) fn apply_popup_init(&mut self, popup: TabPopupInit) {
@@ -1545,6 +1697,7 @@ impl Tab {
         let language = storage.settings.language;
         let js_enabled = storage.settings.js_enabled;
         let zoom = storage.settings.default_zoom;
+        let resource_cache_scope = storage.resource_cache_scope();
 
         Self {
             id,
@@ -1563,18 +1716,34 @@ impl Tab {
             csp: None,
             cross_origin_isolated: false,
             js_profiling_allowed: false,
+            document_cacheable: true,
             loaded_from_cache: false,
             history: Vec::new(),
             history_idx: 0,
             entries: Vec::new(),
             restore_scroll: None,
             http,
+            resource_cache_scope,
+            ephemeral_owner: if storage.ephemeral_owner != 0 {
+                storage.ephemeral_owner
+            } else {
+                crate::resource_cache_host::next_ephemeral_owner()
+            },
+            ephemeral_scope_base: storage.ephemeral_scope_base,
+            worker_cache_scopes: Vec::new(),
             tx,
             rx,
             loading: Arc::new(()),
             active_downloads: 0,
             queue: startup::Downloads::default(),
             nav_generation: 0,
+            next_document_generation: 0,
+            document_method: String::from("GET"),
+            document_no_store: false,
+            navigation_no_store: false,
+            navigation_method: String::from("GET"),
+            pagehide_emitted_gen: None,
+            restored_from_bfcache: false,
             doc_committed_gen: None,
             synced_parent_doc_gen: None,
             fetch_generation: 0,
@@ -1708,6 +1877,7 @@ impl Tab {
             pending_open_tabs: VecDeque::new(),
             pending_popup_ops: VecDeque::new(),
             pending_popup_messages: VecDeque::new(),
+            bfcache: Default::default(),
         }
     }
 
@@ -2519,6 +2689,7 @@ impl Tab {
     }
 
     pub fn reload(&mut self, storage: &mut BrowserStorage) {
+        self.clear_page_cache();
         let mut req = HttpRequest::get(self.url.clone());
         // An ordinary reload must revalidate a stored response instead of
         // showing a fresh cache copy without asking the server.
@@ -2528,6 +2699,7 @@ impl Tab {
     }
 
     pub fn reload_bypass_cache(&mut self, storage: &mut BrowserStorage) {
+        self.clear_page_cache();
         let mut req = HttpRequest::get(self.url.clone());
         req.cache_mode = ferrum_net::CacheMode::Reload;
         req.bypass_cache = true;
@@ -2752,12 +2924,9 @@ impl Tab {
         from_history: bool,
     ) {
         if !from_history { self.apply_history_changes(); }
-        if self.frames.context.is_none()
-            && let Some(js) = &self.js
-        {
-            let cur_name = ferrum_js::frames::window_name(js);
-            self.window_name = (!cur_name.is_empty()).then_some(cur_name);
-        }
+        // Capture the current browsing-context name and mirror it into the
+        // history entry before the outgoing document is replaced.
+        self.capture_window_name_from_js();
         let url = req.url.clone();
 
         // `javascript:...` URL execution (blocked if CSP forbids inline scripts)
@@ -2817,6 +2986,23 @@ impl Tab {
         }
 
         #[cfg(windows)]
+        if self.frames.context.is_none()
+            && self
+                .http
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.document != 0)
+        {
+            // A script-initiated cross-document navigation inside a process
+            // renderer replaces the child process on handoff. Notify the
+            // current document that this unload is not persisted before the
+            // host kills its process. Address-bar navigation and reload are
+            // intercepted by the host and replace the child without this
+            // event (documented limitation in `tab::bfcache`).
+            self.emit_pagehide(false);
+        }
+
+        #[cfg(windows)]
         if self.frames.context.is_none() && let Some(renderer) = &self.http.renderer {
             if renderer.document != 0 {
                 req.referrer_policy.get_or_insert(self.http.referrer_policy);
@@ -2835,11 +3021,50 @@ impl Tab {
             self.http.set_document_id(self.nav_generation.wrapping_add(1));
         }
 
+        self.navigation_method = req.method.clone();
+        self.navigation_no_store = false;
         if !from_history { self.save_history_scroll(); }
 
-        storage.flush_local_storage();
+        if !from_history {
+            let entry_document = self
+                .entries
+                .get(self.history_idx)
+                .map_or(self.nav_generation, |entry| entry.document);
+            let same_url = self.history.get(self.history_idx) == Some(&url);
+            // Reload / hard reload (including commands forwarded to the
+            // worker-thread renderer) drops the whole tab page cache.
+            if same_url
+                && (req.cache_mode != ferrum_net::CacheMode::Default || req.bypass_cache)
+            {
+                self.clear_page_cache();
+            }
+            let can_park = !self.frames.is_visual_mirror
+                && self.frames.context.is_none()
+                && self.js.is_some()
+                && req.method == "GET"
+                && !req.bypass_cache
+                && req.cache_mode == ferrum_net::CacheMode::Default
+                && push_history
+                && !same_url;
+            if !(can_park && self.park_current_page()) {
+                self.discard_cached_document(entry_document);
+                if self.nav_generation != entry_document {
+                    self.discard_cached_document(self.nav_generation);
+                }
+            }
+        }
 
-        self.nav_generation = self.nav_generation.wrapping_add(1);
+        // Normal (non-cached) document replacement notifies the outgoing
+        // document with pagehide(persisted=false). A parked document already
+        // received pagehide(true) and its JS runtime is gone.
+        if self.js.is_some() {
+            self.emit_pagehide(false);
+        }
+        storage.flush_local_storage();
+        self.pagehide_emitted_gen = None;
+        self.restored_from_bfcache = false;
+
+        self.nav_generation = self.allocate_nav_generation();
         self.doc_committed_gen = None;
         self.synced_parent_doc_gen = None;
         if !self.frames.is_visual_mirror
@@ -2881,7 +3106,8 @@ impl Tab {
             self.owned_popup_ids.clear();
         }
         self.js = None;
-        self.frames.reset();
+        let frame_owner_scope = self.resource_cache_scope;
+        self.frames.reset(frame_owner_scope);
         self.raw_html.clear();
         self.cancel_pointer_drag();
         self.select_popup = None;
@@ -2930,6 +3156,7 @@ impl Tab {
         self.csp = None;
         self.cross_origin_isolated = false;
         self.js_profiling_allowed = false;
+        self.document_cacheable = true;
         self.allow_fullscreen = true;
         self.permissions_policy = Default::default();
         req.referrer_policy.get_or_insert(self.http.referrer_policy);
@@ -3116,9 +3343,10 @@ impl Tab {
         kind: NetResourceKind,
         result: Result<HttpResponse, String>,
         decoded: Option<ImageResource>,
-        font: Option<ferrum_render::TrueTypeFont>,
+        font: Option<Arc<ferrum_render::TrueTypeFont>>,
         stylesheet: Option<Stylesheet>,
         parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
+        no_store: bool,
     ) {
         if matches!(kind, NetResourceKind::Preload { .. }) {
             self.pending_preload_requests += 1;
@@ -3152,6 +3380,7 @@ impl Tab {
             stylesheet,
             parsed_script,
             from_preload: true,
+            no_store,
         });
         if let Some(waker) = &self.net_waker {
             waker();
@@ -3251,6 +3480,9 @@ impl Tab {
                 && (resp.final_url == req.url || check_url(&resp.final_url));
             let integrity_ok = req.integrity.is_empty()
                 || ferrum_net::verify_integrity(&req.integrity, &resp.body);
+            // The consumer additionally inherits `no-store` from the preload
+            // itself: re-parsing its bytes must not make them cacheable.
+            let no_store = entry.no_store || request_blocks_processed_cache(&req);
             // HTML "consume a preloaded resource": remove the entry once claimed
             // so later loads follow normal HTTP caching (e.g. `Cache-Control: no-store`).
             let mut entry = self.preloaded_resources.remove(&key).unwrap();
@@ -3264,6 +3496,7 @@ impl Tab {
                     None,
                     None,
                     None,
+                    no_store,
                 );
                 return Ok(());
             }
@@ -3298,6 +3531,7 @@ impl Tab {
                 font,
                 stylesheet,
                 parsed_script,
+                no_store,
             );
             return Ok(());
         }
@@ -3541,6 +3775,11 @@ impl Tab {
             let alive = Arc::downgrade(&self.loading);
             let current = alive.clone();
             let js_enabled = self.js_enabled;
+            let js_profiling_allowed = self.js_profiling_allowed;
+            let resource_cache_scope = self.resource_cache_scope;
+            let resource_cache_generation =
+                crate::resource_cache::scope_generation(resource_cache_scope);
+            let request_no_store = request_blocks_processed_cache(&req);
             let ast_budget = tab_ast_budget();
             let font_origin = matches!(kind,NetResourceKind::WebFont)
                 .then(||(self.url.clone(),self.csp.clone()));
@@ -3592,6 +3831,7 @@ impl Tab {
                             stylesheet: None,
                             parsed_script: None,
                             from_preload: false,
+                            no_store: request_no_store,
                         });
                         if let Some(waker) = &net_waker {
                             waker();
@@ -3611,16 +3851,21 @@ impl Tab {
                         let mut stylesheet = None;
                         let mut parsed_script = None;
                         if let Ok(resp) = &result {
+                            let cacheable = !request_no_store
+                                && crate::resource_cache::response_cacheable(resp);
                             match &kind {
                                 NetResourceKind::Image { .. } if resp.status < 400 => {
-                                    decoded =
-                                        std::panic::catch_unwind(|| decode_image_resource(&resp.body))
-                                            .ok()
-                                            .and_then(Result::ok)
-                                            .map(|image| {
-                                                image.prewarm_mip_pyramid();
-                                                image.with_origin_taint(resp.origin_tainted)
-                                            });
+                                    decoded = std::panic::catch_unwind(|| {
+                                        crate::resource_cache::decode_image_response(
+                                            resp,
+                                            resource_cache_scope,
+                                            resource_cache_generation,
+                                            cacheable,
+                                            resp.origin_tainted,
+                                        )
+                                    })
+                                    .ok()
+                                    .flatten();
                                 }
                                 NetResourceKind::Favicon if resp.status < 400 => {
                                     favicon = std::panic::catch_unwind(|| decode_image(&resp.body))
@@ -3628,42 +3873,39 @@ impl Tab {
                                         .and_then(Result::ok);
                                 }
                                 NetResourceKind::WebFont => {
-                                    font = std::panic::catch_unwind(|| fonts::decode(resp))
-                                        .ok()
-                                        .flatten();
+                                    font = std::panic::catch_unwind(|| {
+                                        fonts::decode_cached(
+                                            resp,
+                                            resource_cache_scope,
+                                            resource_cache_generation,
+                                            cacheable,
+                                        )
+                                    })
+                                    .ok()
+                                    .flatten();
                                 }
                                 NetResourceKind::Stylesheet { .. }
                                     if Self::css_response_allowed(resp) =>
                                 {
                                     stylesheet = std::panic::catch_unwind(|| {
-                                        let css_text = resp.text();
-                                        let mut sheet = parse_stylesheet(&css_text);
-                                        for face in &mut sheet.font_faces {
-                                            face.sources = face
-                                                .sources
-                                                .iter()
-                                                .filter_map(|src| {
-                                                    resp.final_url
-                                                        .join(src)
-                                                        .ok()
-                                                        .map(|url| url.to_string())
-                                                })
-                                                .collect();
-                                        }
-                                        rewrite_stylesheet_urls(&mut sheet, &resp.final_url);
-                                        sheet
+                                        parse_stylesheet_for_response(
+                                            resp,
+                                            resource_cache_scope,
+                                            resource_cache_generation,
+                                            cacheable,
+                                        )
                                     })
                                     .ok();
                                 }
                                 NetResourceKind::ExternalScript { .. }
                                     if js_enabled && Self::script_response_allowed(resp) =>
                                 {
-                                    let script_url = resp.final_url.to_string();
                                     parsed_script = std::panic::catch_unwind(|| {
-                                        let code = resp.text();
-                                        ferrum_js::pre_parse_script_with_budget(
-                                            &code,
-                                            Some(&script_url),
+                                        crate::resource_cache::parse_script_response(
+                                            resp,
+                                            resource_cache_scope,
+                                            resource_cache_generation,
+                                            cacheable && !js_profiling_allowed,
                                             ast_budget,
                                         )
                                     })
@@ -3676,34 +3918,24 @@ impl Tab {
                                     match as_kind {
                                         PreloadAs::Style if Self::css_response_allowed(resp) => {
                                             stylesheet = std::panic::catch_unwind(|| {
-                                                let css_text = resp.text();
-                                                let mut sheet = parse_stylesheet(&css_text);
-                                                for face in &mut sheet.font_faces {
-                                                    face.sources = face
-                                                        .sources
-                                                        .iter()
-                                                        .filter_map(|src| {
-                                                            resp.final_url
-                                                                .join(src)
-                                                                .ok()
-                                                                .map(|url| url.to_string())
-                                                        })
-                                                        .collect();
-                                                }
-                                                rewrite_stylesheet_urls(&mut sheet, &resp.final_url);
-                                                sheet
+                                                parse_stylesheet_for_response(
+                                                    resp,
+                                                    resource_cache_scope,
+                                                    resource_cache_generation,
+                                                    cacheable,
+                                                )
                                             })
                                             .ok();
                                         }
                                         PreloadAs::Script
                                             if js_enabled && Self::script_response_allowed(resp) =>
                                         {
-                                            let script_url = resp.final_url.to_string();
                                             parsed_script = std::panic::catch_unwind(|| {
-                                                let code = resp.text();
-                                                ferrum_js::pre_parse_script_with_budget(
-                                                    &code,
-                                                    Some(&script_url),
+                                                crate::resource_cache::parse_script_response(
+                                                    resp,
+                                                    resource_cache_scope,
+                                                    resource_cache_generation,
+                                                    cacheable && !js_profiling_allowed,
                                                     ast_budget,
                                                 )
                                             })
@@ -3711,19 +3943,28 @@ impl Tab {
                                         }
                                         PreloadAs::Image => {
                                             decoded = std::panic::catch_unwind(|| {
-                                                decode_image_resource(&resp.body)
+                                                crate::resource_cache::decode_image_response(
+                                                    resp,
+                                                    resource_cache_scope,
+                                                    resource_cache_generation,
+                                                    cacheable,
+                                                    resp.origin_tainted,
+                                                )
                                             })
                                             .ok()
-                                            .and_then(Result::ok)
-                                            .map(|image| {
-                                                image.prewarm_mip_pyramid();
-                                                image.with_origin_taint(resp.origin_tainted)
-                                            });
+                                            .flatten();
                                         }
                                         PreloadAs::Font => {
-                                            font = std::panic::catch_unwind(|| fonts::decode(resp))
-                                                .ok()
-                                                .flatten();
+                                            font = std::panic::catch_unwind(|| {
+                                                fonts::decode_cached(
+                                                    resp,
+                                                    resource_cache_scope,
+                                                    resource_cache_generation,
+                                                    cacheable,
+                                                )
+                                            })
+                                            .ok()
+                                            .flatten();
                                         }
                                         _ => {}
                                     }
@@ -3746,6 +3987,7 @@ impl Tab {
                                 stylesheet,
                                 parsed_script,
                                 from_preload: false,
+                                no_store: request_no_store,
                             });
                             if let Some(waker) = &net_waker {
                                 waker();
@@ -3788,6 +4030,14 @@ impl Tab {
     ) {
         self.font_set = fonts::FontSet::default();
         self.redirect_entry(&final_url);
+        self.document_method = self.navigation_method.clone();
+        self.document_no_store = self.navigation_no_store;
+        let document_method = self.document_method.clone();
+        if let Some(entry) = self.entries.get_mut(self.history_idx) {
+            entry.method = document_method;
+        }
+        self.pagehide_emitted_gen = None;
+        self.restored_from_bfcache = false;
         self.url = final_url.clone();
         let mut csp=csp;
         if let Some(head)=doc.head() {
@@ -4472,9 +4722,20 @@ impl Tab {
             for &(script_nid, _, _, _, _, _, _) in &scripts {
                 rt.record_script_prepared(script_nid);
             }
+            let mut inline_script_ordinal: u32 = 0;
             for (script_nid, block_kind, ext_opt, inline_code, is_async, is_defer, style_order) in
                 scripts
             {
+                // Position among all inline script blocks of the document
+                // (synchronous, deferred, module and import map alike), so
+                // the cache key stays stable when unrelated blocks change.
+                let inline_ordinal = if ext_opt.is_none() {
+                    let ordinal = inline_script_ordinal;
+                    inline_script_ordinal = inline_script_ordinal.wrapping_add(1);
+                    Some(ordinal)
+                } else {
+                    None
+                };
                 if block_kind == ferrum_js::ScriptBlockKind::ImportMap {
                     if ext_opt.is_none() && rt.script_can_execute_in_current_doc(script_nid) {
                         rt.register_import_map(&inline_code);
@@ -4638,16 +4899,26 @@ impl Tab {
                         }
                     }
                 } else {
+                    let ordinal = inline_ordinal.unwrap_or_default();
                     let pre_parsed = if inline_code.len() >= 4096 {
                         let (tx, rx) = mpsc::channel();
                         let src = inline_code.clone();
                         let doc_url = rt.base_url.to_string();
                         let ast_budget = rt.ast_budget();
                         let wake = self.net_waker.clone();
+                        let cache_scope = self.resource_cache_scope;
+                        let cache_generation =
+                            crate::resource_cache::scope_generation(cache_scope);
+                        let cache_inline =
+                            !self.js_profiling_allowed && self.document_cacheable;
                         pool::TabPool::parser().spawn(move || {
-                            let parsed = ferrum_js::pre_parse_script_with_budget(
+                            let parsed = crate::resource_cache::parse_inline_script(
+                                cache_scope,
+                                cache_generation,
+                                &doc_url,
+                                ordinal,
+                                cache_inline,
                                 &src,
-                                Some(&doc_url),
                                 ast_budget,
                             );
                             if tx.send(parsed).is_ok() && let Some(wake) = wake {
@@ -4993,6 +5264,12 @@ impl Tab {
                     self.http_version = resp.version;
                     self.navigation_network = Some((resp.timing, resp.status));
                     self.loaded_from_cache = resp.from_cache;
+                    // `Cache-Control: no-store` forbids retaining the document
+                    // for the back/forward page cache, like Chrome. Inspect
+                    // every `Cache-Control` field because repeated fields are
+                    // preserved by the parsers. Store it on the pending
+                    // navigation; `install_document` commits it.
+                    self.navigation_no_store = resp.cache_control_no_store();
                     let final_url = resp.final_url.clone();
                     let doc_origin = final_url.web_origin();
                     let mut policy = if let Some(ctx) = &self.frames.context {
@@ -5021,6 +5298,11 @@ impl Tab {
                         && resp.requests_isolated_group()
                         && policy.allows_self("cross-origin-isolated", &doc_origin);
                     self.js_profiling_allowed = resp.allows_js_profiling();
+                    // A document response marked `no-store`/`private`, or fetched
+                    // with `cache_mode: no-store`/credentials, must not seed the
+                    // shared processed cache through its inline scripts either.
+                    self.document_cacheable = !msg.no_store
+                        && crate::resource_cache::document_allows_processed_cache(&resp);
                     self.permissions_policy = policy;
                     self.http.referrer_policy = resp.header("referrer-policy")
                         .and_then(ferrum_net::ReferrerPolicy::parse)
@@ -5191,23 +5473,18 @@ impl Tab {
                         Ok(resp) => {
                             self.finish_net_log_ok(msg.req_id, &msg.req_method, &resp);
                             if Self::css_response_allowed(&resp) {
+                                let cache_scope = self.resource_cache_scope;
+                                let cache_generation =
+                                    crate::resource_cache::scope_generation(cache_scope);
+                                let cacheable = !msg.no_store
+                                    && crate::resource_cache::response_cacheable(&resp);
                                 let mut sheet = pre_sheet.unwrap_or_else(|| {
-                                    let css_text = resp.text();
-                                    let mut s = parse_stylesheet(&css_text);
-                                    for face in &mut s.font_faces {
-                                        face.sources = face
-                                            .sources
-                                            .iter()
-                                            .filter_map(|src| {
-                                                resp.final_url
-                                                    .join(src)
-                                                    .ok()
-                                                    .map(|url| url.to_string())
-                                            })
-                                            .collect();
-                                    }
-                                    rewrite_stylesheet_urls(&mut s, &resp.final_url);
-                                    s
+                                    parse_stylesheet_for_response(
+                                        &resp,
+                                        cache_scope,
+                                        cache_generation,
+                                        cacheable,
+                                    )
                                 });
                                 sheet.scope = self.js.as_ref().and_then(|js| js.doc.shadow_scope(owner.0));
                                 sheet.owner = Some(owner);
@@ -5373,6 +5650,7 @@ impl Tab {
                                         decoded_font: msg.font,
                                         parsed_script: msg.parsed_script,
                                         ok,
+                                        no_store: msg.no_store,
                                     },
                                 );
                             }
@@ -5399,6 +5677,7 @@ impl Tab {
                                         decoded_font: None,
                                         parsed_script: None,
                                         ok: false,
+                                        no_store: msg.no_store,
                                     },
                                 );
                             }
@@ -5458,6 +5737,7 @@ impl Tab {
                             // or retry independently when the preload failed with different integrity metadata.
                             self.spawn_net_task(req, consumer_kind);
                         } else if let Some(ref res) = failed_res {
+                            let no_store = request_blocks_processed_cache(&req);
                             self.enqueue_cached_net_msg(
                                 req.method,
                                 req.url.to_string(),
@@ -5467,6 +5747,7 @@ impl Tab {
                                 None,
                                 None,
                                 None,
+                                no_store,
                             );
                         }
                     }
@@ -6052,6 +6333,10 @@ impl Tab {
             action = TabAction::OpenNewTab(open_req);
         }
 
+        // Timer, rAF, and scroll handlers may rename the browsing context;
+        // keep the host field and current history record aligned with the
+        // document after JS work in this tick.
+        self.capture_window_name_from_js();
         action
     }
 
@@ -6349,6 +6634,8 @@ impl Tab {
         }
         self.drain_js_transfers();
         self.harvest_js_telemetry();
+        // Input and scroll-frame handlers may also rename the browsing context.
+        self.capture_window_name_from_js();
         action
     }
 
@@ -9266,6 +9553,9 @@ impl Tab {
                 );
             });
             js.navigation_event("loadEventEnd");
+            self.frames.with_children(js, |js| {
+                js.dispatch_page_transition_event("pageshow", false);
+            });
             ran_any = true;
         }
 
@@ -9280,6 +9570,10 @@ impl Tab {
         }
         if ran_any {
             self.bump_paint_epoch();
+            // A freshly loaded document's `pageshow` listener may rename the
+            // browsing context; capture it after the lifecycle handler so the
+            // host field and the history record stay in sync with `window.name`.
+            self.capture_window_name_from_js();
         }
     }
 
@@ -13684,6 +13978,84 @@ fn merge_dirty_rects(rects: Vec<Rect>) -> Vec<Rect> {
 
 
 
+/// Requests that must not store processed results in the shared cache:
+/// explicit `cache_mode: no-store` and credentials that make the response
+/// request-specific.
+fn request_blocks_processed_cache(req: &HttpRequest) -> bool {
+    req.cache_mode == ferrum_net::CacheMode::NoStore
+        || req.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+        })
+}
+
+/// Parses an external stylesheet or reuses a cached parsed template.
+/// The returned sheet never carries document-bound `owner`/`scope`; callers
+/// assign those after taking it out of the shared cache.
+fn parse_stylesheet_for_response(
+    resp: &HttpResponse,
+    scope: u64,
+    generation: u64,
+    cacheable: bool,
+) -> Stylesheet {
+    let css_text = resp.text();
+    let bytes = css_text.as_bytes();
+    let digest = crate::resource_cache::content_digest(bytes);
+    let variant = crate::resource_cache::variant_tag(&digest, bytes.len());
+    let url = resp.final_url.to_string();
+    if cacheable
+        && let Some(sheet) =
+            crate::resource_cache::lookup_style(scope, &url, variant, &digest, bytes.len())
+    {
+        return sheet;
+    }
+    let mut sheet = parse_stylesheet(&css_text);
+    for face in &mut sheet.font_faces {
+        face.sources = face
+            .sources
+            .iter()
+            .filter_map(|src| {
+                resp.final_url
+                    .join(src)
+                    .ok()
+                    .map(|url| url.to_string())
+            })
+            .collect();
+    }
+    rewrite_stylesheet_urls(&mut sheet, &resp.final_url);
+    // `@import` addresses are relative to the stylesheet URL (redirects
+    // included), not to the document base. Resolving them before caching keeps
+    // the template reusable when the same sheet is linked from another page.
+    // If any import cannot be resolved, the relative URL stays as-is and the
+    // template is not cached: reusing it from another document would resolve
+    // that import against the wrong base.
+    let mut imports_resolved = true;
+    for import in &mut sheet.imports {
+        match resp.final_url.join_subresource(import) {
+            Ok(resolved) => *import = resolved.to_string(),
+            Err(_) => imports_resolved = false,
+        }
+    }
+    for rule in &mut sheet.import_rules {
+        match resp.final_url.join_subresource(&rule.url) {
+            Ok(resolved) => rule.url = resolved.to_string(),
+            Err(_) => imports_resolved = false,
+        }
+    }
+    if cacheable && imports_resolved {
+        crate::resource_cache::store_style(
+            scope,
+            generation,
+            &url,
+            variant,
+            digest,
+            bytes.len(),
+            &sheet,
+        );
+    }
+    sheet
+}
+
 fn rewrite_stylesheet_urls(sheet: &mut ferrum_css::Stylesheet, base: &Url) {
     for rule in &mut sheet.rules {
         for decl in &mut rule.declarations {
@@ -16414,6 +16786,7 @@ mod scroll_blit_tests {
             stylesheet: None,
             parsed_script: None,
             from_preload: false,
+            no_store: false,
         };
         for _ in 0..(NET_DRAIN_MAX_MESSAGES * 3) {
             tab.tx.send(message(tab.fetch_generation)).unwrap();
@@ -17039,5 +17412,274 @@ mod scroll_blit_tests {
             child.scan_eager_images();
             assert_eq!(selected(child, child_img).as_deref(), Some(CALM));
         }
+    }
+}
+
+
+#[cfg(test)]
+mod resource_cache_tab_tests {
+    use super::*;
+
+    #[test]
+    fn stylesheet_cache_normalises_imports_and_fonts_against_final_url() {
+        let _guard = crate::resource_cache::test_lock();
+        let body = b"@import \"base.css\"; @font-face{font-family:X;src:url(font.woff2)} body{color:red}";
+        let resp = HttpResponse {
+            final_url: Url::parse("https://cdn.example.test/css/site.css").unwrap(),
+            version: None,
+            status: 200,
+            reason: String::from("OK"),
+            headers: Vec::new(),
+            body: body.to_vec(),
+            encoded_body_size: body.len(),
+            duration_ms: 0,
+            timing: Default::default(),
+            from_cache: false,
+            origin_tainted: false,
+            tls_info: None,
+            csp: None,
+            nosniff: false,
+        };
+        let scope = crate::resource_cache::ephemeral_scope();
+        let generation = crate::resource_cache::scope_generation(scope);
+        let sheet = parse_stylesheet_for_response(&resp, scope, generation, true);
+        assert_eq!(
+            sheet.imports,
+            vec![String::from("https://cdn.example.test/css/base.css")]
+        );
+        assert_eq!(
+            sheet.import_rules[0].url,
+            "https://cdn.example.test/css/base.css"
+        );
+        assert_eq!(
+            sheet.font_faces[0].sources,
+            vec![String::from("https://cdn.example.test/css/font.woff2")]
+        );
+        assert!(crate::resource_cache::stats_for_scope(scope).entries >= 1);
+        let again = parse_stylesheet_for_response(&resp, scope, generation, true);
+        assert_eq!(again.import_rules[0].url, sheet.import_rules[0].url);
+        assert_eq!(crate::resource_cache::stats_for_scope(scope).style_hits, 1);
+        crate::resource_cache::clear_scope(scope);
+    }
+
+    #[test]
+    fn sandboxed_opaque_tab_uses_ephemeral_resource_cache_scope() {
+        let _guard = crate::resource_cache::test_lock();
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let popup = TabPopupInit {
+            sandbox: Some(ferrum_js::PopupSandbox::from_attr("")),
+            ..Default::default()
+        };
+        let tab = Tab::new_with_request(
+            1,
+            HttpRequest::get(url),
+            HttpClient::new(),
+            &mut storage,
+            300.,
+            200.,
+            popup,
+            None,
+        );
+        assert_ne!(tab.cache_scope(), storage.resource_cache_scope());
+        assert_eq!(tab.cache_scope() >> 63, 1);
+        crate::resource_cache::clear_scope(tab.cache_scope());
+    }
+
+    #[test]
+    fn tabs_of_one_profile_share_a_scope_but_isolated_profiles_do_not() {
+        let _guard = crate::resource_cache::test_lock();
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let first = Tab::new(
+            1,
+            url.clone(),
+            HttpClient::new(),
+            &mut storage,
+            300.,
+            200.,
+        );
+        let second = Tab::new(
+            2,
+            url.clone(),
+            HttpClient::new(),
+            &mut storage,
+            300.,
+            200.,
+        );
+        assert_eq!(first.cache_scope(), second.cache_scope());
+        assert_eq!(first.cache_scope(), storage.resource_cache_scope());
+        let mut other_storage = BrowserStorage::in_memory();
+        let other = Tab::new(
+            1,
+            url,
+            HttpClient::new(),
+            &mut other_storage,
+            300.,
+            200.,
+        );
+        assert_ne!(first.cache_scope(), other.cache_scope());
+        crate::resource_cache::clear_scope(first.cache_scope());
+        crate::resource_cache::clear_scope(other.cache_scope());
+    }
+
+    #[test]
+    fn authorization_and_request_no_store_block_processed_caching() {
+        let url = Url::parse("https://example.test/app.js").unwrap();
+        let plain = HttpRequest::get(url.clone());
+        assert!(!request_blocks_processed_cache(&plain));
+        let mut authorized = HttpRequest::get(url.clone());
+        authorized
+            .headers
+            .push((String::from("Authorization"), String::from("Bearer secret")));
+        assert!(request_blocks_processed_cache(&authorized));
+        let mut proxy_authorized = HttpRequest::get(url.clone());
+        proxy_authorized.headers.push((
+            String::from("proxy-authorization"),
+            String::from("Basic x"),
+        ));
+        assert!(request_blocks_processed_cache(&proxy_authorized));
+        let mut no_store = HttpRequest::get(url);
+        no_store.cache_mode = ferrum_net::CacheMode::NoStore;
+        assert!(request_blocks_processed_cache(&no_store));
+    }
+
+    #[test]
+    fn no_store_stylesheet_is_not_looked_up_or_stored() {
+        let _guard = crate::resource_cache::test_lock();
+        let body = b"@import \"base.css\"; body{color:red}";
+        let resp = HttpResponse {
+            final_url: Url::parse("https://cdn.example.test/css/site.css").unwrap(),
+            version: None,
+            status: 200,
+            reason: String::from("OK"),
+            headers: Vec::new(),
+            body: body.to_vec(),
+            encoded_body_size: body.len(),
+            duration_ms: 0,
+            timing: Default::default(),
+            from_cache: false,
+            origin_tainted: false,
+            tls_info: None,
+            csp: None,
+            nosniff: false,
+        };
+        let scope = crate::resource_cache::ephemeral_scope();
+        let generation = crate::resource_cache::scope_generation(scope);
+        let first = parse_stylesheet_for_response(&resp, scope, generation, false);
+        let second = parse_stylesheet_for_response(&resp, scope, generation, false);
+        assert_eq!(first.imports, second.imports);
+        let stats = crate::resource_cache::stats_for_scope(scope);
+        assert_eq!(stats.entries, 0, "no-store stylesheet must not be cached");
+        assert_eq!(stats.style_hits, 0);
+        assert_eq!(stats.style_misses, 0, "no-store skips the lookup too");
+        crate::resource_cache::clear_scope(scope);
+    }
+
+    #[test]
+    fn document_response_policy_controls_inline_script_caching() {
+        let report = |url: &str, status: u16, headers: Vec<(&str, &str)>| {
+            let mut resp = HttpResponse {
+                final_url: Url::parse(url).unwrap(),
+                version: None,
+                status,
+                reason: String::from("OK"),
+                headers: Vec::new(),
+                body: b"<!doctype html><script>var x = 1;</script>".to_vec(),
+                encoded_body_size: 0,
+                duration_ms: 0,
+                timing: Default::default(),
+                from_cache: false,
+                origin_tainted: false,
+                tls_info: None,
+                csp: None,
+                nosniff: false,
+            };
+            for (name, value) in headers {
+                resp.headers.push((String::from(name), String::from(value)));
+            }
+            resp
+        };
+        let ok = report("https://doc.example.test/", 200, vec![]);
+        assert!(crate::resource_cache::document_allows_processed_cache(&ok));
+        let with_cookie = report(
+            "https://doc.example.test/",
+            200,
+            vec![("Set-Cookie", "a=b")],
+        );
+        assert!(
+            crate::resource_cache::document_allows_processed_cache(&with_cookie),
+            "a cookie alone does not forbid caching inline script text of the document"
+        );
+        let no_store = report(
+            "https://doc.example.test/",
+            200,
+            vec![("Cache-Control", "no-store")],
+        );
+        assert!(!crate::resource_cache::document_allows_processed_cache(&no_store));
+        let private = report(
+            "https://doc.example.test/",
+            200,
+            vec![("Cache-Control", "private, max-age=60")],
+        );
+        assert!(!crate::resource_cache::document_allows_processed_cache(&private));
+        for status in [204u16, 205, 206, 304, 404] {
+            let resp = report("https://doc.example.test/", status, vec![]);
+            assert!(
+                !crate::resource_cache::document_allows_processed_cache(&resp),
+                "status {status} must not permit processed caching"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_script_cache_respects_document_eligibility() {
+        let _guard = crate::resource_cache::test_lock();
+        let scope = crate::resource_cache::ephemeral_scope();
+        let doc = "https://inline.example.test/page.html";
+        let big = "var inlineLong = 1;\n".repeat(300);
+        assert!(big.len() >= 4096);
+        let generation = crate::resource_cache::scope_generation(scope);
+        let digest = crate::resource_cache::content_digest(big.as_bytes());
+        let variant = crate::resource_cache::variant_tag(&digest, big.len());
+        for ordinal in 0..2u32 {
+            let _ = crate::resource_cache::parse_inline_script(
+                scope,
+                generation,
+                doc,
+                ordinal,
+                false,
+                &big,
+                ferrum_js::MAX_AST_BYTES,
+            )
+            .unwrap();
+        }
+        let stats = crate::resource_cache::stats_for_scope(scope);
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.script_hits, 0);
+        assert_eq!(stats.script_misses, 0);
+        let key = format!("{doc}#inline-0");
+        assert!(
+            crate::resource_cache::lookup_inline_script(scope, &key, variant, &digest, big.len())
+                .is_none(),
+            "a no-store/private document must not seed the shared cache"
+        );
+
+        let _ = crate::resource_cache::parse_inline_script(
+            scope,
+            generation,
+            doc,
+            0,
+            true,
+            &big,
+            ferrum_js::MAX_AST_BYTES,
+        )
+        .unwrap();
+        assert!(
+            crate::resource_cache::lookup_inline_script(scope, &key, variant, &digest, big.len())
+                .is_some(),
+            "an eligible document caches its inline scripts as before"
+        );
+        crate::resource_cache::clear_scope(scope);
     }
 }

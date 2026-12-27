@@ -127,6 +127,13 @@ impl BrowserSettings {
     }
 }
 
+static NEXT_RESOURCE_CACHE_SCOPE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_resource_cache_scope() -> u64 {
+    NEXT_RESOURCE_CACHE_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct BrowserStorage {
     pub channels: ferrum_js::channels::Bus,
     pub bookmarks: Vec<Bookmark>,
@@ -138,6 +145,13 @@ pub struct BrowserStorage {
     persistent: bool,
     replica: bool,
     shared: shared::Profile,
+    /// Isolates processed-resource cache entries between profiles/sessions.
+    pub(crate) resource_cache_scope: u64,
+    /// Host-issued ephemeral base range for the owning tab (0 in the UI
+    /// process until a tab is created; set for the renderer's tab copy).
+    pub(crate) ephemeral_scope_base: u64,
+    /// UI-process token owning this tab's ephemeral cache ranges.
+    pub(crate) ephemeral_owner: u64,
 }
 
 impl Default for BrowserStorage {
@@ -151,6 +165,12 @@ impl BrowserStorage {
         let p = PathBuf::from(DATA_DIR);
         let _ = fs::create_dir_all(&p);
         p
+    }
+
+    /// Profile-scoped id used to isolate processed-resource caches between
+    /// separate browser sessions/profiles in one process.
+    pub fn resource_cache_scope(&self) -> u64 {
+        self.resource_cache_scope
     }
 
     /// No profile reads or writes. Explicit file downloads still use create_new
@@ -168,6 +188,9 @@ impl BrowserStorage {
             persistent: false,
             replica: false,
             shared: Default::default(),
+            resource_cache_scope: next_resource_cache_scope(),
+            ephemeral_scope_base: 0,
+            ephemeral_owner: 0,
         }
     }
 
@@ -251,6 +274,9 @@ impl BrowserStorage {
             persistent: true,
             replica: false,
             shared: Default::default(),
+            resource_cache_scope: next_resource_cache_scope(),
+            ephemeral_scope_base: 0,
+            ephemeral_owner: 0,
             bookmarks,
             history,
             downloads,

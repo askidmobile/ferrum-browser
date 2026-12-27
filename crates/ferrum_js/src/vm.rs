@@ -97,7 +97,9 @@ pub(crate) mod array;
 use crate::ast::*;
 #[cfg(test)]
 use crate::parser::parse_script;
-use crate::parser::{MAX_AST_BYTES, parse_script_with_budget, PreParsedScript};
+use crate::parser::{
+    MAX_AST_BYTES, parse_script_with_budget, parse_script_with_origin_and_size, PreParsedScript,
+};
 use crate::value::*;
 use ferrum_html::{Document, NodeId};
 use ferrum_image::ImageResource;
@@ -1971,7 +1973,10 @@ impl JsRuntime {
                 && obj.alive
                 && let ObjectKind::ArrayBuffer(buf) = &obj.kind
             {
-                acc.other_bytes = acc.other_bytes.saturating_add(buf.len() as u64);
+                // Registry-backed ArrayBuffers and standalone typed arrays
+                // share `add_buffer`'s pointer dedup, so aliases and wrappers
+                // materialized through `.buffer` are charged exactly once.
+                acc.add_buffer(buf.key(), buf.len());
             }
         }
         for c in self.canvas2d_map.values() {
@@ -4294,15 +4299,19 @@ impl JsRuntime {
                 (!fallback_url.is_empty()).then_some(fallback_url.as_str())
             }
         };
-        let (stmts, origin) = match parse_script_with_budget(source, effective_url, self.ast_budget)
-        {
+        let (stmts, origin, ast_bytes) =
+            match parse_script_with_origin_and_size(source, effective_url, self.ast_budget) {
             Ok(s) => s,
             Err(e) => {
                 self.log_script_compile_error(&e);
                 return Err(e);
             }
         };
-        self.eval_pre_parsed(PreParsedScript { stmts, origin })
+        self.eval_pre_parsed(PreParsedScript {
+            stmts,
+            origin,
+            ast_bytes: ast_bytes.saturating_add(source.len()),
+        })
     }
 
     /// Compile an inline HTML `on*` event handler with WHATWG HTML §8.1.7.1
@@ -5014,6 +5023,26 @@ impl JsRuntime {
             let secs = (rem_ms / 1000.0).min(86_400.0 * 365.0);
             Some(std::time::Duration::from_secs_f64(secs))
         }
+    }
+
+    /// Background work that makes a document unsafe to park in the
+    /// back/forward page cache. Timers, rAF callbacks and running animations
+    /// are deliberately allowed here: the host freezes them by parking the
+    /// runtime and shifting its monotonic clock on restore.
+    pub fn bfcache_blocked_by_background_work(&self) -> bool {
+        self.web_storage.busy()
+            || self.timeline.busy()
+            || self.realms.any_timeline_busy()
+            || self.events.busy()
+            || self.scheduling.busy()
+            || self.gc_reclaim.busy()
+            || !self.cleanups.is_empty()
+            || self.view.observers.pending()
+            || self.queries.pending(self)
+            || self.realms.busy()
+            || self.doc.mutations.busy()
+            || self.doc.pending_reactions()
+            || !self.frames.pending_child_ops.is_empty()
     }
 
     fn has_non_timer_active_work(&self) -> bool {

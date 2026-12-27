@@ -719,11 +719,19 @@ fn behavior_multitab_reopen_overflow_context_menu_site_info_and_downloads() {
     // - `/download` with `Content-Disposition: attachment; filename="../test_ferrum_dl.txt"`
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    // Page-cache restores skip network requests, so the server cannot wait
+    // for a fixed number of connections: it stops when the test signals.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
     let srv = thread::spawn(move || {
-        for _ in 0..8 {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::Relaxed) {
             let Ok((mut s, _)) = listener.accept() else {
-                break;
+                thread::sleep(std::time::Duration::from_millis(2));
+                continue;
             };
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
             let mut buf = [0u8; 2048];
             let n = s.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
@@ -810,11 +818,14 @@ fn behavior_multitab_reopen_overflow_context_menu_site_info_and_downloads() {
         );
     }
 
-    // Back -> Page One (served from HTTP cache!)
+    // Back -> Page One (restored from the page cache, or HTTP cache without one)
     app.tabs[app.active_tab].go_back(&mut app.storage);
     wait_loaded(&mut app, &mut win);
     assert_eq!(app.cur_tab().title, "Page One");
-    assert!(app.cur_tab().loaded_from_cache);
+    assert!(
+        app.cur_tab().restored_from_bfcache() || app.cur_tab().loaded_from_cache,
+        "Back must be satisfied from the page cache or the HTTP cache"
+    );
 
     // Forward -> Page Two
     app.tabs[app.active_tab].go_forward(&mut app.storage);
@@ -994,6 +1005,7 @@ fn behavior_multitab_reopen_overflow_context_menu_site_info_and_downloads() {
     app.handle_event(WindowEvent::CloseRequested, &mut win);
     assert!(app.should_quit);
 
+    stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
 }
 
