@@ -1943,7 +1943,10 @@ impl JsRuntime {
                 && obj.alive
                 && let ObjectKind::ArrayBuffer(buf) = &obj.kind
             {
-                acc.other_bytes = acc.other_bytes.saturating_add(buf.len() as u64);
+                // Registry-backed ArrayBuffers and standalone typed arrays
+                // share `add_buffer`'s pointer dedup, so aliases and wrappers
+                // materialized through `.buffer` are charged exactly once.
+                acc.add_buffer(buf.key(), buf.len());
             }
         }
         for c in self.canvas2d_map.values() {

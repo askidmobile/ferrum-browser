@@ -298,7 +298,11 @@ fn estimate_live_page_bytes(tab: &Tab) -> u64 {
     if let Some(js) = &tab.js {
         // Arena slots only cover fixed-size objects; scale up to approximate
         // property tables, strings and arrays without a full heap scan.
-        bytes = bytes.saturating_add(js.heap.stats().page_bytes.saturating_mul(3));
+        let heap = js.heap_memory_stats();
+        // Exact own-heap accounting covers object arenas, property tables,
+        // tight strings/arrays, environments and ArrayBuffer/Canvas backing
+        // stores. Workers and deferred buffers are included in `total_bytes`.
+        bytes = bytes.saturating_add(heap.total_bytes);
         bytes = bytes.saturating_add((js.doc.nodes.len() as u64).saturating_mul(192));
         for surface in js.doc.canvas_surfaces.values() {
             bytes = bytes.saturating_add(surface.rgba.len() as u64);
@@ -432,17 +436,34 @@ impl Tab {
     /// Dispatches `pagehide`/`pageshow` to this document and to every hosted
     /// child frame document. Frames themselves are never page-cached, but
     /// their documents still receive the standard lifecycle events.
+    ///
+    /// Each document has its own `pagehide_emitted_gen` guard, so a frame that
+    /// already received `pagehide` for its current document generation (from
+    /// the parent walk or its own failed eligibility) is not notified twice.
+    ///
+    /// The browsing-context name is captured *after* the handler runs: a
+    /// `pagehide`/`pageshow` listener may have renamed the window, and the
+    /// next document (or a restored cached document) must initialize from the
+    /// current name, not the stale pre-dispatch value.
     fn dispatch_page_event(&mut self, event_type: &str, persisted: bool) {
         if let Some(js) = &mut self.js {
             js.dispatch_page_transition_event(event_type, persisted);
         }
+        self.capture_window_name_from_js();
         for child in self.frames.child_tabs_mut() {
-            child.dispatch_page_event(event_type, persisted);
+            if event_type == "pagehide" {
+                child.emit_pagehide(persisted);
+            } else {
+                child.dispatch_page_event(event_type, persisted);
+            }
         }
     }
 
     /// Emits `pagehide` at most once per document generation. Normal unloads
     /// call this with `persisted=false`; a successful park emits `true`.
+    /// The only exception is an explicit refusal after a persisted `pagehide`
+    /// (see `refuse_cached_pagehide`), which notifies the same document a
+    /// second time with `persisted=false`.
     pub(super) fn emit_pagehide(&mut self, persisted: bool) {
         if self.js.is_none() || self.pagehide_emitted_gen == Some(self.nav_generation) {
             return;
@@ -451,12 +472,40 @@ impl Tab {
         self.dispatch_page_event("pagehide", persisted);
     }
 
-    fn capture_window_name_from_js(&mut self) {
-        if self.frames.context.is_none()
-            && let Some(js) = &self.js
-        {
+    /// Notifies the page after a persisted `pagehide` that admission was
+    /// refused, overriding the once-per-generation guard for this document
+    /// (and any child frame that already got the persisted event) so it learns
+    /// the unload is not cached. Child frames that never got a pagehide must
+    /// still receive the single `persisted=false` event.
+    fn refuse_cached_pagehide(&mut self) {
+        if let Some(js) = &mut self.js {
+            js.dispatch_page_transition_event("pagehide", false);
+        }
+        // The fallback unload handler runs outside `dispatch_page_event`;
+        // capture a name it may have changed before the runtime is dropped.
+        self.capture_window_name_from_js();
+        for child in self.frames.child_tabs_mut() {
+            if child.pagehide_emitted_gen == Some(child.nav_generation) {
+                child.refuse_cached_pagehide();
+            } else {
+                child.emit_pagehide(false);
+            }
+        }
+    }
+
+    pub(super) fn capture_window_name_from_js(&mut self) {
+        if self.frames.context.is_some() {
+            return;
+        }
+        if let Some(js) = &self.js {
             let cur_name = ferrum_js::frames::window_name(js);
             self.window_name = (!cur_name.is_empty()).then_some(cur_name);
+        }
+        // The current history record mirrors the browsing-context name so a
+        // later cached restore and the history entry agree with `Tab.window_name`.
+        let window_name = self.window_name.clone();
+        if let Some(entry) = self.entries.get_mut(self.history_idx) {
+            entry.window_name = window_name;
         }
     }
 
@@ -682,15 +731,25 @@ impl Tab {
         // A queued coalesced `scroll` event is a pending notification, not
         // background work: dispatch it before parking so the page does not
         // get parked with an undelivered scroll listener notification.
+        // This flush is intentionally performed BEFORE the eligibility check:
+        // its listeners can add background work (timers, fetch, storage), and
+        // the eligibility test below must observe that work and refuse the
+        // park.
         if let Some(js) = &mut self.js
             && js.has_pending_scroll_events()
         {
             js.flush_scroll_events();
         }
+        // A hover pointer move can leave `:hover` styles pending until the
+        // next layout/paint pass. The snapshot must contain the current hover
+        // state, so flush it before capturing the document (and before the
+        // eligibility check, whose listeners may invalidate the page too).
+        if self.hover_style_dirty && !self.needs_style_and_layout {
+            self.apply_hover_styles();
+        }
         if !self.bfcache_eligible() {
             return false;
         }
-        self.capture_window_name_from_js();
         let bytes = estimate_live_page_bytes(self);
         let document = self
             .entries
@@ -716,7 +775,7 @@ impl Tab {
             // WebSocket, storage or observer work) that makes the page unsafe
             // to cache. Explicitly notify the page that this unload is not
             // persisted instead of silently keeping the earlier claim.
-            self.dispatch_page_event("pagehide", false);
+            self.refuse_cached_pagehide();
             return false;
         }
         let generation = self.nav_generation;
@@ -944,7 +1003,12 @@ impl Tab {
             ferrum_js::frames::set_window_name(js, &name);
             js.update_visibility(self.page_visible, self.page_focused);
         }
-        self.restore_bfcache_history(target_idx, park_idx);
+        // History metadata (URL, state, cursor, scroll) is published before
+        // `pageshow(persisted=true)`; the sibling-entry traversal events
+        // (`popstate`/`hashchange`) must follow `pageshow`, matching the
+        // documented browser order, so they are queued here and dispatched
+        // after the lifecycle event below.
+        let pending_traversal = self.restore_bfcache_history(target_idx, park_idx);
         self.clamp_scroll();
         if let Some(js) = &mut self.js {
             let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
@@ -954,6 +1018,12 @@ impl Tab {
             }
         }
         self.dispatch_page_event("pageshow", true);
+        if let Some(pending) = &pending_traversal {
+            if let Some(js) = &mut self.js {
+                js.dispatch_traversal_events(pending);
+            }
+            self.capture_window_name_from_js();
+        }
         if let Some(js) = &self.js
             && js.dom_mutated
         {
@@ -992,6 +1062,12 @@ impl Tab {
     /// Number of parked documents in this tab's page cache (test/diagnostics).
     pub fn bfcache_page_count(&self) -> usize {
         self.bfcache.len()
+    }
+
+    /// Estimated snapshot size used by the page-cache byte budget
+    /// (diagnostics/tests).
+    pub fn bfcache_estimated_bytes(&self) -> u64 {
+        estimate_live_page_bytes(self)
     }
 
     /// Whether the active document was restored from the page cache rather
@@ -1041,7 +1117,7 @@ impl Tab {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PAGES, MAX_TOTAL_BYTES, eviction_count};
+    use super::*;
 
     #[test]
     fn byte_budget_refuses_oversized_and_evicts_oldest_to_fit() {
@@ -1057,5 +1133,97 @@ mod tests {
         let pages = [(10, big), (11, 1024)];
         assert_eq!(eviction_count(&pages, 12, big), Some(1));
         assert!(MAX_PAGES >= 2);
+    }
+
+    #[test]
+    fn parking_flushes_pending_hover_style_into_the_snapshot() {
+        let mut storage = BrowserStorage::in_memory();
+        let install_url = Url::parse("about:blank").unwrap();
+        let page_url = Url::parse("https://example.test/bfcache-hover").unwrap();
+        let html = r#"<!doctype html><head><style>
+            body{margin:0}
+            #box{width:80px;height:40px;background:rgb(0, 0, 255)}
+            #box:hover{background:rgb(255, 0, 0)}
+        </style></head><body><div id="box"></div></body>"#;
+        let mut tab = Tab::empty(1, install_url.clone(), HttpClient::new(), &storage, 320., 160.);
+        tab.install_html_document(install_url, html.into(), None, None, &mut storage);
+        let mut fonts = FontSystem::new();
+        for _ in 0..3 {
+            tab.tick(&mut storage);
+        }
+        tab.ensure_layout(&mut fonts);
+        assert!(!tab.needs_style_and_layout, "setup must finish layout first");
+        let box_id = tab.doc().unwrap().get_element_by_id("box").unwrap();
+        assert_eq!(
+            tab.styles[&box_id].background_color,
+            ferrum_css::CssColor::rgb(0, 0, 255),
+            "setup must start from the non-hover background"
+        );
+        // Simulate a pending :hover change that has not been applied yet.
+        tab.interaction.hovered.insert(box_id);
+        tab.hover_changed_nodes.push(box_id);
+        tab.hover_style_dirty = true;
+        tab.url = page_url.clone();
+        tab.resolve_base_url = page_url;
+        tab.nav_generation = 1;
+        tab.doc_committed_gen = Some(1);
+        tab.window_load_fired = true;
+        tab.deferred_tick_work = false;
+        tab.queue.clear();
+        tab.pending_requests = 0;
+        tab.pending_css_requests = 0;
+        tab.pending_preload_requests = 0;
+        tab.active_downloads = 0;
+        assert!(tab.layout.is_some());
+        assert!(tab.park_current_page(), "settled hover page must be parkable");
+        let cached = tab.bfcache.peek(1).expect("page must be parked");
+        let snapped = cached.state.styles.get(&box_id).expect("box style snapshot");
+        assert_eq!(
+            snapped.background_color,
+            ferrum_css::CssColor::rgb(255, 0, 0),
+            "parking must flush pending hover styles before taking the snapshot"
+        );
+        assert!(!cached.state.hover_style_dirty);
+    }
+
+    #[test]
+    fn window_name_capture_keeps_history_entry_and_document_in_sync() {
+        let mut storage = BrowserStorage::in_memory();
+        let install_url = Url::parse("about:blank").unwrap();
+        let page_url = Url::parse("https://example.test/bfcache-name").unwrap();
+        let mut tab = Tab::empty(1, install_url.clone(), HttpClient::new(), &storage, 320., 200.);
+        tab.install_html_document(
+            install_url,
+            "<!doctype html><head><title>name</title></head><body><div id=\"n\"></div></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        for _ in 0..3 {
+            tab.tick(&mut storage);
+        }
+        tab.navigation_entry(&page_url, true, false);
+        let doc_name = tab
+            .js
+            .as_mut()
+            .unwrap()
+            .eval_script("window.name = 'entry-name'; window.name;")
+            .unwrap();
+        assert_eq!(
+            tab.js.as_mut().unwrap().val_to_string(&doc_name),
+            "entry-name"
+        );
+        tab.capture_window_name_from_js();
+        assert_eq!(tab.window_name.as_deref(), Some("entry-name"));
+        assert_eq!(
+            tab.entries[tab.history_idx].window_name.as_deref(),
+            Some("entry-name"),
+            "history entry record must match the browsing-context name"
+        );
+        assert_eq!(
+            ferrum_js::frames::window_name(tab.js.as_ref().unwrap()),
+            "entry-name",
+            "document window.name must match the host field and history record"
+        );
     }
 }

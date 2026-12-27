@@ -429,6 +429,7 @@ pub(crate) struct HeapAccountAcc {
     pub env_bytes: u64,
     pub other_bytes: u64,
     seen_strings: FxHashSet<usize>,
+    seen_buffers: FxHashSet<*const ()>,
 }
 
 impl Default for HeapAccountAcc {
@@ -440,6 +441,7 @@ impl Default for HeapAccountAcc {
             env_bytes: 0,
             other_bytes: 0,
             seen_strings: fx_hash_set(),
+            seen_buffers: fx_hash_set(),
         }
     }
 }
@@ -459,6 +461,7 @@ impl HeapAccountAcc {
         self.array_bytes = 0;
         self.env_bytes = 0;
         self.other_bytes = 0;
+        self.seen_buffers.clear();
         let live = self.seen_strings.len();
         let retain = live.max(SEEN_STRINGS_MIN_RETAINED_CAPACITY);
         if self.seen_strings.capacity() > retain.saturating_mul(4) {
@@ -468,10 +471,12 @@ impl HeapAccountAcc {
         }
     }
 
-    /// Shrinks an oversized string-dedup table after a scan so a one-off
-    /// allocation peak does not stay resident (or make every future clear
-    /// pay for its peak capacity).
+    /// Shrinks oversized dedup tables after a scan so a one-off allocation
+    /// peak does not stay resident.
     pub(crate) fn shrink_seen_strings(&mut self) {
+        if self.seen_buffers.capacity() > 4096 {
+            self.seen_buffers.shrink_to(256);
+        }
         let live = self.seen_strings.len();
         let retain = live.max(SEEN_STRINGS_MIN_RETAINED_CAPACITY);
         if self.seen_strings.capacity() > retain.saturating_mul(4) {
@@ -509,6 +514,16 @@ impl HeapAccountAcc {
             self.string_bytes = self
                 .string_bytes
                 .saturating_add(value.buffer_bytes() as u64);
+        }
+    }
+
+    /// Charges one local ArrayBuffer backing store once per distinct pointer.
+    /// Wrappers (`buffer_objects` registry) and standalone typed-array views
+    /// may observe the same storage; only the first caller counts it.
+    #[inline]
+    pub(crate) fn add_buffer(&mut self, key: *const (), len: usize) {
+        if self.seen_buffers.insert(key) {
+            self.other_bytes = self.other_bytes.saturating_add(len as u64);
         }
     }
 }
@@ -584,6 +599,16 @@ pub(crate) fn account_kind_extra(kind: &ObjectKind, acc: &mut HeapAccountAcc) {
             acc.other_bytes = acc.other_bytes.saturating_add(
                 (entries.capacity() * std::mem::size_of::<crate::performance::Entry>()) as u64,
             );
+        }
+        ObjectKind::TypedArray { view, .. } | ObjectKind::DataView { view } => {
+            // A standalone typed array/DataView owns its backing `Storage`
+            // without a separate ArrayBuffer wrapper object. Charge it once
+            // per distinct storage pointer; shared blocks are not owned by
+            // this runtime. The same storage may also be registered in
+            // `buffer_objects` when a wrapper exists, and `add_buffer` dedups.
+            if !view.buffer.is_shared() {
+                acc.add_buffer(view.buffer.key(), view.buffer.len());
+            }
         }
         _ => {}
     }
@@ -849,6 +874,21 @@ mod tests {
         assert_eq!(after_gc.0, exact_after.live_objects);
         assert_eq!(after_gc.1, exact_after.own_bytes());
         assert!(after_gc.0 < first.0, "swept heap must report fewer objects");
+    }
+
+    #[test]
+    fn buffer_accounting_charges_each_backing_store_once() {
+        let mut acc = HeapAccountAcc::default();
+        let key = 0x1234usize as *const ();
+        acc.add_buffer(key, 4096);
+        acc.add_buffer(key, 4096);
+        assert_eq!(acc.other_bytes, 4096, "aliases must not double-charge");
+        acc.add_buffer(0x5678usize as *const (), 256);
+        assert_eq!(acc.other_bytes, 4096 + 256);
+        acc.reset();
+        assert_eq!(acc.other_bytes, 0);
+        acc.add_buffer(key, 4096);
+        assert_eq!(acc.other_bytes, 4096, "reset must clear seen buffers");
     }
 
     #[test]

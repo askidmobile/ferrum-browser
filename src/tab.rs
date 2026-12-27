@@ -2688,12 +2688,9 @@ impl Tab {
         from_history: bool,
     ) {
         if !from_history { self.apply_history_changes(); }
-        if self.frames.context.is_none()
-            && let Some(js) = &self.js
-        {
-            let cur_name = ferrum_js::frames::window_name(js);
-            self.window_name = (!cur_name.is_empty()).then_some(cur_name);
-        }
+        // Capture the current browsing-context name and mirror it into the
+        // history entry before the outgoing document is replaced.
+        self.capture_window_name_from_js();
         let url = req.url.clone();
 
         // `javascript:...` URL execution (blocked if CSP forbids inline scripts)
@@ -6017,6 +6014,10 @@ impl Tab {
             action = TabAction::OpenNewTab(open_req);
         }
 
+        // Timer, rAF, and scroll handlers may rename the browsing context;
+        // keep the host field and current history record aligned with the
+        // document after JS work in this tick.
+        self.capture_window_name_from_js();
         action
     }
 
@@ -6314,6 +6315,8 @@ impl Tab {
         }
         self.drain_js_transfers();
         self.harvest_js_telemetry();
+        // Input and scroll-frame handlers may also rename the browsing context.
+        self.capture_window_name_from_js();
         action
     }
 
@@ -9210,6 +9213,10 @@ impl Tab {
         }
         if ran_any {
             self.bump_paint_epoch();
+            // A freshly loaded document's `pageshow` listener may rename the
+            // browsing context; capture it after the lifecycle handler so the
+            // host field and the history record stay in sync with `window.name`.
+            self.capture_window_name_from_js();
         }
     }
 

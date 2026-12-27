@@ -4,7 +4,10 @@
 #[cfg(windows)]
 use super::worker::process::History;
 use super::{BrowserStorage, HttpRequest, JsRuntime, Rc, Tab, Url, view};
-use ferrum_js::{history::MAX_ENTRIES, structured::Snapshot};
+use ferrum_js::{
+    history::{MAX_ENTRIES, PendingTraversal},
+    structured::Snapshot,
+};
 #[cfg(windows)]
 use ferrum_platform::ipc::{Peer, Service};
 
@@ -16,6 +19,10 @@ pub(super) struct Entry {
     /// HTTP method of the request that created this document entry. POST and
     /// other non-GET documents are never admitted to the page cache.
     pub(super) method: String,
+    /// Browsing-context name (`window.name`) recorded for this history entry.
+    /// Kept in sync with `Tab.window_name` and the active document so the
+    /// page-cache restore and the history record never disagree.
+    pub(super) window_name: Option<String>,
 }
 impl Tab {
     #[cfg(windows)]
@@ -35,6 +42,7 @@ impl Tab {
             scroll: None,
             blank_creator: None,
             method: String::from("GET"),
+            window_name: None,
         });
         self.history_idx = cursor;
         self.history[cursor] = self.url.clone();
@@ -57,6 +65,7 @@ impl Tab {
         else {
             return;
         };
+        let window_name = self.window_name.clone();
         for (i, document, address, raw, scroll) in saved {
             if i >= self.entries.len() || !address.same_origin(url) {
                 continue;
@@ -71,6 +80,7 @@ impl Tab {
                 scroll,
                 blank_creator: None,
                 method: String::from("GET"),
+                window_name: window_name.clone(),
             };
             if i == self.history_idx {
                 self.restore_scroll = scroll;
@@ -137,6 +147,10 @@ impl Tab {
         let same = self.history.get(self.history_idx) == Some(url);
         let blank_creator = self.current_blank_creator();
         if from_history {
+            let window_name = self.window_name.clone();
+            if let Some(entry) = self.entries.get_mut(self.history_idx) {
+                entry.window_name = window_name;
+            }
             self.restore_scroll = self.entries.get(self.history_idx).and_then(|e| e.scroll);
             return;
         }
@@ -147,9 +161,11 @@ impl Tab {
             // group and are treated as cross-document history steps.
             let method = self.navigation_method.clone();
             let mut restore_scroll = None;
+            let window_name = self.window_name.clone();
             if let Some(entry) = self.entries.get_mut(self.history_idx) {
                 entry.document = self.nav_generation;
                 entry.method = method;
+                entry.window_name = window_name;
                 if blank_creator.is_some() {
                     entry.blank_creator = blank_creator;
                 }
@@ -165,6 +181,7 @@ impl Tab {
             scroll: None,
             blank_creator,
             method: self.navigation_method.clone(),
+            window_name: self.window_name.clone(),
         };
         self.restore_scroll = None;
         self.write_entry(url.clone(), entry, !push || same)
@@ -183,6 +200,7 @@ impl Tab {
                     scroll: None,
                     blank_creator: None,
                     method: self.navigation_method.clone(),
+                    window_name: self.window_name.clone(),
                 };
                 self.restore_scroll = None;
             }
@@ -228,6 +246,9 @@ impl Tab {
             return false;
         }
         self.resolve_base_url = js.document_base_url.clone();
+        let live_name = ferrum_js::frames::window_name(js);
+        let live_window_name = (!live_name.is_empty()).then_some(live_name);
+        self.window_name = live_window_name.clone();
         let mut last_fragment_scroll = None;
         let mut had_fragment = false;
         for change in changes {
@@ -250,6 +271,7 @@ impl Tab {
                 scroll: None,
                 blank_creator,
                 method,
+                window_name: live_window_name.clone(),
             };
             self.url = change.url.clone();
             self.write_entry(change.url, entry, change.replace);
@@ -393,6 +415,10 @@ impl Tab {
                 .entries
                 .get(self.history_idx)
                 .map_or_else(|| self.document_method.clone(), |e| e.method.clone());
+            let window_name = self
+                .entries
+                .get(self.history_idx)
+                .map_or_else(|| self.window_name.clone(), |e| e.window_name.clone());
             self.write_entry(
                 url.clone(),
                 Entry {
@@ -401,6 +427,7 @@ impl Tab {
                     scroll: None,
                     blank_creator,
                     method,
+                    window_name,
                 },
                 !push,
             );
@@ -412,12 +439,18 @@ impl Tab {
     /// Restores history metadata for a document returned from the page cache.
     /// `park_idx` identifies the history entry the cached realm was parked at;
     /// another entry of the same document group (pushState history) is applied
-    /// as a real same-document traversal with popstate/hashchange.
-    pub(super) fn restore_bfcache_history(&mut self, idx: usize, park_idx: usize) {
+    /// as a real same-document traversal whose `popstate`/`hashchange` events
+    /// are returned as a pending traversal so the caller can dispatch them
+    /// after `pageshow(persisted=true)`.
+    pub(super) fn restore_bfcache_history(
+        &mut self,
+        idx: usize,
+        park_idx: usize,
+    ) -> Option<PendingTraversal> {
         let len = self.history.len();
         let target = match self.history.get(idx) {
             Some(url) => url.clone(),
-            None => return,
+            None => return None,
         };
         let state = self.entries.get(idx).and_then(|entry| entry.state.clone());
         let scroll = self.entries.get(idx).and_then(|entry| entry.scroll);
@@ -428,17 +461,32 @@ impl Tab {
         // The parked realm was left exactly at `park_idx`; returning to that
         // entry only has to publish URL/history, not a popstate traversal.
         // Another entry of the same document group (pushState history) is a
-        // real same-document traversal with popstate/hashchange.
+        // real same-document traversal with popstate/hashchange; URL/state
+        // are published now and the events are delivered after pageshow.
         let same_entry = idx == park_idx;
+        let mut pending = None;
         if let Some(js) = &mut self.js {
             if same_entry {
                 js.sync_history_position(len, idx);
             } else {
-                js.traverse_history(target.clone(), len, idx, state.as_deref(), true);
+                pending = Some(js.prepare_history_traversal(
+                    target.clone(),
+                    len,
+                    idx,
+                    state.as_deref(),
+                    true,
+                ));
                 self.resolve_base_url = js.document_base_url.clone();
             }
         }
         self.url = target.clone();
+        // A cached realm is restored into the current browsing context: its
+        // `window.name` is the context name carried from the leaving page, so
+        // the restored entry's history record must publish the same value.
+        let window_name = self.window_name.clone();
+        if let Some(entry) = self.entries.get_mut(idx) {
+            entry.window_name = window_name;
+        }
         if !manual {
             if let Some((x, y)) = scroll {
                 self.pending_fragment = None;
@@ -457,10 +505,15 @@ impl Tab {
             self.needs_style_and_layout = true;
         }
         self.needs_repaint = true;
+        pending
     }
 
     fn restore_entry(&mut self, url: Url, pop: bool) {
         self.url = url.clone();
+        let window_name = self.window_name.clone();
+        if let Some(entry) = self.entries.get_mut(self.history_idx) {
+            entry.window_name = window_name;
+        }
         let entry = &self.entries[self.history_idx];
         let scroll = entry.scroll;
         let manual = self
@@ -498,5 +551,8 @@ impl Tab {
         }
         self.needs_style_and_layout = true;
         self.needs_repaint = true;
+        // Same-document traversal handlers (`popstate`/`hashchange`) can
+        // rename the browsing context; keep the host field and record synced.
+        self.capture_window_name_from_js();
     }
 }

@@ -156,6 +156,51 @@ document.title = 'page-name' + k;
 window.sessionMark = 'name' + k;
 </script></body></html>"##;
 
+const PAGE_RENAME: &str = r##"<!doctype html><html><head><title>page-rename</title></head><body>
+<div id="r">rename</div>
+<script>
+window.name = 'A-before';
+window.addEventListener('pagehide', e => {
+  window.name = 'renamed-' + e.persisted;
+  localStorage.setItem('renameHideName', window.name);
+});
+</script></body></html>"##;
+
+const PAGE_RENAME_REFUSE: &str = r##"<!doctype html><html><head><title>page-rename-refuse</title></head><body>
+<div id="rr">rename-refuse</div>
+<script>
+window.name = 'refuse-before';
+window.addEventListener('pagehide', e => {
+  window.name = 'refuse-' + e.persisted;
+  if (e.persisted) fetch('/leak');
+});
+window.addEventListener('pageshow', e => { window.showPersisted = e.persisted; });
+</script></body></html>"##;
+
+const PAGE_IFRAME_COUNT: &str = r##"<!doctype html><html><head><title>page-iframe-count</title></head><body>
+<iframe id="child" src="/child-count" style="width:200px;height:100px"></iframe>
+<script>
+window.addEventListener('pagehide', e => {
+  localStorage.setItem('parentHideCount', String((Number(localStorage.getItem('parentHideCount')) || 0) + 1));
+  localStorage.setItem('parentHidePersisted', String(e.persisted));
+});
+window.addEventListener('pageshow', e => {
+  localStorage.setItem('parentShowCount', String((Number(localStorage.getItem('parentShowCount')) || 0) + 1));
+});
+</script></body></html>"##;
+
+const PAGE_CHILD_COUNT: &str = r##"<!doctype html><html><head><title>page-child-count</title></head><body>
+<div id="cc">child-count</div>
+<script>
+window.addEventListener('pagehide', e => {
+  localStorage.setItem('childHideCount', String((Number(localStorage.getItem('childHideCount')) || 0) + 1));
+  localStorage.setItem('childHidePersisted', String(e.persisted));
+});
+window.addEventListener('pageshow', e => {
+  localStorage.setItem('childShowCount', String((Number(localStorage.getItem('childShowCount')) || 0) + 1));
+});
+</script></body></html>"##;
+
 const PAGE_PUSH: &str = r##"<!doctype html><html><head><title>page-push</title><style>
 html,body{margin:0}body{min-height:2200px}
 </style></head><body><div id="p">push</div>
@@ -348,6 +393,25 @@ fn serve_connection(mut stream: TcpStream, hits: Arc<Mutex<Vec<String>>>) {
             "no-cache",
         ),
         "/name-a" | "/name-b" => ("200 OK", "text/html; charset=utf-8", PAGE_NAME.to_owned(), "no-cache"),
+        "/rename" => ("200 OK", "text/html; charset=utf-8", PAGE_RENAME.to_owned(), "no-cache"),
+        "/rename-refuse" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_RENAME_REFUSE.to_owned(),
+            "no-cache",
+        ),
+        "/iframe-count" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_IFRAME_COUNT.to_owned(),
+            "no-cache",
+        ),
+        "/child-count" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_CHILD_COUNT.to_owned(),
+            "no-cache",
+        ),
         "/push" => ("200 OK", "text/html; charset=utf-8", PAGE_PUSH.to_owned(), "no-cache"),
         "/clock" => ("200 OK", "text/html; charset=utf-8", PAGE_CLOCK.to_owned(), "no-cache"),
         _ => (
@@ -967,6 +1031,81 @@ fn window_name_follows_browsing_context_after_restore() {
 }
 
 #[test]
+fn pagehide_renames_window_name_for_next_document_and_restore() {
+    let fixture = Fixture::start();
+    let url_rename = format!("{}/rename", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_rename);
+    h.wait_title("page-rename");
+    h.settle();
+    assert_eq!(h.eval("window.name"), "A-before");
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(
+        h.eval("String(localStorage.getItem('renameHideName'))"),
+        "renamed-true",
+        "pagehide listener must run before the snapshot is taken"
+    );
+    assert_eq!(
+        h.eval("window.name"),
+        "renamed-true",
+        "the next document must initialize window.name from the name written in pagehide"
+    );
+    h.back();
+    h.wait_title("page-rename");
+    h.settle();
+    assert_eq!(
+        h.eval("window.name"),
+        "renamed-true",
+        "restoring the cached document must not overwrite window.name with the stale pre-pagehide value"
+    );
+    assert_eq!(fixture.hits("/rename"), 1, "restore must be local");
+    assert_eq!(fixture.hits("/b"), 1);
+}
+
+#[test]
+fn refused_park_captures_window_name_from_fallback_pagehide() {
+    let fixture = Fixture::start();
+    let url_refuse = format!("{}/rename-refuse", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_refuse);
+    h.wait_title("page-rename-refuse");
+    h.settle();
+    assert_eq!(h.eval("window.name"), "refuse-before");
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(
+        h.eval("window.name"),
+        "refuse-false",
+        "the fallback pagehide(false) after a refused admission must update the next document's window.name"
+    );
+    assert_eq!(fixture.hits("/rename-refuse"), 1);
+}
+
+#[test]
+fn page_cache_byte_estimate_includes_buffer_backing_stores() {
+    let fixture = Fixture::start();
+    let url_a = format!("{}/a", fixture.base);
+    let mut h = Harness::open(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    let before = h.app.cur_tab().bfcache_estimated_bytes();
+    h.eval(
+        "window.__buf = new ArrayBuffer(8 * 1024 * 1024); \
+         window.__view = new Uint8Array(window.__buf); \
+         window.__view[0] = 7;",
+    );
+    h.settle();
+    let after = h.app.cur_tab().bfcache_estimated_bytes();
+    assert!(
+        after >= before.saturating_add(8 * 1024 * 1024),
+        "ArrayBuffer/typed-array backing store must count toward the snapshot budget: before={before} after={after}"
+    );
+}
+
+#[test]
 fn reload_starts_new_document_group_with_pushstate_siblings() {
     let fixture = Fixture::start();
     let url_push = format!("{}/push", fixture.base);
@@ -1020,7 +1159,7 @@ fn reload_starts_new_document_group_with_pushstate_siblings() {
 }
 
 #[test]
-fn sibling_pushstate_restore_fires_popstate_hashchange_before_pageshow() {
+fn sibling_pushstate_restore_fires_pageshow_before_popstate_hashchange() {
     let fixture = Fixture::start();
     let url_push = format!("{}/push", fixture.base);
     let url_b = format!("{}/b", fixture.base);
@@ -1042,7 +1181,8 @@ fn sibling_pushstate_restore_fires_popstate_hashchange_before_pageshow() {
     );
     assert_eq!(
         h.eval("window.lifeEvents.join('|')"),
-        "hide:true|pop:1:#one:4|hash:two->one|show:true"
+        "hide:true|show:true|pop:1:#one:4|hash:two->one",
+        "pageshow must precede sibling-history popstate/hashchange events"
     );
     assert_eq!(h.eval("String(location.hash)"), "#one");
     assert_eq!(h.eval("String(history.state.step)"), "1");
@@ -1247,6 +1387,50 @@ fn iframe_document_is_not_cached_and_normal_lifecycle_is_not_persisted() {
     h.wait_title("page-iframe");
     h.settle();
     assert_eq!(fixture.hits("/iframe"), 2);
+}
+
+#[test]
+fn iframe_child_documents_receive_pagehide_once() {
+    let fixture = Fixture::start();
+    let url_count = format!("{}/iframe-count", fixture.base);
+    let url_a = format!("{}/a", fixture.base);
+    let mut h = Harness::open(&url_count);
+    h.wait_title("page-iframe-count");
+    h.pump_until(|app| {
+        app.cur_tab()
+            .embedded_tabs()
+            .any(|tab| tab.title == "page-child-count" && !tab.is_loading())
+    });
+    h.settle();
+    assert_eq!(
+        h.eval("String(localStorage.getItem('childHideCount'))"),
+        "null",
+        "child iframe must not receive pagehide before navigation"
+    );
+    h.navigate(&url_a);
+    h.wait_title("page-a");
+    h.settle();
+    assert_eq!(
+        h.eval("String(localStorage.getItem('parentHideCount'))"),
+        "1",
+        "the parent document must receive pagehide exactly once"
+    );
+    assert_eq!(
+        h.eval("String(localStorage.getItem('parentHidePersisted'))"),
+        "false"
+    );
+    assert_eq!(
+        h.eval("String(localStorage.getItem('childHideCount'))"),
+        "1",
+        "a same-origin iframe child document must receive pagehide exactly once"
+    );
+    assert_eq!(
+        h.eval("String(localStorage.getItem('childHidePersisted'))"),
+        "false",
+        "a non-cached iframe child gets pagehide with persisted=false"
+    );
+    assert_eq!(fixture.hits("/iframe-count"), 1);
+    assert_eq!(fixture.hits("/child-count"), 1);
 }
 
 #[test]
