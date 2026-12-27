@@ -382,11 +382,48 @@ mod tests {
 
     #[test]
     fn enforces_node_limit_and_depth_limit() {
-        // Depth below MAX_WIRE_DEPTH round-trips.
-        let okay_source = format!("{}1{}", "[".repeat(500), "]".repeat(500));
-        let okay = pre_parse_script(&okay_source).expect("parser accept 500 nesting");
-        let bytes = encode_script(&okay).expect("500 nesting must encode");
-        decode_script(&bytes).expect("500 nesting must decode");
+        // Depth below MAX_WIRE_DEPTH round-trips. The parser checks both the
+        // nesting counter and the remaining thread stack (`stack_is_low`), so
+        // the 500-deep parse/encode/decode runs on an engine-sized 8 MiB stack
+        // instead of the smaller libtest default.
+        std::thread::Builder::new()
+            .name("ast-wire-depth".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let okay_source = format!("{}1{}", "[".repeat(500), "]".repeat(500));
+                let okay =
+                    pre_parse_script(&okay_source).expect("parser accept 500 nesting");
+                let bytes = encode_script(&okay).expect("500 nesting must encode");
+                decode_script(&bytes).expect("500 nesting must decode");
+                // Deep nesting beyond MAX_WIRE_DEPTH: encode refuses under the
+                // default limit, and a buffer from a higher-limit encoder is
+                // refused on decode. Both walks are recursive, so they also run
+                // on the engine-sized stack.
+                let mut deep_expr = JsExpr::Number(1.0);
+                for _ in 0..(MAX_WIRE_DEPTH + 8) {
+                    deep_expr = JsExpr::Array(vec![ArrayElem::Single(deep_expr)]);
+                }
+                let deep_script = PreParsedScript {
+                    stmts: vec![JsStmt::Expr(deep_expr)],
+                    origin: ScriptOrigin::new(Arc::from("deep"), None),
+                    ast_bytes: 0,
+                };
+                assert_eq!(
+                    encode_script(&deep_script).unwrap_err(),
+                    AstWireError::TooDeep
+                );
+                let deep_bytes =
+                    Encoder::new(MAX_WIRE_BYTES, MAX_WIRE_NODES, MAX_WIRE_DEPTH + 100)
+                        .encode(&deep_script)
+                        .expect("encode above default depth limit");
+                assert_eq!(
+                    decode_script(&deep_bytes).unwrap_err(),
+                    AstWireError::TooDeep
+                );
+            })
+            .expect("spawn depth thread")
+            .join()
+            .expect("depth thread must not panic");
         // A nesting tree deeper than the configured codec limit is rejected
         // on encode and on decode.
         let nested_source = format!("{}1{}", "[".repeat(10), "]".repeat(10));
@@ -410,28 +447,6 @@ mod tests {
         shallow.pos = HEADER_SIZE;
         assert_eq!(
             shallow.decode_stmts_list(0).unwrap_err(),
-            AstWireError::TooDeep
-        );
-        // Deep nesting beyond MAX_WIRE_DEPTH: encode refuses under the default
-        // limit, and a buffer from a higher-limit encoder is refused on decode.
-        let mut deep_expr = JsExpr::Number(1.0);
-        for _ in 0..(MAX_WIRE_DEPTH + 8) {
-            deep_expr = JsExpr::Array(vec![ArrayElem::Single(deep_expr)]);
-        }
-        let deep_script = PreParsedScript {
-            stmts: vec![JsStmt::Expr(deep_expr)],
-            origin: ScriptOrigin::new(Arc::from("deep"), None),
-            ast_bytes: 0,
-        };
-        assert_eq!(
-            encode_script(&deep_script).unwrap_err(),
-            AstWireError::TooDeep
-        );
-        let deep_bytes = Encoder::new(MAX_WIRE_BYTES, MAX_WIRE_NODES, MAX_WIRE_DEPTH + 100)
-            .encode(&deep_script)
-            .expect("encode above default depth limit");
-        assert_eq!(
-            decode_script(&deep_bytes).unwrap_err(),
             AstWireError::TooDeep
         );
         // Node limit: a tiny limit is enforced by a custom decode path.
