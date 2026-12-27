@@ -196,3 +196,353 @@ fn bogus_comments_preserve_exact_child_order_in_templates_inner_html_and_subdocu
     assert_eq!(doc.as_element(sub_kids[2]).unwrap().tag_name, "div");
     assert!(matches!(&doc.nodes[sub_kids[3].0].kind, NodeKind::Comment(s) if s == "bar"));
 }
+
+#[test]
+fn image_queue_tracks_attachments_attributes_and_reused_slots() {
+    let mut doc = parse_html("<body><picture id=p><source srcset=/a></picture></body>");
+    let body = doc.body().unwrap();
+    let _ = doc.take_pending_images();
+
+    // A detached image is not queued on allocation or on attribute writes;
+    // it is queued once when it connects.
+    let img = doc.create_element("img", Namespace::Html, vec![]);
+    let detached_img = doc.create_element("img", Namespace::Html, vec![]);
+    doc.set_attribute(detached_img, "src", "/detached.png");
+    let (pending, overflow) = doc.take_pending_images();
+    assert!(pending.is_empty() && !overflow, "detached attr change must not queue");
+    doc.append_child(body, img);
+    doc.append_child(body, detached_img);
+    let (pending, overflow) = doc.take_pending_images();
+    assert_eq!(pending, vec![img, detached_img]);
+    assert!(!overflow);
+
+    // Attribute updates on a connected img queue the image once per tick.
+    doc.set_attribute(img, "src", "/x.png");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![img]);
+    doc.remove_attribute(img, "src");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![img]);
+    doc.set_attribute(img, "loading", "lazy");
+    doc.set_attribute(img, "crossorigin", "anonymous");
+    doc.set_attribute(img, "sizes", "50vw");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![img], "duplicate writes collapse to one entry");
+
+    // Inserting a subtree queues every image inside it, in document order.
+    let wrapper = doc.create_element("div", Namespace::Html, vec![]);
+    let nested = doc.create_element("img", Namespace::Html, vec![]);
+    doc.append_child(wrapper, nested);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "detached subtree must not queue on build-up");
+    doc.append_child(body, wrapper);
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![nested]);
+
+    // Source attribute changes queue only the picture images that follow the
+    // source; inserting the image itself queues it once.
+    let p = doc.get_element_by_id("p").unwrap();
+    let src = doc.children(p)[0];
+    doc.set_attribute(src, "srcset", "/b.png 2x");
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "picture has no img child yet");
+    let child_img = doc.create_element("img", Namespace::Html, vec![]);
+    doc.append_child(p, child_img);
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![child_img], "attached picture img queued once");
+    doc.set_attribute(src, "media", "(min-width:1px)");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![child_img], "source change requeues following img once");
+
+    // Appending a source after the img cannot affect its selection; removing
+    // the leading source and reinserting it before the img does.
+    let late = doc.create_element("source", Namespace::Html, vec![]);
+    doc.append_child(p, late);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "trailing source must not requeue img");
+    doc.detach(src);
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![child_img]);
+    doc.insert_before(p, src, Some(child_img));
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![child_img]);
+
+    // Detached probes (new Image().src in a loop) never fill the queue.
+    for _ in 0..(PENDING_IMAGE_CAP + 16) {
+        let probe = doc.create_element("img", Namespace::Html, vec![]);
+        doc.set_attribute(probe, "src", "/probe.png");
+    }
+    let (pending, overflow) = doc.take_pending_images();
+    assert!(pending.is_empty() && !overflow);
+
+    // Child-document images and their attribute changes stay out of this
+    // document's queue until they are adopted into the main tree.
+    let sub_doc = doc.alloc_node(NodeKind::Document);
+    let sub_img = doc.create_element("img", Namespace::Html, vec![]);
+    doc.append_child(sub_doc, sub_img);
+    doc.set_attribute(sub_img, "src", "/child.png");
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "child document must not leak queued images");
+    doc.append_child(body, sub_img);
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![sub_img]);
+
+    // Slot reuse: freeing an old image and allocating a new one at the same
+    // slot reports the new generation, never the stale id.
+    let stale = doc.create_element("img", Namespace::Html, vec![]);
+    let stale_slot = stale.slot();
+    let _ = doc.take_pending_images();
+    assert_eq!(doc.free_subtree(stale), vec![stale]);
+    let fresh = doc.create_element("img", Namespace::Html, vec![]);
+    assert_eq!(fresh.slot(), stale_slot);
+    assert_ne!(fresh, stale);
+    doc.append_child(body, fresh);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.contains(&fresh));
+    assert!(!pending.contains(&stale));
+    assert!(doc.contains(fresh));
+    assert!(!doc.contains(stale));
+
+    // Overflow asks the host for one full arena pass.
+    for _ in 0..=PENDING_IMAGE_CAP {
+        let extra = doc.create_element("img", Namespace::Html, vec![]);
+        doc.append_child(body, extra);
+    }
+    let (_, overflow) = doc.take_pending_images();
+    assert!(overflow);
+    let (_, overflow) = doc.take_pending_images();
+    assert!(!overflow, "overflow flag resets after one drain");
+}
+
+#[test]
+fn image_queue_covers_shadow_trees_and_ignores_template_inner_html_and_clones() {
+    let mut doc = parse_html("<body><template id=t><img src=/t></template><div id=host></div><div id=sink></div></body>");
+    let body = doc.body().unwrap();
+    let _ = doc.take_pending_images();
+
+    // Template contents are inert: parsing/materializing the template element
+    // does not queue images from its content fragment.
+    let tpl = doc.get_element_by_id("t").unwrap();
+    let content = doc.template_contents(tpl).unwrap();
+    let tpl_img = doc.children(content)[0];
+    doc.set_attribute(tpl_img, "src", "/t2");
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "template content image must stay inert");
+
+    // innerHTML inserts connected images in document order.
+    let sink = doc.get_element_by_id("sink").unwrap();
+    doc.set_inner_html(sink, "<img id=a><img id=b><span><img id=c></span>");
+    let (pending, _) = doc.take_pending_images();
+    let a = doc.get_element_by_id("a").unwrap();
+    let b = doc.get_element_by_id("b").unwrap();
+    let c = doc.get_element_by_id("c").unwrap();
+    assert_eq!(pending, vec![a, b, c]);
+
+    // Deep-cloning into a detached tree queues nothing; connecting it queues
+    // the clones, not the originals.
+    let clone = doc.clone_node(sink, true);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "detached clone must not queue");
+    doc.append_child(body, clone);
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending.len(), 3);
+    assert!(pending.iter().all(|&id| id != a && id != b && id != c));
+
+    // Shadow trees: connected host images queue when appended and attribute
+    // updates inside the shadow tree reach the main document queue.
+    let host = doc.get_element_by_id("host").unwrap();
+    let sr = doc
+        .attach_shadow(crate::ShadowRoot {
+            host,
+            closed: false,
+            delegates_focus: false,
+            manual: false,
+            clonable: false,
+            serializable: false,
+            declarative: false,
+        })
+        .unwrap();
+    let s_img = doc.create_element("img", Namespace::Html, vec![]);
+    doc.append_child(sr, s_img);
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![s_img]);
+    doc.set_attribute(s_img, "src", "/shadow.png");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![s_img]);
+}
+
+#[test]
+fn namespace_attr_updates_requeue_image_selection() {
+    let mut doc = parse_html("<body><img id=i></body>");
+    let img = doc.get_element_by_id("i").unwrap();
+    let _ = doc.take_pending_images();
+    // `get_attr` used by source selection is namespace-agnostic: a namespaced
+    // "src" override and its removal must both queue the image.
+    let _ = doc.set_attribute_ns(img, Some("urn:x"), "src", "/ns.png");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![img]);
+    let _ = doc.remove_attribute_ns(img, Some("urn:x"), "src");
+    let (pending, _) = doc.take_pending_images();
+    assert_eq!(pending, vec![img]);
+}
+
+#[test]
+fn image_queue_marks_ancestor_chains_deeper_than_1024() {
+    let mut doc = parse_html("<body></body>");
+    let body = doc.body().unwrap();
+    let _ = doc.take_pending_images();
+
+    // Build a detached chain top-down well past the old 1024-ancestor cutoff.
+    let mut root = doc.create_element("div", Namespace::Html, vec![]);
+    let mut cur = root;
+    for _ in 0..1200 {
+        let child = doc.create_element("div", Namespace::Html, vec![]);
+        doc.append_child(cur, child);
+        cur = child;
+    }
+    let img = doc.create_element("img", Namespace::Html, vec![]);
+    doc.append_child(cur, img);
+    let (pending, _) = doc.take_pending_images();
+    assert!(pending.is_empty(), "detached chain must not queue images");
+
+    // The sticky flag must reach every ancestor, not stop at 1024 levels.
+    assert!(
+        doc.nodes[root.0].img_subtree,
+        "top ancestor must know its subtree contains an <img>"
+    );
+    assert!(!doc.nodes[body.0].img_subtree);
+
+    // Attaching the whole detached chain queues the image exactly once and
+    // does not fall back to a full arena scan (no overflow).
+    doc.append_child(body, root);
+    let (pending, overflow) = doc.take_pending_images();
+    assert!(
+        !overflow,
+        "deep chain must be found incrementally, not via overflow fallback"
+    );
+    assert_eq!(pending, vec![img]);
+
+    // Attaching a deep chain that has no image stays O(1) rejected.
+    let mut plain = doc.create_element("div", Namespace::Html, vec![]);
+    let mut cur = plain;
+    for _ in 0..1200 {
+        let child = doc.create_element("div", Namespace::Html, vec![]);
+        doc.append_child(cur, child);
+        cur = child;
+    }
+    let _ = doc.take_pending_images();
+    doc.append_child(body, plain);
+    let (pending, overflow) = doc.take_pending_images();
+    assert!(pending.is_empty() && !overflow);
+    assert!(!doc.nodes[plain.0].img_subtree);
+}
+
+#[test]
+fn stale_ids_are_rejected_by_structural_mutations_without_corruption() {
+    let mut doc = parse_html("<body><div id=live><b></b></div></body>");
+    let body = doc.body().unwrap();
+    let live = doc.get_element_by_id("live").unwrap();
+    let child = doc.children(live)[0];
+    let stale = doc.create_text("gone");
+    let stale_slot = stale.slot();
+    assert_eq!(doc.free_subtree(stale), vec![stale]);
+
+    // Good id + stale child must not link a tombstone into the child list.
+    doc.append_child(live, stale);
+    assert_eq!(doc.children(live), vec![child]);
+    assert_eq!(doc.nodes[live.0].last_child, Some(child));
+    assert_eq!(doc.nodes[live.0].first_child, Some(child));
+
+    // insert_before with a stale reference is a no-op (not a fallback append).
+    let fresh = doc.create_element("span", Namespace::Html, vec![]);
+    assert_eq!(fresh.slot(), stale_slot);
+    assert_ne!(fresh, stale);
+    doc.insert_before(live, fresh, Some(stale));
+    assert_eq!(doc.children(live), vec![child]);
+    assert_eq!(doc.nodes[fresh.0].parent, None);
+    assert_eq!(doc.nodes[live.0].last_child, Some(child));
+
+    // Stale parent + live child must not point the live node at a dead slot.
+    doc.detach(child);
+    assert_eq!(doc.nodes[child.0].parent, None);
+    doc.append_child(stale, child);
+    assert_eq!(doc.nodes[child.0].parent, None);
+    assert_eq!(doc.nodes[live.0].first_child, None);
+    assert_eq!(doc.nodes[live.0].last_child, None);
+
+    // Detaching / clearing through stale handles is inert and cannot hang.
+    doc.detach(stale);
+    doc.clear_children(stale);
+    doc.append_child(live, child);
+    // A dangling stale first_child link must not spin clear_children.
+    doc.nodes[live.0].first_child = Some(stale);
+    doc.nodes[live.0].last_child = Some(stale);
+    doc.clear_children(live);
+    assert!(doc.children(live).is_empty());
+    assert!(doc.contains(child));
+    let _ = doc.free_subtree(live);
+    // Slot reuse after the stale handle remains distinguishable.
+    let reused = doc.create_text("fresh");
+    assert_ne!(reused, stale);
+    assert!(doc.contains(reused));
+    let _ = doc.free_subtree(reused);
+}
+
+#[test]
+fn node_id_encoding_order_and_number_roundtrip_are_unchanged_by_hash_mixing() {
+    let id = NodeId::from_slot(7, 3);
+    assert_eq!(id.slot(), 7);
+    assert_eq!(id.generation(), 3);
+    assert_eq!(
+        id.0,
+        ((7usize & NODE_ID_MASK) << NODE_ID_HALF_BITS) | 3
+    );
+    // Ordering still follows the packed token (slot-major for equal generations).
+    assert!(NodeId::from_slot(2, 1) > NodeId::from_slot(1, 1));
+    assert_eq!(
+        NodeId::from_slot(2, 1),
+        NodeId((2usize << NODE_ID_HALF_BITS) | 1)
+    );
+    // JavaScript stores NodeId.0 as an exact f64; that round-trip is intact.
+    let roundtrip = id.0 as f64 as usize;
+    assert_eq!(NodeId(roundtrip), id);
+}
+
+#[test]
+fn stale_id_writes_are_discarded_and_cannot_link_live_nodes() {
+    let mut doc = parse_html("<body><div id=live></div></body>");
+    let body = doc.body().unwrap();
+    let live = doc.get_element_by_id("live").unwrap();
+    let old = doc.create_text("old");
+    let old_slot = old.slot();
+    assert_eq!(doc.free_subtree(old), vec![old]);
+
+    // Writes through a stale handle land in a throwaway tombstone sink; the
+    // immutable dead view never sees them and live nodes stay untouched.
+    doc.nodes[old.0].parent = Some(body);
+    doc.nodes[old.0].next_sibling = Some(live);
+    doc.nodes[old.0].first_child = Some(live);
+    doc.nodes[old.0].owner_doc = live;
+    assert_eq!(doc.nodes[old.0].parent, None);
+    assert_eq!(doc.nodes[old.0].next_sibling, None);
+    assert_eq!(doc.nodes[old.0].first_child, None);
+    assert_eq!(doc.nodes[old.0].owner_doc, NodeId::ROOT);
+    // An unrelated stale token must not observe those writes either.
+    assert_eq!(doc.nodes[usize::MAX].parent, None);
+    assert_eq!(doc.nodes[usize::MAX].first_child, None);
+    assert_eq!(doc.nodes[usize::MAX].next_sibling, None);
+    assert_eq!(doc.nodes[live.0].prev_sibling, None);
+    assert_eq!(doc.nodes[live.0].next_sibling, None);
+    assert_eq!(doc.nodes[body.0].first_child, Some(live));
+
+    // Reusing the slot starts from a clean node; the stale id cannot touch it.
+    let fresh = doc.create_text("fresh");
+    assert_eq!(fresh.slot(), old_slot);
+    assert_ne!(fresh, old);
+    assert!(doc.get(old).is_none());
+    assert_eq!(doc.nodes[fresh.0].parent, None);
+    assert_eq!(doc.nodes[fresh.0].first_child, None);
+    doc.nodes[old.0].first_child = Some(fresh);
+    assert_eq!(doc.nodes[fresh.0].first_child, None);
+    assert_eq!(doc.nodes[old.0].first_child, None);
+}

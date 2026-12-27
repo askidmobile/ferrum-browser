@@ -327,3 +327,39 @@ fn fused_counting_loops_emit_new_opcodes_and_preserve_state() {
     assert_eq!(native_stats, portable_stats);
     assert!(native_stats.2 > 0, "{native_stats:?}");
 }
+
+#[test]
+fn dense_sequence_save_with_gap_promotes_and_tracks_holes() {
+    let mut rt = test_runtime();
+    let id = rt.alloc_array(Vec::new());
+    let mut seq = Sequence {
+        id: Some(id),
+        elements: Elements::Dense(id),
+        length: 0,
+        writable: true,
+        growable: true,
+    };
+    let mut bufs: Vec<BorrowedBuf<'_>> = Vec::new();
+    seq.save(&mut rt, &mut bufs, 2, 7.0);
+    let obj = &rt.heap[id.0];
+    let ObjectKind::Array(payload) = &obj.kind else {
+        panic!("expected an array payload");
+    };
+    match payload {
+        ArrayPayload::Values(values) => {
+            assert_eq!(values.len(), 3);
+            assert!(matches!(&values[0], JsVal::Undefined));
+            assert!(matches!(&values[1], JsVal::Undefined));
+            assert!(matches!(&values[2], JsVal::Number(n) if *n == 7.0));
+        }
+        other => panic!("gap write must promote to Values, got {other:?}"),
+    }
+    assert_eq!(obj.array_holes(), &[0, 1]);
+    // A following contiguous write stays Values and appends at the end.
+    seq.save(&mut rt, &mut bufs, 3, 8.0);
+    let ObjectKind::Array(payload) = &rt.heap[id.0].kind else {
+        panic!("expected an array payload");
+    };
+    assert!(matches!(payload, ArrayPayload::Values(values) if values.len() == 4));
+    assert_eq!(rt.heap[id.0].array_holes(), &[0, 1]);
+}

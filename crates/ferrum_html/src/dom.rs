@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,8 +36,33 @@ mod tests;
 /// half the arena slot, so a slot reused after collection never matches an
 /// older handle. Both halves fit in a single `usize` (and in an exact IEEE-754
 /// double through the existing JavaScript/wire numeric round-trips).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
+
+/// Mixes the packed slot/generation token before it reaches the hasher.
+///
+/// The arena packs `slot << 26 | generation`, and nearly every live node uses
+/// generation 1, so the low 26 bits of `NodeId.0` are identical for all of
+/// them. Multiply-only hashers such as `FxHasher` are bijective modulo 2^k on
+/// the low k bits, which collapses every table keyed by `NodeId` into a single
+/// probe chain. A SplitMix64-style finalizer brings the slot bits down into
+/// every output bit while remaining a deterministic function of `NodeId.0`
+/// (so it stays consistent with `Eq`).
+#[inline]
+fn mix_node_id(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+impl std::hash::Hash for NodeId {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(mix_node_id(self.0 as u64));
+    }
+}
 
 const NODE_ID_HALF_BITS: u32 = if usize::BITS > 52 { 26 } else { usize::BITS / 2 };
 const NODE_ID_MASK: usize = (1usize << NODE_ID_HALF_BITS) - 1;
@@ -72,7 +97,14 @@ impl NodeId {
 #[derive(Debug, Clone)]
 pub struct NodeArena {
     slots: Vec<NodeSlot>,
+    /// Read-only tombstone returned by `Index` for stale tokens. It is never
+    /// mutated, so a stale read can never observe links written elsewhere.
     dead: Node,
+    /// Write sink for `IndexMut` on stale tokens. It is reset before every
+    /// such access and never exposed through `Index`, so writes through a
+    /// stale id are discarded instead of mutating shared state or linking live
+    /// nodes together.
+    scratch: Node,
     live: usize,
 }
 
@@ -111,6 +143,7 @@ fn dead_node() -> Node {
         prev_sibling: None,
         next_sibling: None,
         subtree_mutation: 0,
+        img_subtree: false,
     }
 }
 
@@ -123,6 +156,7 @@ impl NodeArena {
                 node: root,
             }],
             dead: dead_node(),
+            scratch: dead_node(),
             live: 1,
         }
     }
@@ -237,7 +271,11 @@ impl std::ops::IndexMut<usize> for NodeArena {
         if valid {
             &mut self.slots[id.slot()].node
         } else {
-            &mut self.dead
+            // Stale writes are dropped: restore the canonical tombstone before
+            // handing out the sink so no previous stale write can leak into
+            // this access or reach live nodes through a shared `dead` node.
+            self.scratch = dead_node();
+            &mut self.scratch
         }
     }
 }
@@ -877,6 +915,11 @@ pub struct Node {
     /// descendants was last mutated. Incremental layout compares it against
     /// the stamp recorded on the laid-out box to skip unchanged subtrees.
     pub subtree_mutation: u64,
+    /// Sticky bottom-up mirror of "contains an `<img>` in the shadow-including
+    /// subtree". Set when an `<img>` is allocated or linked below a node and
+    /// never cleared on detach, so `true` may be stale but `false` is exact:
+    /// `note_attached_images` uses it as an O(1) DFS reject.
+    pub img_subtree: bool,
 }
 
 /// Read-only snapshot used by layout and hit-testing. Clones share the
@@ -1001,6 +1044,26 @@ pub struct Document {
     pub pi_targets: HashMap<NodeId, String>,
     /// One-based line and UTF-16 column immediately after a script start tag.
     pub script_positions: HashMap<NodeId, (u32, u32)>,
+    /// `<img>` elements whose source selection may have changed (connected,
+    /// src/picture-related attributes updated, picture source list changed)
+    /// since the host last drained this queue. Entries are full `NodeId`s, so
+    /// a reused slot arrives with its new generation and is never confused
+    /// with the node that previously owned the slot.
+    pending_images: Vec<NodeId>,
+    /// Membership mirror of `pending_images` so a node updated several times
+    /// in one tick is queued once and cannot consume the cap with duplicates.
+    pending_images_seen: HashSet<NodeId>,
+    /// Set when `pending_images` reached its cap; the host then does one
+    /// whole-arena pass to pick up images the bounded queue could not hold.
+    pending_images_overflow: bool,
+}
+
+/// Cap for `Document::pending_images`; keeps detached-probe churn bounded.
+const PENDING_IMAGE_CAP: usize = 4096;
+
+#[inline]
+fn attr_named_any(name: &str, names: &[&str]) -> bool {
+    names.iter().any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 impl Default for Document {
@@ -1021,6 +1084,7 @@ impl Document {
             prev_sibling: None,
             next_sibling: None,
             subtree_mutation: 0,
+            img_subtree: false,
         };
         Self {
             nodes: NodeArena::new(root),
@@ -1054,6 +1118,9 @@ impl Document {
             cdata_nodes: Default::default(),
             pi_targets: HashMap::new(),
             script_positions: HashMap::new(),
+            pending_images: Vec::new(),
+            pending_images_seen: HashSet::new(),
+            pending_images_overflow: false,
         }
     }
 
@@ -1410,6 +1477,7 @@ impl Document {
         // mutation too (mirrors the tree-mutation counter walk above).
         let mut cur = Some(node);
         let mut steps = 0usize;
+        let limit = self.nodes.len().saturating_add(8);
         loop {
             let mut chain_root = cur;
             while let Some(id) = cur {
@@ -1419,7 +1487,13 @@ impl Document {
                     break;
                 }
                 steps += 1;
-                if steps > 512 {
+                if steps > limit {
+                    // A malformed parent cycle: still stamp the tree root so
+                    // callers cannot observe a stale document counter.
+                    let root = self.tree_root_id(node);
+                    if let Some(n) = self.nodes.get_mut(root.0) {
+                        n.subtree_mutation = stamp;
+                    }
                     return touches_doc;
                 }
                 cur = self.nodes[id.0].parent;
@@ -1516,6 +1590,7 @@ impl Document {
         } else {
             NodeId::ROOT
         };
+        let img_subtree = matches!(&kind, NodeKind::Element(el) if el.tag_name == "img");
         let node = Node {
             id,
             kind,
@@ -1526,6 +1601,7 @@ impl Document {
             prev_sibling: None,
             next_sibling: None,
             subtree_mutation: 0,
+            img_subtree,
         };
         if fresh {
             // NodeIds are stable indexes, not pointers. Avoid doubling a large
@@ -1543,20 +1619,287 @@ impl Document {
         id
     }
 
-    /// Frees a detached subtree whose nodes are no longer reachable from
-    /// script or runtime tables. The main root and attached nodes are
-    /// rejected; detached child documents may be reclaimed with their tree.
-    /// Per-node tables are cleaned and slots returned to the reuse list;
-    /// stale IDs stay inert because their generation no longer matches.
-    pub fn free_subtree(&mut self, root: NodeId) -> Vec<NodeId> {
+    /// Drains the queued `<img>` elements since the previous call.
+    /// Returns `(ids, overflow)`: `overflow` asks the host to fall back to one
+    /// whole-arena pass because the bounded queue could not hold every new
+    /// image. Reused slots appear as new ids with their fresh generation.
+    pub fn take_pending_images(&mut self) -> (Vec<NodeId>, bool) {
+        let ids = std::mem::take(&mut self.pending_images);
+        self.pending_images_seen.clear();
+        let overflow = std::mem::take(&mut self.pending_images_overflow);
+        (ids, overflow)
+    }
+
+    fn note_image_candidate(&mut self, id: NodeId) {
+        if self.pending_images_seen.contains(&id) {
+            return;
+        }
+        if self.pending_images.len() >= PENDING_IMAGE_CAP {
+            self.pending_images_overflow = true;
+            return;
+        }
+        self.pending_images_seen.insert(id);
+        self.pending_images.push(id);
+    }
+
+    /// Propagates the sticky `img_subtree` mirror up the flat parent chain and
+    /// through shadow-root host links. Template contents are inert: the
+    /// template element itself never gets flagged so its images never render
+    /// or enter the queue until adopted. Stops at an already-flagged ancestor.
+    /// The walk is bounded by the arena size (plus one for a host link) so a
+    /// malformed parent cycle cannot spin, while valid ancestor chains deeper
+    /// than any fixed cutoff are still fully marked.
+    fn mark_img_subtree(&mut self, mut node: NodeId) {
+        let mut steps = 0usize;
+        let limit = self.nodes.slot_len().saturating_add(1);
+        loop {
+            if matches!(
+                self.nodes.get(node.0).map(|n| &n.kind),
+                Some(NodeKind::Element(el)) if el.tag_name == "template"
+            ) {
+                return;
+            }
+            let Some(n) = self.nodes.get_mut(node.0) else {
+                return;
+            };
+            if n.img_subtree {
+                return;
+            }
+            n.img_subtree = true;
+            steps += 1;
+            if steps >= limit {
+                return;
+            }
+            let next = self
+                .nodes
+                .get(node.0)
+                .and_then(|n| n.parent)
+                .or_else(|| self.shadow(node).map(|s| s.host));
+            match next {
+                Some(parent) => node = parent,
+                None => return,
+            }
+        }
+    }
+
+    /// Queues every `<img>` in the shadow-including subtree rooted at `root`
+    /// once that subtree is attached to this document. Detached build-ups are
+    /// re-examined here when they later connect; deleted slots are ignored by
+    /// generation when the host drains the queue.
+    fn note_attached_images(&mut self, root: NodeId) {
+        let Some(node) = self.nodes.get(root.0) else {
+            return;
+        };
+        // O(1) reject for the overwhelming majority of appends: text, divs,
+        // parser leaves, and whole subtrees that never held an `<img>`.
+        if !node.img_subtree {
+            return;
+        }
+        let root_is_img = matches!(&node.kind, NodeKind::Element(el) if el.tag_name == "img");
+        let has_children = node.first_child.is_some() || self.shadow_root(root).is_some();
+        // Reject detached build-up (parser fragments, template contents, DOM
+        // assembled before insertion) before walking anything.
+        if self.composed_root(root) != self.root() {
+            return;
+        }
+        if !has_children {
+            if root_is_img {
+                self.note_image_candidate(root);
+            }
+            return;
+        }
+        for id in self.subtree_images(root) {
+            self.note_image_candidate(id);
+        }
+    }
+
+    fn subtree_images(&self, root: NodeId) -> Vec<NodeId> {
         let Some(node) = self.nodes.get(root.0) else {
             return Vec::new();
         };
-        if root == self.root() || node.parent.is_some() {
+        let root_is_img = matches!(&node.kind, NodeKind::Element(el) if el.tag_name == "img");
+        // `img_subtree` is also true for template elements whose inert content
+        // holds images; those never render, so skip them here.
+        if !root_is_img
+            && (!node.img_subtree
+                || matches!(&node.kind, NodeKind::Element(el) if el.tag_name == "template"))
+        {
             return Vec::new();
         }
-        let mut ids = Vec::new();
-        let mut seen = HashSet::new();
+        let shadow = self.shadow_root(root);
+        if !root_is_img && node.first_child.is_none() && shadow.is_none() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        if root_is_img {
+            found.push(root);
+        }
+        // Children are pushed last-to-first so popping walks document order;
+        // branches whose sticky flag is clear cannot contain an image.
+        let mut stack = Vec::new();
+        if let Some(shadow) = shadow
+            && self.nodes.get(shadow.0).is_some_and(|n| n.img_subtree)
+        {
+            stack.push(shadow);
+        }
+        let mut child = node.last_child;
+        while let Some(cid) = child {
+            if self.nodes.get(cid.0).is_some_and(|n| n.img_subtree) {
+                stack.push(cid);
+            }
+            child = self.nodes.get(cid.0).and_then(|n| n.prev_sibling);
+        }
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(id.0) else {
+                continue;
+            };
+            if matches!(&n.kind, NodeKind::Element(el) if el.tag_name == "img") {
+                found.push(id);
+            }
+            // Template content is inert: its descendants must never register in
+            // the main document's image queue.
+            if matches!(&n.kind, NodeKind::Element(el) if el.tag_name == "template") {
+                continue;
+            }
+            if let Some(shadow) = self.shadow_root(id)
+                && self.nodes.get(shadow.0).is_some_and(|n| n.img_subtree)
+            {
+                stack.push(shadow);
+            }
+            let mut c = n.last_child;
+            while let Some(cid) = c {
+                if self.nodes.get(cid.0).is_some_and(|n| n.img_subtree) {
+                    stack.push(cid);
+                }
+                c = self.nodes.get(cid.0).and_then(|x| x.prev_sibling);
+            }
+        }
+        found
+    }
+
+    /// Re-queues direct `<img>` children of a connected `<picture>` that are
+    /// at or after `from` in sibling order. Only a `<source>` (or a preceding
+    /// sibling change) can alter their source selection: appending a source
+    /// after existing images or appending an image itself never needs a scan.
+    fn note_picture_images_after(&mut self, parent: NodeId, from: NodeId) {
+        if !self
+            .as_element(parent)
+            .is_some_and(|el| el.tag_name == "picture")
+        {
+            return;
+        }
+        if self.composed_root(parent) != self.root() {
+            return;
+        }
+        let mut cur = Some(from);
+        let mut steps = 0usize;
+        let limit = self.nodes.len().saturating_add(1);
+        while let Some(id) = cur {
+            steps += 1;
+            if steps > limit {
+                break;
+            }
+            cur = self.nodes.get(id.0).and_then(|n| n.next_sibling);
+            if self.as_element(id).is_some_and(|el| el.tag_name == "img") {
+                self.note_image_candidate(id);
+            }
+        }
+    }
+
+    /// Queues image work for attribute updates that affect source selection:
+    /// `<img>` src/srcset/sizes/loading/crossorigin and `<source>` entries of
+    /// a `<picture>` (srcset/sizes/media/type). A `<base href>` change alters
+    /// relative URL resolution for every connected image. Detached and
+    /// child-document nodes are ignored; they are queued when they connect to
+    /// this document.
+    fn note_image_attr_change(&mut self, node: NodeId, name: &str) {
+        if self
+            .as_element(node)
+            .is_some_and(|el| el.tag_name == "base")
+        {
+            if name.eq_ignore_ascii_case("href") && self.composed_root(node) == self.root() {
+                let root = self.root();
+                let imgs: Vec<NodeId> = self
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        matches!(&n.kind, NodeKind::Element(el) if el.tag_name == "img")
+                            && self.composed_root(n.id) == root
+                    })
+                    .map(|n| n.id)
+                    .collect();
+                for id in imgs {
+                    self.note_image_candidate(id);
+                }
+            }
+            return;
+        }
+        let (is_img, is_source) = match self.as_element(node) {
+            Some(el) if el.tag_name == "img" => (true, false),
+            Some(el) if el.tag_name == "source" => (false, true),
+            _ => return,
+        };
+        if self.composed_root(node) != self.root() {
+            return;
+        }
+        if is_img {
+            if attr_named_any(name, &["src", "srcset", "sizes", "loading", "crossorigin"]) {
+                self.note_image_candidate(node);
+            }
+        } else if is_source
+            && attr_named_any(name, &["srcset", "sizes", "media", "type"])
+            && let Some(parent) = self.nodes.get(node.0).and_then(|n| n.parent)
+            && let Some(next) = self.nodes.get(node.0).and_then(|n| n.next_sibling)
+        {
+            self.note_picture_images_after(parent, next);
+        }
+    }
+
+    /// Per-node table cleanup and slot release for a batch of collected
+    /// nodes. `reclaim_unreachable` funnels every reclaimed root through one
+    /// call so bounded tables (notably `pending_images`) are scanned once.
+    fn free_nodes(&mut self, ids: Vec<NodeId>) -> Vec<NodeId> {
+        if ids.is_empty() {
+            return ids;
+        }
+        let freed: HashSet<NodeId> = ids.iter().copied().collect();
+        self.canvas_surfaces.retain(|id, _| !freed.contains(id));
+        self.canvas_versions.retain(|id, _| !freed.contains(id));
+        self.canvas_resets.retain(|id| !freed.contains(id));
+        self.canvas_tainted.retain(|id| !freed.contains(id));
+        self.fullscreen.retain(|id| !freed.contains(id));
+        self.modal_dialogs.retain(|id| !freed.contains(id));
+        self.media_elements.retain(|id| !freed.contains(id));
+        self.media_surfaces.retain(|id, _| !freed.contains(id));
+        self.image_sources.retain(|id, _| !freed.contains(id));
+        self.doc_meta.retain(|id, _| !freed.contains(id));
+        self.cdata_nodes.retain(|id| !freed.contains(id));
+        self.pi_targets.retain(|id, _| !freed.contains(id));
+        self.script_positions.retain(|id, _| !freed.contains(id));
+        self.tree_mutations.retain(|id, _| !freed.contains(id));
+        if !self.pending_images.is_empty() {
+            self.pending_images.retain(|id| !freed.contains(id));
+            self.pending_images_seen.retain(|id| !freed.contains(id));
+        }
+        if let Some(table) = &mut self.id_index {
+            table.retain(|_, entry| !freed.contains(&entry.first));
+        }
+        self.components.forget_nodes(&freed);
+        self.mutations.forget_nodes(&freed);
+        let mut returned = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.nodes.free(id) {
+                self.free_slots.push(id.slot());
+                returned.push(id);
+            }
+        }
+        if !returned.is_empty() {
+            self.mark_arena_dirty_only();
+        }
+        returned
+    }
+
+    fn collect_subtree_ids(&self, root: NodeId, ids: &mut Vec<NodeId>, seen: &mut HashSet<NodeId>) {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
@@ -1580,40 +1923,24 @@ impl Document {
                 stack.push(content);
             }
         }
-        if ids.is_empty() {
-            return ids;
+    }
+
+    /// Frees a detached subtree whose nodes are no longer reachable from
+    /// script or runtime tables. The main root and attached nodes are
+    /// rejected; detached child documents may be reclaimed with their tree.
+    /// Per-node tables are cleaned and slots returned to the reuse list;
+    /// stale IDs stay inert because their generation no longer matches.
+    pub fn free_subtree(&mut self, root: NodeId) -> Vec<NodeId> {
+        let Some(node) = self.nodes.get(root.0) else {
+            return Vec::new();
+        };
+        if root == self.root() || node.parent.is_some() {
+            return Vec::new();
         }
-        let freed: HashSet<NodeId> = ids.iter().copied().collect();
-        self.canvas_surfaces.retain(|id, _| !freed.contains(id));
-        self.canvas_versions.retain(|id, _| !freed.contains(id));
-        self.canvas_resets.retain(|id| !freed.contains(id));
-        self.canvas_tainted.retain(|id| !freed.contains(id));
-        self.fullscreen.retain(|id| !freed.contains(id));
-        self.modal_dialogs.retain(|id| !freed.contains(id));
-        self.media_elements.retain(|id| !freed.contains(id));
-        self.media_surfaces.retain(|id, _| !freed.contains(id));
-        self.image_sources.retain(|id, _| !freed.contains(id));
-        self.doc_meta.retain(|id, _| !freed.contains(id));
-        self.cdata_nodes.retain(|id| !freed.contains(id));
-        self.pi_targets.retain(|id, _| !freed.contains(id));
-        self.script_positions.retain(|id, _| !freed.contains(id));
-        self.tree_mutations.retain(|id, _| !freed.contains(id));
-        if let Some(table) = &mut self.id_index {
-            table.retain(|_, entry| !freed.contains(&entry.first));
-        }
-        self.components.forget_nodes(&freed);
-        self.mutations.forget_nodes(&freed);
-        let mut returned = Vec::with_capacity(ids.len());
-        for id in ids {
-            if self.nodes.free(id) {
-                self.free_slots.push(id.slot());
-                returned.push(id);
-            }
-        }
-        if !returned.is_empty() {
-            self.mark_arena_dirty_only();
-        }
-        returned
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        self.collect_subtree_ids(root, &mut ids, &mut seen);
+        self.free_nodes(ids)
     }
 
     /// Returns slots of detached subtrees that contain none of `live` and are
@@ -1664,13 +1991,14 @@ impl Document {
             .filter(|node| !keep.contains(&node.id) && node.parent.is_none())
             .map(|node| node.id)
             .collect();
-        let mut freed = Vec::new();
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
         for root in candidates {
             if self.contains(root) && !keep.contains(&root) {
-                freed.extend(self.free_subtree(root));
+                self.collect_subtree_ids(root, &mut ids, &mut seen);
             }
         }
-        freed
+        self.free_nodes(ids)
     }
 
     pub fn set_subtree_owner_doc(&mut self, root: NodeId, owner: NodeId) {
@@ -1765,8 +2093,25 @@ impl Document {
     pub fn detach(&mut self, child: NodeId) {
         let Some(node) = self.nodes.get(child.0) else { return; };
         let Some(parent_id) = node.parent else { return; };
+        let (prev, next) = (
+            node.prev_sibling.filter(|&id| self.contains(id)),
+            node.next_sibling.filter(|&id| self.contains(id)),
+        );
+        let picture_source = self
+            .as_element(child)
+            .is_some_and(|el| el.tag_name == "source");
         let was_connected = self.in_document_tree(child);
-        let (prev, next) = (node.prev_sibling, node.next_sibling);
+        if !self.contains(parent_id) {
+            // A live node pointing at a reclaimed parent cannot be unlinked
+            // from it; sever the child's own back-pointer so it is reusable.
+            self.nodes[child.0].parent = None;
+            self.nodes[child.0].prev_sibling = None;
+            self.nodes[child.0].next_sibling = None;
+            if was_connected {
+                self.id_index_detached(child);
+            }
+            return;
+        }
         self.child_record(parent_id, child, false);
         if let Some(prev) = prev {
             self.nodes[prev.0].next_sibling = next;
@@ -1788,11 +2133,19 @@ impl Document {
             let subtree = self.including_shadow(child);
             self.modal_dialogs.retain(|id| !subtree.contains(id));
         }
+        if picture_source
+            && let Some(next) = next
+        {
+            self.note_picture_images_after(parent_id, next);
+        }
         self.mark_tree_dirty_for(parent_id);
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
-        if self.would_cycle(parent, child) {
+        if !self.contains(parent) || !self.contains(child) {
+            return;
+        }
+        if parent == child || self.would_cycle(parent, child) {
             return;
         }
         // Handle DocumentFragment by moving all fragment children
@@ -1815,7 +2168,11 @@ impl Document {
         if self.nodes[child.0].owner_doc != self.nodes[parent.0].owner_doc {
             self.set_subtree_owner_doc(child, self.nodes[parent.0].owner_doc);
         }
-        let last = self.nodes[parent.0].last_child;
+        let last = self
+            .nodes
+            .get(parent.0)
+            .and_then(|n| n.last_child)
+            .filter(|&id| self.contains(id));
         self.nodes[child.0].parent = Some(parent);
         self.nodes[child.0].prev_sibling = last;
         self.nodes[child.0].next_sibling = None;
@@ -1829,10 +2186,22 @@ impl Document {
         self.child_record(parent, child, true);
         self.id_index_attached(child, true);
         self.mark_tree_dirty_for(parent);
+        if self.nodes.get(child.0).is_some_and(|n| n.img_subtree) {
+            self.mark_img_subtree(parent);
+        }
+        self.note_attached_images(child);
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
-        if self.would_cycle(parent, new_child) {
+        if !self.contains(parent) || !self.contains(new_child) {
+            return;
+        }
+        if let Some(ref_id) = ref_child
+            && !self.contains(ref_id)
+        {
+            return;
+        }
+        if parent == new_child || self.would_cycle(parent, new_child) {
             return;
         }
         let Some(ref_id) = ref_child else {
@@ -1864,7 +2233,11 @@ impl Document {
         if self.nodes[new_child.0].owner_doc != self.nodes[parent.0].owner_doc {
             self.set_subtree_owner_doc(new_child, self.nodes[parent.0].owner_doc);
         }
-        let prev = self.nodes[ref_id.0].prev_sibling;
+        let prev = self
+            .nodes
+            .get(ref_id.0)
+            .and_then(|n| n.prev_sibling)
+            .filter(|&id| self.contains(id));
         self.nodes[new_child.0].parent = Some(parent);
         self.nodes[new_child.0].prev_sibling = prev;
         self.nodes[new_child.0].next_sibling = Some(ref_id);
@@ -1878,13 +2251,60 @@ impl Document {
         self.child_record(parent, new_child, true);
         self.id_index_attached(new_child, false);
         self.mark_tree_dirty_for(parent);
+        if self.nodes.get(new_child.0).is_some_and(|n| n.img_subtree) {
+            self.mark_img_subtree(parent);
+        }
+        self.note_attached_images(new_child);
+        if self
+            .as_element(new_child)
+            .is_some_and(|el| el.tag_name == "source")
+        {
+            self.note_picture_images_after(parent, ref_id);
+        }
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
+        if !self.contains(parent) {
+            return;
+        }
         self.mutations.begin_children(parent);
         self.id_index_bulk_begin();
         while let Some(child) = self.nodes.get(parent.0).and_then(|n| n.first_child) {
+            // Never spin on a stale or self-inconsistent child link: drop the
+            // bad link so the parent is usable again.
+            if !self.contains(child) {
+                // Walk whatever is still reachable from the parent and
+                // detach the live children so no node is left with a stale
+                // `parent` pointer outside the child list.
+                let mut cur = Some(child);
+                let mut steps = 0usize;
+                let limit = self.nodes.slot_len().saturating_add(1);
+                while let Some(id) = cur {
+                    steps += 1;
+                    if steps > limit {
+                        break;
+                    }
+                    let next = self.nodes.get(id.0).and_then(|n| n.next_sibling);
+                    if self.contains(id) {
+                        self.detach(id);
+                    }
+                    cur = next;
+                }
+                if let Some(n) = self.nodes.get_mut(parent.0) {
+                    n.first_child = None;
+                    n.last_child = None;
+                }
+                break;
+            }
+            let before = self.nodes.get(parent.0).and_then(|n| n.first_child);
             self.detach(child);
+            if self.nodes.get(parent.0).and_then(|n| n.first_child) == before {
+                if let Some(n) = self.nodes.get_mut(parent.0) {
+                    n.first_child = None;
+                    n.last_child = None;
+                }
+                break;
+            }
         }
         self.id_index_bulk_end();
         self.end_children(parent);
@@ -1893,9 +2313,14 @@ impl Document {
     pub fn children(&self, parent: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut cur = self.nodes.get(parent.0).and_then(|n| n.first_child);
+        let mut remaining = self.nodes.slot_len().saturating_add(1);
         while let Some(id) = cur {
+            if remaining == 0 || !self.contains(id) {
+                break;
+            }
+            remaining -= 1;
             out.push(id);
-            cur = self.nodes[id.0].next_sibling;
+            cur = self.nodes.get(id.0).and_then(|n| n.next_sibling);
         }
         out
     }
@@ -1926,8 +2351,18 @@ impl Document {
     }
 
     pub fn child_ids(&self, parent: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        let first = self.nodes.get(parent.0).and_then(|n| n.first_child);
-        std::iter::successors(first, |&id| self.nodes[id.0].next_sibling)
+        let mut cur = self.nodes.get(parent.0).and_then(|n| n.first_child);
+        let mut remaining = self.nodes.slot_len().saturating_add(1);
+        std::iter::from_fn(move || {
+            let id = cur?;
+            if remaining == 0 || !self.contains(id) {
+                cur = None;
+                return None;
+            }
+            remaining -= 1;
+            cur = self.nodes.get(id.0).and_then(|n| n.next_sibling);
+            Some(id)
+        })
     }
 
     pub fn descendants(&self, root: NodeId) -> Vec<NodeId> {
@@ -2491,6 +2926,7 @@ impl Document {
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
+        self.note_image_attr_change(node, &canonical);
     }
 
     pub fn remove_attribute(&mut self, node: NodeId, name: &str) {
@@ -2550,6 +2986,7 @@ impl Document {
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
+        self.note_image_attr_change(node, &canonical);
     }
 
     pub fn set_cssom_style(
@@ -2676,6 +3113,10 @@ impl Document {
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
+        // `get_attr` used for image source selection is namespace-agnostic;
+        // a namespaced src/srcset override can still change the chosen
+        // source, so the hook runs for both forms.
+        self.note_image_attr_change(node, local);
         stored_qname
     }
 
@@ -2737,6 +3178,10 @@ impl Document {
             let id_after = self.as_element(node).and_then(|el| el.id.clone());
             self.id_index_attr_changed(node, id_before.as_deref(), id_after.as_deref());
         }
+        // Same as set_attribute_ns: removeAttributeNS("urn:x", "src") can
+        // expose an un-namespaced fallback source through namespace-agnostic
+        // get_attr, so queue the selection change regardless of namespace.
+        self.note_image_attr_change(node, local_name);
         Some((old_qname, old_val))
     }
 

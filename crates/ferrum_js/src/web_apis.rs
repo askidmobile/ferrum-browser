@@ -1173,6 +1173,7 @@ pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
     if rt.focused_node == Some(nid) {
         return;
     }
+    crate::content_editable::reset_composition(rt);
     let prev = rt.focused_node;
     let old_chain = prev
         .map(|p| crate::realms::focused_child_realm_chain(rt, p))
@@ -1186,6 +1187,7 @@ pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
     rt.focused_node = Some(nid);
     rt.focus_changed = true;
     rt.dom_mutated = true;
+    rt.view.invalidate_interaction_styles();
     if let Some(p) = prev {
         rt.doc.mark_tree_mutated(p);
     }
@@ -1262,10 +1264,12 @@ pub(crate) fn blur_dom_node(rt: &mut JsRuntime, nid: NodeId) {
         cur == nid || crate::realms::focused_node_for_root(rt, owner_doc) == Some(nid)
     });
     if let Some(cur) = matching_focused {
+        crate::content_editable::reset_composition(rt);
         let old_chain = crate::realms::focused_child_realm_chain(rt, cur);
         rt.focused_node = None;
         rt.focus_changed = true;
         rt.dom_mutated = true;
+        rt.view.invalidate_interaction_styles();
         rt.doc.mark_tree_mutated(cur);
         rt.doc.mark_dirty();
         let cur_realm = crate::realms::active_realm_for_node(rt, cur).unwrap_or(rt.realms.current);
@@ -3087,7 +3091,13 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         };
         let local = rt.checked_text(&args[1])?.to_string();
         let ns_is_null = ns_opt.is_none();
+        let had_attr = rt.doc.has_attribute_ns(nid, ns_opt.as_deref(), &local);
         crate::attributes::remove_ns(rt, nid, ns_opt.as_deref(), &local);
+        // Keep the script-side image selection in sync with DOM attribute
+        // removal regardless of the attribute namespace.
+        if had_attr {
+            rt.image_attr_changed(nid, &local);
+        }
         if ns_is_null {
             crate::realms::on_iframe_attr_changed(rt, nid, &local);
         }
@@ -4903,8 +4913,12 @@ pub(crate) fn install_document_prototype_methods(
 }
 
 fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
+    // Associate the implementation with its document's DOM wrapper rather than
+    // a bare number so GC traces the edge `implementation -> document` and a
+    // detached sub-document cannot be finalized while its implementation lives.
+    let assoc_ref = wrap_dom_node(rt, assoc_doc);
     let impl_obj = rt.alloc_plain_obj();
-    rt.set_hidden(impl_obj, "@@doc", JsVal::Number(assoc_doc.0 as f64));
+    rt.set_hidden(impl_obj, "@@doc", assoc_ref);
     rt.set_native_method(impl_obj, "hasFeature", |_, _, _| Ok(JsVal::Bool(true)));
     rt.set_native_method(impl_obj, "createDocumentType", |rt, this, args| {
         if args.len() < 3 {
@@ -4913,11 +4927,11 @@ fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
         let owner_doc = match this {
             JsVal::Object(o) => rt
                 .get_hidden(o, "@@doc")
-                .and_then(|v| match v {
-                    JsVal::Number(n) if n >= 0.0 => Some(NodeId(n as usize)),
-                    _ => None,
+                .and_then(|v| unwrap_dom_node(rt, &v))
+                .filter(|&d| {
+                    rt.doc.contains(d)
+                        && matches!(rt.doc.nodes.get(d.0).map(|n| &n.kind), Some(NodeKind::Document))
                 })
-                .filter(|&d| rt.doc.contains(d))
                 .unwrap_or_else(|| rt.current_doc_root()),
             _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
         };
@@ -8199,6 +8213,10 @@ pub fn set_dom_node_prop(
             } else {
                 rt.doc.remove_attribute(nid, "selected");
             }
+            // `remove_attribute` returns early when no `selected` attribute is
+            // present, while `el.selected` above still changed. Mark the node
+            // explicitly so `:checked`/style caches observe the form-state flip.
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
             Ok(true)
         }
@@ -9909,6 +9927,52 @@ mod script_idl_tests {
     fn eval_str(rt: &mut JsRuntime, code: &str) -> String {
         let v = rt.eval_script(code).unwrap_or_else(|e| panic!("eval failed: {e}"));
         rt.val_to_string(&v)
+    }
+
+    #[test]
+    fn create_document_type_uses_the_associated_document_node() {
+        let mut rt = runtime("<!doctype html><html><body></body></html>");
+        let main_dt = rt
+            .eval_script("document.implementation.createDocumentType('html', '', '')")
+            .unwrap();
+        let main_dt_id = crate::web_apis::unwrap_dom_node(&rt, &main_dt).unwrap();
+        assert!(matches!(
+            rt.doc.nodes.get(main_dt_id.0).map(|n| &n.kind),
+            Some(ferrum_html::NodeKind::Doctype(_))
+        ));
+        let main_owner = rt.doc.nodes[main_dt_id.0].owner_doc;
+        assert_eq!(main_owner, rt.doc.root());
+        assert!(matches!(
+            rt.doc.nodes.get(main_owner.0).map(|n| &n.kind),
+            Some(ferrum_html::NodeKind::Document)
+        ));
+
+        rt.eval_script(
+            "globalThis.__sub = document.implementation.createHTMLDocument('sub'); \
+             globalThis.__subImpl = __sub.implementation;",
+        )
+        .unwrap();
+        let sub_dt = rt
+            .eval_script("__subImpl.createDocumentType('html', '', '')")
+            .unwrap();
+        let sub_dt_id = crate::web_apis::unwrap_dom_node(&rt, &sub_dt).unwrap();
+        let sub_owner = rt.doc.nodes[sub_dt_id.0].owner_doc;
+        assert_ne!(sub_owner, rt.doc.root());
+        assert!(matches!(
+            rt.doc.nodes.get(sub_owner.0).map(|n| &n.kind),
+            Some(ferrum_html::NodeKind::Document)
+        ));
+        assert_eq!(
+            eval_str(&mut rt, "String(__subImpl !== document.implementation)"),
+            "true"
+        );
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                "String(__subImpl.createDocumentType('html', '', '').ownerDocument === __sub)"
+            ),
+            "true"
+        );
     }
 
     #[test]

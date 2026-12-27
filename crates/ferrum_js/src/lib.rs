@@ -78,7 +78,10 @@ pub use ferrum_platform::js_kernels::{
     KernelBackend, active_scanner_backend, select_scanner_backend,
 };
 pub use animations::{CompositorAnimations, CssAnimationNotice, PreservedMirrorCssState};
-pub use parser::{pre_parse_script, pre_parse_script_with_url, PreParsedScript};
+pub use parser::{
+    MAX_AST_BUDGET_CAP, MAX_AST_BYTES, PreParsedScript, ast_budget_for_memory_limit,
+    pre_parse_script, pre_parse_script_with_budget, pre_parse_script_with_url,
+};
 pub use realms::{InHeapRemoteFrame, MirrorDoc};
 pub use requests::{
     Transfer, TransferKind, TransferState, current_net_request_epoch, current_net_request_id,
@@ -95,9 +98,9 @@ pub use web_apis::{
     is_js_mime_essence_exact, script_source_attr, wrap_dom_node,
 };
 pub use editing::{
-    ClipboardCopyResult, ClipboardPasteResult, clipboard_copy_event, clipboard_default_cut,
-    clipboard_default_paste, clipboard_input_transfer, clipboard_paste_action,
-    clipboard_paste_event,
+    ClipboardCopyResult, ClipboardCutTarget, ClipboardPasteResult, clipboard_copy_event,
+    clipboard_default_cut, clipboard_default_cut_for, clipboard_default_paste,
+    clipboard_input_transfer, clipboard_paste_action, clipboard_paste_event,
 };
 
 /// Active execution backend for compiled numeric-loop bytecode.

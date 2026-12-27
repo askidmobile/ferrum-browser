@@ -63,7 +63,7 @@ pub(in crate::vm) fn assign_length(
     Ok(resize_to(o, n as usize))
 }
 
-fn resize_to(o: &mut JsObject, requested: usize) -> bool {
+pub(in crate::vm) fn resize_to(o: &mut JsObject, requested: usize) -> bool {
     let items_len = match &o.kind {
         ObjectKind::Array(items) => items.len(),
         _ => return false,

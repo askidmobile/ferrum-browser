@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,17 +24,178 @@ const MAX_WORKERS: usize = 16;
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 const MAX_QUEUE: usize = 64 * 1024 * 1024;
 const MAX_TASKS: usize = 1024;
+/// Upper bound on seqlock read attempts. A live writer finishes within two
+/// relaxed stores, so this only triggers for a writer that aborted between
+/// the odd marker and the final store (for example a panic during publish).
+const READ_PAIR_MAX_RETRIES: u32 = 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 type ResultValue = Result<JsVal, JsVal>;
 
 /// Heap accounting published by a worker thread for its owner runtime.
-/// Updated at most twice a second so exact scans stay off the worker's
-/// hot timer/message path.
+/// Workers perform no heap scans while nobody consumes their totals: the
+/// owner raises `requested` with a CAS when it needs fresh numbers, and the
+/// worker publishes once for each request generation.
+///
+/// `(objects, bytes)` is a seqlock pair (`version` is even while stable and
+/// odd while the worker writes) so the owner never observes a torn snapshot.
+/// The worker thread is the only snapshot writer; death is marked once from
+/// its scope drop.
 #[derive(Default)]
 pub(crate) struct WorkerHeapStats {
+    version: AtomicU64,
     objects: AtomicU64,
     bytes: AtomicU64,
+    /// Monotonic request generation bumped by the owner.
+    requested: AtomicU64,
+    /// Last request generation a worker snapshot was published for.
+    published: AtomicU64,
+    dead: AtomicBool,
 }
+
+impl WorkerHeapStats {
+    /// Raises a request generation with a CAS and returns `true` only when
+    /// the worker was idle (no request pending), so the caller wakes it
+    /// exactly once per refresh rather than on every panel frame.
+    #[inline]
+    fn request(&self) -> bool {
+        if self.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut requested = self.requested.load(Ordering::Acquire);
+        loop {
+            if requested != self.published.load(Ordering::Acquire) {
+                return false;
+            }
+            match self.requested.compare_exchange_weak(
+                requested,
+                requested.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // A worker that died during the CAS will never publish;
+                    // cancel the generation so no request stays pending.
+                    if self.dead.load(Ordering::Acquire) {
+                        let _ = self.published.compare_exchange(
+                            requested,
+                            requested.wrapping_add(1),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        return false;
+                    }
+                    return true;
+                }
+                Err(actual) => requested = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn pending(&self) -> Option<u64> {
+        if self.dead.load(Ordering::Acquire) {
+            return None;
+        }
+        let requested = self.requested.load(Ordering::Acquire);
+        let published = self.published.load(Ordering::Acquire);
+        (requested != published).then_some(requested)
+    }
+
+    /// Stores one coherent `(objects, bytes)` snapshot. The seqlock writer
+    /// runs on the worker thread and on `Scope::drop`; in both cases the
+    /// snapshot is only written once no reader needs the old one (only the
+    /// worker published, and death is marked before clearing).
+    ///
+    /// The release fence after the odd marker is what keeps the relaxed pair
+    /// stores from becoming visible before it: the `AcqRel` swap orders
+    /// itself, but a reader must never observe a stable even `version` with
+    /// half-updated fields. The final `Release` store then publishes the
+    /// complete pair. On x86-64 the fence is a no-op; on aarch64 it is
+    /// required (store-store reordering is otherwise permitted).
+    #[inline]
+    fn write_pair(&self, objects: u64, bytes: u64) {
+        let version = self.version.load(Ordering::Relaxed);
+        self.version.swap(version.wrapping_add(1), Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
+        self.objects.store(objects, Ordering::Relaxed);
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.version.store(version.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Returns the last published pair, or `None` once the worker is dead.
+    /// Retries instead of returning a torn pair when a publish is in flight;
+    /// the writer only performs two stores while the version is odd. The retry
+    /// budget is bounded so a writer that aborted between the marker stores
+    /// (leaving the version odd forever) cannot spin the owner indefinitely;
+    /// after it runs out the caller simply keeps the previous totals.
+    #[inline]
+    fn read_pair(&self) -> Option<(u64, u64)> {
+        let mut spins = 0u32;
+        let mut retries = 0u32;
+        loop {
+            if self.dead.load(Ordering::Acquire) {
+                return None;
+            }
+            let first = self.version.load(Ordering::Acquire);
+            if first & 1 == 0 {
+                let objects = self.objects.load(Ordering::Relaxed);
+                let bytes = self.bytes.load(Ordering::Relaxed);
+                // Acquire fence orders the pair loads before the confirming
+                // version load on weak memory models.
+                std::sync::atomic::fence(Ordering::Acquire);
+                if self.version.load(Ordering::Relaxed) == first
+                    && !self.dead.load(Ordering::Acquire)
+                {
+                    return Some((objects, bytes));
+                }
+            }
+            retries = retries.wrapping_add(1);
+            if retries >= READ_PAIR_MAX_RETRIES {
+                return None;
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[inline]
+    fn publish(&self, objects: u64, bytes: u64, generation: u64) {
+        if self.dead.load(Ordering::Acquire) {
+            return;
+        }
+        self.write_pair(objects, bytes);
+        self.published.store(generation, Ordering::Release);
+    }
+
+    /// Clears the owner-facing snapshot and pending generation when the
+    /// worker scope is dropped, so a dead worker reports zero heap and never
+    /// leaves a request waiting for a reply that cannot arrive. Readers that
+    /// see `dead` already return `None`; the seqlock is cleared only after
+    /// the flag so a concurrent reader that already passed the check simply
+    /// retries on the odd version.
+    fn mark_dead(&self) {
+        self.dead.store(true, Ordering::Release);
+        self.write_pair(0, 0);
+        let mut requested = self.requested.load(Ordering::Acquire);
+        loop {
+            self.published.store(requested, Ordering::Release);
+            let latest = self.requested.load(Ordering::Acquire);
+            if latest == requested {
+                break;
+            }
+            requested = latest;
+        }
+    }
+}
+
+/// Minimum interval between worker heap scans when the owner requests
+/// refreshes faster than four times a second (panel scans, heap accounting
+/// reads, collections); workers still scan only on demand.
+const WORKER_HEAP_MIN_INTERVAL_MS: f64 = 250.0;
 
 struct Slot;
 impl Slot {
@@ -179,9 +340,9 @@ struct Scope {
 }
 impl Drop for Scope {
     fn drop(&mut self) {
-        // The worker thread is gone: stop reporting its heap to the owner.
-        self.heap.objects.store(0, Ordering::Relaxed);
-        self.heap.bytes.store(0, Ordering::Relaxed);
+        // The worker thread is gone: clear its published snapshot, cancel
+        // any pending refresh and stop reporting heap to the owner.
+        self.heap.mark_dead();
         let remaining = std::mem::take(
             &mut *self
                 .active_transfers
@@ -262,17 +423,32 @@ impl State {
     }
 
     /// Sum of live object counts and accounted heap bytes published by
-    /// dedicated workers owned by this runtime.
+    /// dedicated workers owned by this runtime. Each worker's pair is read
+    /// through its seqlock so a concurrent publish never yields mixed
+    /// numbers; dead workers contribute nothing.
     pub(crate) fn heap_totals(&self) -> (usize, u64) {
         self.children
             .values()
             .flatten()
             .fold((0usize, 0u64), |(objects, bytes), p| {
+                let Some((worker_objects, worker_bytes)) = p.heap.read_pair() else {
+                    return (objects, bytes);
+                };
                 (
-                    objects.saturating_add(p.heap.objects.load(Ordering::Relaxed) as usize),
-                    bytes.saturating_add(p.heap.bytes.load(Ordering::Relaxed)),
+                    objects.saturating_add(worker_objects as usize),
+                    bytes.saturating_add(worker_bytes),
                 )
             })
+    }
+
+    /// Asks every live worker to publish a fresh heap snapshot on its next
+    /// turn. Workers otherwise skip the full heap scan entirely.
+    pub(crate) fn request_heap_refresh(&self) {
+        for pipe in self.children.values().flatten() {
+            if pipe.heap.request() {
+                pipe.input.wake_up();
+            }
+        }
     }
     pub(crate) fn collect_active_transfers(&self, out: &mut Vec<Transfer>) {
         for pipe in self.children.values().flatten() {
@@ -630,6 +806,9 @@ fn run(init: loader::Init, scope: Scope) {
         loaded.http,
         state,
     );
+    // A dedicated worker inherits the creating tab's AST budget; its own
+    // script source, importScripts() and module graph share that limit.
+    rt.set_ast_budget(loaded.ast_budget);
     rt.set_languages(loaded.languages);
     let worker_wake = input.clone();
     rt.set_net_waker(Arc::new(move || worker_wake.wake_up()));
@@ -761,21 +940,31 @@ fn run_module(
     Ok(())
 }
 
-/// Publishes the worker heap totals to the owner at most twice a second.
-/// Workers are independent runtimes; their owner reads these atomics without
-/// touching the worker thread.
-fn publish_worker_heap(rt: &JsRuntime, heap: &WorkerHeapStats, last_ms: &mut f64) {
-    let now = rt.now_ms();
-    if *last_ms >= 0.0 && now - *last_ms < 500.0 {
-        return;
+/// Returns the request generation to publish for, or `None` when no consumer
+/// asked for fresh totals or the refresh rate limit has not elapsed.
+fn heap_publish_due(heap: &WorkerHeapStats, now_ms: f64, last_ms: &mut f64) -> Option<u64> {
+    let requested = heap.pending()?;
+    if *last_ms >= 0.0 && now_ms - *last_ms < WORKER_HEAP_MIN_INTERVAL_MS {
+        return None;
     }
-    *last_ms = now;
+    *last_ms = now_ms;
+    Some(requested)
+}
+
+/// Publishes the worker heap totals when the owner asked for a refresh.
+/// Workers are independent runtimes; their owner reads the seqlock snapshot
+/// without touching the worker thread. An idle worker with no consumer
+/// performs no heap scan at all.
+fn publish_worker_heap(rt: &JsRuntime, heap: &WorkerHeapStats, last_ms: &mut f64) {
+    let Some(requested) = heap_publish_due(heap, rt.now_ms(), last_ms) else {
+        return;
+    };
     let stats = rt.heap_memory_stats();
-    heap.objects.store(
-        (stats.live_objects.saturating_add(stats.worker_objects)) as u64,
-        Ordering::Relaxed,
+    heap.publish(
+        stats.live_objects.saturating_add(stats.worker_objects) as u64,
+        stats.total_bytes,
+        requested,
     );
-    heap.bytes.store(stats.total_bytes, Ordering::Relaxed);
 }
 pub(crate) fn install(rt: &mut JsRuntime) {
     let (_, proto) = channels::interface(rt, "Worker", start, true);
@@ -863,4 +1052,159 @@ fn install_scope(rt: &mut JsRuntime, name: String) {
         Ok(JsVal::Undefined)
     });
     rt.set_global_fn("importScripts", loader::import_scripts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pipe_with_heap(input: Arc<Mailbox>, heap: Arc<WorkerHeapStats>) -> State {
+        State {
+            children: HashMap::from([(
+                ObjId::new(0),
+                Some(Pipe {
+                    realm: 0,
+                    input,
+                    output: Arc::default(),
+                    control: Interrupt::default(),
+                    active_transfers: Arc::new(Mutex::new(Vec::new())),
+                    activity_gen: Arc::new(AtomicU64::new(0)),
+                    heap,
+                }),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn worker_heap_refresh_is_on_demand() {
+        let heap = WorkerHeapStats::default();
+        // No consumer: nothing is pending, so an idle worker never scans.
+        assert_eq!(heap.pending(), None);
+        assert_eq!(heap.read_pair(), Some((0, 0)));
+        let mut last_ms = -1.0;
+        assert_eq!(heap_publish_due(&heap, 1000.0, &mut last_ms), None);
+        assert!(heap.request(), "first request must wake the worker");
+        assert_eq!(heap.pending(), Some(1));
+        assert!(!heap.request(), "already pending: no extra wake or generation");
+        assert_eq!(heap.pending(), Some(1));
+        // The worker publishes once for the pending generation.
+        assert_eq!(heap_publish_due(&heap, 1000.0, &mut last_ms), Some(1));
+        assert_eq!(last_ms, 1000.0);
+        heap.publish(42, 4242, 1);
+        assert_eq!(heap.read_pair(), Some((42, 4242)));
+        assert_eq!(heap.pending(), None, "published snapshot clears the request");
+        // Idle again: the worker loop does not scan while nothing is pending.
+        assert_eq!(heap_publish_due(&heap, 1200.0, &mut last_ms), None);
+        // A later request wakes for a fresh generation; scans are rate-limited.
+        assert!(heap.request(), "a later request wakes again");
+        assert_eq!(heap.pending(), Some(2));
+        assert_eq!(
+            heap_publish_due(&heap, 1100.0, &mut last_ms),
+            None,
+            "a refresh within 250 ms of the previous scan is deferred"
+        );
+        assert_eq!(heap.pending(), Some(2), "the request stays pending while deferred");
+        assert_eq!(heap_publish_due(&heap, 1250.0, &mut last_ms), Some(2));
+        heap.publish(43, 4343, 2);
+        assert_eq!(heap.read_pair(), Some((43, 4343)));
+        assert_eq!(heap.pending(), None);
+    }
+
+    #[test]
+    fn owner_refresh_wakes_waiter_only_once_per_pending_generation() {
+        let input = Arc::new(Mailbox::default());
+        let heap = Arc::new(WorkerHeapStats::default());
+        let state = pipe_with_heap(Arc::clone(&input), Arc::clone(&heap));
+        state.request_heap_refresh();
+        assert_eq!(heap.pending(), Some(1));
+        {
+            let q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(q.woken, "first request must wake the worker mailbox");
+        }
+        // A second refresh while the first is still pending does not spam wake-ups.
+        {
+            let mut q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.woken = false;
+        }
+        state.request_heap_refresh();
+        {
+            let q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!q.woken, "duplicate pending refresh must not wake again");
+        }
+        assert_eq!(heap.pending(), Some(1));
+        // Publishing the pending generation allows the next request to wake again.
+        heap.publish(7, 700, 1);
+        state.request_heap_refresh();
+        assert_eq!(heap.pending(), Some(2));
+        {
+            let q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(q.woken, "a new generation must wake the worker again");
+        }
+        assert_eq!(state.heap_totals(), (7, 700));
+    }
+
+    #[test]
+    fn dead_worker_reports_zero_heap_and_cancels_pending_requests() {
+        let input = Arc::new(Mailbox::default());
+        let heap = Arc::new(WorkerHeapStats::default());
+        let state = pipe_with_heap(Arc::clone(&input), Arc::clone(&heap));
+        heap.publish(500, 50_000, 0);
+        assert_eq!(state.heap_totals(), (500, 50_000));
+
+        // A pending generation must not stay pending after the worker dies,
+        // or every later refresh would be suppressed by the stale request.
+        assert!(heap.request());
+        assert_eq!(heap.pending(), Some(1));
+        heap.mark_dead();
+        assert_eq!(heap.pending(), None, "death must cancel the pending request");
+        assert!(!heap.request(), "a dead worker must not be woken");
+        assert_eq!(state.heap_totals(), (0, 0), "dead workers contribute nothing");
+        assert_eq!(heap.read_pair(), None);
+
+        // The owner refresh path stays silent for a dead worker.
+        {
+            let mut q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.woken = false;
+        }
+        state.request_heap_refresh();
+        {
+            let q = input.queue.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!q.woken, "dead worker must not be woken");
+        }
+
+        // A publish racing death is dropped rather than resurrecting totals.
+        heap.publish(1, 1, 2);
+        assert_eq!(state.heap_totals(), (0, 0));
+        assert_eq!(heap.read_pair(), None);
+    }
+
+    #[test]
+    fn published_heap_pairs_are_read_coherently() {
+        let heap = Arc::new(WorkerHeapStats::default());
+        heap.publish(1, 2, 0);
+        let reader = Arc::clone(&heap);
+        let writer = Arc::clone(&heap);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        // The writer keeps publishing pairs where bytes == objects * 2.
+        let writer_thread = std::thread::spawn(move || {
+            let mut i = 1u64;
+            while !writer_stop.load(Ordering::Relaxed) {
+                writer.publish(i, i * 2, i);
+                i = i.wrapping_add(1);
+            }
+        });
+        for _ in 0..20_000 {
+            if let Some((objects, bytes)) = reader.read_pair() {
+                assert_eq!(
+                    bytes,
+                    objects * 2,
+                    "seqlock must never expose a torn snapshot: {objects} vs {bytes}"
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer_thread.join().expect("writer thread must join");
+    }
 }

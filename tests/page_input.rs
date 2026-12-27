@@ -345,6 +345,58 @@ fn clipboard_shortcut_obeys_document_permissions_policy() {
 }
 
 #[test]
+fn native_clipboard_shortcuts_are_not_blocked_by_permissions_policy() {
+    // Native browser Ctrl+C/V/X defaults are browser-level user actions and
+    // are intentionally not gated by Permissions-Policy clipboard-read/write
+    // (that policy only governs the page-visible clipboard API).
+    let (base, server) = common::server(1, |_| common::response(
+        "200 OK",
+        "Content-Type: text/html\r\nPermissions-Policy: clipboard-read=(), clipboard-write=()\r\n",
+        "<!doctype html><input id=field value=abcdef>",
+    ));
+    let mut page = Page::open(&base);
+    server.join().unwrap();
+    use ferrum_platform::ipc::{Peer, Service, Wire};
+    use std::sync::{Arc, Mutex};
+    let log = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let log2 = log.clone();
+    let mut client = ferrum_net::HttpClient::for_renderer(Peer::new(move |kind, bytes| {
+        assert!(matches!(kind, Service::Clipboard));
+        let (document, text) = <(u64, Option<String>)>::decode(&bytes)?;
+        assert_eq!(document, 71);
+        log2.lock().unwrap().push(text.clone());
+        let answer = match text {
+            Some(_) => Some(String::new()),
+            None => Some(String::from("PASTED")),
+        };
+        answer.encode()
+    }));
+    client.renderer.as_mut().unwrap().document = 71;
+    let tab = page.app.cur_tab_mut();
+    tab.http.renderer = client.renderer.clone();
+    tab.js.as_mut().unwrap().http_client.renderer = client.renderer;
+    let ctrl = Modifiers { ctrl: true, ..Default::default() };
+    page.eval("var field = document.getElementById('field'); field.focus(); field.setSelectionRange(0, 3);");
+    page.key(Key::Char('c'), 67, ctrl, None);
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(*log.lock().unwrap(), vec![Some("abc".to_owned())]);
+    page.eval("field.setSelectionRange(3, 3);");
+    page.key(Key::Char('v'), 86, ctrl, None);
+    assert_eq!(page.eval("field.value"), "abcPASTEDdef");
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![Some("abc".to_owned()), None]
+    );
+    page.eval("field.value = 'abcdef'; field.focus(); field.setSelectionRange(0, 3);");
+    page.key(Key::Char('x'), 88, ctrl, None);
+    assert_eq!(page.eval("field.value"), "def");
+    assert_eq!(
+        log.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+}
+
+#[test]
 fn keyboard_defaults_are_cancellable_and_spaces_do_not_scroll() {
     let mut p = Page::new(
         r#"<!doctype html><form action="https://example.test/search"><textarea role="combobox" id="q" name="q" autofocus></textarea></form>
