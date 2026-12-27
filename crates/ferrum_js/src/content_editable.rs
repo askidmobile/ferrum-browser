@@ -4637,6 +4637,23 @@ mod tests {
         (rt, host, light, shadow, wrapper, slot, text)
     }
 
+    #[test]
+    fn slotted_light_editor_under_non_editable_host_keeps_command_host() {
+        // The light span inherits editability through the shadow wrapper while
+        // its DOM parent, the host, is explicitly `contenteditable="false"`:
+        // the command host must stay the light element, as the native editing
+        // host resolver has it, so `execCommand` edits it too.
+        let (mut rt, host, light, _shadow, _wrapper, _slot, text) = slotted_editor_fixture(false);
+        rt.doc.set_attribute(host, "contenteditable", "false");
+        set_doc_selection(&mut rt, (text, 5), (text, 5));
+        assert_eq!(editing_host(&rt, text), Some(light));
+        let value = rt
+            .eval_script("document.execCommand('insertText', false, '!');")
+            .expect("execCommand insertText");
+        assert_eq!(rt.val_to_string(&value), "true");
+        assert_eq!(rt.doc.inner_html(light), "hello!");
+    }
+
     fn set_doc_selection(
         rt: &mut JsRuntime,
         start: (NodeId, usize),

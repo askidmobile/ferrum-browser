@@ -10,7 +10,7 @@ mod woff;
 pub use canvas::{pack_bgra, ClipRect, PaintDisplayList, Painter};
 pub use canvas2d::{Canvas2dContext, CompositeOperation, PaintStyle};
 pub use text::{FontSystem, GenericFamily};
-pub use ttf::{RasterizedGlyph, TrueTypeFont};
+pub use ttf::{RasterizedGlyph, TrueTypeFont, TtfError};
 
 /// Axis-aligned damage rectangle in painter/viewport pixel coordinates.
 /// Kept in `f32` so fractional CSS-pixel edges and anti-aliasing padding are

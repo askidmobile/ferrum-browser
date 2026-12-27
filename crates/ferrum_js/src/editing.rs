@@ -172,9 +172,7 @@ fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<(NodeId, bool)> {
                     let host = document_body(rt, id).unwrap_or(id);
                     return Some((host, false));
                 }
-                return inherited.map(|host| {
-                    (host, crate::content_editable::is_plaintext_only(rt, host))
-                });
+                return inherited_host(rt, inherited);
             }
             Some(NodeKind::Element(el)) if el.namespace == Namespace::Html => {
                 if let Some(raw) = el.get_attr("contenteditable") {
@@ -185,7 +183,11 @@ fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<(NodeId, bool)> {
                         return Some((id, true));
                     }
                     if raw.eq_ignore_ascii_case("false") {
-                        return None;
+                        // The chain left editable content: an editor found
+                        // below (a light node slotted into an editable shadow
+                        // wrapper) stays the host, as the native resolver has
+                        // it.
+                        return inherited_host(rt, inherited);
                     }
                 }
                 // The editing predicate, not `isContentEditable`: design mode
@@ -193,13 +195,19 @@ fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<(NodeId, bool)> {
                 // content a command host.
                 if is_editable_content(rt, id) {
                     inherited = Some(id);
+                } else if inherited.is_some() {
+                    return inherited_host(rt, inherited);
                 }
             }
             _ => {}
         }
         cur = mutation_parent(rt, id);
     }
-    inherited.map(|host| (host, crate::content_editable::is_plaintext_only(rt, host)))
+    inherited_host(rt, inherited)
+}
+
+fn inherited_host(rt: &JsRuntime, host: Option<NodeId>) -> Option<(NodeId, bool)> {
+    host.map(|host| (host, crate::content_editable::is_plaintext_only(rt, host)))
 }
 
 fn selection_for_root(rt: &JsRuntime, doc_root: NodeId) -> Option<(usize, RangeState)> {

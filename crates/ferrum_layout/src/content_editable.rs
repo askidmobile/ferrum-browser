@@ -206,6 +206,12 @@ fn align_run_window(
     cursor: usize,
 ) -> (Vec<(usize, usize)>, usize, usize) {
     let cursor = floor_char_boundary(dom_text, cursor.min(dom_text.len()));
+    // An exact substring is the run itself: text without a transform must map
+    // literally even when a case-folded alignment would also fit (the tail `A`
+    // of `aA` behind a floated `::first-letter` is not the first `a`).
+    if let Some((s, e)) = literal_window(logical, dom_text, cursor) {
+        return (Vec::new(), s, e);
+    }
     let (pairs, first_dom) = align_run_to_dom(logical, dom_text, cursor);
     let start_byte = floor_char_boundary(dom_text, first_dom.min(dom_text.len()));
     let end_byte = pairs
@@ -213,23 +219,32 @@ fn align_run_window(
         .map(|&(_, d)| floor_char_boundary(dom_text, d.min(dom_text.len())))
         .unwrap_or(start_byte)
         .max(start_byte);
-    if end_byte > start_byte || logical.is_empty() {
+    // A partial alignment may start at a coincidental prefix: with a floated
+    // `::first-letter` the remaining `ab` of `aab` is a run of its own and
+    // would align to the first `a`. Only a run aligned up to its end is
+    // trusted before the literal lookup.
+    let complete = pairs.last().is_some_and(|&(r, _)| r == logical.len());
+    if (complete && end_byte > start_byte) || logical.is_empty() {
         return (pairs, start_byte, end_byte);
     }
-    // Fallback for runs the alignment cannot place (`::first-letter`
-    // duplicates, bidi reordering): locate the literal substring, preferring
-    // this cursor window over an earlier occurrence of the same word.
+    (pairs, start_byte, end_byte)
+}
+
+/// Byte window of the first literal occurrence of `logical` in `dom_text`,
+/// preferring the cursor window over an earlier occurrence of the same word.
+/// An empty `logical` has no window of its own.
+fn literal_window(logical: &str, dom_text: &str, cursor: usize) -> Option<(usize, usize)> {
+    if logical.is_empty() {
+        return None;
+    }
     let found = dom_text
         .get(cursor..)
         .and_then(|rest| rest.find(logical))
         .map(|i| cursor + i)
-        .or_else(|| dom_text.find(logical));
-    if let Some(s) = found {
-        let s = floor_char_boundary(dom_text, s);
-        let e = floor_char_boundary(dom_text, (s + logical.len()).min(dom_text.len())).max(s);
-        return (Vec::new(), s, e);
-    }
-    (pairs, start_byte, end_byte)
+        .or_else(|| dom_text.find(logical))?;
+    let s = floor_char_boundary(dom_text, found);
+    let e = floor_char_boundary(dom_text, (s + logical.len()).min(dom_text.len())).max(s);
+    Some((s, e))
 }
 
 /// Parent in the flattened tree (`slot` distribution, then shadow host at a
@@ -1955,6 +1970,15 @@ mod tests {
         // Emoji surrogate pair: cursor after the emoji maps inside `мир`.
         let (_, start, end) = align_run_window("МИР", "😀 мир", 4);
         assert_eq!(&"😀 мир"[start..end], "мир");
+
+        // A floated `::first-letter` leaves the tail of `aab` as a run of its
+        // own: `ab` must not align to the coincidental first `a`.
+        let (_, start, end) = align_run_window("ab", "aab", 0);
+        assert_eq!((start, end), (1, 3));
+        assert_eq!(&"aab"[start..end], "ab");
+        let (_, start, end) = align_run_window("A", "aA", 0);
+        assert_eq!((start, end), (1, 2));
+        assert_eq!(&"aA"[start..end], "A");
     }
 
     #[test]

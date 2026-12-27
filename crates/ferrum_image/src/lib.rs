@@ -9,9 +9,12 @@ pub mod png;
 mod resource;
 pub use resource::{
     AnimationFrame, ImageResource, MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_BYTES,
+    MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
 };
 pub mod svg;
 pub mod webp;
+pub mod wire;
+pub use wire::{IMAGE_WIRE_MAGIC, IMAGE_WIRE_VERSION, ImageWireError, MAX_IMAGE_WIRE_BYTES};
 #[cfg(windows)]
 pub mod wic;
 

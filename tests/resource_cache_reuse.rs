@@ -304,6 +304,10 @@ impl Page {
     }
 }
 
+/// Polls one scope until `ready` accepts its snapshot. Miss counters advance
+/// at lookup time, before the worker stores the processed artifact, so a
+/// predicate that later asserts on `entries` must wait for the entries
+/// themselves rather than only for the miss counters.
 fn wait_for_stats(
     page: &mut Page,
     scope: u64,
@@ -338,6 +342,7 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
             && s.style_misses >= 1
             && s.script_misses >= 1
             && s.font_misses >= 1
+            && s.entries >= 4
     });
     assert_eq!(page.eval("document.documentElement.dataset.jsVersion"), "v1");
     assert_eq!(
@@ -394,6 +399,7 @@ fn reload_reuses_processed_resources_and_changed_content_invalidates() {
         s.image_misses > second.image_misses
             && s.style_misses > second.style_misses
             && s.script_misses > second.script_misses
+            && s.entries >= second.entries + 3
     });
     assert_eq!(
         third.entries,
@@ -472,6 +478,7 @@ fn tabs_in_one_session_share_processed_entries() {
             && s.style_misses >= 1
             && s.script_misses >= 1
             && s.font_misses >= 1
+            && s.entries >= 4
     });
     assert_eq!(page.app.tabs.len(), 1);
 
@@ -503,14 +510,20 @@ fn isolated_sessions_do_not_share_processed_entries() {
     let mut first = Page::open(&url);
     let scope_a = first.app.storage.resource_cache_scope();
     wait_for_stats(&mut first, scope_a, "first session entries", |s| {
-        s.image_misses >= 1 && s.style_misses >= 1 && s.script_misses >= 1
+        s.image_misses >= 1
+            && s.style_misses >= 1
+            && s.script_misses >= 1
+            && s.entries >= 3
     });
 
     let mut second = Page::open(&url);
     let scope_b = second.app.storage.resource_cache_scope();
     assert_ne!(scope_a, scope_b);
     let b = wait_for_stats(&mut second, scope_b, "second session entries", |s| {
-        s.image_misses >= 1 && s.style_misses >= 1 && s.script_misses >= 1
+        s.image_misses >= 1
+            && s.style_misses >= 1
+            && s.script_misses >= 1
+            && s.entries >= 3
     });
     assert_eq!(b.image_hits, 0, "a separate isolated session must not reuse another session's cache");
     assert_eq!(b.style_hits, 0);
