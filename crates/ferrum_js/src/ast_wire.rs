@@ -58,6 +58,13 @@ pub const MAX_WIRE_ORIGINS: usize = 262_144;
 /// nesting limit. Bound on both encode and decode so a damaged blob cannot
 /// make recursive `Arc` drop or `ScriptOrigin::line_col` overflow the stack.
 pub const MAX_WIRE_ORIGIN_DEPTH: usize = MAX_WIRE_DEPTH;
+/// Maximum number of elements in one encoded sequence (list of statements,
+/// expressions, arguments, cooked template parts, `fast_num` ops, etc.).
+/// Derived from the blob byte limit so every emitted sequence is decodable:
+/// each element takes at least one byte on the wire. UTF-16 string units have
+/// their own byte-derived bound of `MAX_WIRE_BYTES / 2` (two bytes each),
+/// independent of the AST node counter.
+pub const MAX_WIRE_SEQUENCE: usize = MAX_WIRE_BYTES;
 
 const HEADER_SIZE: usize = 36;
 
@@ -564,6 +571,42 @@ mod tests {
     }
 
     #[test]
+    fn decodes_string_larger_than_node_limit() {
+        // A Wide string whose ASCII prefix exceeds MAX_WIRE_NODES plus a lone
+        // surrogate unit: its unit length is above the AST node counter but
+        // well inside the byte limit. encode_script must produce a blob that
+        // decode_script accepts (round trip must always converge).
+        let ascii_len = MAX_WIRE_NODES + 1;
+        let mut text = "a".repeat(ascii_len);
+        text.push('\u{fffd}');
+        let units = vec![0x0061u16; ascii_len]
+            .into_iter()
+            .chain(std::iter::once(0xD800))
+            .collect();
+        let wide = JsString::from_wire_wide(text, units);
+        let script = PreParsedScript {
+            stmts: vec![JsStmt::Expr(JsExpr::Str(wide))],
+            origin: ScriptOrigin::new(Arc::from("wide"), None),
+            ast_bytes: 0,
+        };
+        let bytes = encode_script(&script).expect("wide string must encode within byte limit");
+        assert!(bytes.len() < MAX_WIRE_BYTES);
+        let decoded = decode_script(&bytes).expect("wide string must decode");
+        assert_eq!(decoded.stmts().len(), 1);
+        let JsStmt::Expr(JsExpr::Str(decoded_string)) = &decoded.stmts()[0] else {
+            panic!("decoded statement must be a string expression");
+        };
+        assert_eq!(
+            decoded_string.raw_units().map(|raw| raw.len()),
+            Some(ascii_len + 1)
+        );
+        assert_eq!(decoded_string.raw_units().and_then(|raw| raw.last().copied()), Some(0xD800));
+        // Re-encode is byte-for-byte identical.
+        let again = encode_script(&decoded).expect("re-encode must succeed");
+        assert_eq!(bytes, again);
+    }
+
+    #[test]
     fn rejects_invalid_function_source_spans() {
         // A damaged blob with a reversed, out-of-bounds or non-UTF-8-boundary
         // function span must be rejected on decode rather than panic later in
@@ -953,6 +996,9 @@ impl Encoder {
     }
 
     fn write_list_len(&mut self, len: usize) -> Result<(), AstWireError> {
+        if len > MAX_WIRE_SEQUENCE {
+            return Err(AstWireError::InvalidLength);
+        }
         let value = u32::try_from(len).map_err(|_| AstWireError::InvalidLength)?;
         self.write_var_u32(value)
     }
@@ -2233,8 +2279,8 @@ impl Encoder {
 impl Decoder<'_> {
     fn read_count_min(&mut self, min_bytes: usize) -> Result<usize, AstWireError> {
         let len = self.read_var_u32()? as usize;
-        if len > self.node_limit {
-            return Err(AstWireError::TooManyNodes);
+        if len > MAX_WIRE_SEQUENCE {
+            return Err(AstWireError::InvalidLength);
         }
         let need = len
             .checked_mul(min_bytes)
