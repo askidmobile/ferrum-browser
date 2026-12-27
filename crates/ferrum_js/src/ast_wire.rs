@@ -1818,7 +1818,7 @@ impl Encoder {
             }
             None => {
                 self.write_u8(0)?;
-                self.write_str(value)
+                self.write_str(value)?;
             }
         }
         Ok(())
