@@ -1345,17 +1345,18 @@ impl StyleCache {
         if !entry.children_populated {
             return true;
         }
+        let tracked = entry.tracked_children();
         let mut index = 0usize;
         for child in doc.child_ids(node) {
             if doc.as_element(child).is_none() {
                 continue;
             }
-            if entry.children.get(index) != Some(&child) {
+            if tracked.get(index) != Some(&child) {
                 return true;
             }
             index += 1;
         }
-        index != entry.children.len()
+        index != tracked.len()
     }
 
     fn relational_crosses_siblings(&self) -> bool {
@@ -3053,6 +3054,18 @@ impl Entry {
             style: None,
         }
     }
+
+    /// Complete element-child list for order comparisons. A hidden container
+    /// keeps only styled SVG-resource paths in `children`; its ordinary
+    /// siblings live in `hidden_children`, and any change to that complete
+    /// list (including removals) still shifts the retained paths' positions.
+    fn tracked_children(&self) -> &[NodeId] {
+        if self.hidden_children.is_empty() {
+            &self.children
+        } else {
+            &self.hidden_children
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Elements {
@@ -4048,6 +4061,13 @@ fn detect_attribute_changes(
             continue;
         }
         if entry.never_reuse || !entry.children_populated {
+            return Detection::Unsupported;
+        }
+        // A hidden container keeps ordinary (non-SVG) children only in
+        // `hidden_children`; this detector does not visit them and cannot
+        // attribute mutations there, so any such container stays on the
+        // conservative `prepare` path (which compares `hidden_children`).
+        if entry.tracked_children() != entry.children.as_slice() {
             return Detection::Unsupported;
         }
         let Some(el) = doc.as_element(node) else {
@@ -8950,6 +8970,96 @@ mod tests {
             "retained SVG path must drop :nth-child(2) after the ordinary sibling is removed"
         );
         assert_eq!(cache.nodes.entries.len(), removed.len());
+    }
+
+    /// Removing the last ordinary child (or the SVG child itself) of a hidden
+    /// container equalizes `hidden_children` with its styled subset again;
+    /// the next attribute-only delta must not mistake the stale complete list
+    /// for unchanged children.
+    #[test]
+    fn hidden_svg_container_tracks_child_removals() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='hide' style='display:none'>\
+               <span id='lead'>l</span><span id='second'>s</span>\
+               <svg id='s'><path id='p' d='M0 0'/></svg>\
+             </div>\
+             <div id='vis' class='card'>v</div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "svg:nth-child(3) { color: rgb(200, 5, 5); }\
+             .card { color: rgb(10, 20, 30); }\
+             .card.hot { color: rgb(80, 90, 100); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let hide = doc.get_element_by_id("hide").unwrap();
+        let lead = doc.get_element_by_id("lead").unwrap();
+        let second = doc.get_element_by_id("second").unwrap();
+        let svg = doc.get_element_by_id("s").unwrap();
+        let vis = doc.get_element_by_id("vis").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "child removals init");
+        assert_eq!(initial[&svg].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(cache.nodes.entries.len(), initial.len());
+
+        // Removing the last ordinary child brings the SVG to position 2 and
+        // must flip `svg:nth-child(3)` even through the attribute delta gate.
+        doc.detach(second);
+        let after_remove = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &after_remove,
+            "child removals second removed",
+        );
+        assert_ne!(
+            after_remove[&svg].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "SVG must drop :nth-child(3) after the last ordinary sibling is removed"
+        );
+        assert_eq!(cache.nodes.entries.len(), after_remove.len());
+
+        // Removing the remaining ordinary sibling makes `hidden_children`
+        // equal to the styled subset; a later unrelated attribute change
+        // must keep the complete-list tracking exact.
+        doc.detach(lead);
+        let single_child = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &single_child,
+            "child removals lead removed",
+        );
+        assert_eq!(cache.nodes.entries.len(), single_child.len());
+        assert_eq!(cache.nodes.entries[&hide].hidden_children.len(), 1);
+
+        doc.set_attribute(vis, "class", "card hot");
+        let after_mutation = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &after_mutation,
+            "child removals visible mutation",
+        );
+        assert_eq!(after_mutation[&vis].color, crate::CssColor::rgb(80, 90, 100));
+
+        // Removing the SVG child itself leaves the hidden container without
+        // styled descendants; entries must stay aligned with the cascade.
+        doc.detach(svg);
+        let removed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &removed, "child removals svg removed");
+        assert!(!removed.contains_key(&svg));
+        assert_eq!(cache.nodes.entries.len(), removed.len());
+        assert_eq!(cache.nodes.entries[&hide].svg_descendants, Some(false));
     }
 
     #[test]
