@@ -9,7 +9,7 @@ use crate::clipboard_events::{
     dispatch_event, get_data_raw, is_modified, new_transfer, seed_text, text_transfer,
 };
 use crate::dom_traversal_range::{
-    self, RangeState, clone_range_fragment, compare_points, delete_range_contents,
+    RangeState, clone_range_fragment, compare_points, delete_range_contents,
     insert_node_at_range, node_length, range_to_string,
 };
 use crate::value::{JsString, JsVal, ObjId};
@@ -20,42 +20,6 @@ use ferrum_platform::ipc::Service;
 use std::ops::Range as ByteRange;
 
 const MAX_CLIPBOARD_TEXT: usize = 4 * 1024 * 1024;
-
-const BLOCK_TAGS: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "dd",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hr",
-    "li",
-    "main",
-    "nav",
-    "ol",
-    "p",
-    "pre",
-    "section",
-    "table",
-    "td",
-    "th",
-    "tr",
-    "ul",
-];
 
 #[derive(Debug, Clone)]
 pub struct ClipboardCopyResult {
@@ -101,7 +65,6 @@ pub struct ClipboardPasteResult {
 struct DomTarget {
     doc_root: NodeId,
     host: NodeId,
-    plaintext: bool,
 }
 
 impl DomTarget {
@@ -242,12 +205,11 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
     }
     for doc in candidate_doc_roots(rt) {
         if let Some((_range_idx, range)) = selection_for_root(rt, doc)
-            && let Some((host, plaintext)) = editing_target_for_selection(rt, &range)
+            && let Some((host, _)) = editing_target_for_selection(rt, &range)
         {
             return Some(ActiveEdit::Dom(DomTarget {
                 doc_root: doc,
                 host,
-                plaintext,
             }));
         }
     }
@@ -255,17 +217,13 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         return None;
     }
     if let Some(f) = focused_node(rt)
-        && let Some((host, plaintext)) = editing_host(rt, f)
+        && let Some((host, _)) = editing_host(rt, f)
     {
         let doc_root = document_root_for_node(rt, host);
         let len = node_length(&rt.doc, host);
         let _ =
             crate::selection::set_document_range(rt, doc_root, host, len, host, len, false)?;
-        return Some(ActiveEdit::Dom(DomTarget {
-            doc_root,
-            host,
-            plaintext,
-        }));
+        return Some(ActiveEdit::Dom(DomTarget { doc_root, host }));
     }
     let doc_root = rt.current_doc_root();
     if rt.design_mode_docs.get(&doc_root).copied().unwrap_or(false)
@@ -275,11 +233,7 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         let len = node_length(&rt.doc, host);
         let _ =
             crate::selection::set_document_range(rt, doc_root, host, len, host, len, false)?;
-        return Some(ActiveEdit::Dom(DomTarget {
-            doc_root,
-            host,
-            plaintext: false,
-        }));
+        return Some(ActiveEdit::Dom(DomTarget { doc_root, host }));
     }
     None
 }
@@ -616,191 +570,6 @@ fn insert_text_in_dom(rt: &mut JsRuntime, target: &DomTarget, text: &str) -> boo
     true
 }
 
-fn insert_break_in_dom(rt: &mut JsRuntime, target: &DomTarget) -> bool {
-    let Some((range_idx, r)) = target.range(rt) else {
-        return false;
-    };
-    if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
-        return false;
-    }
-    if !(r.start_container == r.end_container && r.start_offset == r.end_offset)
-        && !delete_range_in_dom(rt, range_idx)
-    {
-        return false;
-    }
-    let Some(range_idx) = target.range_index(rt) else {
-        return false;
-    };
-    let owner = rt.doc.nodes.get(target.host.0).map(|n| n.owner_doc).unwrap_or_else(|| rt.current_doc_root());
-    let br = rt.doc.create_element("br", Namespace::Html, Vec::new());
-    rt.doc.nodes[br.0].owner_doc = owner;
-    if insert_node_at_range(rt, range_idx, br).is_err() {
-        return false;
-    }
-    if let Some(parent) = rt.doc.nodes.get(br.0).and_then(|n| n.parent) {
-        let kids = rt.doc.children(parent);
-        if let Some(index) = kids.iter().position(|&c| c == br) {
-            let _ = crate::selection::set_document_range(
-                rt,
-                target.doc_root,
-                parent,
-                index + 1,
-                parent,
-                index + 1,
-                false,
-            );
-        }
-    }
-    rt.doc.mark_tree_mutated(target.host);
-    rt.dom_mutated = true;
-    true
-}
-
-fn is_block_tag(tag: &str) -> bool {
-    BLOCK_TAGS.contains(&tag)
-}
-
-fn nearest_block_below_host(rt: &JsRuntime, node: NodeId, host: NodeId) -> Option<NodeId> {
-    let mut cur = Some(node);
-    while let Some(id) = cur {
-        if id == host {
-            return None;
-        }
-        if let Some(el) = rt.doc.as_element(id)
-            && is_block_tag(&el.tag_name)
-        {
-            return Some(id);
-        }
-        cur = rt.doc.nodes.get(id.0).and_then(|n| n.parent);
-    }
-    None
-}
-
-/// Split the content from the caret to the end of `split_root` into a new
-/// block element. The returned node is the new block; the caret is moved to
-/// its start.
-fn split_block_tail(
-    rt: &mut JsRuntime,
-    target: &DomTarget,
-    split_root: NodeId,
-    new_block: NodeId,
-) -> bool {
-    let Some((_range_idx, start)) = target.range(rt) else {
-        return false;
-    };
-    if !rt.doc.contains(start.start_container) || !rt.doc.contains(split_root) {
-        return false;
-    }
-    let end_len = node_length(&rt.doc, split_root);
-    let at_end = compare_points(
-        &rt.doc,
-        start.start_container,
-        start.start_offset,
-        split_root,
-        end_len,
-    )
-    .is_some_and(|cmp| cmp >= 0);
-    let mut tail = Vec::new();
-    if !at_end {
-        let temp_idx = dom_traversal_range::alloc_range(
-            rt,
-            RangeState::new(start.start_container, start.start_offset, split_root, end_len),
-        );
-        let fragment = match clone_range_fragment(rt, temp_idx) {
-            Ok(fragment) => fragment,
-            Err(_) => {
-                dom_traversal_range::release_range(rt, temp_idx);
-                return false;
-            }
-        };
-        tail = rt.doc.children(fragment);
-        let deleted = delete_range_contents(rt, temp_idx).is_ok();
-        dom_traversal_range::release_range(rt, temp_idx);
-        if !deleted {
-            return false;
-        }
-    }
-    let owner = rt
-        .doc
-        .nodes
-        .get(target.host.0)
-        .map(|n| n.owner_doc)
-        .unwrap_or_else(|| rt.current_doc_root());
-    rt.doc.nodes[new_block.0].owner_doc = owner;
-    for child in tail {
-        rt.doc.append_child(new_block, child);
-    }
-    if rt.doc.children(new_block).is_empty() {
-        let br = rt.doc.create_element("br", Namespace::Html, Vec::new());
-        rt.doc.nodes[br.0].owner_doc = owner;
-        rt.doc.append_child(new_block, br);
-    }
-    // Insert after the split root (or append to editing host when splitting
-    // directly inside the host).
-    if split_root == target.host {
-        let index = rt.doc.children(target.host).len();
-        rt.doc.append_child(target.host, new_block);
-        dom_traversal_range::notify_dom_post_insert(rt, target.host, index);
-    } else {
-        let Some(parent) = rt.doc.nodes.get(split_root.0).and_then(|n| n.parent) else {
-            return false;
-        };
-        let kids = rt.doc.children(parent);
-        let Some(index) = kids.iter().position(|&c| c == split_root) else {
-            return false;
-        };
-        let next = kids.get(index + 1).copied();
-        rt.doc.insert_before(parent, new_block, next);
-        dom_traversal_range::notify_dom_post_insert(rt, parent, index + 1);
-    }
-    let _ = crate::selection::set_document_range(
-        rt,
-        target.doc_root,
-        new_block,
-        0,
-        new_block,
-        0,
-        false,
-    );
-    rt.doc.mark_tree_mutated(target.host);
-    rt.dom_mutated = true;
-    true
-}
-
-fn insert_paragraph_in_dom(rt: &mut JsRuntime, target: &DomTarget) -> bool {
-    let Some((range_idx, r)) = target.range(rt) else {
-        return false;
-    };
-    if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
-        return false;
-    }
-    if !(r.start_container == r.end_container && r.start_offset == r.end_offset)
-        && !delete_range_in_dom(rt, range_idx)
-    {
-        return false;
-    }
-    let Some((_range_idx, caret)) = target.range(rt) else {
-        return false;
-    };
-    let Some(block) = nearest_block_below_host(rt, caret.start_container, target.host) else {
-        let new_block = rt.doc.create_element("div", Namespace::Html, Vec::new());
-        return split_block_tail(rt, target, target.host, new_block);
-    };
-    let Some(el) = rt.doc.as_element(block) else {
-        return false;
-    };
-    let tag = el.tag_name.clone();
-    let ns = el.namespace;
-    let attrs: Vec<(String, String)> = el
-        .attributes
-        .iter()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("id"))
-        .cloned()
-        .collect();
-    let new_block = rt.doc.create_element(&tag, ns, attrs);
-    split_block_tail(rt, target, block, new_block)
-}
-
 fn text_control_insert(
     rt: &mut JsRuntime,
     node: NodeId,
@@ -1063,6 +832,7 @@ fn dom_insert_command(
         InsertKind::Text => Some(text),
         InsertKind::LineBreak | InsertKind::Paragraph => None,
     };
+    crate::content_editable::reset_composition(rt);
     if dispatch_before_input(rt, target.host, input_type, event_data, dt) {
         return false;
     }
@@ -1072,57 +842,38 @@ fn dom_insert_command(
     let ActiveEdit::Dom(target) = fresh else {
         return false;
     };
-    let changed = match kind {
-        InsertKind::Text => {
-            let Some((range_idx, r)) = target.range(rt) else {
-                return false;
-            };
-            let has_selection = !(r.start_container == r.end_container
-                && r.start_offset == r.end_offset);
-            if has_selection && !delete_range_in_dom(rt, range_idx) {
-                return false;
-            }
-            if text.is_empty() {
-                true
-            } else {
-                insert_text_in_dom(rt, &target, text)
-            }
-        }
-        InsertKind::LineBreak => {
-            if target.plaintext {
-                let Some((range_idx, r)) = target.range(rt) else {
-                    return false;
-                };
-                let has_selection = !(r.start_container == r.end_container
-                    && r.start_offset == r.end_offset);
-                if has_selection && !delete_range_in_dom(rt, range_idx) {
-                    return false;
-                }
-                insert_text_in_dom(rt, &target, "\n")
-            } else {
-                insert_break_in_dom(rt, &target)
-            }
-        }
-        InsertKind::Paragraph => {
-            if target.plaintext {
-                let Some((range_idx, r)) = target.range(rt) else {
-                    return false;
-                };
-                let has_selection = !(r.start_container == r.end_container
-                    && r.start_offset == r.end_offset);
-                if has_selection && !delete_range_in_dom(rt, range_idx) {
-                    return false;
-                }
-                insert_text_in_dom(rt, &target, "\n")
-            } else {
-                insert_paragraph_in_dom(rt, &target)
-            }
-        }
+    let Some((_range_idx, r)) = target.range(rt) else {
+        return false;
     };
+    let start = crate::content_editable::Point {
+        node: r.start_container,
+        offset: r.start_offset,
+    };
+    let end = crate::content_editable::Point {
+        node: r.end_container,
+        offset: r.end_offset,
+    };
+    let (kind_name, insert) = match kind {
+        InsertKind::Text => ("insertText", text),
+        InsertKind::LineBreak => ("insertLineBreak", ""),
+        InsertKind::Paragraph => ("insertParagraph", ""),
+    };
+    let changed = crate::content_editable::apply_edit_range_command(
+        rt,
+        target.host,
+        kind_name,
+        insert,
+        false,
+        start,
+        end,
+    );
     if !changed {
         return false;
     }
     let host = target.host;
+    rt.doc.mark_tree_mutated(host);
+    rt.dom_mutated = true;
+    rt.view.invalidate();
     dispatch_input(rt, host, input_type, event_data, dt);
     true
 }
