@@ -10,13 +10,92 @@ pub enum FocusTrigger {
     Click,
 }
 
+/// HTML rules for parsing integers: ASCII whitespace at both ends, an
+/// optional sign, then ASCII digits up to the first non-digit character;
+/// the result must fit in `i32`.
+fn parse_html_integer(raw: &str) -> Option<i32> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0C' | b'\r') {
+        i += 1;
+    }
+    let negative = if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        let sign = bytes[i] == b'-';
+        i += 1;
+        sign
+    } else {
+        false
+    };
+    let start = i;
+    let mut value: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let signed = if negative { -value } else { value };
+    if signed < i64::from(i32::MIN) || signed > i64::from(i32::MAX) {
+        return None;
+    }
+    Some(signed as i32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabIndexState {
+    /// No `tabindex` attribute at all.
+    Absent,
+    /// Attribute parsed to an integer in the `i32` range.
+    Valid(i32),
+    /// Attribute present but did not parse as an HTML integer.
+    Invalid,
+}
+
+/// State of the `tabindex` content attribute. An invalid attribute is not
+/// the same as an absent one: it suppresses default focusability.
+pub fn tabindex_state(doc: &Document, id: NodeId) -> TabIndexState {
+    let Some(raw) = doc.as_element(id).and_then(|el| el.get_attr("tabindex")) else {
+        return TabIndexState::Absent;
+    };
+    match parse_html_integer(raw) {
+        Some(value) => TabIndexState::Valid(value),
+        None => TabIndexState::Invalid,
+    }
+}
+
 /// Parsed `tabindex` attribute value, or `None` when absent/invalid.
 pub fn tabindex_value(doc: &Document, id: NodeId) -> Option<i32> {
-    doc.as_element(id)?
-        .get_attr("tabindex")?
-        .trim()
-        .parse::<i32>()
-        .ok()
+    match tabindex_state(doc, id) {
+        TabIndexState::Valid(value) => Some(value),
+        TabIndexState::Absent | TabIndexState::Invalid => None,
+    }
+}
+
+/// HTML `tabIndex` IDL getter fallback: natively tab-focusable tags default
+/// to 0; everything else defaults to −1.
+pub fn default_tab_index(doc: &Document, id: NodeId) -> i32 {
+    let Some(el) = doc.as_element(id) else {
+        return -1;
+    };
+    if el.namespace != Namespace::Html {
+        return -1;
+    }
+    match el.tag_name.as_str() {
+        "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select"
+        | "textarea" | "summary" => 0,
+        _ => -1,
+    }
+}
+
+/// Element `tabIndex` IDL getter value.
+pub fn tab_index_property(doc: &Document, id: NodeId) -> i32 {
+    match tabindex_state(doc, id) {
+        TabIndexState::Valid(value) => value,
+        TabIndexState::Absent | TabIndexState::Invalid => default_tab_index(doc, id),
+    }
 }
 
 /// Shadow root of `id` when `id` is a shadow host that delegates focus.
@@ -48,6 +127,7 @@ pub fn is_natively_focusable(doc: &Document, id: NodeId) -> bool {
         "textarea" | "select" | "button" | "summary" => true,
         "a" => el.get_attr("href").is_some(),
         "iframe" => true,
+        "video" | "audio" => el.get_attr("controls").is_some(),
         _ => false,
     }
 }
@@ -114,9 +194,20 @@ impl<'a> FocusCtx<'a> {
             if hops > limit {
                 break;
             }
-            if let Some(style) = rt.view.styles.get(&node)
-                && (style.display == ferrum_css::Display::None || style.visibility_hidden)
-            {
+            if let Some(style) = rt.view.styles.get(&node) {
+                if style.display == ferrum_css::Display::None || style.visibility_hidden {
+                    return false;
+                }
+                if node == id
+                    && self.doc.is_slot(node)
+                    && style.display == ferrum_css::Display::Contents
+                {
+                    // The UA renders `slot` as `display: contents`; such a
+                    // slot generates no box (Chrome rejects slot.focus() and
+                    // does not treat it as a focusable area).
+                    return false;
+                }
+            } else if node == id && self.doc.is_slot(node) {
                 return false;
             }
             cur = self.doc.flat_parent(node);

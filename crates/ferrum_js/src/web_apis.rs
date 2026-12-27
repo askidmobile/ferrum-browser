@@ -3462,6 +3462,12 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             };
             nid = delegate;
         }
+        // The HTML focusing steps ignore elements that are not focusable
+        // areas; in particular a `tabindex` attribute that failed integer
+        // parsing suppresses default focusability.
+        if !crate::focus::is_focusable_area(rt, nid) {
+            return Ok(JsVal::Undefined);
+        }
         focus_dom_node(rt, nid);
         Ok(JsVal::Undefined)
     });
@@ -6684,6 +6690,9 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                 | "documentURI"
         ),
         NodeKind::Element(el) => {
+            if key == "tabIndex" {
+                return true;
+            }
             if reflected_attribute(rt, nid, key).is_some() {
                 return true;
             }
@@ -6883,6 +6892,11 @@ pub fn get_dom_node_prop(
     nid: NodeId,
     key: &str,
 ) -> Option<Result<JsVal, JsVal>> {
+    if key == "tabIndex" && rt.doc.as_element(nid).is_some() {
+        return Some(Ok(JsVal::Number(
+            crate::focus::tab_index_property(&rt.doc, nid) as f64,
+        )));
+    }
     if key == "contentEditable"
         && rt
             .doc
@@ -7724,6 +7738,17 @@ pub fn set_dom_node_prop(
 ) -> Result<bool, JsVal> {
     if let Some(result) = crate::frames::live::write(rt, nid, key, &val) {
         return result;
+    }
+    if key == "tabIndex" && rt.doc.as_element(nid).is_some() {
+        let number = rt.number_checked(&val)?;
+        let long = if number.is_finite() {
+            number.trunc().clamp(-2147483648.0, 2147483647.0) as i32
+        } else {
+            0
+        };
+        rt.doc.set_attribute(nid, "tabindex", &long.to_string());
+        rt.dom_mutated = true;
+        return Ok(true);
     }
     if key == "designMode" && matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) {
         let raw = rt.val_to_string(&val);

@@ -418,3 +418,249 @@ fn hidden_or_inert_slot_wrapper_hides_slotted_light_content() {
     p.tab(false);
     assert_eq!(active_info(&mut p), "after/-");
 }
+
+#[test]
+fn tab_order_orders_by_scopes_like_chrome_s1() {
+    // s1: a0, h{s0, s2(2), s1(1)}, b0, c3(3) -> c3, a0, s1, s2, s0, b0.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="a0" style="display:block">a</button>
+        <div id="h" style="display:block"></div>
+        <button id="b0" style="display:block">b</button>
+        <button id="c3" tabindex="3" style="display:block">c</button>
+        <script>
+            h.attachShadow({mode: 'open'}).innerHTML =
+                '<button id="s0" style="display:block">s0</button>' +
+                '<button id="s2" tabindex="2" style="display:block">s2</button>' +
+                '<button id="s1" tabindex="1" style="display:block">s1</button>';
+        </script></body>"#,
+    );
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "c3/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "a0/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/s1");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/s2");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/s0");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "b0/-");
+    // Shift+Tab reverses the same list from the first stop.
+    p.eval("document.activeElement.blur()");
+    p.tab(true);
+    assert_eq!(active_info(&mut p), "b0/-");
+    p.tab(true);
+    assert_eq!(active_info(&mut p), "h/s0");
+    p.tab(true);
+    assert_eq!(active_info(&mut p), "h/s2");
+    p.tab(true);
+    assert_eq!(active_info(&mut p), "h/s1");
+}
+
+#[test]
+fn tab_order_slot_scope_and_host_tabindex_like_chrome() {
+    // s2: h{sh0, slot <- l5(5), sh9(9)}, b0 -> sh9, sh0, l5, b0.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="h" style="display:block"><button id="l5" tabindex="5" style="display:block">l5</button></div>
+        <button id="b0" style="display:block">b</button>
+        <script>
+            const r = h.attachShadow({mode: 'open'});
+            r.innerHTML = '<button id="sh0" style="display:block">sh0</button><slot></slot><button id="sh9" tabindex="9" style="display:block">sh9</button>';
+        </script></body>"#,
+    );
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/sh9");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/sh0");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "l5/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "b0/-");
+
+    // s13: b0, h{s0, s7(7)} -> b0, s7, s0 (host tree sits where host is among zeros).
+    let mut q = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="b0" style="display:block">b</button>
+        <div id="h" style="display:block"></div>
+        <script>
+            h.attachShadow({mode: 'open'}).innerHTML =
+                '<button id="s0" style="display:block">s0</button><button id="s7" tabindex="7" style="display:block">s7</button>';
+        </script></body>"#,
+    );
+    q.tab(false);
+    assert_eq!(active_info(&mut q), "b0/-");
+    q.tab(false);
+    assert_eq!(active_info(&mut q), "h/s7");
+    q.tab(false);
+    assert_eq!(active_info(&mut q), "h/s0");
+
+    // s10: a0, h(tabindex=3, delegatesFocus){s1(1), s0}, b0, c3(3)
+    // -> s1, s0, c3, a0, b0.
+    let mut w = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="a0" style="display:block">a</button>
+        <div id="h" tabindex="3" style="display:block"></div>
+        <button id="b0" style="display:block">b</button>
+        <button id="c3" tabindex="3" style="display:block">c</button>
+        <script>
+            h.attachShadow({mode: 'open', delegatesFocus: true}).innerHTML =
+                '<button id="s1" tabindex="1" style="display:block">s1</button><button id="s0" style="display:block">s0</button>';
+        </script></body>"#,
+    );
+    w.tab(false);
+    assert_eq!(active_info(&mut w), "h/s1");
+    w.tab(false);
+    assert_eq!(active_info(&mut w), "h/s0");
+    w.tab(false);
+    assert_eq!(active_info(&mut w), "c3/-");
+    w.tab(false);
+    assert_eq!(active_info(&mut w), "a0/-");
+    w.tab(false);
+    assert_eq!(active_info(&mut w), "b0/-");
+}
+
+#[test]
+fn negative_tabindex_host_or_slot_excludes_scope_from_outside() {
+    // s16: h(tabindex=-1){s0, s1(1)} -> c3, a0, b0 (host scope skipped).
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="a0" style="display:block">a</button>
+        <div id="h" tabindex="-1" style="display:block"></div>
+        <button id="b0" style="display:block">b</button>
+        <button id="c3" tabindex="3" style="display:block">c</button>
+        <script>
+            h.attachShadow({mode: 'open'}).innerHTML =
+                '<button id="s0" style="display:block">s0</button><button id="s1" tabindex="1" style="display:block">s1</button>';
+        </script></body>"#,
+    );
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "c3/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "a0/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "b0/-");
+
+    // q6: starting inside an excluded host still navigates within it and
+    // exits after the last element.
+    let mut q = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="a0" style="display:block">a</button>
+        <div id="h" tabindex="-1" style="display:block"></div>
+        <button id="b0" style="display:block">b</button>
+        <script>
+            h.attachShadow({mode: 'open'}).innerHTML =
+                '<button id="x" style="display:block">x</button><button id="y" style="display:block">y</button>';
+        </script></body>"#,
+    );
+    q.eval("h.shadowRoot.getElementById('x').focus()");
+    assert_eq!(active_info(&mut q), "h/x");
+    q.tab(false);
+    assert_eq!(active_info(&mut q), "h/y");
+    q.tab(false);
+    assert_eq!(active_info(&mut q), "b0/-");
+    q.tab(true);
+    assert_eq!(active_info(&mut q), "h/y");
+    q.tab(true);
+    assert_eq!(active_info(&mut q), "h/x");
+    q.eval("document.getElementById('b0').focus()");
+    q.tab(true);
+    assert_eq!(active_info(&mut q), "a0/-");
+
+    // q8: slot with tabindex=-1 excludes its assigned content.
+    let mut w = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="a0" style="display:block">a</button>
+        <div id="h" style="display:block"><button id="lb" style="display:block">lb</button></div>
+        <button id="b0" style="display:block">b</button>
+        <script>
+            h.attachShadow({mode: 'open'}).innerHTML = '<slot tabindex="-1"></slot>';
+        </script></body>"#,
+    );
+    w.tab(false);
+    assert_eq!(active_info(&mut w), "a0/-");
+    w.tab(false);
+    assert_eq!(active_info(&mut w), "b0/-");
+}
+
+#[test]
+fn host_without_tabindex_places_shadow_tree_at_host_position() {
+    // s4: outer{o3(3), in{i9(9), i0}, o0}, a0, d1(1)
+    // -> d1, o3, i9, i0, o0, a0.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="outer" style="display:block"></div>
+        <button id="a0" style="display:block">a</button>
+        <button id="d1" tabindex="1" style="display:block">d1</button>
+        <script>
+            const o = outer.attachShadow({mode: 'open'});
+            o.innerHTML = '<button id="o3" tabindex="3" style="display:block">o3</button><x-in id="in"></x-in><button id="o0" style="display:block">o0</button>';
+            o.querySelector('#in').attachShadow({mode: 'open'}).innerHTML =
+                '<button id="i9" tabindex="9" style="display:block">i9</button><button id="i0" style="display:block">i0</button>';
+        </script></body>"#,
+    );
+    for expected in ["d1/-", "outer/o3", "outer/x-in", "outer/x-in", "outer/o0", "a0/-"] {
+        p.tab(false);
+        assert_eq!(active_info(&mut p), expected);
+    }
+}
+
+#[test]
+fn tabindex_parsing_and_idl_getter_follow_html_integer_rules() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="p1" tabindex="abc">x</div>
+        <div id="p2" tabindex="">x</div>
+        <div id="p3" tabindex=" 2 ">x</div>
+        <div id="p4" tabindex="+2">x</div>
+        <div id="p5" tabindex="-0">x</div>
+        <div id="p6" tabindex="2.5">x</div>
+        <div id="p7" tabindex="1e3">x</div>
+        <div id="p8" tabindex="2147483648">x</div>
+        <div id="p9" tabindex="2147483647">x</div>
+        <div id="p10" tabindex="-2147483648">x</div>
+        <div id="p11" tabindex="0b11">x</div>
+        <div id="p12" tabindex="+-1">x</div>
+        <div id="p13">x</div>
+        <div id="p14" tabindex="3.9">x</div>
+        <script>
+            document.getElementById('p13').setAttribute('tabindex', '\t\n 5 ');
+        </script></body>"#,
+    );
+    assert_eq!(
+        p.eval(
+            "['p1','p2','p3','p4','p5','p6','p7','p8','p9','p10','p11','p12','p13','p14'].map(i => document.getElementById(i).tabIndex).join(',')"
+        ),
+        "-1,-1,2,2,0,2,1,-1,2147483647,-2147483648,0,-1,5,3"
+    );
+    // Setting tabIndex reflects the stringified value into the attribute.
+    assert_eq!(
+        p.eval(
+            "var e=document.getElementById('p1'); e.tabIndex=7; e.getAttribute('tabindex') + ':' + e.tabIndex"
+        ),
+        "7:7"
+    );
+    // Invalid tabindex suppresses focusability on a non-native element.
+    assert_eq!(
+        p.eval("document.getElementById('p2').focus(); document.activeElement.tagName"),
+        "BODY"
+    );
+    // Native controls stay focusable with invalid tabindex (default 0).
+    let mut q = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="b" tabindex="abc" style="display:block">b</button>
+        <button id="c" style="display:block">c</button>
+        </body>"#,
+    );
+    assert_eq!(
+        q.eval("document.getElementById('b').tabIndex"),
+        "0",
+        "invalid tabindex on a button falls back to the native default"
+    );
+    q.tab(false);
+    assert_eq!(active_info(&mut q), "b/-");
+    q.tab(false);
+    assert_eq!(active_info(&mut q), "c/-");
+}
