@@ -488,10 +488,18 @@ impl Tab {
             entry.window_name = window_name;
         }
         if !manual {
+            let relayout = self.needs_style_and_layout || !same_entry;
             if let Some((x, y)) = scroll {
                 self.pending_fragment = None;
                 self.scroll_x = x * self.zoom;
                 self.scroll_y = y * self.zoom;
+                if relayout {
+                    // The cached layout tree still reflects the parked
+                    // viewport/theme. Defer clamping to ensure_layout_inner()
+                    // after the document is relaid out, matching normal
+                    // history restoration through `restore_scroll`.
+                    self.restore_scroll = Some((x, y));
+                }
             } else if !same_entry {
                 if let Some(fragment) = target.fragment.clone() {
                     self.apply_fragment_scroll(fragment);
@@ -499,7 +507,9 @@ impl Tab {
                     self.pending_fragment = None;
                 }
             }
-            self.clamp_scroll();
+            if !relayout {
+                self.clamp_scroll();
+            }
         }
         if !same_entry {
             self.needs_style_and_layout = true;

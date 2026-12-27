@@ -7,8 +7,11 @@ use std::time::Duration;
 
 impl JsRuntime {
     /// True when the runtime owns no background resource, active fullscreen
-    /// state, IME composition or queued observer/timeline/storage work that
-    /// would keep running (or fire) while its host Tab is parked.
+    /// state, IME composition, open IndexedDB connection or queued
+    /// observer/timeline/storage work that would keep running (or fire) while
+    /// its host Tab is parked. A live `IDBDatabase` connection is excluded
+    /// because parking stops polling it and blocks same-origin upgrades/deletes;
+    /// `db.close()` removes it from the check.
     pub fn bfcache_eligible(&self) -> bool {
         if self.pending_navigation.is_some()
             || self.pending_form.is_some()
@@ -40,6 +43,7 @@ impl JsRuntime {
             || self.video_codecs.busy()
             || self.channels.busy()
             || self.indexed.busy()
+            || self.indexed.has_open_connections()
             || self.crypto_jobs.busy()
             || self.streams.consuming()
             || !self.reads.is_empty()

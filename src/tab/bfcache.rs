@@ -1026,7 +1026,17 @@ impl Tab {
         // documented browser order, so they are queued here and dispatched
         // after the lifecycle event below.
         let pending_traversal = self.restore_bfcache_history(target_idx, park_idx);
-        self.clamp_scroll();
+        if self.needs_style_and_layout {
+            // The cached layout tree was computed for the parked viewport/theme
+            // and the document is rebuilt below. Carry the requested offset
+            // through ensure_layout_inner() so it is clamped against the rebuilt
+            // layout instead of the stale snapshot layout.
+            if self.restore_scroll.is_none() && self.pending_fragment.is_none() {
+                self.restore_scroll = Some((self.scroll_x / self.zoom, self.scroll_y / self.zoom));
+            }
+        } else {
+            self.clamp_scroll();
+        }
         if let Some(js) = &mut self.js {
             let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
             if js.scroll_pos != pos {

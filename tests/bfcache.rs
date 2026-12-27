@@ -272,6 +272,51 @@ const PAGE_CLOCK: &str = r##"<!doctype html><html><head><title>page-clock</title
 window.__clock = () => [performance.timeOrigin + performance.now(), Date.now(), performance.now()];
 </script></body></html>"##;
 
+const PAGE_IDB_OPEN: &str = r##"<!doctype html><html><head><title>page-idb-open</title></head><body>
+<div id="idb">idb</div>
+<script>
+window.sessionMark = 'idb-fresh';
+window.idbState = 'opening';
+window.idbHandle = null;
+window.hidePersisted = undefined;
+window.addEventListener('pagehide', e => { window.hidePersisted = e.persisted; });
+const req = indexedDB.open('bfcache_open_db', 1);
+req.onupgradeneeded = () => { req.result.createObjectStore('items'); };
+req.onsuccess = () => {
+  window.idbHandle = req.result;
+  window.idbState = 'open';
+};
+req.onerror = () => { window.idbState = 'error'; };
+</script></body></html>"##;
+
+const PAGE_IDB_CLOSED: &str = r##"<!doctype html><html><head><title>page-idb-closed</title></head><body>
+<div id="idb">idb-closed</div>
+<script>
+window.sessionMark = 'idb-closed-fresh';
+window.idbState = 'opening';
+window.idbHandle = null;
+window.addEventListener('pagehide', e => { window.hidePersisted = e.persisted; });
+const req = indexedDB.open('bfcache_closed_db', 1);
+req.onupgradeneeded = () => { req.result.createObjectStore('items'); };
+req.onsuccess = () => {
+  window.idbHandle = req.result;
+  window.idbState = 'open';
+  // A closed connection must not block cache admission.
+  window.idbHandle.close();
+  window.idbState = 'closed';
+};
+req.onerror = () => { window.idbState = 'error'; };
+</script></body></html>"##;
+
+const PAGE_VIEWPORT_SCROLL: &str = r##"<!doctype html><html><head><title>page-viewport-scroll</title><style>
+html,body{margin:0}body{min-height:200vh}
+</style></head><body><div id="v">viewport-scroll</div>
+<script>
+window.sessionMark = 'viewport-scroll';
+window.addEventListener('pageshow', e => { window.showPersisted = e.persisted; });
+window.addEventListener('pagehide', e => { window.hidePersisted = e.persisted; });
+</script></body></html>"##;
+
 fn data_url(html: &str) -> String {
     let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
     format!("data:text/html;charset=utf-8,{encoded}")
@@ -484,6 +529,14 @@ fn serve_connection(mut stream: TcpStream, hits: Arc<Mutex<Vec<String>>>) {
         ),
         "/push" => ("200 OK", "text/html; charset=utf-8", PAGE_PUSH.to_owned(), "no-cache"),
         "/clock" => ("200 OK", "text/html; charset=utf-8", PAGE_CLOCK.to_owned(), "no-cache"),
+        "/idb-open" => ("200 OK", "text/html; charset=utf-8", PAGE_IDB_OPEN.to_owned(), "no-cache"),
+        "/idb-closed" => ("200 OK", "text/html; charset=utf-8", PAGE_IDB_CLOSED.to_owned(), "no-cache"),
+        "/viewport-scroll" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_VIEWPORT_SCROLL.to_owned(),
+            "no-cache",
+        ),
         _ => (
             "404 Not Found",
             "text/plain; charset=utf-8",
@@ -565,6 +618,22 @@ impl Harness {
         self.pump_until(|app| app.cur_tab().title == title && !app.cur_tab().is_loading());
     }
 
+    fn wait_eval(&mut self, expression: &str, expected: &str) {
+        let start = Instant::now();
+        loop {
+            self.tick();
+            let has_js = self.app.cur_tab().js.is_some();
+            if has_js && self.eval(expression) == expected {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timeout waiting for {expression} == {expected}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn eval(&mut self, expression: &str) -> String {
         let js = self
             .app
@@ -601,6 +670,23 @@ impl Harness {
     fn scroll_by(&mut self, dy: f32) {
         let active = self.app.active_tab;
         self.app.tabs[active].scroll_by(0.0, dy);
+    }
+
+    fn resize_window(&mut self, width: u32, height: u32) {
+        self.window = PlatformWindow::new_headless(WindowConfig {
+            width,
+            height,
+            ..Default::default()
+        });
+        self.app.handle_event(
+            WindowEvent::Resized {
+                width,
+                height,
+                dpi_scale: 1.0,
+            },
+            &mut self.window,
+        );
+        self.settle();
     }
 
     fn reload_bypass_cache(&mut self) {
@@ -1923,4 +2009,118 @@ fn manual_scroll_restoration_is_respected_after_restore() {
     );
     h.settle();
     assert_eq!(h.eval("String(window.sessionMark)"), "manual-kept");
+}
+
+/// A live open `IDBDatabase` connection keeps the page out of the page cache:
+/// parking it would freeze polling and stall a same-origin upgrade/delete in
+/// the broker. Back must therefore reload the page over the network.
+#[test]
+fn open_indexeddb_connection_blocks_bfcache_admission() {
+    let fixture = Fixture::start();
+    let url_idb = format!("{}/idb-open", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_idb);
+    h.wait_title("page-idb-open");
+    h.wait_eval("window.idbState", "open");
+    h.wait_eval("document.readyState", "complete");
+    h.settle();
+    h.eval("window.sessionMark='idb-mutated';");
+    h.settle();
+    assert_eq!(fixture.hits("/idb-open"), 1);
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        0,
+        "an idle open IndexedDB connection must block cache admission"
+    );
+    assert_eq!(fixture.hits("/idb-open"), 1);
+
+    h.back();
+    h.wait_title("page-idb-open");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/idb-open"),
+        2,
+        "a page with an open IndexedDB connection must reload over the network on Back"
+    );
+    assert_eq!(h.eval("String(window.sessionMark)"), "idb-fresh");
+}
+
+#[test]
+fn closed_indexeddb_connection_allows_bfcache_admission() {
+    let fixture = Fixture::start();
+    let url_idb = format!("{}/idb-closed", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_idb);
+    h.wait_title("page-idb-closed");
+    h.wait_eval("window.idbState", "closed");
+    h.wait_eval("document.readyState", "complete");
+    h.settle();
+    h.eval("window.sessionMark='idb-closed-kept';");
+    h.settle();
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        1,
+        "a page whose IndexedDB connection was closed with db.close() must stay cacheable"
+    );
+    assert_eq!(fixture.hits("/idb-closed"), 1);
+
+    h.back();
+    h.wait_title("page-idb-closed");
+    h.settle();
+    assert_eq!(fixture.hits("/idb-closed"), 1);
+    assert_eq!(h.eval("String(window.sessionMark)"), "idb-closed-kept");
+}
+
+/// With `min-height: 200vh`, doubling the viewport height while the page is
+/// parked leaves the saved scroll offset valid after relayout. Back must
+/// restore the original `scrollY`, not clamp it to zero against the stale
+/// snapshot layout.
+#[test]
+fn restore_after_viewport_growth_keeps_saved_scroll() {
+    let fixture = Fixture::start();
+    let url_scroll = format!("{}/viewport-scroll", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_scroll);
+    h.wait_title("page-viewport-scroll");
+    h.settle();
+    let vp_h_before = h.app.cur_tab().viewport_h;
+    h.scroll_by(90.0);
+    let saved_scroll = h.app.cur_tab().scroll_y;
+    assert!(
+        saved_scroll > 30.0,
+        "fixture page did not scroll: {saved_scroll}"
+    );
+    assert!(saved_scroll < vp_h_before * 0.8, "saved scroll should stay well inside the parked layout: saved={saved_scroll} vp_h={vp_h_before}");
+
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(h.app.cur_tab().bfcache_page_count(), 1);
+
+    let win_w = 1000;
+    let win_h = h.window.size().1 + vp_h_before.round() as u32;
+    h.resize_window(win_w, win_h);
+    let vp_h_after = h.app.cur_tab().viewport_h;
+    assert!(
+        vp_h_after > vp_h_before * 1.5,
+        "viewport must grow while the page is parked: before={vp_h_before} after={vp_h_after}"
+    );
+
+    h.back();
+    h.wait_title("page-viewport-scroll");
+    h.settle();
+    assert_eq!(fixture.hits("/viewport-scroll"), 1);
+    let restored = h.app.cur_tab().scroll_y;
+    assert!(
+        (restored - saved_scroll).abs() < 2.0,
+        "restored scroll {restored} must keep the saved offset {saved_scroll} after viewport growth (vp_before={vp_h_before} vp_after={vp_h_after})"
+    );
 }

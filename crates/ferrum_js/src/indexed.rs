@@ -347,6 +347,14 @@ impl State {
     pub(crate) fn busy(&self) -> bool {
         !self.jobs.is_empty() || self.poll_due() || self.files.due()
     }
+    /// True while a live `IDBDatabase` connection is still open. A parked
+    /// realm stops polling its connections, so an open lease would stall a
+    /// same-origin upgrade or delete in the broker until the snapshot is
+    /// restored or evicted. `db.close()` flips `closed` synchronously when
+    /// no transaction is pending, so a closed connection no longer blocks.
+    pub(crate) fn has_open_connections(&self) -> bool {
+        self.connections.values().any(|c| !c.closed)
+    }
     pub(crate) fn deactivate(&mut self) {
         for (id, tx) in &mut self.transactions {
             if self.dispatch_tx != Some(*id) {
@@ -701,4 +709,74 @@ fn tick_inner(rt: &mut JsRuntime, deadline: f64, max_jobs: usize, respect_yield:
         }
     }
     files::poll(rt) || ran
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_net::{HttpClient, Url};
+    use std::time::{Duration, Instant};
+
+    fn open_database(rt: &mut JsRuntime, name: &str) -> bool {
+        let source = format!(
+            "var __db = null, __opened = false, __error = ''; \
+             var __req = indexedDB.open('{name}', 1); \
+             __req.onupgradeneeded = () => {{ __req.result.createObjectStore('s'); }}; \
+             __req.onsuccess = () => {{ __db = __req.result; __opened = true; }}; \
+             __req.onerror = () => {{ __error = String(__req.error && __req.error.name); }};"
+        );
+        rt.eval_script(&source).expect("open script");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            rt.tick_timers_and_raf();
+            let opened = rt
+                .eval_script("__opened")
+                .ok()
+                .is_some_and(|v| matches!(v, JsVal::Bool(true)));
+            if opened {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("IndexedDB open timed out");
+    }
+
+    #[test]
+    fn open_connection_blocks_bfcache_admission_until_close() {
+        let profile = crate::StorageNamespace::default();
+        let tab_storage = crate::StorageNamespace::default();
+        let base = Url::parse("https://idb-bfcache.test/").unwrap();
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html("<!doctype html><body><div id=idb></div></body>"),
+            base.clone(),
+            HttpClient::new(),
+        );
+        rt.connect_storage(&profile, &tab_storage, &base);
+        assert!(
+            rt.bfcache_eligible(),
+            "a fresh document without IndexedDB resources is eligible"
+        );
+        assert!(open_database(&mut rt, "bfcache_db"));
+        assert!(
+            rt.indexed.has_open_connections(),
+            "IDBOpenDBRequest success must leave a live connection registered"
+        );
+        assert!(
+            !rt.bfcache_eligible(),
+            "an idle open IDB connection must block cache admission"
+        );
+        rt.eval_script("__db.close();").unwrap();
+        // Let any microtask from the close settle.
+        for _ in 0..8 {
+            rt.tick_timers_and_raf();
+        }
+        assert!(
+            !rt.indexed.has_open_connections(),
+            "db.close() must drop the live connection from the eligibility check"
+        );
+        assert!(
+            rt.bfcache_eligible(),
+            "a closed IDB connection must not block cache admission"
+        );
+    }
 }
