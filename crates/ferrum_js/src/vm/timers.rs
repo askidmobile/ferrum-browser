@@ -873,16 +873,24 @@ mod loading_budget_tests {
     fn active_turn_deadline_caps_the_shared_frame_budget() {
         let mut rt = runtime();
         rt.page_visible = true;
-        let now = rt.now_ms();
-        rt.turn_deadline = Some(now + 3.0);
+        let before = rt.now_ms();
+        rt.turn_deadline = Some(before + 3.0);
         let remaining = rt.frame_budget_ms();
+        let after = rt.now_ms();
+        // The budget is the turn deadline minus a clock read taken somewhere
+        // between `before` and `after`. A loaded machine may deschedule this
+        // thread between those reads, so bound the budget by both of them
+        // instead of assuming the reads are adjacent. `deadline - now` is not
+        // exactly 3.0 even for adjacent reads: adding 3.0 to the clock value
+        // rounds, so the bounds carry a nanosecond of slack.
+        const SLACK: f64 = 1e-6;
         assert!(
-            remaining > 2.0 && remaining <= 3.0,
+            3.0 - (after - before) - SLACK <= remaining && remaining <= 3.0 + SLACK,
             "turn deadline must bound the remaining budget, got {remaining}"
         );
-        assert!(rt.frame_deadline(now) <= now + 3.0);
+        assert!(rt.frame_deadline(before) <= before + 3.0 + SLACK);
         // A spent turn deadline yields a zero budget instead of a fresh slice.
-        rt.turn_deadline = Some(now - 1.0);
+        rt.turn_deadline = Some(before - 1.0);
         assert_eq!(rt.frame_budget_ms(), 0.0);
         // Outside a host tick the interactive slice is used again.
         rt.turn_deadline = None;
