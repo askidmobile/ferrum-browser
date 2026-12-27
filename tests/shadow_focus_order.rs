@@ -1,0 +1,326 @@
+//! Sequential focus navigation (flat tree order) and `delegatesFocus`.
+use ferrum_browser::app::BrowserApp;
+use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
+use std::time::{Duration, Instant};
+
+struct Page {
+    app: BrowserApp,
+    window: PlatformWindow,
+}
+
+impl Page {
+    fn new(html: &str) -> Self {
+        let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+        let url = format!("data:text/html;charset=utf-8,{encoded}");
+        Self::open(&url)
+    }
+    fn open(url: &str) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(url));
+        let mut page = Self { app, window };
+        page.load();
+        page
+    }
+    fn load(&mut self) {
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "navigation did not settle"
+            );
+            self.app.tick(&mut self.window);
+            if self.app.needs_redraw {
+                self.app.render_and_present(&mut self.window);
+            }
+            if !self.app.cur_tab().is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn eval(&mut self, expression: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().unwrap();
+        let value = js.eval_script(expression).unwrap();
+        let result = js.val_to_string(&value);
+        self.app.tick(&mut self.window);
+        result
+    }
+    fn key(&mut self, key: Key, key_code: u32, modifiers: Modifiers) {
+        let code = match key {
+            Key::Char(c) => format!("Key{}", c.to_ascii_uppercase()),
+            _ => format!("{key:?}"),
+        };
+        self.app.handle_event(
+            WindowEvent::KeyDown {
+                key,
+                code: code.clone(),
+                key_code,
+                modifiers,
+                repeat: false,
+            },
+            &mut self.window,
+        );
+        self.app.handle_event(
+            WindowEvent::KeyUp {
+                key,
+                code,
+                key_code,
+                modifiers,
+            },
+            &mut self.window,
+        );
+        self.app.tick(&mut self.window);
+    }
+    fn tab(&mut self, shift: bool) {
+        self.key(
+            Key::Tab,
+            9,
+            Modifiers {
+                shift,
+                ..Default::default()
+            },
+        );
+    }
+    fn click_at(&mut self, x: f32, y: f32) {
+        use ferrum_platform::MouseButton;
+        let modifiers = Modifiers::default();
+        for event in [
+            WindowEvent::MouseDown {
+                button: MouseButton::Left,
+                x,
+                y,
+                modifiers,
+            },
+            WindowEvent::MouseUp {
+                button: MouseButton::Left,
+                x,
+                y,
+                modifiers,
+            },
+        ] {
+            self.app.handle_event(event, &mut self.window);
+            self.app.tick(&mut self.window);
+        }
+    }
+    /// Clicks a point inside the border box of `id` (`fx`/`fy` in 0..1).
+    fn click_node(&mut self, id: &str, fx: f32, fy: f32) {
+        let tab = self.app.cur_tab();
+        let node = tab.doc().unwrap().get_element_by_id(id).unwrap();
+        let rect = tab.layout.as_ref().unwrap().node_bounds[&node];
+        let vp = self.app.chrome_layout.webpage_viewport;
+        let x = vp.x + rect.x + rect.width * fx;
+        let y = vp.y + rect.y + rect.height * fy;
+        self.click_at(x, y);
+    }
+}
+
+/// Reports `document.activeElement` and, when it is a shadow host, the id of
+/// its `shadowRoot.activeElement`.
+fn active_info(p: &mut Page) -> String {
+    p.eval(
+        r#"(() => {
+            const a = document.activeElement;
+            const s = a && a.shadowRoot && a.shadowRoot.activeElement;
+            return (a.id || a.tagName) + '/' + (s ? (s.id || s.tagName) : '-');
+        })()"#,
+    )
+}
+
+#[test]
+fn slotted_light_content_follows_flat_tree_order() {
+    // <my-card><button id=ok>OK</button></my-card> with shadow
+    // <slot></slot><button id=close>x</button>:
+    // flat tree order is host -> slot -> ok -> close.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <my-card id="card" style="display:block;width:220px"><button id="ok" style="display:block;width:120px;height:24px">OK</button></my-card>
+        <button id="after" style="display:block;width:120px;height:24px">after</button>
+        <script>
+            const card = document.getElementById('card');
+            const root = card.attachShadow({mode: 'open'});
+            root.innerHTML = '<slot></slot><button id="close" style="display:block;width:120px;height:24px">x</button>';
+        </script></body>"#,
+    );
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "ok/-", "slotted content comes first");
+    p.tab(false);
+    assert_eq!(
+        active_info(&mut p),
+        "card/close",
+        "shadow content after the slot follows its slotted content"
+    );
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "after/-");
+}
+
+#[test]
+fn delegates_focus_host_focuses_delegate_and_is_not_a_tab_stop() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="before" style="display:block;width:120px;height:24px">before</button>
+        <div id="h" tabindex="0" style="display:block;width:220px;height:70px;padding:10px"></div>
+        <button id="after" style="display:block;width:120px;height:24px">after</button>
+        <script>
+            const h = document.getElementById('h');
+            const root = h.attachShadow({mode: 'open', delegatesFocus: true});
+            root.innerHTML = '<span id="sp">empty shadow text</span><input id="i" style="display:block;width:120px;height:24px">';
+        </script></body>"#,
+    );
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "before/-");
+    // One Tab from the previous control lands on the delegate, not on the
+    // host as a separate stop.
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/i");
+    // The next Tab leaves the host entirely; the host is not a second stop.
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "after/-");
+
+    // h.focus() focuses the focus delegate.
+    p.eval("document.getElementById('after').focus()");
+    p.eval("document.getElementById('h').focus()");
+    assert_eq!(active_info(&mut p), "h/i");
+
+    // Clicking a non-focusable shadow area focuses the focus delegate.
+    p.eval("document.activeElement.blur()");
+    assert_eq!(p.eval("document.activeElement.tagName"), "BODY");
+    p.click_node("h", 0.05, 0.12);
+    assert_eq!(active_info(&mut p), "h/i");
+}
+
+#[test]
+fn delegates_focus_without_focusable_descendant_focuses_host_itself() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="before" style="display:block;width:120px;height:24px">before</button>
+        <div id="h" tabindex="0" style="display:block;width:220px;height:60px;padding:10px"></div>
+        <button id="after" style="display:block;width:120px;height:24px">after</button>
+        <script>
+            const h = document.getElementById('h');
+            const root = h.attachShadow({mode: 'open', delegatesFocus: true});
+            root.innerHTML = '<span id="sp">only text</span>';
+        </script></body>"#,
+    );
+    // Tab: the host is the fallback stop and takes focus itself.
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "before/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "after/-");
+
+    // h.focus() focuses the host itself.
+    p.eval("document.getElementById('after').focus()");
+    p.eval("document.getElementById('h').focus()");
+    assert_eq!(active_info(&mut p), "h/-");
+
+    // Clicking the host focuses the host itself.
+    p.eval("document.activeElement.blur()");
+    p.click_node("h", 0.5, 0.5);
+    assert_eq!(active_info(&mut p), "h/-");
+}
+
+#[test]
+fn nested_delegates_focus_resolves_focus_delegate_recursively() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="outer" style="display:block;width:260px;height:80px;padding:10px"></div>
+        <script>
+            const outer = document.getElementById('outer');
+            const outerShadow = outer.attachShadow({mode: 'open', delegatesFocus: true});
+            const inner = document.createElement('div');
+            inner.id = 'inner';
+            outerShadow.appendChild(inner);
+            const innerShadow = inner.attachShadow({mode: 'open', delegatesFocus: true});
+            innerShadow.innerHTML = '<span id="text">inner text</span><input id="innerChild">';
+            const outerChild = document.createElement('input');
+            outerChild.id = 'outerChild';
+            outerShadow.appendChild(outerChild);
+            window.dom = { outer, inner, outerShadow, innerShadow, innerChild: innerShadow.getElementById('innerChild') };
+        </script></body>"#,
+    );
+    p.eval("dom.outer.focus()");
+    assert_eq!(p.eval("document.activeElement === dom.outer"), "true");
+    assert_eq!(
+        p.eval("dom.outerShadow.activeElement === dom.inner"),
+        "true",
+        "outer shadow's active element is the nested host"
+    );
+    assert_eq!(
+        p.eval("dom.innerShadow.activeElement === dom.innerChild"),
+        "true",
+        "nested delegating host resolves recursively to its focus delegate"
+    );
+
+    // With inner delegatesFocus=false, the inner shadow's focusable input is
+    // not reachable through delegation; the next focusable in the outer
+    // shadow tree wins.
+    let mut q = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="outer" style="display:block;width:260px;height:80px"></div>
+        <script>
+            const outer = document.getElementById('outer');
+            const outerShadow = outer.attachShadow({mode: 'open', delegatesFocus: true});
+            const inner = document.createElement('div');
+            outerShadow.appendChild(inner);
+            inner.attachShadow({mode: 'open', delegatesFocus: false}).innerHTML = '<input id="innerChild">';
+            const outerChild = document.createElement('input');
+            outerChild.id = 'outerChild';
+            outerShadow.appendChild(outerChild);
+            window.dom = { outer, outerShadow, outerChild };
+        </script></body>"#,
+    );
+    q.eval("dom.outer.focus()");
+    assert_eq!(q.eval("document.activeElement === dom.outer"), "true");
+    assert_eq!(
+        q.eval("dom.outerShadow.activeElement === dom.outerChild"),
+        "true"
+    );
+}
+
+#[test]
+fn positive_tabindex_inside_shadow_comes_first() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="h" style="display:block;width:220px;height:70px"></div>
+        <script>
+            const h = document.getElementById('h');
+            const root = h.attachShadow({mode: 'open', delegatesFocus: true});
+            root.innerHTML = '<input id="normal" style="display:block;height:20px"><input id="priority" tabindex="2" style="display:block;height:20px">';
+        </script></body>"#,
+    );
+    p.tab(false);
+    assert_eq!(
+        active_info(&mut p),
+        "h/priority",
+        "tabindex > 0 is ordered before default stops"
+    );
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/normal");
+}
+
+#[test]
+fn hidden_or_inert_slot_wrapper_hides_slotted_light_content() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="h"><button id="slotted" style="display:block;width:120px;height:24px">slotted</button></div>
+        <button id="after" style="display:block;width:120px;height:24px">after</button>
+        <script>
+            const h = document.getElementById('h');
+            const root = h.attachShadow({mode: 'open'});
+            root.innerHTML = '<div id="wrap" hidden><slot></slot></div><button id="inside" style="display:block;width:120px;height:24px">inside</button>';
+        </script></body>"#,
+    );
+    p.tab(false);
+    assert_eq!(
+        active_info(&mut p),
+        "inside/-",
+        "slotted content under a hidden shadow wrapper is skipped"
+    );
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "after/-");
+}

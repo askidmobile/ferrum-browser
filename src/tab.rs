@@ -4044,6 +4044,28 @@ impl Tab {
         let mut sprite_requests = Vec::new();
         let mut favicon_url: Option<Url> = None;
         let mut autofocus_node: Option<NodeId> = None;
+        // Autofocus candidates are considered in flat tree order: shadow
+        // trees participate, and a delegating shadow host resolves to its
+        // focus delegate (which may be inside its shadow root).
+        for nid in doc.flat_tree_order(doc.root()) {
+            let Some(el) = doc.as_element(nid) else {
+                continue;
+            };
+            if el.get_attr("autofocus").is_none() {
+                continue;
+            }
+            if self.js_enabled
+                && doc.flat_parent_chain(nid).iter().skip(1).any(|&a| {
+                    doc.as_element(a).is_some_and(|ae| ae.tag_name == "noscript")
+                })
+            {
+                continue;
+            }
+            if let Some(target) = ferrum_js::focus::autofocus_target_light(&doc, nid) {
+                autofocus_node = Some(target);
+                break;
+            }
+        }
 
         for (nid,scope) in doc.active_elements(self.js_enabled) {
             let Some(el) = doc.as_element(nid) else {
@@ -4202,15 +4224,6 @@ impl Tab {
                 }
                 "img" => {}
                 "input" | "textarea" => {
-                    if autofocus_node.is_none()
-                        && el.get_attr("autofocus").is_some()
-                        && el
-                            .get_attr("type")
-                            .map(|t| !t.eq_ignore_ascii_case("hidden"))
-                            .unwrap_or(true)
-                    {
-                        autofocus_node = Some(nid);
-                    }
                     if el.tag_name == "input"
                         && el
                             .get_attr("type")
@@ -4847,8 +4860,8 @@ impl Tab {
             self.interaction.focused = rt.focused_node_in_main_doc();
             true
         } else if let Some(af) = autofocus_node {
-            self.interaction.focused = Some(af);
             rt.focused_node = Some(af);
+            self.interaction.focused = rt.focused_node_in_main_doc().or(Some(af));
             false
         } else {
             false
@@ -12502,15 +12515,58 @@ impl Tab {
                                         })
                                         .or(Some(host));
                                 }
-                                std::iter::once(h.node)
-                                    .chain(js.doc.ancestors(h.node))
-                                    .find(|&n| {
-                                        js.doc.as_element(n).is_some_and(|e| {
-                                            e.get_attr("tabindex").is_some()
-                                                || (e.tag_name == "a"
-                                                    && e.get_attr("href").is_some())
-                                        })
-                                    })
+                                // Walk flat-tree ancestors (assigned slot ->
+                                // shadow root -> host) so clicks on shadow
+                                // content reach the enclosing host, and a
+                                // delegating host focuses its focus delegate.
+                                let mut cur = Some(h.node);
+                                let mut hops = 0usize;
+                                let limit = js.doc.nodes.len().saturating_add(1);
+                                while let Some(n) = cur {
+                                    hops += 1;
+                                    if hops > limit {
+                                        break;
+                                    }
+                                    if let Some(el) = js.doc.as_element(n)
+                                        && !ferrum_js::forms::disabled(&js.doc, n)
+                                    {
+                                        if ferrum_js::focus::is_delegating_host(&js.doc, n)
+                                            .is_some()
+                                        {
+                                            if let Some(delegate) =
+                                                ferrum_js::focus::focus_delegate(
+                                                    js,
+                                                    n,
+                                                    ferrum_js::focus::FocusTrigger::Click,
+                                                )
+                                            {
+                                                return Some(delegate);
+                                            }
+                                            // No focusable descendant in the
+                                            // delegating shadow root: the host
+                                            // itself is the fallback target.
+                                            return Some(n);
+                                        } else if el.get_attr("tabindex").is_some()
+                                            || matches!(
+                                                el.tag_name.as_str(),
+                                                "input"
+                                                    | "textarea"
+                                                    | "select"
+                                                    | "button"
+                                                    | "summary"
+                                            )
+                                            || (el.tag_name == "a"
+                                                && el.get_attr("href").is_some())
+                                            || ferrum_js::content_editable::is_editing_host(
+                                                js, n,
+                                            )
+                                        {
+                                            return Some(n);
+                                        }
+                                    }
+                                    cur = js.doc.flat_parent(n);
+                                }
+                                None
                             })
                         })
                     }

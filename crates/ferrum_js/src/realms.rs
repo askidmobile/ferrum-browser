@@ -3194,34 +3194,30 @@ pub(crate) fn reconcile_pending_remote_frames(rt: &mut JsRuntime, active_pending
     }
 }
 
-fn find_autofocus_node(doc: &Document, sub_doc: NodeId, skip_noscript: bool) -> Option<NodeId> {
-    for nid in doc.descendant_ids(sub_doc) {
+fn find_autofocus_node(rt: &JsRuntime, sub_doc: NodeId, skip_noscript: bool) -> Option<NodeId> {
+    let doc = &rt.doc;
+    for nid in doc.flat_tree_order(sub_doc) {
         let Some(el) = doc.as_element(nid) else {
             continue;
         };
-        if !matches!(
-            el.tag_name.as_str(),
-            "input" | "textarea" | "select" | "button"
-        ) || el.get_attr("autofocus").is_none()
-            || (el.tag_name == "input"
-                && el
-                    .get_attr("type")
-                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
-            || crate::forms::disabled(doc, nid)
-        {
+        if el.get_attr("autofocus").is_none() {
             continue;
         }
-        if doc.ancestors(nid).iter().any(|&a| {
+        if doc.flat_parent_chain(nid).iter().skip(1).any(|&a| {
             doc.as_element(a).is_some_and(|ae| {
-                ae.tag_name == "template"
-                    || (skip_noscript && ae.tag_name == "noscript")
-                    || ae.get_attr("hidden").is_some()
-                    || ae.get_attr("inert").is_some()
+                ae.tag_name == "template" || (skip_noscript && ae.tag_name == "noscript")
             })
         }) {
             continue;
         }
-        return Some(nid);
+        if crate::forms::disabled(doc, nid) || crate::focus::is_hidden_or_inert_flat(doc, nid) {
+            continue;
+        }
+        // A delegating shadow host autofocus resolves to its focus delegate;
+        // non-focusable autofocus candidates are skipped.
+        if let Some(target) = crate::focus::autofocus_target(rt, nid) {
+            return Some(target);
+        }
     }
     None
 }
@@ -3503,7 +3499,7 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         if apply_af
             && (rt.focused_node.is_none() || rt.focused_node == frame_node)
             && let Some(af) =
-                find_autofocus_node(&rt.doc, doc_root, rt.scripting_enabled && scripts_allowed)
+                find_autofocus_node(rt, doc_root, rt.scripting_enabled && scripts_allowed)
         {
             rt.focused_node = Some(af);
             rt.focus_changed = true;

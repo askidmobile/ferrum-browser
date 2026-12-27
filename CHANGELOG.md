@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### delegatesFocus и порядок Tab по flat tree
+
+- `crates/ferrum_html/src/component.rs`: добавлены `Document::flat_tree_order` (обход flat tree: хост раскрывается в shadow-детей, слот — в распределённые/fallback-узлы), `flat_parent` (slotted-узел → назначенный слот, shadow root → host), `is_in_flat_tree` (отсекает неназначенные light-узлы и fallback занятого слота) и `flat_parent_chain`.
+- `crates/ferrum_js/src/focus.rs` (новый, `pub mod focus`): хелперы focus processing model — `tabindex_value`, `is_delegating_host`, `is_hidden_or_inert_flat` (проверка `hidden`/`inert` по flat-предкам, включая обёртку слота), `is_natively_focusable`, `is_focusable_area`, `focus_delegate` (autofocus delegate → первый focusable area тени по tree order, рекурсивно через вложенные delegating-хосты; slotted-контент не рассматривается) и `autofocus_target`.
+- `crates/ferrum_js/src/web_apis.rs`: `Element.focus()` на delegating-хосте оставляет фокус на уже сфокусированном элементе его тени либо фокусирует focus delegate; при отсутствии delegate фокусируется сам host.
+- `src/tab/input.rs`: `collect_scope_focus_order` обходит flat tree (`flat_tree_order`) вместо `including_shadow` (slotted-контент идёт на позиции слота, а не после тени); delegating-хост не таб-стоп при наличии focus delegate (стопы — его focusable-потомки), при отсутствии — host как fallback-стоп; `hidden`/`inert` проверяются по flat-предкам; stable sort `tabindex > 0` сохранён.
+- `src/tab.rs`: клик по неfocusable элементу в shadow tree поднимается по flat-предкам до focus delegate delegating-хоста (или хоста, если delegate нет); начальный `autofocus` ищется в flat tree и резолвится через `autofocus_target_light` (хост с `delegatesFocus` → delegate).
+- `crates/ferrum_js/src/realms.rs`: `find_autofocus_node` обходит flat tree и использует `autofocus_target` (autofocus в shadow tree и на delegating-хосте).
+- Тесты: `tests/shadow_focus_order.rs` (flat-порядок `ok` → `close`; delegatesFocus: Tab/`.focus()`/клик фокусируют input, host не отдельный стоп; fallback на host без focusable; вложенные delegating-хосты; `tabindex="2"` в тени первым; hidden-обёртка слота скрывает slotted-контент). Прогон: координатор дополнит.
+
 ### L2-кэш обработанных ресурсов в host-процессе и host-выданные эфемерные области (T030-1)
 
 - `src/resource_cache_host.rs` (новый): L2-store обработанных ресурсов в браузерном (host) процессе, общий для всех вкладок профиля. Ключ `(scope, kind, url, variant)` общий с L1 (`resource_cache::Key`/`CacheKind`), значение — blob `Arc<[u8]>` и вид ресурса; бюджет по умолчанию 256 МиБ (`MAX_TOTAL_BYTES`), 1024 записи, до 4 Vary-вариантов, глобальное LRU-вытеснение (попадание обновляет метку давности использования, так что вытесняются давно не читавшиеся записи, а не самые старые по вставке); `lookup`/`insert` с generation-guard (эпоха очистки), `stats_for_scope`/`stats`/`memory_usage`, `clear_scope`/`clear_origin`/`clear_all`, выделитель эфемерных баз `allocate_ephemeral_scope_base(owner)`/`release_ephemeral_scopes(owner)`/`release_ephemeral_base`. `src/lib.rs`: модуль зарегистрирован (`pub mod resource_cache_host`).

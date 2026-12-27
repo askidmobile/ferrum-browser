@@ -3434,12 +3434,32 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     crate::events::methods(rt, dp);
     rt.set_native_method(dp, "focus", |rt, this, _| {
-        let Some(nid) = unwrap_dom_node(rt, &this) else {
+        let Some(mut nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Undefined);
         };
         if rt.doc.as_element(nid).is_some_and(|el| el.disabled) { return Ok(JsVal::Undefined); }
         if let Some(result) = crate::frames::live::method(rt, nid, "focus", &[]) {
             return result;
+        }
+        // Focusing a shadow host whose root delegates focus runs the
+        // focusing steps for the host: an already-focused area inside its
+        // shadow tree stays focused, otherwise the focus delegate is used.
+        // When the shadow root has no focusable descendant the host itself
+        // is the fallback target.
+        if let Some(shadow_root) = crate::focus::is_delegating_host(&rt.doc, nid) {
+            if rt
+                .focused_node
+                .is_some_and(|cur| rt.doc.inside_tree(cur, shadow_root))
+            {
+                return Ok(JsVal::Undefined);
+            }
+            if let Some(delegate) = crate::focus::focus_delegate(
+                rt,
+                nid,
+                crate::focus::FocusTrigger::Other,
+            ) {
+                nid = delegate;
+            }
         }
         focus_dom_node(rt, nid);
         Ok(JsVal::Undefined)

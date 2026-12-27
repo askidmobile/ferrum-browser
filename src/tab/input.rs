@@ -528,33 +528,6 @@ impl Tab {
         ok
     }
 
-    fn has_hidden_or_inert_ancestor(doc: &Document, id: NodeId) -> bool {
-        let mut cur = doc
-            .nodes
-            .get(id.0)
-            .and_then(|n| n.parent)
-            .or_else(|| doc.shadow(id).map(|s| s.host));
-        let mut hops = 0usize;
-        while let Some(a) = cur {
-            if doc
-                .as_element(a)
-                .is_some_and(|ae| ae.get_attr("hidden").is_some() || ae.get_attr("inert").is_some())
-            {
-                return true;
-            }
-            hops += 1;
-            if hops > doc.nodes.len() {
-                break;
-            }
-            cur = doc
-                .nodes
-                .get(a.0)
-                .and_then(|n| n.parent)
-                .or_else(|| doc.shadow(a).map(|s| s.host));
-        }
-        false
-    }
-
     fn collect_scope_focus_order(
         &mut self,
         realm: u16,
@@ -587,7 +560,10 @@ impl Tab {
             let Some(js) = self.js.as_ref() else {
                 return;
             };
-            js.doc.including_shadow(doc_root)
+            // Sequential focus navigation follows flat tree order, so a
+            // slot's distributed light nodes appear at the slot position
+            // instead of after the whole shadow subtree.
+            js.doc.flat_tree_order(doc_root)
         };
         let has_child_bounds = if realm != 0 {
             self.js
@@ -602,10 +578,7 @@ impl Tab {
                 let Some(el) = js.doc.as_element(id) else {
                     continue;
                 };
-                if el.get_attr("hidden").is_some()
-                    || el.get_attr("inert").is_some()
-                    || Self::has_hidden_or_inert_ancestor(&js.doc, id)
-                {
+                if ferrum_js::focus::is_hidden_or_inert_flat(&js.doc, id) {
                     continue;
                 }
                 let hidden_by_style_or_layout = if realm == 0 {
@@ -623,7 +596,24 @@ impl Tab {
                 if hidden_by_style_or_layout {
                     continue;
                 }
-                let index = el.get_attr("tabindex").and_then(|s| s.trim().parse::<i32>().ok());
+                let delegating = ferrum_js::focus::is_delegating_host(&js.doc, id).is_some();
+                if delegating {
+                    if ferrum_js::focus::focus_delegate(
+                        js,
+                        id,
+                        ferrum_js::focus::FocusTrigger::Other,
+                    )
+                    .is_some()
+                    {
+                        // A shadow host whose root delegates focus is not a
+                        // sequential stop; its focusable descendants (including
+                        // the first focusable, i.e. the focus delegate) are.
+                        continue;
+                    }
+                    // No focusable descendant: the host itself is the
+                    // fallback focus target and remains a sequential stop.
+                }
+                let index = ferrum_js::focus::tabindex_value(&js.doc, id);
                 if index.is_some_and(|i| i < 0) {
                     continue;
                 }
@@ -643,10 +633,12 @@ impl Tab {
                 {
                     continue;
                 }
-                let focusable = matches!(
-                    el.tag_name.as_str(),
-                    "input" | "textarea" | "button" | "select" | "summary"
-                ) || (el.tag_name == "a" && el.get_attr("href").is_some())
+                let focusable = delegating
+                    || matches!(
+                        el.tag_name.as_str(),
+                        "input" | "textarea" | "button" | "select" | "summary"
+                    )
+                    || (el.tag_name == "a" && el.get_attr("href").is_some())
                     || ferrum_js::content_editable::is_editing_host(js, id);
                 if !focusable && index.is_none() {
                     continue;

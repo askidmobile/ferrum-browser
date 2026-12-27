@@ -553,6 +553,100 @@ impl Document {
             .filter(|&n| self.as_element(n).is_some())
             .collect()
     }
+    /// Pre-order traversal of the flat tree rooted at `root`: a slot is
+    /// replaced by its distributed (or fallback) children instead of being
+    /// skipped, so slotted light nodes appear at the slot position rather
+    /// than after the shadow subtree. The root itself is the first item.
+    /// Bounded by the arena size and nesting depth so malformed links cannot
+    /// loop forever.
+    pub fn flat_tree_order(&self, root: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![(root, 0usize)];
+        let budget = self.nodes.slot_len().saturating_add(1);
+        while let Some((id, depth)) = stack.pop() {
+            if out.len() >= budget || depth > 64 || !self.contains(id) {
+                continue;
+            }
+            out.push(id);
+            if let Some(shadow) = self.shadow_root(id) {
+                // Flat tree children of a host are its shadow root's
+                // children; light children only appear through slots.
+                let kids = self.children(shadow);
+                stack.extend(kids.into_iter().rev().map(|c| (c, depth + 1)));
+                continue;
+            }
+            if self.is_slot(id) {
+                let assigned = self.assigned_nodes(id);
+                let kids = if assigned.is_empty() { self.children(id) } else { assigned };
+                stack.extend(kids.into_iter().rev().map(|c| (c, depth + 1)));
+                continue;
+            }
+            let kids = self.children(id);
+            stack.extend(kids.into_iter().rev().map(|c| (c, depth + 1)));
+        }
+        out
+    }
+    /// Flat-tree parent of `node`: slotted light children are parented by
+    /// their assigned slot, a shadow root by its host. Returns `None` for
+    /// an unassigned light child of a shadow host (it has no flat tree
+    /// parent and is therefore not rendered).
+    pub fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
+        if let Some(parent) = self.nodes.get(node.0)?.parent {
+            if self.shadow_root(parent).is_some() {
+                return self.assigned_slot(node);
+            }
+            return Some(parent);
+        }
+        self.shadow(node).map(|shadow| shadow.host)
+    }
+    /// True when `node` takes part in the flat tree: every light child of a
+    /// shadow host is assigned to a slot, and fallback content of a slot is
+    /// ignored while that slot receives assigned nodes.
+    pub fn is_in_flat_tree(&self, node: NodeId) -> bool {
+        let mut cur = node;
+        let mut hops = 0usize;
+        let limit = self.nodes.slot_len().saturating_add(1);
+        loop {
+            hops += 1;
+            if hops > limit || !self.contains(cur) {
+                return false;
+            }
+            let Some(parent) = self.nodes.get(cur.0).and_then(|n| n.parent) else {
+                if let Some(shadow) = self.shadow(cur) {
+                    cur = shadow.host;
+                    continue;
+                }
+                return true;
+            };
+            if self.shadow_root(parent).is_some() {
+                let Some(slot) = self.assigned_slot(cur) else {
+                    return false;
+                };
+                cur = slot;
+                continue;
+            }
+            if self.is_slot(parent) && !self.assigned_nodes(parent).is_empty() {
+                // Fallback children of a filled slot are not rendered.
+                return false;
+            }
+            cur = parent;
+        }
+    }
+    pub fn flat_parent_chain(&self, node: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut cur = Some(node);
+        let mut hops = 0usize;
+        let limit = self.nodes.slot_len().saturating_add(1);
+        while let Some(id) = cur {
+            hops += 1;
+            if hops > limit {
+                break;
+            }
+            out.push(id);
+            cur = self.flat_parent(id);
+        }
+        out
+    }
 }
 
 impl Document {
