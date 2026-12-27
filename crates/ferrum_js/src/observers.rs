@@ -147,11 +147,12 @@ pub struct Observer {
 
 impl Observer {
     /// Visits every DOM node this observer keeps observable: its targets, the
-    /// `IntersectionObserver` root, and the endpoints of queued entries. The
-    /// GC uses this from `JsRuntime::trace_dom_nodes` for every marked
+    /// `IntersectionObserver` root, and the nodes of queued entries. The GC
+    /// uses this from `JsRuntime::trace_dom_nodes` for every marked
     /// `LayoutObserver` instead of pinning every element while an observer
-    /// exists. A disconnected observer has neither targets nor pending
-    /// entries, so nothing is visited.
+    /// exists. A disconnected `ResizeObserver` has neither targets nor pending
+    /// entries; a disconnected `IntersectionObserver` still pins the nodes of
+    /// its queued records until `takeRecords()` or notification consumes them.
     pub(crate) fn trace_nodes(&self, mut visit: impl FnMut(NodeId)) {
         if self.targets.is_empty()
             && self.pending.is_empty()
@@ -281,23 +282,34 @@ fn remove(rt: &mut JsRuntime, this: JsVal, target: Option<NodeId>) -> Result<JsV
     let mut idle = false;
     let mut no_pending = false;
     if let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind {
+        let intersection = o.intersection.is_some();
         match target {
             None => {
-                // disconnect(): forget every observation, queued delivery and
-                // already-sampled entry so GC can reclaim the old targets.
+                // Both observers forget every observation. Only ResizeObserver
+                // drops its active (sampled, undelivered) targets here;
+                // IntersectionObserver keeps [[QueuedEntries]] so queued
+                // records stay available through takeRecords().
                 o.targets.clear();
-                o.pending.clear();
-                o.queued = false;
+                if !intersection {
+                    o.pending.clear();
+                }
             }
             Some(node) => {
                 o.targets.retain(|t| t.node != node);
-                o.pending.retain(|entry| match entry {
-                    Entry::Resize(n, _, _) | Entry::Intersection { node: n, .. } => *n != node,
-                });
+                if !intersection {
+                    o.pending.retain(|entry| match entry {
+                        Entry::Resize(n, _, _) | Entry::Intersection { node: n, .. } => *n != node,
+                    });
+                }
             }
         }
         if o.targets.is_empty() {
-            o.pending.clear();
+            // An observer without targets takes no part in layout updates.
+            // IntersectionObserver keeps its queued records for takeRecords()
+            // or notification after re-observing a target.
+            if !intersection {
+                o.pending.clear();
+            }
             o.queued = false;
             idle = true;
         } else if o.pending.is_empty() {
@@ -772,6 +784,12 @@ fn broadcast(
         if !rt.is_live_context_realm(obs_realm) {
             continue;
         }
+        if !rt.view.observers.active.contains(&id) {
+            // An earlier callback disconnected or unobserved the last target
+            // of this observer after sampling; its queued records stay for
+            // takeRecords() or a later delivery after re-observing.
+            continue;
+        }
         if !matches!(&rt.heap[id.0].kind, ObjectKind::LayoutObserver(o) if !o.pending.is_empty()) {
             continue;
         }
@@ -842,12 +860,10 @@ pub(crate) fn deliver_after_frame(rt: &mut JsRuntime) -> bool {
         };
         o.queued = false;
         if !active || o.pending.is_empty() {
-            // disconnect()/unobserve() after sampling must not deliver.
-            if !active {
-                o.pending.clear();
-            }
+            // A disconnected observer keeps its queued records for
+            // takeRecords(); an empty batch means takeRecords() consumed it.
             continue;
-        } // takeRecords() may have consumed the batch.
+        }
         let callback = o.callback;
         if rt.is_live_context_realm(realm) {
             invoke(rt, realm, id, callback, true);
@@ -1366,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_drops_pending_entries_and_delivery_without_running_callbacks() {
+    fn intersection_disconnect_preserves_queued_records_for_take_records_and_gc() {
         let mut rt = JsRuntime::new(
             ferrum_html::parse_html("<body style=\"margin:0\"></body>"),
             ferrum_net::Url::parse("https://example.test/").unwrap(),
@@ -1407,8 +1423,9 @@ mod tests {
         // The sampled pending entry pins the target while the observer is live.
         rt.collect_garbage();
         assert!(rt.doc.contains(target));
-        // disconnect clears targets, pending entries and delivery atomically.
-        rt.eval_script("__io.disconnect(); __io = null;").unwrap();
+        // disconnect() removes observations and cancels automatic delivery,
+        // but keeps [[QueuedEntries]] for takeRecords().
+        rt.eval_script("__io.disconnect();").unwrap();
         assert!(rt.view.observers.active.is_empty());
         assert!(rt.view.observers.delivery.is_empty());
         assert!(!deliver_after_frame(&mut rt));
@@ -1416,17 +1433,41 @@ mod tests {
         assert_eq!(
             rt.val_to_string(&runs),
             "0",
-            "disconnect must prevent delivery of already-sampled entries"
+            "disconnect must prevent automatic delivery of queued records"
         );
         rt.collect_garbage();
         assert!(
-            !rt.doc.contains(target),
-            "disconnect must release pending entries so GC can reclaim the target"
+            rt.doc.contains(target),
+            "queued IntersectionObserver records must pin their target until consumed"
         );
+        // takeRecords() returns the queued record and clears the queue.
+        rt.eval_script("window.__entries = __io.takeRecords().length;")
+            .unwrap();
+        let entries = rt.eval_script("window.__entries").unwrap();
+        assert_eq!(
+            rt.val_to_string(&entries),
+            "1",
+            "queued records must survive disconnect() until takeRecords()"
+        );
+        // A retained disconnected observer with an emptied queue pins nothing.
+        rt.collect_garbage();
+        assert!(
+            !rt.doc.contains(target),
+            "disconnect with an empty queue must not keep the old target alive"
+        );
+        rt.eval_script("window.__again = __io.takeRecords().length;")
+            .unwrap();
+        let again = rt.eval_script("window.__again").unwrap();
+        assert_eq!(
+            rt.val_to_string(&again),
+            "0",
+            "takeRecords() must clear the queue"
+        );
+        rt.eval_script("__io = null;").unwrap();
     }
 
     #[test]
-    fn unobserve_drops_only_that_targets_pending_entries() {
+    fn intersection_unobserve_keeps_queued_records_for_take_records() {
         let mut rt = JsRuntime::new(
             ferrum_html::parse_html(
                 r#"<!doctype html><body style="margin:0">
@@ -1452,13 +1493,294 @@ mod tests {
         )
         .unwrap();
         let _ = tick(&mut rt);
-        // Both targets were sampled into the pending batch; unobserve(a) must
-        // drop a's already-recorded entry before the queued delivery runs.
+        // Both targets were sampled into the queued batch. IntersectionObserver
+        // unobserve() removes only the registration; already queued records for
+        // that target and the other target remain available to takeRecords().
+        rt.eval_script(
+            r#"
+            __io.unobserve(document.getElementById('a'));
+            window.__taken = __io.takeRecords().map(e => e.target.id).join(',');
+            window.__empty = __io.takeRecords().length;
+            "#,
+        )
+        .unwrap();
+        let taken = rt.eval_script("window.__taken").unwrap();
+        assert_eq!(
+            rt.val_to_string(&taken),
+            "a,b",
+            "unobserve() must not drop already queued IntersectionObserver records"
+        );
+        let empty = rt.eval_script("window.__empty").unwrap();
+        assert_eq!(rt.val_to_string(&empty), "0", "takeRecords() must clear the queue");
+        assert_eq!(
+            rt.view.observers.active.len(),
+            1,
+            "the observer still observes b"
+        );
+        assert!(!deliver_after_frame(&mut rt));
+        assert!(rt.view.observers.delivery.is_empty());
+        let seen = rt.eval_script("window.__seen.join(',')").unwrap();
+        assert_eq!(
+            rt.val_to_string(&seen),
+            "",
+            "records consumed by takeRecords() must not be delivered again"
+        );
+    }
+
+    #[test]
+    fn intersection_disconnect_inside_callback_keeps_records_without_delivery() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body style="margin:0">
+                <div id="a" style="width:40px;height:10px"></div>
+                <div id="b" style="width:40px;height:10px"></div>
+                <div id="x" style="width:40px;height:10px"></div>
+                </body>"#,
+            ),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        publish_layout(&mut rt);
+        rt.eval_script(
+            r#"
+            window.__seen = [];
+            window.__driverRuns = 0;
+            globalThis.__io = null;
+            window.__driver = new IntersectionObserver(() => {
+                window.__driverRuns++;
+                __io.disconnect();
+            });
+            __driver.observe(document.getElementById('x'));
+            globalThis.__io = new IntersectionObserver(es => {
+                for (const e of es) window.__seen.push(e.target.id);
+            });
+            __io.observe(document.getElementById('a'));
+            __io.observe(document.getElementById('b'));
+            "#,
+        )
+        .unwrap();
+        // The driver callback runs after both observers sampled their entries
+        // at the same depth, and before __io's callback: disconnect() keeps
+        // the queued records for takeRecords() without delivering them.
+        let _ = tick(&mut rt);
+        let driver_runs = rt.eval_script("window.__driverRuns").unwrap();
+        assert_eq!(
+            rt.val_to_string(&driver_runs),
+            "1",
+            "the driver callback must run before the disconnected observer"
+        );
+        let seen = rt.eval_script("window.__seen.join(',')").unwrap();
+        assert_eq!(
+            rt.val_to_string(&seen),
+            "",
+            "a callback disconnect after sampling must prevent automatic delivery"
+        );
+        assert!(rt.view.observers.delivery.is_empty());
+        let taken = rt
+            .eval_script("__io.takeRecords().map(e => e.target.id).join(',')")
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&taken),
+            "a,b",
+            "records sampled before the callback disconnect must survive for takeRecords()"
+        );
+        assert_eq!(
+            rt.view.observers.active.len(),
+            1,
+            "the disconnected observer must leave layout updates"
+        );
+        let x = rt.doc.get_element_by_id("x").unwrap();
+        let remaining_id = rt.view.observers.active[0];
+        match &rt.heap[remaining_id.0].kind {
+            ObjectKind::LayoutObserver(o) => {
+                assert!(
+                    o.targets.iter().any(|t| t.node == x),
+                    "only the still-observing driver remains active"
+                );
+            }
+            _ => panic!("observer object has wrong kind"),
+        }
+        assert!(!deliver_after_frame(&mut rt));
+        assert!(rt.view.observers.delivery.is_empty());
+    }
+
+    #[test]
+    fn intersection_queued_records_deliver_with_new_entries_after_observe() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body style="margin:0">
+                <div id="a" style="width:40px;height:10px"></div>
+                <div id="b" style="width:40px;height:10px"></div>
+                </body>"#,
+            ),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        publish_layout(&mut rt);
+        rt.use_post_frame_intersections();
+        rt.eval_script(
+            r#"
+            window.__seen = [];
+            globalThis.__io = new IntersectionObserver(es => {
+                for (const e of es) window.__seen.push(e.target.id);
+            });
+            __io.observe(document.getElementById('a'));
+            "#,
+        )
+        .unwrap();
+        let _ = tick(&mut rt);
+        assert_eq!(rt.view.observers.delivery.len(), 1);
+        // Removing the last target takes the observer out of layout updates
+        // but keeps its queued record.
         rt.eval_script("__io.unobserve(document.getElementById('a'));")
             .unwrap();
+        assert!(rt.view.observers.active.is_empty());
+        assert!(rt.view.observers.delivery.is_empty());
+        assert!(!deliver_after_frame(&mut rt));
+        rt.eval_script("__io.observe(document.getElementById('b'));")
+            .unwrap();
+        assert_eq!(rt.view.observers.active.len(), 1);
+        let _ = tick(&mut rt);
         assert!(deliver_after_frame(&mut rt));
-        let seen_val = rt.eval_script("window.__seen.join(',')").unwrap();
-        let seen = rt.val_to_string(&seen_val);
-        assert_eq!(seen, "b", "only the still-observed target may deliver");
+        let seen = rt.eval_script("window.__seen.join(',')").unwrap();
+        assert_eq!(
+            rt.val_to_string(&seen),
+            "a,b",
+            "a queued record from before unobserve() must be delivered with the new target's entry"
+        );
+
+        // The same delivery happens after disconnect(): an already queued
+        // record survives and joins a newly sampled entry after re-observing.
+        rt.scroll_pos = (0.0, 100.0);
+        rt.view_changed();
+        let _ = tick(&mut rt);
+        assert_eq!(rt.view.observers.delivery.len(), 1);
+        rt.eval_script("__io.disconnect();").unwrap();
+        assert!(rt.view.observers.active.is_empty());
+        assert!(rt.view.observers.delivery.is_empty());
+        rt.scroll_pos = (0.0, 0.0);
+        rt.view_changed();
+        rt.eval_script("__io.observe(document.getElementById('a'));")
+            .unwrap();
+        assert_eq!(rt.view.observers.active.len(), 1);
+        let _ = tick(&mut rt);
+        assert!(deliver_after_frame(&mut rt));
+        let seen = rt.eval_script("window.__seen.join(',')").unwrap();
+        assert_eq!(
+            rt.val_to_string(&seen),
+            "a,b,b,a",
+            "a queued record from before disconnect() must be delivered with the new target's entry"
+        );
+        assert!(!deliver_after_frame(&mut rt));
+        assert!(rt.view.observers.delivery.is_empty());
+        assert!(!tick(&mut rt), "the queue must not be left scheduled");
+    }
+
+    #[test]
+    fn resize_unobserve_drops_only_that_targets_pending_entries() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body style="margin:0">
+                <div id="a" style="width:40px;height:10px"></div>
+                <div id="b" style="width:40px;height:10px"></div>
+                <div id="x" style="width:40px;height:10px"></div>
+                </body>"#,
+            ),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        publish_layout(&mut rt);
+        rt.eval_script(
+            r#"
+            window.__seen = [];
+            globalThis.__driver = new ResizeObserver(() => {
+                __ro.unobserve(document.getElementById('a'));
+            });
+            __driver.observe(document.getElementById('x'));
+            globalThis.__ro = new ResizeObserver(es => {
+                for (const e of es) window.__seen.push(e.target.id);
+            });
+            __ro.observe(document.getElementById('a'));
+            __ro.observe(document.getElementById('b'));
+            "#,
+        )
+        .unwrap();
+        // The driver callback runs after both observers have sampled their
+        // entries but before __ro's callback: unobserve(a) drops only a's
+        // already-sampled active entry, leaving b's entry to deliver. A hidden
+        // page lifts the frame budget so the second callback is not deferred.
+        rt.page_visible = false;
+        let _ = tick_with_budget(&mut rt, None);
+        let seen = rt.eval_script("window.__seen.join(',')").unwrap();
+        assert_eq!(
+            rt.val_to_string(&seen),
+            "b",
+            "only the still-observed target may deliver"
+        );
+    }
+
+    #[test]
+    fn resize_disconnect_clears_pending_entries_and_observations_without_callbacks() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body style="margin:0">
+                <div id="a" style="width:40px;height:10px"></div>
+                <div id="b" style="width:40px;height:10px"></div>
+                <div id="x" style="width:40px;height:10px"></div>
+                </body>"#,
+            ),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        publish_layout(&mut rt);
+        rt.eval_script(
+            r#"
+            window.__seen = [];
+            globalThis.__driver = new ResizeObserver(() => {
+                __ro.disconnect();
+            });
+            __driver.observe(document.getElementById('x'));
+            globalThis.__ro = new ResizeObserver(es => {
+                for (const e of es) window.__seen.push(e.target.id);
+            });
+            __ro.observe(document.getElementById('a'));
+            __ro.observe(document.getElementById('b'));
+            "#,
+        )
+        .unwrap();
+        let a = rt.doc.get_element_by_id("a").unwrap();
+        let ro_id = rt
+            .view
+            .observers
+            .active
+            .iter()
+            .copied()
+            .find(|id| {
+                matches!(&rt.heap[id.0].kind, ObjectKind::LayoutObserver(o)
+                    if o.targets.iter().any(|t| t.node == a))
+            })
+            .expect("the second ResizeObserver must be active");
+        // The driver callback runs after __ro sampled a and b but before its
+        // callback: disconnect() drops its targets and already-sampled active
+        // entries, so the callback never runs.
+        rt.page_visible = false;
+        let _ = tick_with_budget(&mut rt, None);
+        let seen = rt.eval_script("window.__seen.join(',')").unwrap();
+        assert_eq!(rt.val_to_string(&seen), "");
+        assert!(!rt.view.observers.active.contains(&ro_id));
+        assert_eq!(rt.view.observers.active.len(), 1);
+        assert!(rt.view.observers.delivery.is_empty());
+        match &rt.heap[ro_id.0].kind {
+            ObjectKind::LayoutObserver(o) => {
+                assert!(o.targets.is_empty());
+                assert!(o.pending.is_empty());
+                assert!(!o.queued);
+            }
+            _ => panic!("observer object has wrong kind"),
+        }
     }
 }
