@@ -361,6 +361,13 @@ impl PermissionsPolicy {
         let mut features: HashSet<String> = HashSet::new();
         features.insert(String::from("fullscreen"));
         features.insert(String::from("cross-origin-isolated"));
+        // Clipboard features participate in policy inheritance only so an
+        // ancestor denial propagates as defense in depth. They never delegate
+        // clipboard access into a frame: the page-visible clipboard API is
+        // top-level-only (`web_apis/clipboard.rs`), so iframe calls fail closed
+        // even when their computed policy allows the feature.
+        features.insert(String::from("clipboard-read"));
+        features.insert(String::from("clipboard-write"));
         for k in parent.directives.keys() {
             features.insert(k.clone());
         }
@@ -454,11 +461,12 @@ fn allow_tokens_match(
     })
 }
 
-/// Evaluates whether an `iframe`'s `allow` / `allowfullscreen` attributes permit
-/// `feature` for a same-origin child document at `self_origin`.
+/// Evaluates whether an `iframe`'s `allow` attribute permits `feature` for a
+/// same-origin child document at `self_origin`. The in-heap iframe chain only
+/// evaluates `allow`; `allowfullscreen` is handled by `inherit_for_iframe`
+/// when embedding a host-managed child `Tab`.
 pub(crate) fn iframe_attr_allows_same_origin(
     allow_attr: Option<&str>,
-    allow_fullscreen: bool,
     feature: &str,
     self_origin: &str,
 ) -> bool {
@@ -468,7 +476,6 @@ pub(crate) fn iframe_attr_allows_same_origin(
             return allow_tokens_match(tokens, self_origin, Some(self_origin), self_origin);
         }
     }
-    let _ = allow_fullscreen;
     true
 }
 
@@ -478,6 +485,11 @@ pub(crate) struct State {
     allowed: bool,
     activated: bool,
     gesture: Option<Instant>,
+    /// Monotonic counter bumped every time transient activation is granted or
+    /// consumed. A clipboard write captures it before dispatch and requires it
+    /// to stay unchanged afterwards, so any handler that spends activation
+    /// (fullscreen, popup, navigation) invalidates the captured grant.
+    activation_serial: u64,
     pub(crate) active_stack: Vec<NodeId>,
     pub(crate) completions: Vec<(ObjId, Option<NodeId>)>,
     pending: Vec<(&'static str, NodeId)>,
@@ -488,6 +500,7 @@ impl Default for State {
             allowed: true,
             activated: false,
             gesture: None,
+            activation_serial: 0,
             active_stack: Vec::new(),
             completions: Vec::new(),
             pending: Vec::new(),
@@ -518,13 +531,22 @@ impl State {
     pub(crate) fn note(&mut self) {
         self.activated = true;
         self.gesture = Some(Instant::now());
+        self.activation_serial = self.activation_serial.wrapping_add(1);
     }
     pub(crate) fn transient(&self) -> bool {
         self.gesture
             .is_some_and(|then| then.elapsed() < Duration::from_secs(5))
     }
     pub(crate) fn consume_transient(&mut self) {
+        if self.gesture.is_some() {
+            self.activation_serial = self.activation_serial.wrapping_add(1);
+        }
         self.gesture = None;
+    }
+    /// Version of the current transient activation. `None` when activation is
+    /// absent or exhausted.
+    pub(crate) fn activation_version(&self) -> Option<u64> {
+        self.transient().then_some(self.activation_serial)
     }
     fn event(&mut self, name: &'static str, node: NodeId) {
         if self.pending.len() < 512 {
@@ -664,7 +686,7 @@ impl JsRuntime {
         self.fullscreen.consume_transient();
     }
     pub fn leave_fullscreen(&mut self) {
-        self.fullscreen.gesture = None;
+        self.fullscreen.consume_transient();
         if let Some(node) = self.fullscreen.active_stack.last().copied() {
             let chain = ancestor_chain_nodes(self, node);
             self.fullscreen.active_stack.clear();
@@ -807,7 +829,7 @@ fn request(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
         rt.fullscreen.event("fullscreenerror", node);
         return denied(rt);
     }
-    rt.fullscreen.gesture = None;
+    rt.fullscreen.consume_transient();
     if rt.fullscreen.active_stack.last().copied() != Some(node) {
         rt.fullscreen.active_stack.retain(|&n| n != node);
         rt.fullscreen.active_stack.push(node);
