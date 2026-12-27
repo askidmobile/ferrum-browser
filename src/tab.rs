@@ -971,6 +971,11 @@ pub struct Tab {
     pub http: HttpClient,
     /// Profile-scoped key for the shared processed-resource cache.
     resource_cache_scope: u64,
+    /// Ephemeral descendant scopes reported by this tab's renderer thread.
+    /// A UI shell has no iframe tree of its own; sandboxed iframes live in
+    /// the renderer's `Tab`, so the renderer reports their scopes for the
+    /// shell's tab-close and last-tab cleanup.
+    worker_cache_scopes: Vec<u64>,
     tx: Sender<NetWorkerMsg>,
     rx: Receiver<NetWorkerMsg>,
     loading: Arc<()>,
@@ -1372,9 +1377,60 @@ impl Tab {
     /// cache scope to `out`.
     pub(crate) fn collect_cache_scopes(&self, out: &mut Vec<u64>) {
         out.push(self.resource_cache_scope);
+        out.extend_from_slice(&self.worker_cache_scopes);
         for child in self.frames.child_tabs() {
             child.collect_cache_scopes(out);
         }
+    }
+
+    /// Appends the ephemeral scopes owned by this tab's descendant frame
+    /// tree (including the tab's own scope when it is an opaque context).
+    /// A renderer reports this list to the UI shell for tab-close cleanup.
+    pub(crate) fn ephemeral_cache_scopes(&self) -> Vec<u64> {
+        // Fast path for the common page with no sandboxed frames: skip the
+        // allocation on every rendered frame.
+        if !crate::resource_cache::is_ephemeral_scope(self.resource_cache_scope)
+            && self.frames.child_tabs().next().is_none()
+        {
+            return Vec::new();
+        }
+        let mut all = Vec::new();
+        self.collect_cache_scopes(&mut all);
+        let mut out: Vec<u64> = all
+            .into_iter()
+            .filter(|&scope| crate::resource_cache::is_ephemeral_scope(scope))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Replaces the ephemeral scopes reported by this tab's background
+    /// renderer. Scopes no longer referenced by any tab of this tree are
+    /// released immediately.
+    pub(crate) fn replace_worker_cache_scopes(&mut self, scopes: Vec<u64>) {
+        let mut next: Vec<u64> = scopes
+            .into_iter()
+            .filter(|&scope| crate::resource_cache::is_ephemeral_scope(scope))
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        let retired = std::mem::replace(&mut self.worker_cache_scopes, next);
+        if retired.is_empty() {
+            return;
+        }
+        let mut live = Vec::new();
+        self.collect_cache_scopes(&mut live);
+        crate::resource_cache::release_ephemeral_scopes(&retired, &live);
+    }
+
+    /// Releases the ephemeral scopes of this tab and all descendants when
+    /// its renderer thread is torn down (the renderer owns the actual frame
+    /// tree of a worker tab).
+    pub(crate) fn release_ephemeral_cache_scopes(&self) {
+        let mut scopes = Vec::new();
+        self.collect_cache_scopes(&mut scopes);
+        crate::resource_cache::release_ephemeral_scopes(&scopes, &[]);
     }
 
     /// Releases ephemeral scopes of dropped child tabs that no surviving tab
@@ -1605,6 +1661,7 @@ impl Tab {
             restore_scroll: None,
             http,
             resource_cache_scope,
+            worker_cache_scopes: Vec::new(),
             tx,
             rx,
             loading: Arc::new(()),

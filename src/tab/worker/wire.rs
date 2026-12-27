@@ -227,7 +227,8 @@ wire_fields!(Status {
     dirty_pixels_pct,
     telemetry_seq,
     renderer_epoch,
-    window_name
+    window_name,
+    cache_scopes
 });
 wire_fields!(NetLogEntry {
     id,
@@ -480,7 +481,11 @@ impl Update {
             && (!(0.1..=10.0).contains(&s.zoom)
                 || s.title.len() > 16384
                 || s.matches > u32::MAX as usize
-                || s.active_match.is_some_and(|i| i >= s.matches))
+                || s.active_match.is_some_and(|i| i >= s.matches)
+                || s.cache_scopes.len() > 64
+                || s.cache_scopes
+                    .iter()
+                    .any(|&scope| !crate::resource_cache::is_ephemeral_scope(scope)))
         {
             return Err(ipc::invalid());
         }

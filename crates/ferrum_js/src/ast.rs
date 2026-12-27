@@ -1428,7 +1428,9 @@ pub(crate) fn for_parts_may_capture<'a>(
 //
 // One `ColdCloneCtx` spans a whole `PreParsedScript::cold_clone()` so every
 // function of one script shares one fresh `ScriptOrigin` (and its single lazy
-// line table), mirroring parser-time origin sharing.
+// line table), mirroring parser-time origin sharing. Tagged-template parts get
+// a fresh allocation per clone so runtime template-object identity stays tied
+// to one parse site.
 
 /// Fresh-origin memo shared by one cold clone.
 pub(crate) struct ColdCloneCtx {
@@ -1610,8 +1612,18 @@ impl ColdCloneCtx {
                 }
             }
             JsExpr::TaggedTemplate(template) => {
+                // Template identity in a runtime is keyed by the `TemplateParts`
+                // allocation address (`JsRuntime::template_object`), and belongs
+                // to the parse site. A cold clone is an independent parse site
+                // for its runtime, so allocate fresh parts rather than share the
+                // cached artifact's `Arc` (otherwise two separately loaded
+                // copies of one script would observe a single template object).
+                let parts = Arc::new(TemplateParts {
+                    cooked: template.parts.cooked.clone(),
+                    raw: template.parts.raw.clone(),
+                });
                 tasks.push(Task::Build(Build::TaggedTemplate {
-                    parts: Arc::clone(&template.parts),
+                    parts,
                     pos: template.pos,
                     count: template.exprs.len(),
                 }));

@@ -803,6 +803,7 @@ fn paint(
     let mut scratch = Vec::new();
     let mut last_ack = None;
     let mut reported = (0, 0);
+    let mut last_cache_scopes = renderer.tab.ephemeral_cache_scopes();
     let mut motion = motion::MotionPump::default();
     let mut held_for_input = false;
     while let Some(work) = pipe.work() {
@@ -868,7 +869,19 @@ fn paint(
                 continue;
             }
             held_for_input = false;
-            std::mem::take(&mut state.output)
+            let mut out = std::mem::take(&mut state.output);
+            // A sandboxed iframe can appear or disappear without a paint or
+            // loading change; publish its ephemeral cache scopes so the UI
+            // shell can release them when the tab closes.
+            let cache_scopes = renderer.tab.ephemeral_cache_scopes();
+            if cache_scopes != last_cache_scopes
+                || out.status.as_ref().is_some_and(|s| s.cache_scopes != cache_scopes)
+            {
+                last_cache_scopes = cache_scopes;
+                let status = out.status.get_or_insert_with(|| Status::new(&renderer.tab));
+                status.cache_scopes = last_cache_scopes.clone();
+            }
+            out
         };
         // A page repaint needs UI pixels, but not another copy of the NV12
         // planes if the direct pump already filled the same hole.

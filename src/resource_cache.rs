@@ -1641,6 +1641,117 @@ mod tests {
     }
 
     #[test]
+    fn cold_cloned_scripts_get_distinct_tagged_template_sites() {
+        let _guard = exclusive();
+        let scope = 900_140;
+        let source = br#"
+            globalThis.__templateSeen = globalThis.__templateSeen || [];
+            function __tag(strings) { __templateSeen.push(strings); return strings; }
+            function __useTemplate() { return __tag`a${1}b`; }
+            __useTemplate();
+        "#;
+        let resp = http_response(
+            "https://cache.test/template.js",
+            "application/javascript",
+            source,
+            false,
+        );
+        let generation = scope_generation(scope);
+        let first = parse_script_response(&resp, scope, generation, true).unwrap();
+        let second = parse_script_response(&resp, scope, generation, true).unwrap();
+        assert_eq!(stats_for_scope(scope).script_hits, 1);
+
+        fn template_parts(
+            stmts: &[ferrum_js::ast::JsStmt],
+            out: &mut Vec<std::sync::Arc<ferrum_js::ast::TemplateParts>>,
+        ) {
+            for stmt in stmts {
+                match stmt {
+                    ferrum_js::ast::JsStmt::Expr(ferrum_js::ast::JsExpr::TaggedTemplate(tt))
+                    | ferrum_js::ast::JsStmt::Return(Some(
+                        ferrum_js::ast::JsExpr::TaggedTemplate(tt),
+                    )) => {
+                        out.push(std::sync::Arc::clone(&tt.parts));
+                    }
+                    ferrum_js::ast::JsStmt::FuncDecl(func) => template_parts(&func.body, out),
+                    ferrum_js::ast::JsStmt::Block(list) => template_parts(list, out),
+                    _ => {}
+                }
+            }
+        }
+        // Keep both parts allocations alive so the runtime cannot reuse the
+        // first allocation's address for the second parse site.
+        let mut first_parts = Vec::new();
+        template_parts(first.stmts(), &mut first_parts);
+        let mut second_parts = Vec::new();
+        template_parts(second.stmts(), &mut second_parts);
+        assert_eq!(first_parts.len(), 1);
+        assert_eq!(second_parts.len(), 1);
+        assert!(
+            !std::sync::Arc::ptr_eq(&first_parts[0], &second_parts[0]),
+            "a cached cold clone must not share the original's TemplateParts"
+        );
+
+        let mut rt = ferrum_js::JsRuntime::new(
+            ferrum_html::parse_html("<!doctype html><body></body>"),
+            Url::parse("https://cache.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.eval_pre_parsed(first).unwrap();
+        let value = |rt: &mut ferrum_js::JsRuntime, expr: &str| {
+            let value = rt.eval_script(expr).unwrap();
+            rt.val_to_string(&value)
+        };
+        assert_eq!(value(&mut rt, "String(__templateSeen.length)"), "1");
+        // A second load of the same cached script is a separate parse site:
+        // it must receive its own template object, not the first load's.
+        rt.eval_pre_parsed(second).unwrap();
+        assert_eq!(value(&mut rt, "String(__templateSeen.length)"), "2");
+        assert_eq!(
+            value(&mut rt, "String(__templateSeen[1] === __templateSeen[0])"),
+            "false",
+            "separate cold clones must not share a template object"
+        );
+        // Re-entering the second parse site keeps its own template object.
+        assert_eq!(
+            value(&mut rt, "String(__useTemplate() === __templateSeen[1])"),
+            "true"
+        );
+        assert_eq!(value(&mut rt, "String(__templateSeen.length)"), "3");
+        assert_eq!(
+            value(&mut rt, "String(__templateSeen[2] === __templateSeen[0])"),
+            "false"
+        );
+        drop(first_parts);
+        drop(second_parts);
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn generation_guard_drops_late_style_after_clear_origin() {
+        let _guard = exclusive();
+        let scope = 900_141;
+        let css = "body{color:red}";
+        let url = "https://a.example.com/site.css";
+        let digest = content_digest(css.as_bytes());
+        let variant = variant_tag(&digest, css.len());
+        let sheet = ferrum_css::parse_stylesheet(css);
+        let stale = scope_generation(scope);
+        let site = SiteDataScope::site(&Url::parse("https://a.example.com/").unwrap()).unwrap();
+        clear_origin(scope, &site);
+        // The style parse captured `stale` before a site-data clear; it must
+        // not repopulate the cleared scope.
+        store_style(scope, stale, url, variant, digest, css.len(), &sheet);
+        assert_eq!(stats_for_scope(scope).entries, 0);
+        assert!(lookup_style(scope, url, variant, &digest, css.len()).is_none());
+        let fresh = scope_generation(scope);
+        store_style(scope, fresh, url, variant, digest, css.len(), &sheet);
+        assert_eq!(stats_for_scope(scope).entries, 1);
+        assert!(lookup_style(scope, url, variant, &digest, css.len()).is_some());
+        clear_scope(scope);
+    }
+
+    #[test]
     fn cacheable_false_skips_lookup_and_store() {
         let _guard = exclusive();
         let scope = 900_123;

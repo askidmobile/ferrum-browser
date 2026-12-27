@@ -3084,6 +3084,51 @@ mod tests {
     }
 
     #[test]
+    fn cold_clone_allocates_fresh_tagged_template_parts() {
+        // Runtime template-object identity is keyed by the parse site's
+        // `TemplateParts` allocation, so each cold clone must own distinct
+        // parts instead of sharing the cached AST's `Arc`.
+        let source = "tag`top${1}`;\nfunction wrap() { return tag`inner${2}`; }\nwrap();\n";
+        let original = pre_parse_script(source).expect("parse tagged templates");
+        let first = original.cold_clone();
+        let second = original.cold_clone();
+
+        fn parts<'a>(stmts: &'a [JsStmt], out: &mut Vec<&'a Arc<TemplateParts>>) {
+            for stmt in stmts {
+                match stmt {
+                    JsStmt::Expr(JsExpr::TaggedTemplate(tt))
+                    | JsStmt::Return(Some(JsExpr::TaggedTemplate(tt))) => out.push(&tt.parts),
+                    JsStmt::FuncDecl(func) => parts(&func.body, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut original_parts = Vec::new();
+        parts(original.stmts(), &mut original_parts);
+        let mut first_parts = Vec::new();
+        parts(first.stmts(), &mut first_parts);
+        let mut second_parts = Vec::new();
+        parts(second.stmts(), &mut second_parts);
+        assert_eq!(original_parts.len(), 2);
+        assert_eq!(first_parts.len(), 2);
+        assert_eq!(second_parts.len(), 2);
+        for index in 0..2 {
+            assert_eq!(first_parts[index].raw, original_parts[index].raw);
+            assert_eq!(first_parts[index].cooked, original_parts[index].cooked);
+            assert!(
+                !Arc::ptr_eq(first_parts[index], original_parts[index]),
+                "cold_clone must not reuse the original tagged-template parts"
+            );
+            assert!(
+                !Arc::ptr_eq(first_parts[index], second_parts[index]),
+                "two cold clones must own separate tagged-template parts"
+            );
+        }
+        assert!(!Arc::ptr_eq(first_parts[0], first_parts[1]));
+    }
+
+    #[test]
     fn ast_bytes_sums_source_text_and_ast() {
         let source = "function add(a, b) { return a + b; } var total = add(1, 2);";
         let parsed = pre_parse_script(source).expect("parse");
