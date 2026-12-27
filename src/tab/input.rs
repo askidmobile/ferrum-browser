@@ -100,6 +100,338 @@ pub(super) fn move_focus(js: &mut JsRuntime, next: Option<NodeId>, edited: &mut 
     }
 }
 
+#[derive(Clone, Copy)]
+enum NavOwnerKind {
+    Host,
+    Slot,
+    Frame(u16),
+}
+
+#[derive(Clone, Copy)]
+enum NavEntryKind {
+    Control(NodeId),
+    Host {
+        node: NodeId,
+        child: usize,
+        emit_self: bool,
+    },
+    Slot {
+        child: usize,
+    },
+    Frame {
+        node: NodeId,
+        child: usize,
+    },
+}
+
+struct NavEntry {
+    kind: NavEntryKind,
+    tabindex: Option<i32>,
+    order: usize,
+}
+
+struct NavScope {
+    entries: Vec<NavEntry>,
+    parent: Option<usize>,
+    owner_order: usize,
+    owner_entry: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopRole {
+    Control,
+    OwnerSelf,
+}
+
+#[derive(Default)]
+struct FocusNav {
+    scopes: Vec<NavScope>,
+    root: usize,
+    node_scope: HashMap<NodeId, (usize, usize)>,
+    stop_role: HashMap<NodeId, (usize, usize, StopRole)>,
+    frame_scopes: HashMap<NodeId, usize>,
+}
+
+enum PendingNavKind {
+    Control(NodeId),
+    Owner {
+        node: NodeId,
+        kind: NavOwnerKind,
+        emit_self: bool,
+        excluded: bool,
+    },
+}
+
+struct PendingNav {
+    order: usize,
+    tabindex: Option<i32>,
+    kind: PendingNavKind,
+}
+
+fn push_empty_nav_scope(nav: &mut FocusNav, parent: Option<(usize, usize)>) -> usize {
+    let (parent_scope, owner_order) = match parent {
+        Some((scope, order)) => (Some(scope), order),
+        None => (None, 0),
+    };
+    let idx = nav.scopes.len();
+    nav.scopes.push(NavScope {
+        entries: Vec::new(),
+        parent: parent_scope,
+        owner_order,
+        owner_entry: None,
+    });
+    idx
+}
+
+impl FocusNav {
+    fn first_stop_in_scope(&self, scope: usize, depth: usize) -> Option<NodeId> {
+        if depth > 32 {
+            return None;
+        }
+        let entries = self.scopes.get(scope)?.entries.as_slice();
+        for entry in entries {
+            if let Some(node) = self.first_stop_in_entry(entry, depth + 1) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    fn first_stop_in_entry(&self, entry: &NavEntry, depth: usize) -> Option<NodeId> {
+        if depth > 32 {
+            return None;
+        }
+        match entry.kind {
+            NavEntryKind::Control(node) => Some(node),
+            NavEntryKind::Host {
+                node,
+                child,
+                emit_self,
+            } => {
+                if emit_self {
+                    Some(node)
+                } else {
+                    self.first_stop_in_scope(child, depth + 1)
+                }
+            }
+            NavEntryKind::Slot { child, .. } | NavEntryKind::Frame { child, .. } => {
+                self.first_stop_in_scope(child, depth + 1)
+            }
+        }
+    }
+
+    fn last_stop_in_scope(&self, scope: usize, depth: usize) -> Option<NodeId> {
+        if depth > 32 {
+            return None;
+        }
+        let entries = self.scopes.get(scope)?.entries.as_slice();
+        for entry in entries.iter().rev() {
+            if let Some(node) = self.last_stop_in_entry(entry, depth + 1) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    fn last_stop_in_entry(&self, entry: &NavEntry, depth: usize) -> Option<NodeId> {
+        if depth > 32 {
+            return None;
+        }
+        match entry.kind {
+            NavEntryKind::Control(node) => Some(node),
+            NavEntryKind::Host {
+                node,
+                child,
+                emit_self,
+            } => self
+                .last_stop_in_scope(child, depth + 1)
+                .or_else(|| emit_self.then_some(node)),
+            NavEntryKind::Slot { child, .. } | NavEntryKind::Frame { child, .. } => {
+                self.last_stop_in_scope(child, depth + 1)
+            }
+        }
+    }
+
+    fn next_entry_after(&self, scope: usize, idx: usize) -> Option<NodeId> {
+        let entries = self.scopes.get(scope)?.entries.as_slice();
+        for entry in entries.iter().skip(idx + 1) {
+            if let Some(node) = self.first_stop_in_entry(entry, 0) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    fn prev_entry_before(&self, scope: usize, idx: usize) -> Option<NodeId> {
+        let entries = self.scopes.get(scope)?.entries.as_slice();
+        for entry in entries.iter().take(idx).rev() {
+            if let Some(node) = self.last_stop_in_entry(entry, 0) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    fn dom_next(&self, scope: usize, order: usize) -> Option<NodeId> {
+        let entries = self.scopes.get(scope)?.entries.as_slice();
+        let mut candidates: Vec<(usize, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.order > order)
+            .map(|(idx, entry)| (entry.order, idx))
+            .collect();
+        candidates.sort_by_key(|&(order, _)| order);
+        for (_, idx) in candidates {
+            if let Some(node) = self.first_stop_in_entry(&entries[idx], 0) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    fn dom_prev(&self, scope: usize, order: usize) -> Option<NodeId> {
+        let entries = self.scopes.get(scope)?.entries.as_slice();
+        let mut candidates: Vec<(usize, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.order < order)
+            .map(|(idx, entry)| (entry.order, idx))
+            .collect();
+        candidates.sort_by_key(|&(order, _)| std::cmp::Reverse(order));
+        for (_, idx) in candidates {
+            if let Some(node) = self.last_stop_in_entry(&entries[idx], 0) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    fn forward_from_order(&self, scope: usize, order: usize) -> Option<NodeId> {
+        let mut scope = scope;
+        let mut anchor = order;
+        loop {
+            if let Some(node) = self.dom_next(scope, anchor) {
+                return Some(node);
+            }
+            let current = self.scopes.get(scope)?;
+            let parent = current.parent?;
+            anchor = current.owner_order;
+            scope = parent;
+        }
+    }
+
+    fn backward_from_order(&self, scope: usize, order: usize) -> Option<NodeId> {
+        let mut scope = scope;
+        let mut anchor = order;
+        loop {
+            if let Some(node) = self.dom_prev(scope, anchor) {
+                return Some(node);
+            }
+            let current = self.scopes.get(scope)?;
+            let parent = current.parent?;
+            anchor = current.owner_order;
+            scope = parent;
+        }
+    }
+
+    fn forward_from_stop(&self, scope: usize, idx: usize, role: StopRole) -> Option<NodeId> {
+        if role == StopRole::OwnerSelf
+            && let Some(entry) = self.scopes.get(scope).and_then(|s| s.entries.get(idx))
+            && let NavEntryKind::Host { child, .. } = entry.kind
+            && let Some(node) = self.first_stop_in_scope(child, 0)
+        {
+            return Some(node);
+        }
+        if let Some(node) = self.next_entry_after(scope, idx) {
+            return Some(node);
+        }
+        let mut scope = scope;
+        loop {
+            let current = self.scopes.get(scope)?;
+            let Some(parent) = current.parent else {
+                return self.first_stop_in_scope(self.root, 0);
+            };
+            if let Some(parent_entry) = current.owner_entry {
+                if let Some(node) = self.next_entry_after(parent, parent_entry) {
+                    return Some(node);
+                }
+                scope = parent;
+            } else {
+                return self.forward_from_order(parent, current.owner_order);
+            }
+        }
+    }
+
+    fn backward_from_stop(&self, scope: usize, idx: usize, _role: StopRole) -> Option<NodeId> {
+        if let Some(node) = self.prev_entry_before(scope, idx) {
+            return Some(node);
+        }
+        let mut scope = scope;
+        loop {
+            let current = self.scopes.get(scope)?;
+            let Some(parent) = current.parent else {
+                return self.last_stop_in_scope(self.root, 0);
+            };
+            if let Some(parent_entry) = current.owner_entry {
+                if let Some(entry) = self.scopes.get(parent).and_then(|s| s.entries.get(parent_entry))
+                    && let NavEntryKind::Host {
+                        node,
+                        emit_self: true,
+                        ..
+                    } = entry.kind
+                {
+                    return Some(node);
+                }
+                if let Some(node) = self.prev_entry_before(parent, parent_entry) {
+                    return Some(node);
+                }
+                scope = parent;
+            } else {
+                return self.backward_from_order(parent, current.owner_order);
+            }
+        }
+    }
+}
+
+fn nav_step(nav: &FocusNav, cur: Option<NodeId>, backward: bool) -> Option<NodeId> {
+    let Some(cur_id) = cur else {
+        return if backward {
+            nav.last_stop_in_scope(nav.root, 0)
+        } else {
+            nav.first_stop_in_scope(nav.root, 0)
+        };
+    };
+    if let Some(&child_scope) = nav.frame_scopes.get(&cur_id) {
+        let child_stop = if backward {
+            nav.last_stop_in_scope(child_scope, 0)
+        } else {
+            nav.first_stop_in_scope(child_scope, 0)
+        };
+        if child_stop.is_some() {
+            return child_stop;
+        }
+    }
+    if let Some(&(scope, idx, role)) = nav.stop_role.get(&cur_id) {
+        return if backward {
+            nav.backward_from_stop(scope, idx, role)
+        } else {
+            nav.forward_from_stop(scope, idx, role)
+        };
+    }
+    if let Some(&(scope, order)) = nav.node_scope.get(&cur_id) {
+        return if backward {
+            nav.backward_from_order(scope, order)
+        } else {
+            nav.forward_from_order(scope, order)
+        };
+    }
+    if backward {
+        nav.last_stop_in_scope(nav.root, 0)
+    } else {
+        nav.first_stop_in_scope(nav.root, 0)
+    }
+}
+
 fn next_position(s:&str,pos:usize,right:bool,word:bool)->usize {
     use ferrum_net::unicode::breaks::*;
     if word{
@@ -528,127 +860,341 @@ impl Tab {
         ok
     }
 
-    fn collect_scope_focus_order(
-        &mut self,
-        realm: u16,
-        depth: usize,
-        out_focus: &mut Vec<NodeId>,
-        out_tree: &mut Vec<NodeId>,
-    ) {
-        if depth > 16 {
-            return;
-        }
-        let doc_root = {
-            let Some(js) = &mut self.js else {
-                return;
-            };
-            if realm != 0 {
-                js.ensure_child_layout(realm);
-            }
-            let Some(root) = js.realm_doc_root(realm) else {
-                return;
-            };
-            root
-        };
-        #[derive(Clone, Copy)]
-        enum ScopeItem {
-            Control(NodeId),
-            Frame(u16),
-        }
-        let mut scope_items: Vec<(i32, ScopeItem)> = Vec::new();
-        let nodes = {
-            let Some(js) = self.js.as_ref() else {
-                return;
-            };
-            // Sequential focus navigation follows flat tree order, so a
-            // slot's distributed light nodes appear at the slot position
-            // instead of after the whole shadow subtree.
-            js.doc.flat_tree_order(doc_root)
-        };
-        let has_child_bounds = if realm != 0 {
-            self.js
-                .as_ref()
-                .is_some_and(|js| nodes.iter().any(|n| js.node_bounds.contains_key(n)))
+    fn focus_style_flags(&self, js: &JsRuntime, id: NodeId, realm: u16) -> (bool, bool) {
+        let style = if realm == 0 {
+            self.styles.get(&id)
         } else {
-            false
+            js.view.styles.get(&id)
         };
-        if let Some(js) = self.js.as_ref() {
-            for &id in &nodes {
-                out_tree.push(id);
-                let Some(el) = js.doc.as_element(id) else {
+        match style {
+            Some(style) => (
+                style.display == ferrum_css::Display::None,
+                style.visibility_hidden,
+            ),
+            None => (false, false),
+        }
+    }
+
+    fn focus_hidden_by_style_or_layout(
+        &self,
+        js: &JsRuntime,
+        id: NodeId,
+        realm: u16,
+        has_child_bounds: bool,
+    ) -> bool {
+        if realm == 0 {
+            self.styles.get(&id).is_some_and(|s| {
+                s.display == ferrum_css::Display::None || s.visibility_hidden
+            }) || self
+                .layout
+                .as_ref()
+                .is_some_and(|l| !l.node_bounds.contains_key(&id))
+        } else {
+            js.view.styles.get(&id).is_some_and(|s| {
+                s.display == ferrum_css::Display::None || s.visibility_hidden
+            }) || (has_child_bounds && !js.node_bounds.contains_key(&id))
+        }
+    }
+
+    fn build_nav_document_scope(
+        &mut self,
+        nav: &mut FocusNav,
+        realm: u16,
+        parent: Option<(usize, usize)>,
+        depth: usize,
+    ) -> usize {
+        if depth > 16 {
+            return push_empty_nav_scope(nav, parent);
+        }
+        if realm != 0
+            && let Some(js) = &mut self.js
+        {
+            js.ensure_child_layout(realm);
+        }
+        let (has_child_bounds, roots) = {
+            let Some(js) = self.js.as_ref() else {
+                return push_empty_nav_scope(nav, parent);
+            };
+            let Some(root) = js.realm_doc_root(realm) else {
+                return push_empty_nav_scope(nav, parent);
+            };
+            let has_child_bounds = if realm != 0 {
+                js.doc
+                    .flat_tree_order(root)
+                    .iter()
+                    .any(|n| js.node_bounds.contains_key(n))
+            } else {
+                false
+            };
+            (has_child_bounds, js.doc.children(root))
+        };
+        self.build_nav_scope(nav, realm, has_child_bounds, roots, parent, depth)
+    }
+
+    fn build_nav_child_scope(
+        &mut self,
+        nav: &mut FocusNav,
+        kind: NavOwnerKind,
+        node: NodeId,
+        parent_scope: usize,
+        owner_order: usize,
+        realm: u16,
+        has_child_bounds: bool,
+        depth: usize,
+    ) -> usize {
+        let parent = Some((parent_scope, owner_order));
+        match kind {
+            NavOwnerKind::Frame(child_realm) => {
+                self.build_nav_document_scope(nav, child_realm, parent, depth + 1)
+            }
+            NavOwnerKind::Host | NavOwnerKind::Slot => {
+                let roots = {
+                    let Some(js) = self.js.as_ref() else {
+                        return push_empty_nav_scope(nav, parent);
+                    };
+                    let doc = &js.doc;
+                    match kind {
+                        NavOwnerKind::Host => doc
+                            .shadow_root(node)
+                            .map(|root| doc.children(root))
+                            .unwrap_or_default(),
+                        NavOwnerKind::Slot => {
+                            let assigned = doc.assigned_nodes(node);
+                            if assigned.is_empty() {
+                                doc.children(node)
+                            } else {
+                                assigned
+                            }
+                        }
+                        NavOwnerKind::Frame(_) => Vec::new(),
+                    }
+                };
+                self.build_nav_scope(nav, realm, has_child_bounds, roots, parent, depth + 1)
+            }
+        }
+    }
+
+    fn build_nav_scope(
+        &mut self,
+        nav: &mut FocusNav,
+        realm: u16,
+        has_child_bounds: bool,
+        roots: Vec<NodeId>,
+        parent: Option<(usize, usize)>,
+        depth: usize,
+    ) -> usize {
+        let scope_idx = push_empty_nav_scope(nav, parent);
+        if depth > 32 {
+            return scope_idx;
+        }
+        let mut pending: Vec<PendingNav> = Vec::new();
+        {
+            let Some(js) = self.js.as_ref() else {
+                return scope_idx;
+            };
+            let doc = &js.doc;
+            let mut stack: Vec<NodeId> = roots.into_iter().rev().collect();
+            let mut order = 0usize;
+            while let Some(id) = stack.pop() {
+                let Some(el) = doc.as_element(id) else {
                     continue;
                 };
-                if ferrum_js::focus::is_hidden_or_inert_flat(&js.doc, id) {
+                if ferrum_js::focus::is_hidden_or_inert_flat(doc, id) {
                     continue;
                 }
-                let hidden_by_style_or_layout = if realm == 0 {
-                    self.styles.get(&id).is_some_and(|s| {
-                        s.display == ferrum_css::Display::None || s.visibility_hidden
-                    }) || self
-                        .layout
-                        .as_ref()
-                        .is_some_and(|l| !l.node_bounds.contains_key(&id))
-                } else {
-                    js.view.styles.get(&id).is_some_and(|s| {
-                        s.display == ferrum_css::Display::None || s.visibility_hidden
-                    }) || (has_child_bounds && !js.node_bounds.contains_key(&id))
-                };
-                if hidden_by_style_or_layout {
+                let (display_none, vis_hidden) = self.focus_style_flags(js, id, realm);
+                if display_none {
                     continue;
                 }
-                let delegating = ferrum_js::focus::is_delegating_host(&js.doc, id).is_some();
-                if delegating {
-                    // A shadow host whose root delegates focus is never itself
-                    // a sequential stop: with a delegate its focusable
-                    // descendants (including the first focusable) are stops,
-                    // without a delegate the host is not focusable at all.
-                    continue;
-                }
-                let index = ferrum_js::focus::tabindex_value(&js.doc, id);
-                if index.is_some_and(|i| i < 0) {
-                    continue;
-                }
-                if el.tag_name == "iframe"
-                    && let Some(child_realm) = js.realm_for_frame(id)
+                let shadow_root = doc.shadow_root(id);
+                let slot_owner =
+                    shadow_root.is_none() && doc.is_slot(id) && doc.shadow_scope(id).is_some();
+                let frame_realm = if shadow_root.is_none()
+                    && !slot_owner
+                    && el.tag_name == "iframe"
                 {
-                    scope_items.push((
-                        index.filter(|&i| i > 0).unwrap_or(i32::MAX),
-                        ScopeItem::Frame(child_realm),
-                    ));
+                    js.realm_for_frame(id)
+                } else {
+                    None
+                };
+                let ord = order;
+                order += 1;
+                nav.node_scope.insert(id, (scope_idx, ord));
+                if shadow_root.is_some() {
+                    let raw_ti = ferrum_js::focus::tabindex_value(doc, id);
+                    let excluded = raw_ti.is_some_and(|i| i < 0);
+                    let delegating = ferrum_js::focus::is_delegating_host(doc, id).is_some();
+                    let emit_self = !delegating
+                        && !excluded
+                        && !vis_hidden
+                        && !ferrum_js::forms::disabled(doc, id)
+                        && (ferrum_js::focus::is_natively_focusable(doc, id)
+                            || ferrum_js::content_editable::is_editing_host(js, id)
+                            || raw_ti.is_some());
+                    pending.push(PendingNav {
+                        order: ord,
+                        tabindex: raw_ti,
+                        kind: PendingNavKind::Owner {
+                            node: id,
+                            kind: NavOwnerKind::Host,
+                            emit_self,
+                            excluded,
+                        },
+                    });
                     continue;
                 }
-                if ferrum_js::forms::disabled(&js.doc, id)
-                    || el
+                if slot_owner {
+                    let raw_ti = ferrum_js::focus::tabindex_value(doc, id);
+                    let excluded = raw_ti.is_some_and(|i| i < 0);
+                    pending.push(PendingNav {
+                        order: ord,
+                        tabindex: raw_ti,
+                        kind: PendingNavKind::Owner {
+                            node: id,
+                            kind: NavOwnerKind::Slot,
+                            emit_self: false,
+                            excluded,
+                        },
+                    });
+                    continue;
+                }
+                if let Some(child_realm) = frame_realm {
+                    if !vis_hidden
+                        && !self.focus_hidden_by_style_or_layout(
+                            js,
+                            id,
+                            realm,
+                            has_child_bounds,
+                        )
+                    {
+                        let raw_ti = ferrum_js::focus::tabindex_value(doc, id);
+                        let excluded = raw_ti.is_some_and(|i| i < 0);
+                        pending.push(PendingNav {
+                            order: ord,
+                            tabindex: raw_ti,
+                            kind: PendingNavKind::Owner {
+                                node: id,
+                                kind: NavOwnerKind::Frame(child_realm),
+                                emit_self: false,
+                                excluded,
+                            },
+                        });
+                    }
+                    continue;
+                }
+                // Ordinary element.
+                if !vis_hidden
+                    && !self.focus_hidden_by_style_or_layout(js, id, realm, has_child_bounds)
+                    && !ferrum_js::forms::disabled(doc, id)
+                    && !el
                         .get_attr("type")
                         .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
                 {
-                    continue;
+                    let raw_ti = ferrum_js::focus::tabindex_value(doc, id);
+                    if !raw_ti.is_some_and(|i| i < 0) {
+                        let focusable = matches!(
+                            el.tag_name.as_str(),
+                            "input" | "textarea" | "button" | "select" | "summary"
+                        ) || (el.tag_name == "a" && el.get_attr("href").is_some())
+                            || ferrum_js::content_editable::is_editing_host(js, id);
+                        if focusable || raw_ti.is_some() {
+                            pending.push(PendingNav {
+                                order: ord,
+                                tabindex: raw_ti,
+                                kind: PendingNavKind::Control(id),
+                            });
+                        }
+                    }
                 }
-                let focusable = delegating
-                    || matches!(
-                        el.tag_name.as_str(),
-                        "input" | "textarea" | "button" | "select" | "summary"
-                    )
-                    || (el.tag_name == "a" && el.get_attr("href").is_some())
-                    || ferrum_js::content_editable::is_editing_host(js, id);
-                if !focusable && index.is_none() {
-                    continue;
-                }
-                scope_items.push((
-                    index.filter(|&i| i > 0).unwrap_or(i32::MAX),
-                    ScopeItem::Control(id),
-                ));
-            }
-        }
-        scope_items.sort_by_key(|(key, _)| *key);
-        for (_, item) in scope_items {
-            match item {
-                ScopeItem::Control(id) => out_focus.push(id),
-                ScopeItem::Frame(child_realm) => {
-                    self.collect_scope_focus_order(child_realm, depth + 1, out_focus, out_tree);
+                for child in doc.children(id).into_iter().rev() {
+                    stack.push(child);
                 }
             }
         }
+        let mut entries: Vec<NavEntry> = Vec::new();
+        for item in pending {
+            match item.kind {
+                PendingNavKind::Control(node) => entries.push(NavEntry {
+                    kind: NavEntryKind::Control(node),
+                    tabindex: item.tabindex,
+                    order: item.order,
+                }),
+                PendingNavKind::Owner {
+                    node,
+                    kind,
+                    emit_self,
+                    excluded,
+                } => {
+                    let child = self.build_nav_child_scope(
+                        nav,
+                        kind,
+                        node,
+                        scope_idx,
+                        item.order,
+                        realm,
+                        has_child_bounds,
+                        depth,
+                    );
+                    if excluded {
+                        continue;
+                    }
+                    let entry_kind = match kind {
+                        NavOwnerKind::Host => NavEntryKind::Host {
+                            node,
+                            child,
+                            emit_self,
+                        },
+                        NavOwnerKind::Slot => NavEntryKind::Slot { child },
+                        NavOwnerKind::Frame(_) => NavEntryKind::Frame { node, child },
+                    };
+                    entries.push(NavEntry {
+                        kind: entry_kind,
+                        tabindex: item.tabindex,
+                        order: item.order,
+                    });
+                }
+            }
+        }
+        entries.sort_by_key(|entry| match entry.tabindex {
+            Some(value) if value > 0 => (0i32, value),
+            _ => (1i32, 0),
+        });
+        for (idx, entry) in entries.iter().enumerate() {
+            match &entry.kind {
+                NavEntryKind::Control(node) => {
+                    nav.stop_role
+                        .insert(*node, (scope_idx, idx, StopRole::Control));
+                }
+                NavEntryKind::Host {
+                    node,
+                    child,
+                    emit_self,
+                } => {
+                    if *emit_self {
+                        nav.stop_role
+                            .insert(*node, (scope_idx, idx, StopRole::OwnerSelf));
+                    }
+                    nav.scopes[*child].owner_entry = Some(idx);
+                }
+                NavEntryKind::Slot { child, .. } => {
+                    nav.scopes[*child].owner_entry = Some(idx);
+                }
+                NavEntryKind::Frame { node, child } => {
+                    nav.scopes[*child].owner_entry = Some(idx);
+                    nav.frame_scopes.insert(*node, *child);
+                }
+            }
+        }
+        nav.scopes[scope_idx].entries = entries;
+        scope_idx
+    }
+
+    fn build_focus_nav(&mut self) -> Option<FocusNav> {
+        self.js.as_ref()?;
+        let mut nav = FocusNav::default();
+        let root = self.build_nav_document_scope(&mut nav, 0, None, 0);
+        nav.root = root;
+        Some(nav)
     }
 
     fn scroll_focused_target_into_view(&mut self, id: NodeId) {
@@ -698,58 +1244,12 @@ impl Tab {
     }
 
     fn focus_next(&mut self, backward: bool) -> bool {
-        let mut order = Vec::new();
-        let mut tree_order = Vec::new();
-        self.collect_scope_focus_order(0, 0, &mut order, &mut tree_order);
-        if order.is_empty() {
+        let Some(nav) = self.build_focus_nav() else {
             return false;
-        }
-        if backward {
-            order.reverse();
-        }
+        };
         let cur = self.js.as_ref().and_then(|js| js.focused_node);
-        let next_id = if let Some(cur_id) = cur {
-            if let Some(pos) = order.iter().position(|&id| id == cur_id) {
-                order[(pos + 1) % order.len()]
-            } else if let Some(frame_realm) = self
-                .js
-                .as_ref()
-                .and_then(|js| js.realm_for_frame(cur_id))
-            {
-                // Focused on the background of an in-heap iframe: enter its first/last
-                // sequential control, or advance past the iframe in tree order.
-                self.js
-                    .as_ref()
-                    .and_then(|js| {
-                        order.iter().copied().find(|&id| {
-                            js.focused_child_realm_chain(id).contains(&frame_realm)
-                        })
-                    })
-                    .or_else(|| {
-                        tree_order.iter().position(|&n| n == cur_id).and_then(|cp| {
-                            order.iter().copied().find(|&id| {
-                                tree_order.iter().position(|&n| n == id).is_some_and(|p| {
-                                    if backward { p < cp } else { p > cp }
-                                })
-                            })
-                        })
-                    })
-                    .unwrap_or(order[0])
-            } else {
-                tree_order
-                    .iter()
-                    .position(|&n| n == cur_id)
-                    .and_then(|cp| {
-                        order.iter().copied().find(|&id| {
-                            tree_order.iter().position(|&n| n == id).is_some_and(|p| {
-                                if backward { p < cp } else { p > cp }
-                            })
-                        })
-                    })
-                    .unwrap_or(order[0])
-            }
-        } else {
-            order[0]
+        let Some(next_id) = nav_step(&nav, cur, backward) else {
+            return false;
         };
         if let Some(js) = &mut self.js {
             move_focus(js, Some(next_id), &mut self.edited_field);
