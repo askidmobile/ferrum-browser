@@ -8890,11 +8890,13 @@ fn compat_mode_is_computed_from_child_document_content_not_parent_mode() {
                 f.srcdoc = '<iframe id="n"></iframe>';
                 document.body.appendChild(f);
                 window.__cmOuter = f;
-                return f.contentDocument.compatMode;
+                return f.contentDocument.compatMode + '|' + f.contentWindow.location.href;
             })()
             "#,
         );
-        assert_eq!(res, "CSS1Compat");
+        // Right after insertion the frame still shows its initial `about:blank`
+        // document; the `srcdoc` navigation is asynchronous (Chrome 159).
+        assert_eq!(res, "BackCompat|about:blank");
         tick_rt(&mut rt, 12);
         let res = eval(
             &mut rt,
