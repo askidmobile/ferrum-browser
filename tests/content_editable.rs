@@ -1185,3 +1185,106 @@ fn contenteditable_in_mirrored_iframe_focuses_and_edits_live_realm() {
     );
     drop(root_srv);
 }
+
+#[test]
+fn contenteditable_pre_click_at_indented_line_start_places_caret_before_space() {
+    let mut p = Page::new(
+        "<!doctype html><body style=\"margin:0;background:#fff\">\
+         <pre id=\"ed\" contenteditable=\"true\" style=\"width:300px;height:80px;font-size:20px;font-family:monospace;line-height:28px;margin:0;padding:0\">a\n b</pre>\
+         </body>",
+    );
+    p.eval("var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, 2)");
+    let caret_at = |p: &mut Page, offset: usize| -> ferrum_layout::Rect {
+        p.eval(&format!(
+            "window.getSelection().collapse(ed.firstChild, {offset})"
+        ));
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref().expect("layout"));
+        let zoom = tab.zoom;
+        ferrum_js::content_editable::focused_caret_rect(tab.js.as_mut().expect("js"), &layout, zoom)
+            .unwrap_or_else(|| panic!("caret at pre offset {offset}"))
+    };
+    let line_start = caret_at(&mut p, 2);
+    let after_space = caret_at(&mut p, 3);
+    let line_end = caret_at(&mut p, 4);
+    assert!(
+        (line_start.y - after_space.y).abs() < 0.01
+            && (line_start.y - line_end.y).abs() < 0.01,
+        "offsets 2..4 must share the indented line: {line_start:?} {after_space:?} {line_end:?}"
+    );
+    assert!(
+        line_start.x < after_space.x - 1.0 && after_space.x < line_end.x - 1.0,
+        "offset 2 must sit left of the indentation: {line_start:?} {after_space:?} {line_end:?}"
+    );
+
+    // Click near the start of the indented second line: the caret must land
+    // at DOM offset 2 (before the leading space), not offset 3.
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.click(
+        vp.x + line_start.x + 0.5,
+        vp.y + line_start.y + line_start.height * 0.5,
+    );
+    assert_eq!(
+        p.eval("var s = window.getSelection(); s.anchorNode === ed.firstChild ? s.anchorOffset : -1"),
+        "2",
+        "clicking the start of the indented line must place the caret before the leading space"
+    );
+    p.type_text("X");
+    assert_eq!(
+        p.eval("ed.textContent"),
+        "a\nX b",
+        "typing must insert at the line start, before the indentation"
+    );
+}
+
+#[test]
+fn contenteditable_slotted_host_click_second_word_places_caret_at_offset_three() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <div id="host" style="width:320px;margin:0;padding:0"></div>
+        <script>
+            window.host = document.getElementById('host');
+            window.ed = document.createElement('span');
+            ed.id = 'ed';
+            ed.setAttribute('contenteditable', 'true');
+            ed.style.cssText = 'display:inline-block;font-size:20px;font-family:monospace;line-height:28px;white-space:pre';
+            ed.textContent = 'ab cd';
+            host.appendChild(ed);
+            window.root = host.attachShadow({mode: 'open'});
+            root.innerHTML = '<section style="display:block;width:300px;font-size:20px;font-family:monospace;line-height:28px"><slot></slot></section>';
+            window.slot = root.querySelector('slot');
+        </script>
+        </body>"#,
+    );
+    // The light-DOM editor is distributed into the slot beneath a plain
+    // block wrapper in the component's shadow tree.
+    assert_eq!(
+        p.eval("[ed.assignedSlot === slot, ed.isContentEditable].join(',')"),
+        "true,true",
+        "fixture must distribute the editor into the slot"
+    );
+    p.eval("ed.focus(); window.getSelection().collapse(ed.firstChild, 3)");
+    let caret_word2 = {
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref().expect("layout"));
+        let zoom = tab.zoom;
+        ferrum_js::content_editable::focused_caret_rect(tab.js.as_mut().expect("js"), &layout, zoom)
+            .expect("caret at the second word of the slotted editor")
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.click(
+        vp.x + caret_word2.x,
+        vp.y + caret_word2.y + caret_word2.height * 0.5,
+    );
+    assert_eq!(
+        p.eval("var s = window.getSelection(); s.anchorNode === ed.firstChild ? s.anchorOffset : -1"),
+        "3",
+        "clicking the second word of a slotted editor must place the caret at offset 3"
+    );
+    p.type_text("Z");
+    assert_eq!(
+        p.eval("ed.textContent"),
+        "ab Zcd",
+        "typing must insert at the clicked position inside the slotted editor"
+    );
+}

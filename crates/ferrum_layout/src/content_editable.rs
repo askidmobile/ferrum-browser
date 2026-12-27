@@ -49,6 +49,10 @@ fn is_collapsible_ws(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C')
 }
 
+fn is_line_separator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r')
+}
+
 /// Case-insensitive equality that also matches `text-transform` expansions:
 /// `ß` lays out as `SS`, `ǰ` as `J\u{30C}`, and Greek `Σ` may lower to final
 /// `ς`. Comparing through both case mappings handles every direction.
@@ -92,6 +96,19 @@ fn align_run_to_dom(run: &str, dom: &str, from: usize) -> (Vec<(usize, usize)>, 
             break;
         };
         if is_collapsible_ws(rc) {
+            // Preserved line separators (`white-space: pre`) end the previous
+            // line's run; they are not the next run's leading indentation.
+            if !is_line_separator(rc) {
+                while di < dom.len() {
+                    let Some(dc) = dom[di..].chars().next() else {
+                        break;
+                    };
+                    if !is_line_separator(dc) {
+                        break;
+                    }
+                    di += dc.len_utf8();
+                }
+            }
             let first_dc = dom[di..].chars().next();
             let dom_ws = first_dc.is_some_and(is_collapsible_ws);
             if first_dom.is_none() && dom_ws {
@@ -215,17 +232,10 @@ fn align_run_window(
     (pairs, start_byte, end_byte)
 }
 
-/// Ancestors of `node` up to the document root in composed-tree order. At a
-/// shadow root fragment (`parent == None`) the chain continues through the
-/// shadow host, matching `Document::composed_root`.
+/// Parent in the flattened tree (`slot` distribution, then shadow host at a
+/// shadow root boundary), matching how layout traverses `Document::flat_children`.
 fn composed_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
-    if let Some(parent) = doc.nodes.get(node.0).and_then(|n| n.parent) {
-        return Some(parent);
-    }
-    if !doc.has_shadow_trees() {
-        return None;
-    }
-    doc.shadow(node).map(|shadow| shadow.host)
+    doc.flat_parent(node)
 }
 
 fn composed_ancestors(doc: &Document, node: NodeId) -> HashSet<NodeId> {
@@ -569,7 +579,7 @@ fn editable_at(doc: &Document, host: NodeId, node: NodeId) -> bool {
         if let Some(flag) = contenteditable_override(doc, id) {
             return flag;
         }
-        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+        cur = composed_parent(doc, id);
     }
     false
 }
@@ -908,7 +918,7 @@ fn build_contexts<'a>(doc: &'a Document, host: NodeId, runs: &HostTextRuns<'a>) 
         let Some(dom) = ln.dom_node else { continue };
         let mut cur = dom;
         let mut steps = 0usize;
-        while let Some(parent) = doc.nodes.get(cur.0).and_then(|n| n.parent) {
+        while let Some(parent) = composed_parent(doc, cur) {
             steps += 1;
             if steps > 4096 {
                 break;
@@ -964,7 +974,7 @@ fn deepest_context_index(
         if let Some(&idx) = by_dom.get(&id) {
             return Some(idx);
         }
-        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+        cur = composed_parent(doc, id);
     }
     None
 }
@@ -1643,7 +1653,7 @@ fn caret_host(doc: &Document, from: NodeId) -> Option<NodeId> {
             NodeKind::Document | NodeKind::DocumentFragment => break,
             _ => {}
         }
-        cur = node.parent;
+        cur = composed_parent(doc, id);
     }
     host
 }
@@ -2731,5 +2741,278 @@ mod tests {
                 .expect("caret must survive a missing target");
         assert!(target.is_none());
         assert!(caret.x.is_finite());
+    }
+
+    #[test]
+    fn pre_alignment_does_not_consume_line_break_as_leading_space() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles};
+        use ferrum_html::parse_html;
+
+        let doc = parse_html(
+            r#"<!doctype html><body style="margin:0"><pre id="ed" contenteditable="true" style="width:300px;height:80px;font-size:20px;font-family:monospace;line-height:28px;margin:0;padding:0">a
+ b</pre></body>"#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 320.0,
+                height: 120.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let images = HashMap::new();
+        let mut fonts = FontSystem::new();
+        let tree = crate::build_layout_tree(crate::LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 320.0,
+            viewport_h: 120.0,
+        });
+        let host = doc.get_element_by_id("ed").unwrap();
+        let text = first_text_node(&doc, host).expect("pre text node");
+        assert_eq!(text_of(&doc, text), Some("a\n b"));
+
+        // Layout creates runs "a" and " b"; the second run's window must start
+        // at DOM offset 2 (after the preserved newline), not at offset 1.
+        let runs = HostTextRuns::build(&tree, &doc, host);
+        let node_runs = runs.runs(text);
+        assert_eq!(node_runs.len(), 2, "pre text must produce two line runs");
+        let (from, _) = run_window(&doc, text, node_runs, node_runs[1]);
+        assert_eq!(
+            from, 2,
+            "second run window must start after the preserved line break"
+        );
+        let (_, start, end) = align_run_window(" b", "a\n b", 2);
+        assert_eq!(
+            (&"a\n b"[start..end], start, end),
+            (" b", 2, 4),
+            "leading space alignment must skip the preserved newline"
+        );
+
+        // Caret at DOM offset 2 sits at the line start (before the indentation).
+        let caret_line_start = content_editable_caret_rect_at(
+            &tree, &mut fonts, &doc, host, text, 2, 1.0,
+        )
+        .expect("caret at second line start");
+        let caret_after_space = content_editable_caret_rect_at(
+            &tree, &mut fonts, &doc, host, text, 3, 1.0,
+        )
+        .expect("caret after indentation");
+        let caret_line_end = content_editable_caret_rect_at(
+            &tree, &mut fonts, &doc, host, text, 4, 1.0,
+        )
+        .expect("caret at second line end");
+        assert!(
+            caret_line_start.y > tree.node_bounds[&host].y,
+            "offset 2 must sit on the second line: {caret_line_start:?}"
+        );
+        assert!(
+            (caret_line_start.y - caret_after_space.y).abs() < 0.01
+                && (caret_line_start.y - caret_line_end.y).abs() < 0.01,
+            "indented line offsets must share one line: {caret_line_start:?} {caret_after_space:?} {caret_line_end:?}"
+        );
+        assert!(
+            caret_line_start.x < caret_after_space.x - 1.0
+                && caret_after_space.x < caret_line_end.x - 1.0,
+            "offset 2 must sit left of the indentation: {caret_line_start:?} {caret_after_space:?} {caret_line_end:?}"
+        );
+
+        // Round-trip: clicking at the line start returns DOM offset 2.
+        let hit = content_editable_offset(
+            &tree,
+            &mut fonts,
+            &doc,
+            host,
+            (caret_line_start.x, caret_line_start.y + caret_line_start.height * 0.5),
+            1.0,
+        )
+        .expect("hit test at the second line start");
+        assert_eq!(
+            hit,
+            (text, 2),
+            "click at the indented line start must map to DOM offset 2"
+        );
+    }
+
+    #[test]
+    fn slotted_editing_host_runs_are_indexed_through_slot_ancestors() {
+        use ferrum_css::{InteractionState, MediaViewport, compute_styles};
+        use ferrum_html::{Namespace, ShadowRoot, parse_html};
+
+        let mut doc = parse_html(
+            r#"<!doctype html><body style="margin:0"><div id="host" style="width:320px"></div></body>"#,
+        );
+        let host = doc.get_element_by_id("host").unwrap();
+        // Light-DOM editing host distributed into a slot beneath a shadow wrapper.
+        let ed = doc.create_element(
+            "span",
+            Namespace::Html,
+            vec![("id".into(), "ed".into()), ("contenteditable".into(), "true".into())],
+        );
+        let text = doc.create_text("ab cd");
+        doc.append_child(ed, text);
+        doc.append_child(host, ed);
+
+        let shadow = doc
+            .attach_shadow(ShadowRoot {
+                host,
+                closed: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+                declarative: false,
+            })
+            .expect("shadow root");
+        let section = doc.create_element(
+            "section",
+            Namespace::Html,
+            vec![("style".into(), "display:block;font-size:20px;font-family:monospace;line-height:28px;width:300px;height:40px".into())],
+        );
+        let slot = doc.create_element("slot", Namespace::Html, Vec::new());
+        doc.append_child(section, slot);
+        doc.append_child(shadow, section);
+        assert_eq!(doc.assigned_slot(ed), Some(slot), "host must be distributed into the slot");
+
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 340.0,
+                height: 120.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let images = HashMap::new();
+        let mut fonts = FontSystem::new();
+        let tree = crate::build_layout_tree(crate::LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 340.0,
+            viewport_h: 120.0,
+        });
+
+        let runs = HostTextRuns::build(&tree, &doc, ed);
+        assert!(
+            !runs.runs(text).is_empty(),
+            "slotted editing host run must be indexed through its slot and wrapper ancestors"
+        );
+
+        let caret_second_word = content_editable_caret_rect_at(
+            &tree, &mut fonts, &doc, ed, text, 3, 1.0,
+        )
+        .expect("caret at the second word");
+        let hit = content_editable_offset(
+            &tree,
+            &mut fonts,
+            &doc,
+            ed,
+            (
+                caret_second_word.x,
+                caret_second_word.y + caret_second_word.height * 0.5,
+            ),
+            1.0,
+        )
+        .expect("hit test inside the slotted editing host");
+        assert_eq!(
+            hit,
+            (text, 3),
+            "clicking the second word of a slotted host must return DOM offset 3"
+        );
+    }
+
+    #[test]
+    fn caret_host_climbs_through_slot_and_shadow_wrapper() {
+        use ferrum_html::{Namespace, ShadowRoot, parse_html};
+
+        let mut doc = parse_html(
+            r#"<!doctype html><body style="margin:0"><div id="host"></div></body>"#,
+        );
+        let host = doc.get_element_by_id("host").unwrap();
+        let shadow = doc
+            .attach_shadow(ShadowRoot {
+                host,
+                closed: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+                declarative: false,
+            })
+            .expect("shadow root");
+        let wrapper = doc.create_element(
+            "section",
+            Namespace::Html,
+            vec![("contenteditable".into(), "true".into())],
+        );
+        let slot = doc.create_element("slot", Namespace::Html, Vec::new());
+        doc.append_child(wrapper, slot);
+        doc.append_child(shadow, wrapper);
+        let editor = doc.create_element("p", Namespace::Html, vec![("id".into(), "ed".into())]);
+        let text = doc.create_text("abc");
+        doc.append_child(editor, text);
+        doc.append_child(host, editor);
+
+        assert_eq!(doc.assigned_slot(editor), Some(slot));
+        assert_eq!(caret_host(&doc, text), Some(wrapper));
+        assert!(editable_at(&doc, wrapper, text));
+
+        // An explicit contenteditable="false" island stops the climb even
+        // when it sits in the light DOM and is distributed through the slot.
+        let island = doc.create_element(
+            "span",
+            Namespace::Html,
+            vec![("contenteditable".into(), "false".into())],
+        );
+        let island_text = doc.create_text("x");
+        doc.append_child(island, island_text);
+        doc.append_child(editor, island);
+        assert_eq!(caret_host(&doc, island_text), None);
+        assert_eq!(caret_host(&doc, text), Some(wrapper));
+
+        // plaintext-only still resolves as an editing host in the light DOM
+        // (outside the host's shadow slot, which belongs to the editable wrapper).
+        let plain = doc.create_element(
+            "div",
+            Namespace::Html,
+            vec![("contenteditable".into(), "plaintext-only".into())],
+        );
+        let plain_text = doc.create_text("p");
+        doc.append_child(plain, plain_text);
+        doc.append_child(doc.body().unwrap(), plain);
+        assert_eq!(caret_host(&doc, plain_text), Some(plain));
+
+        // Form controls are never hosts, even when distributed through a slot.
+        let input = doc.create_element("input", Namespace::Html, Vec::new());
+        doc.append_child(host, input);
+        assert_eq!(doc.assigned_slot(input), Some(slot));
+        assert_eq!(caret_host(&doc, input), None);
+        // A plain element inside the slotted editor still reaches the wrapper
+        // through the slot and the wrapper's own contenteditable state.
+        let plain_inner = doc.create_element("b", Namespace::Html, Vec::new());
+        let plain_inner_text = doc.create_text("b");
+        doc.append_child(plain_inner, plain_inner_text);
+        doc.append_child(editor, plain_inner);
+        assert_eq!(caret_host(&doc, plain_inner_text), Some(wrapper));
+        // A light-DOM editor distributed into a slot under the editable
+        // wrapper has that wrapper as its outermost editing host.
+        let light_host = doc.create_element(
+            "div",
+            Namespace::Html,
+            vec![("id".into(), "light".into()), ("contenteditable".into(), "true".into())],
+        );
+        let light_text = doc.create_text("l");
+        doc.append_child(light_host, light_text);
+        doc.append_child(host, light_host);
+        assert_eq!(caret_host(&doc, light_text), Some(wrapper));
     }
 }

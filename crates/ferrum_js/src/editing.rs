@@ -114,6 +114,10 @@ fn focused_node(rt: &JsRuntime) -> Option<NodeId> {
         .filter(|&n| rt.doc.nodes.get(n.0).is_some())
 }
 
+fn composed_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
+    rt.doc.flat_parent(node)
+}
+
 fn document_root_for_node(rt: &JsRuntime, node: NodeId) -> NodeId {
     match rt.doc.nodes.get(node.0).map(|n| &n.kind) {
         Some(NodeKind::Document) => node,
@@ -186,7 +190,7 @@ fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<(NodeId, bool)> {
             }
             _ => {}
         }
-        cur = rt.doc.nodes.get(id.0).and_then(|n| n.parent);
+        cur = composed_parent(rt, id);
     }
     None
 }
@@ -627,7 +631,7 @@ fn nearest_block_below_host(rt: &JsRuntime, node: NodeId, host: NodeId) -> Optio
         {
             return Some(id);
         }
-        cur = rt.doc.nodes.get(id.0).and_then(|n| n.parent);
+        cur = composed_parent(rt, id);
     }
     None
 }

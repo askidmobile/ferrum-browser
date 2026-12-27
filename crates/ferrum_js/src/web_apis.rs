@@ -6775,7 +6775,7 @@ pub(crate) fn is_content_editable(rt: &JsRuntime, nid: NodeId) -> bool {
             doc = Some(id);
             break;
         }
-        root = rt.doc.nodes[id.0].parent;
+        root = rt.doc.flat_parent(id);
     }
     if doc.is_some_and(|d| rt.design_mode_docs.get(&d).copied().unwrap_or(false)) {
         return true;
@@ -6789,7 +6789,7 @@ pub(crate) fn is_content_editable(rt: &JsRuntime, nid: NodeId) -> bool {
                 ContentEditableState::Inherit => {}
             }
         }
-        cur = rt.doc.nodes[id.0].parent;
+        cur = rt.doc.flat_parent(id);
     }
     false
 }
@@ -10378,6 +10378,47 @@ mod script_idl_tests {
                 "#,
             ),
             "off|false|on|true|true|true|false|true|true|off|false|false|off|off|off|false|false|on|true|false|off|false"
+        );
+    }
+
+    #[test]
+    fn content_editable_inherits_through_slot_and_shadow_host() {
+        let mut rt = runtime(
+            "<!doctype html><html><head></head><body><div id='host'><span id='light'>ab</span></div></body></html>",
+        );
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const out = [];
+                const host = document.getElementById('host');
+                const light = document.getElementById('light');
+                const root = host.attachShadow({mode: 'open'});
+                root.innerHTML = '<section id="wrap" contenteditable="true"><slot></slot></section>';
+                const wrap = root.querySelector('#wrap');
+                // The slotted light node inherits editable state through the
+                // shadow wrapper (flat tree), while the host itself stays
+                // non-editable.
+                out.push([light.isContentEditable, wrap.isContentEditable, host.isContentEditable].join(','));
+                // An explicit contenteditable="false" island inside the
+                // slotted editor stops inheritance.
+                const off = document.createElement('span');
+                off.setAttribute('contenteditable', 'false');
+                const offText = document.createTextNode('x');
+                off.appendChild(offText);
+                light.appendChild(off);
+                out.push([off.isContentEditable, light.isContentEditable].join(','));
+                // An unassigned light-DOM child of the shadow host is not
+                // rendered, so it does not inherit through the slot.
+                const stray = document.createElement('span');
+                stray.setAttribute('slot', 'missing');
+                stray.textContent = 'cd';
+                host.appendChild(stray);
+                out.push([stray.isContentEditable, stray.assignedSlot === null].join(','));
+                out.join('|');
+                "#,
+            ),
+            "true,true,false|false,true|false,true"
         );
     }
 

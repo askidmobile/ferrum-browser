@@ -141,6 +141,12 @@ fn parent_of(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     rt.doc.nodes.get(node.0).and_then(|n| n.parent)
 }
 
+/// Flat-tree parent used by contenteditable inheritance; see
+/// `Document::flat_parent`.
+fn composed_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
+    rt.doc.flat_parent(node)
+}
+
 fn child_index(rt: &JsRuntime, parent: NodeId, child: NodeId) -> Option<usize> {
     rt.doc
         .children(parent)
@@ -158,7 +164,7 @@ pub fn is_editing_host(rt: &JsRuntime, nid: NodeId) -> bool {
     if el.namespace != Namespace::Html || is_form_control_tag(&el.tag_name) {
         return false;
     }
-    let doc_root = rt.doc.tree_root(nid);
+    let doc_root = rt.doc.composed_root(nid);
     if design_mode_on(rt, doc_root) {
         return rt.doc.body() == Some(nid)
             || (rt.doc.body().is_none() && rt.doc.document_element() == Some(nid));
@@ -166,7 +172,7 @@ pub fn is_editing_host(rt: &JsRuntime, nid: NodeId) -> bool {
     if !is_content_editable(rt, nid) {
         return false;
     }
-    let parent = rt.doc.nodes.get(nid.0).and_then(|n| n.parent);
+    let parent = composed_parent(rt, nid);
     match parent {
         Some(p) if rt.doc.as_element(p).is_some() => !is_content_editable(rt, p),
         _ => true,
@@ -178,7 +184,7 @@ pub fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     if !rt.doc.contains(node) || is_form_control(rt, node) {
         return None;
     }
-    let doc_root = rt.doc.tree_root(node);
+    let doc_root = rt.doc.composed_root(node);
     if design_mode_on(rt, doc_root) {
         return rt.doc.body().or_else(|| rt.doc.document_element());
     }
@@ -209,7 +215,7 @@ pub fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
             }
             _ => {}
         }
-        cur = n.parent;
+        cur = composed_parent(rt, id);
     }
     host
 }
@@ -239,7 +245,7 @@ fn host_contains(rt: &JsRuntime, host: NodeId, node: NodeId) -> bool {
             NodeKind::Document | NodeKind::DocumentFragment => return false,
             _ => {}
         }
-        cur = n.parent;
+        cur = composed_parent(rt, id);
     }
     false
 }
@@ -267,7 +273,7 @@ fn position_editable(rt: &JsRuntime, host: NodeId, node: NodeId) -> bool {
             NodeKind::Document | NodeKind::DocumentFragment => return false,
             _ => {}
         }
-        cur = n.parent;
+        cur = composed_parent(rt, id);
     }
     false
 }
@@ -378,7 +384,7 @@ fn normalize_point(rt: &JsRuntime, host: NodeId, p: Point) -> Point {
 }
 
 fn current_points(rt: &JsRuntime, host: NodeId) -> Option<(Point, Point)> {
-    let doc_root = rt.doc.tree_root(host);
+    let doc_root = rt.doc.composed_root(host);
     let (range, _) = selection::doc_selection_state(rt, doc_root)?;
     let start = Point {
         node: range.start_container,
@@ -416,14 +422,14 @@ fn selection_points_or_start(rt: &JsRuntime, host: NodeId) -> (Point, Point) {
 
 fn set_caret_collapsed(rt: &mut JsRuntime, host: NodeId, point: Point) {
     let p = normalize_point(rt, host, point);
-    let doc_root = rt.doc.tree_root(host);
+    let doc_root = rt.doc.composed_root(host);
     selection::set_doc_selection_collapsed(rt, doc_root, p.node, p.offset);
 }
 
 fn set_selection_directed(rt: &mut JsRuntime, host: NodeId, anchor: Point, focus: Point) {
     let a = normalize_point(rt, host, anchor);
     let f = normalize_point(rt, host, focus);
-    let doc_root = rt.doc.tree_root(host);
+    let doc_root = rt.doc.composed_root(host);
     selection::set_doc_selection_directed(rt, doc_root, (a.node, a.offset), (f.node, f.offset));
 }
 
@@ -466,7 +472,7 @@ pub fn place_caret(
         Some((node, offset)) => normalize_point(rt, host, Point { node, offset }),
         None => start_of_host(rt, host),
     };
-    let doc_root = rt.doc.tree_root(host);
+    let doc_root = rt.doc.composed_root(host);
     if extend
         && let Some(((an, ao), _)) = selection::doc_selection_anchor_focus(rt, doc_root)
     {
@@ -480,7 +486,7 @@ pub fn place_caret(
 fn select_all(rt: &mut JsRuntime, host: NodeId) {
     rt.contenteditable_goal_x = None;
     let len = rt.doc.children(host).len();
-    let doc_root = rt.doc.tree_root(host);
+    let doc_root = rt.doc.composed_root(host);
     selection::set_doc_selection_directed(rt, doc_root, (host, 0), (host, len));
 }
 
@@ -1819,7 +1825,7 @@ fn move_point(rt: &JsRuntime, host: NodeId, point: Point, right: bool, word: boo
 
 fn move_caret_key(rt: &mut JsRuntime, host: NodeId, key: Key, mods: Modifiers) {
     rt.contenteditable_goal_x = None;
-    let doc_root = rt.doc.tree_root(host);
+    let doc_root = rt.doc.composed_root(host);
     let (start, end) = selection_points_or_start(rt, host);
     let (anchor, focus) = if mods.shift {
         match selection::doc_selection_anchor_focus(rt, doc_root) {
@@ -1951,7 +1957,7 @@ fn move_caret_vertical(
     zoom: f32,
 ) {
     let down = key == Key::Down;
-    let doc_root = rt.doc.tree_root(host);
+    let doc_root = rt.doc.composed_root(host);
     let (start, end) = selection_points_or_start(rt, host);
     let (anchor, focus) = if mods.shift {
         match selection::doc_selection_anchor_focus(rt, doc_root) {
@@ -2249,7 +2255,7 @@ pub fn focused_caret_rect(
     } else {
         editing_host(rt, focused)?
     };
-    let doc_root = rt.doc.tree_root(host);
+    let doc_root = rt.doc.composed_root(host);
     let (range, _) = selection::doc_selection_state(rt, doc_root)?;
     if range.start_container != range.end_container || range.start_offset != range.end_offset {
         return None;
@@ -2263,4 +2269,145 @@ pub fn focused_caret_rect(
         range.start_offset,
         zoom,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::JsRuntime;
+    use ferrum_html::{ShadowRoot, parse_html};
+    use ferrum_net::{HttpClient, Url};
+
+    fn runtime(markup: &str) -> JsRuntime {
+        JsRuntime::new(
+            parse_html(markup),
+            Url::parse("https://example.test/app/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    #[test]
+    fn editing_host_climbs_through_slot_into_shadow_wrapper() {
+        // Light-DOM editor distributed into a shadow wrapper that is the
+        // editing host: the wrapper must be found through the flat tree.
+        let mut rt = runtime(
+            "<!doctype html><body><div id='host'><p id='ed'></p></div></body>",
+        );
+        let host = rt.doc.get_element_by_id("host").unwrap();
+        let ed = rt.doc.get_element_by_id("ed").unwrap();
+        let shadow = rt
+            .doc
+            .attach_shadow(ShadowRoot {
+                host,
+                closed: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+                declarative: false,
+            })
+            .expect("shadow root");
+        let wrapper = rt.doc.create_element(
+            "section",
+            Namespace::Html,
+            vec![("contenteditable".into(), "true".into())],
+        );
+        let slot = rt.doc.create_element("slot", Namespace::Html, Vec::new());
+        rt.doc.append_child(wrapper, slot);
+        rt.doc.append_child(shadow, wrapper);
+        let text = rt.doc.create_text("abc");
+        rt.doc.append_child(ed, text);
+        assert_eq!(
+            rt.doc.assigned_slot(ed),
+            Some(slot),
+            "the light-DOM editor must be distributed into the shadow slot"
+        );
+        assert!(editing_host(&rt, text).is_some());
+        assert_eq!(
+            editing_host(&rt, text),
+            Some(wrapper),
+            "editing_host must cross the slot and resolve to the shadow wrapper"
+        );
+        assert!(!is_editing_host(&rt, ed), "the slotted editor is not its own host");
+
+        // An explicit contenteditable="false" island inside the slotted
+        // editor stops the climb.
+        let island = rt.doc.create_element(
+            "span",
+            Namespace::Html,
+            vec![("contenteditable".into(), "false".into())],
+        );
+        let island_text = rt.doc.create_text("x");
+        rt.doc.append_child(island, island_text);
+        rt.doc.append_child(ed, island);
+        assert_eq!(editing_host(&rt, island_text), None);
+
+        // plaintext-only wrapper is still recognised as a host (placed in
+        // the document body, outside the shadow slot).
+        let plain_wrapper = rt.doc.create_element(
+            "div",
+            Namespace::Html,
+            vec![("contenteditable".into(), "plaintext-only".into())],
+        );
+        let plain_text = rt.doc.create_text("p");
+        rt.doc.append_child(plain_wrapper, plain_text);
+        rt.doc.append_child(rt.doc.body().unwrap(), plain_wrapper);
+        assert_eq!(editing_host(&rt, plain_text), Some(plain_wrapper));
+        assert!(is_editing_host(&rt, plain_wrapper));
+
+        // Form controls never become hosts.
+        let input = rt.doc.create_element("input", Namespace::Html, Vec::new());
+        rt.doc.append_child(host, input);
+        assert_eq!(editing_host(&rt, input), None);
+        assert!(!is_editing_host(&rt, input));
+    }
+
+    #[test]
+    fn original_parent_chain_sees_shadow_host_direct_child_as_host() {
+        // A contenteditable element inside a shadow tree has no parent within
+        // its own tree: is_editing_host must still treat it as editable.
+        let mut rt = runtime("<!doctype html><body><div id='host'></div></body>");
+        let host = rt.doc.get_element_by_id("host").unwrap();
+        let shadow = rt
+            .doc
+            .attach_shadow(ShadowRoot {
+                host,
+                closed: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+                declarative: false,
+            })
+            .expect("shadow root");
+        let editor = rt.doc.create_element(
+            "div",
+            Namespace::Html,
+            vec![("contenteditable".into(), "true".into())],
+        );
+        let text = rt.doc.create_text("hi");
+        rt.doc.append_child(editor, text);
+        rt.doc.append_child(shadow, editor);
+        assert!(is_editing_host(&rt, editor));
+        assert_eq!(editing_host(&rt, text), Some(editor));
+
+        // Without an editable host inside the shadow tree, the host element
+        // inherited contenteditable applies through the shadow boundary.
+        let outer = rt.doc.create_element(
+            "section",
+            Namespace::Html,
+            vec![("id".into(), "outer".into()), ("contenteditable".into(), "true".into())],
+        );
+        let inner = rt.doc.create_element("span", Namespace::Html, Vec::new());
+        let inner_text = rt.doc.create_text("t");
+        rt.doc.append_child(inner, inner_text);
+        rt.doc.append_child(outer, inner);
+        rt.doc.append_child(shadow, outer);
+        assert_eq!(
+            editing_host(&rt, inner_text),
+            Some(outer),
+            "shadow-tree ancestor chain keeps the editing host"
+        );
+        assert!(!is_editing_host(&rt, inner));
+    }
 }
