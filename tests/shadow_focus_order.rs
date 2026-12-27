@@ -162,7 +162,7 @@ fn delegates_focus_host_focuses_delegate_and_is_not_a_tab_stop() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">
         <button id="before" style="display:block;width:120px;height:24px">before</button>
-        <div id="h" tabindex="0" style="display:block;width:220px;height:70px;padding:10px"></div>
+        <div id="h" tabindex="0" style="display:block;width:220px;height:70px;padding:10px;background:#eee"></div>
         <button id="after" style="display:block;width:120px;height:24px">after</button>
         <script>
             const h = document.getElementById('h');
@@ -188,7 +188,7 @@ fn delegates_focus_host_focuses_delegate_and_is_not_a_tab_stop() {
     // Clicking a non-focusable shadow area focuses the focus delegate.
     p.eval("document.activeElement.blur()");
     assert_eq!(p.eval("document.activeElement.tagName"), "BODY");
-    p.click_node("h", 0.05, 0.12);
+    p.click_node("h", 0.5, 0.08);
     assert_eq!(active_info(&mut p), "h/i");
 }
 
@@ -197,7 +197,7 @@ fn delegates_focus_without_focusable_descendant_focuses_host_itself() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">
         <button id="before" style="display:block;width:120px;height:24px">before</button>
-        <div id="h" tabindex="0" style="display:block;width:220px;height:60px;padding:10px"></div>
+        <div id="h" tabindex="0" style="display:block;width:220px;height:60px;padding:10px;background:#eee"></div>
         <button id="after" style="display:block;width:120px;height:24px">after</button>
         <script>
             const h = document.getElementById('h');
