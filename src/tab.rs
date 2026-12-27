@@ -17226,7 +17226,7 @@ mod scroll_blit_tests {
             320.0,
         );
         doctype_tab.install_html_document(
-            blank_url,
+            blank_url.clone(),
             String::from("<!doctype html><html><body></body></html>"),
             None,
             None,
