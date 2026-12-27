@@ -11424,6 +11424,10 @@ impl Tab {
             }
 
             let paint_rect = effective_dirty.unwrap_or(vp_rect);
+            // The real focused node: an editor inside a shadow root is
+            // retargeted to its host in `interaction.focused`, while the
+            // caret colour is resolved from the editing host.
+            let paint_focused = input::editing_focus_in(js, self.interaction.focused);
             paint_webpage_rects_fast(
                 Some(&self.svg_sprites),
                 painter,
@@ -11439,7 +11443,7 @@ impl Tab {
                     scroll_x: self.scroll_x,
                     scroll_y: self.scroll_y,
                     zoom: self.zoom,
-                    focused_node: self.interaction.focused,
+                    focused_node: paint_focused,
                     caret_visible,
                     caret_rect: content_editable_caret,
                     search_matches: &self.search_matches,

@@ -418,6 +418,112 @@ fn contenteditable_inheritance_nested_hosts_and_design_mode() {
 }
 
 #[test]
+fn design_mode_click_in_shadow_editor_edits_the_shadow_tree() {
+    // Chrome 159: with designMode on, a click on the text of an explicit
+    // editor inside a shadow root places the caret in that editor and typing
+    // edits the shadow tree; the body stays the editing host of the light DOM.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="host"><span id="light">light</span></div>
+        <p id="after" style="font-size:20px;margin:0">after</p>
+        <script>
+            const root = document.getElementById('host').attachShadow({mode: 'open'});
+            root.innerHTML = '<div id="ed" contenteditable="true" style="font-size:20px">shadow</div>';
+            document.designMode = 'on';
+        </script></body>"#,
+    );
+    let editor = "document.getElementById('host').shadowRoot.getElementById('ed')";
+    let editor_text = || format!("{editor}.textContent");
+    let number = |p: &mut Page, name: &str| -> f32 {
+        p.eval(&format!("{editor}.getBoundingClientRect().{name}"))
+            .parse()
+            .unwrap()
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let left = number(&mut p, "left");
+    let top = number(&mut p, "top");
+    let height = number(&mut p, "height");
+    let width = number(&mut p, "width");
+    p.click(vp.x + left + width * 0.98, vp.y + top + height / 2.0);
+    assert_eq!(p.eval("document.activeElement.id"), "host");
+    p.type_text("!");
+    assert_eq!(p.eval(&editor_text()), "shadow!");
+    assert_eq!(p.eval("document.getElementById('light').textContent"), "light");
+    assert_eq!(p.eval("document.getElementById('after').textContent"), "after");
+
+    // Select-all and deletion with the caret in the shadow editor only touch
+    // the editor's own content.
+    p.key(
+        Key::Char('a'),
+        65,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval(&editor_text()), "");
+    assert_eq!(p.eval("document.getElementById('light').textContent"), "light");
+    assert_eq!(p.eval("document.getElementById('after').textContent"), "after");
+
+    // The light DOM is still edited through the body host.
+    p.click_node("after", 0.98, 0.5);
+    p.type_text("?");
+    assert_eq!(p.eval("document.getElementById('after').textContent"), "after?");
+}
+
+#[test]
+fn shadow_tree_editor_caret_uses_the_editor_color() {
+    // The tab focus is retargeted to the light-tree host, so the caret colour
+    // must be resolved from the real focused editor inside the shadow root,
+    // not from its non-editable host.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff;color:#000">
+        <div id="host"><span>light</span></div>
+        <script>
+            const root = document.getElementById('host').attachShadow({mode:'open'});
+            root.innerHTML = '<div id="ed" contenteditable="true" style="color:#ff0000;font-size:20px;width:200px">shadow text</div>';
+        </script></body>"#,
+    );
+    let editor = "document.getElementById('host').shadowRoot.getElementById('ed')";
+    let rect = |p: &mut Page, name: &str| -> f32 {
+        p.eval(&format!("{editor}.getBoundingClientRect().{name}"))
+            .parse()
+            .unwrap()
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (left, top) = (rect(&mut p, "left"), rect(&mut p, "top"));
+    let (width, height) = (rect(&mut p, "width"), rect(&mut p, "height"));
+    p.click(vp.x + left + width * 0.5, vp.y + top + height / 2.0);
+    assert_eq!(p.eval("document.activeElement.id"), "host");
+
+    // Only the caret differs between the two frames; every changed pixel
+    // must carry the editor's text colour.
+    let w = p.app.painter.width.max(1);
+    let h = p.app.painter.height.max(1);
+    let mut without = ferrum_render::Painter::new(w, h);
+    let mut with = ferrum_render::Painter::new(w, h);
+    let active = p.app.active_tab;
+    let app = &mut p.app;
+    let (tabs, fonts) = (&mut app.tabs, &mut app.fonts);
+    let tab = &mut tabs[active];
+    tab.paint(&mut without, &mut *fonts, vp, false);
+    tab.paint(&mut with, &mut *fonts, vp, true);
+    let changed: Vec<usize> = (0..without.pixels.len())
+        .filter(|&i| without.pixels[i] != with.pixels[i])
+        .collect();
+    assert!(!changed.is_empty(), "the caret must be painted");
+    for i in changed {
+        assert_eq!(
+            with.pixels[i] & 0xffffff,
+            0xff0000,
+            "the caret must take the editor's colour, not the host's"
+        );
+    }
+}
+
+#[test]
 fn form_controls_still_edit_and_contenteditable_tab_order_interleaves() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">
@@ -498,6 +604,111 @@ fn contenteditable_live_range_and_mutation_observer_follow_native_edits() {
 }
 
 #[test]
+fn shadow_tree_editor_in_mirrored_iframe_extends_selection_with_shift() {
+    use common::{response, server};
+    // Selections live per composed document: a shadow-tree editor inside an
+    // in-heap mirrored iframe resolves its selection root to the iframe
+    // document, so repeated Shift+Up/Down keep extending from the real anchor.
+    let (base, _root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:320px;height:140px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = '<!doctype html><body style="margin:0"><div id="host"></div>' +
+                '<script>' +
+                'const r = document.getElementById("host").attachShadow({mode:"open"});' +
+                'const ed = document.createElement("div"); ed.id = "ed"; ed.setAttribute("contenteditable", "true");' +
+                'ed.style.cssText = "width:300px;font-size:20px;line-height:24px;margin:0;padding:0";' +
+                'ed.innerHTML = "aa<br>aaaaaaaaaa<br>aa"; r.appendChild(ed);' +
+                '<\/script></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut p = Page::new_url(&base);
+    let ready = "(() => { const d = document.getElementById('f').contentDocument; const h = d && d.getElementById('host'); return !!(h && h.shadowRoot && h.shadowRoot.getElementById('ed')); })()";
+    let start = Instant::now();
+    while p.eval(ready) != "true" {
+        assert!(start.elapsed() < Duration::from_secs(8), "iframe srcdoc did not load");
+        p.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    p.tick();
+    // "line-of-anchor@offset -> line-of-focus@offset": a text node is identified
+    // by its index among the editor's children (0 = line 1, 2 = line 2, 4 = line 3).
+    let selection = "(() => { const w = document.getElementById('f').contentWindow, s = w.getSelection(); const ed = document.getElementById('f').contentDocument.getElementById('host').shadowRoot.getElementById('ed'); const line = (n) => n ? (n.nodeType === 3 ? 'text#' + Array.from(ed.childNodes).indexOf(n) : n.nodeName) : 'null'; return [line(s.anchorNode) + '@' + s.anchorOffset, line(s.focusNode) + '@' + s.focusOffset].join(' -> '); })()";
+    let editor_line_point = |p: &mut Page, line: usize| -> (f32, f32) {
+        let (fx, fy) = p.frame_point("f", 0.0, 0.0);
+        let rect = |p: &mut Page, name: &str| -> f32 {
+            p.eval(&format!(
+                "document.getElementById('f').contentDocument.getElementById('host').shadowRoot.getElementById('ed').getBoundingClientRect().{name}"
+            ))
+            .parse()
+            .unwrap()
+        };
+        let left = rect(p, "left");
+        let top = rect(p, "top");
+        let height = rect(p, "height");
+        let line_height = height / 3.0;
+        (fx + left + 2.0, fy + top + line_height * (line as f32 + 0.5))
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+
+    // From the start of line 1, Shift+Down extends to line 2, then to line 3
+    // while the anchor stays on line 1.
+    let (x, y) = editor_line_point(&mut p, 0);
+    p.click(x, y);
+    p.tick();
+    assert_eq!(p.eval(selection), "text#0@0 -> text#0@0", "caret at the start of line 1");
+    p.key(Key::Down, 40, shift, None);
+    p.tick();
+    assert_eq!(
+        p.eval(selection),
+        "text#0@0 -> text#2@0",
+        "first Shift+Down must extend to line 2"
+    );
+    p.key(Key::Down, 40, shift, None);
+    p.tick();
+    assert_eq!(
+        p.eval(selection),
+        "text#0@0 -> text#4@0",
+        "second Shift+Down must keep the line 1 anchor and reach line 3"
+    );
+
+    // From inside line 3, Shift+Up extends to line 2, then to line 1 while the
+    // anchor stays on line 3.
+    let (x, y) = editor_line_point(&mut p, 2);
+    p.click(x + 18.0, y);
+    p.tick();
+    let caret = p.eval(selection);
+    let mut parts = caret.split(" -> ");
+    assert!(
+        parts.next() == Some("text#4@2") && parts.next() == Some("text#4@2"),
+        "caret at the end of line 3, got {caret}"
+    );
+    p.key(Key::Up, 38, shift, None);
+    p.tick();
+    assert_eq!(
+        p.eval(selection),
+        "text#4@2 -> text#2@2",
+        "first Shift+Up must extend to line 2"
+    );
+    p.key(Key::Up, 38, shift, None);
+    p.tick();
+    assert_eq!(
+        p.eval(selection),
+        "text#4@2 -> text#0@2",
+        "second Shift+Up must keep the line 3 anchor and reach line 1"
+    );
+}
+
+#[test]
 fn contenteditable_caret_is_painted_and_moves() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0;background:#fff">
@@ -538,6 +749,268 @@ fn contenteditable_caret_is_painted_and_moves() {
     assert!(
         x_end > x_start,
         "caret should move right after End: {x_start} -> {x_end}"
+    );
+}
+
+#[test]
+fn contenteditable_caret_paints_with_text_transform_and_multibyte_text() {
+    // Regression for the review critical: a fallback run window in the second
+    // word used to slice through a UTF-8 character and panic in paint.
+    // Checks both the computed caret geometry (offset/height) and that the
+    // caret actually paints at that X, isolated by comparing the frame with
+    // and without the caret (glyphs have the same color, so a plain pixel
+    // scan could match a glyph stroke).
+    struct CaretGeometry {
+        caret: ferrum_layout::Rect,
+        host: ferrum_layout::Rect,
+        zoom: f32,
+        scroll_x: f32,
+        scroll_y: f32,
+    }
+    fn caret_geometry(p: &mut Page) -> Option<CaretGeometry> {
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref()?);
+        let zoom = tab.zoom;
+        let scroll_x = tab.scroll_x;
+        let scroll_y = tab.scroll_y;
+        let id = tab.doc()?.get_element_by_id("ed")?;
+        let host = layout.node_bounds[&id];
+        let caret =
+            ferrum_js::content_editable::focused_caret_rect(tab.js.as_mut()?, &layout, zoom)?;
+        Some(CaretGeometry {
+            caret,
+            host,
+            zoom,
+            scroll_x,
+            scroll_y,
+        })
+    }
+    // Paints the active tab twice (caret hidden/shown) on clean painters and
+    // returns the changed pixels (x, y) — only the caret differs.
+    fn caret_pixels(p: &mut Page, vp: ferrum_layout::Rect) -> Vec<(i32, i32)> {
+        let w = p.app.painter.width.max(1);
+        let h = p.app.painter.height.max(1);
+        let mut without = ferrum_render::Painter::new(w, h);
+        let mut with = ferrum_render::Painter::new(w, h);
+        let active = p.app.active_tab;
+        let app = &mut p.app;
+        let (tabs, fonts) = (&mut app.tabs, &mut app.fonts);
+        let tab = &mut tabs[active];
+        tab.paint(&mut without, &mut *fonts, vp, false);
+        tab.paint(&mut with, &mut *fonts, vp, true);
+        let mut changed = Vec::new();
+        for i in 0..without.pixels.len() {
+            if without.pixels[i] != with.pixels[i] {
+                changed.push((i as i32 % w as i32, i as i32 / w as i32));
+            }
+        }
+        changed
+    }
+    // Longest vertical run of changed pixels in a narrow column around
+    // `screen_x`, limited to the editing host's vertical span.
+    fn caret_column_run(
+        changed: &[(i32, i32)],
+        screen_x: f32,
+        top: f32,
+        bottom: f32,
+    ) -> (i32, usize) {
+        let top = top.floor().max(0.0) as i32;
+        let bottom = bottom.ceil().max(0.0) as i32;
+        let cx = screen_x.round() as i32;
+        let mut best = (cx, 0usize);
+        for x in (cx - 2)..=(cx + 2) {
+            let mut ys: Vec<i32> = changed
+                .iter()
+                .filter(|&&(px, py)| px == x && py >= top && py < bottom)
+                .map(|&(_, py)| py)
+                .collect();
+            ys.sort_unstable();
+            let mut run = 0usize;
+            let mut max_run = 0usize;
+            let mut prev: Option<i32> = None;
+            for y in ys {
+                if prev.is_some_and(|p| y == p + 1) {
+                    run += 1;
+                } else {
+                    run = 1;
+                }
+                prev = Some(y);
+                max_run = max_run.max(run);
+            }
+            if max_run > best.1 {
+                best = (x, max_run);
+            }
+        }
+        best
+    }
+    fn check_caret_painted(
+        p: &mut Page,
+        g: &CaretGeometry,
+        vp: ferrum_layout::Rect,
+        label: &str,
+    ) {
+        let screen_top = vp.y + g.host.y * g.zoom - g.scroll_y;
+        let screen_bottom = screen_top + g.host.height * g.zoom;
+        let screen_x = vp.x + g.caret.x * g.zoom - g.scroll_x;
+        let changed = caret_pixels(p, vp);
+        let (column, painted_run) =
+            caret_column_run(&changed, screen_x, screen_top, screen_bottom);
+        let expected_run = (g.caret.height * g.zoom * 0.85).floor().max(1.0) as usize;
+        assert!(
+            painted_run >= expected_run,
+            "{label}: caret column at x={column} (sx={screen_x}) should span ~line height: \
+             {painted_run}px < {expected_run}px (caret {:?})",
+            g.caret
+        );
+    }
+
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <div id="ed" contenteditable="true" style="width:420px;height:60px;font-size:24px;line-height:32px;color:#112233;background:#fff;text-transform:uppercase">привет мир</div>
+        </body>"#,
+    );
+    p.eval("var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, 9)");
+    let g_start = caret_geometry(&mut p).expect("caret geometry for uppercased Cyrillic text");
+    assert!(g_start.caret.width > 0.0 && g_start.caret.height > 0.0);
+    assert!(
+        g_start.caret.x >= g_start.host.x - 1.0
+            && g_start.caret.x <= g_start.host.x + g_start.host.width + 1.0,
+        "caret {:?} outside host {:?}",
+        g_start.caret,
+        g_start.host
+    );
+    // Second word ("мир" at DOM offset 7) must map to the second word, not to
+    // the first one: its start/end X must clear the first word end.
+    p.eval("window.getSelection().collapse(ed.firstChild, 7)");
+    let g_word2_start = caret_geometry(&mut p).expect("caret at second word start");
+    p.eval("window.getSelection().collapse(ed.firstChild, 6)");
+    let g_word1_end = caret_geometry(&mut p).expect("caret at first word end");
+    assert!(
+        g_word2_start.caret.x > g_word1_end.caret.x + 2.0,
+        "second word start must sit right of the first word end: {} -> {}",
+        g_word1_end.caret.x,
+        g_word2_start.caret.x
+    );
+    assert!(
+        g_start.caret.x > g_word2_start.caret.x + 2.0,
+        "offset 9 must sit inside the second word: {} -> {}",
+        g_word2_start.caret.x,
+        g_start.caret.x
+    );
+    p.eval("window.getSelection().collapse(ed.firstChild, 9)");
+    let vp = p.app.chrome_layout.webpage_viewport;
+    check_caret_painted(&mut p, &g_start, vp, "uppercased Cyrillic start");
+
+    p.key(Key::End, 35, Modifiers::default(), None);
+    let g_end = caret_geometry(&mut p).expect("caret geometry at end of text");
+    assert!(
+        g_end.caret.x > g_start.caret.x + 1.0,
+        "caret should move right after End: {} -> {}",
+        g_start.caret.x,
+        g_end.caret.x
+    );
+    check_caret_painted(&mut p, &g_end, vp, "uppercased Cyrillic end");
+
+    // Lowercase, capitalize and emoji text must also lay out a caret without
+    // panicking or mapping to a non-boundary offset.
+    for (transform, text, offset, second_word_start) in [
+        ("lowercase", "ПРИВЕТ МИР", 9, Some(7)),
+        ("capitalize", "привет мир", 9, Some(7)),
+        ("none", "😀 мир", 5, Some(3)),
+    ] {
+        let mut q = Page::new(&format!(
+            r#"<!doctype html><body style="margin:0;background:#fff"><div id="ed" contenteditable="true" style="width:420px;height:60px;font-size:24px;line-height:32px;color:#112233;background:#fff;text-transform:{transform}">{text}</div></body>"#
+        ));
+        q.eval(&format!(
+            "var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, {offset})"
+        ));
+        let g = caret_geometry(&mut q)
+            .unwrap_or_else(|| panic!("caret geometry for text-transform:{transform}"));
+        assert!(
+            g.caret.x.is_finite() && g.caret.y.is_finite() && g.caret.height > 0.0,
+            "invalid caret {transform}"
+        );
+        assert!(
+            g.caret.x >= g.host.x - 1.0 && g.caret.x <= g.host.x + g.host.width + 1.0,
+            "caret {:?} outside host {:?} for text-transform:{transform}",
+            g.caret,
+            g.host
+        );
+        if let Some(start) = second_word_start {
+            q.eval(&format!(
+                "window.getSelection().collapse(ed.firstChild, {start})"
+            ));
+            let gs = caret_geometry(&mut q).expect("second word start caret");
+            assert!(
+                g.caret.x > gs.caret.x + 2.0,
+                "text-transform:{transform}: offset {offset} must map into the second word: {} vs {}",
+                g.caret.x,
+                gs.caret.x
+            );
+            // Restore the selection offset the caret geometry was computed
+            // for before painting the caret.
+            q.eval(&format!(
+                "window.getSelection().collapse(ed.firstChild, {offset})"
+            ));
+        }
+        let vp = q.app.chrome_layout.webpage_viewport;
+        check_caret_painted(&mut q, &g, vp, &format!("text-transform:{transform}"));
+    }
+}
+
+#[test]
+fn contenteditable_bidi_override_caret_and_hit_test_round_trip() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <div id="ed" contenteditable="true" style="width:300px;height:40px;font-size:20px;line-height:28px;font-family:monospace;color:#112233;unicode-bidi:bidi-override;direction:rtl">abc</div>
+        </body>"#,
+    );
+    p.eval("var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, 0)");
+    let caret_x_at = |p: &mut Page, offset: usize| -> f32 {
+        p.eval(&format!(
+            "window.getSelection().collapse(ed.firstChild, {offset})"
+        ));
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref().expect("layout"));
+        let zoom = tab.zoom;
+        let caret = ferrum_js::content_editable::focused_caret_rect(
+            tab.js.as_mut().expect("js"),
+            &layout,
+            zoom,
+        )
+        .unwrap_or_else(|| panic!("override caret at {offset}"));
+        caret.x
+    };
+    let xs: Vec<f32> = (0..=3).map(|o| caret_x_at(&mut p, o)).collect();
+    // RTL override paints "cba": logical 0 sits at the right edge, logical 3
+    // at the left edge, so X decreases with the logical offset.
+    assert!(
+        xs.iter().all(|x| x.is_finite()) && xs[0] > xs[1] && xs[1] > xs[2] && xs[2] > xs[3],
+        "override caret X must decrease with logical offset: {xs:?}"
+    );
+
+    // Clicking near the left edge (visual start = logical end) and near the
+    // right edge (visual end = logical start) round-trips through hit testing.
+    let host_rect = {
+        let tab = p.app.cur_tab();
+        let id = tab.doc().unwrap().get_element_by_id("ed").unwrap();
+        tab.layout.as_ref().unwrap().node_bounds[&id]
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.click(vp.x + host_rect.x + 2.0, vp.y + host_rect.y + host_rect.height * 0.5);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); s.anchorNode === ed.firstChild ? s.anchorOffset : -1"),
+        "3",
+        "clicking the visual left edge of an RTL override must place the caret at its logical end"
+    );
+    p.click(
+        vp.x + host_rect.x + host_rect.width - 2.0,
+        vp.y + host_rect.y + host_rect.height * 0.5,
+    );
+    assert_eq!(
+        p.eval("var s = window.getSelection(); s.anchorNode === ed.firstChild ? s.anchorOffset : -1"),
+        "0",
+        "clicking the visual right edge of an RTL override must place the caret at its logical start"
     );
 }
 
@@ -993,6 +1466,57 @@ fn contenteditable_in_mirrored_iframe_focuses_and_edits_live_realm() {
 }
 
 #[test]
+fn contenteditable_pre_click_at_indented_line_start_places_caret_before_space() {
+    let mut p = Page::new(
+        "<!doctype html><body style=\"margin:0;background:#fff\">\
+         <pre id=\"ed\" contenteditable=\"true\" style=\"width:300px;height:80px;font-size:20px;font-family:monospace;line-height:28px;margin:0;padding:0\">a\n b</pre>\
+         </body>",
+    );
+    p.eval("var ed = document.getElementById('ed'); ed.focus(); window.getSelection().collapse(ed.firstChild, 2)");
+    let caret_at = |p: &mut Page, offset: usize| -> ferrum_layout::Rect {
+        p.eval(&format!(
+            "window.getSelection().collapse(ed.firstChild, {offset})"
+        ));
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref().expect("layout"));
+        let zoom = tab.zoom;
+        ferrum_js::content_editable::focused_caret_rect(tab.js.as_mut().expect("js"), &layout, zoom)
+            .unwrap_or_else(|| panic!("caret at pre offset {offset}"))
+    };
+    let line_start = caret_at(&mut p, 2);
+    let after_space = caret_at(&mut p, 3);
+    let line_end = caret_at(&mut p, 4);
+    assert!(
+        (line_start.y - after_space.y).abs() < 0.01
+            && (line_start.y - line_end.y).abs() < 0.01,
+        "offsets 2..4 must share the indented line: {line_start:?} {after_space:?} {line_end:?}"
+    );
+    assert!(
+        line_start.x < after_space.x - 1.0 && after_space.x < line_end.x - 1.0,
+        "offset 2 must sit left of the indentation: {line_start:?} {after_space:?} {line_end:?}"
+    );
+
+    // Click near the start of the indented second line: the caret must land
+    // at DOM offset 2 (before the leading space), not offset 3.
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.click(
+        vp.x + line_start.x + 0.5,
+        vp.y + line_start.y + line_start.height * 0.5,
+    );
+    assert_eq!(
+        p.eval("var s = window.getSelection(); s.anchorNode === ed.firstChild ? s.anchorOffset : -1"),
+        "2",
+        "clicking the start of the indented line must place the caret before the leading space"
+    );
+    p.type_text("X");
+    assert_eq!(
+        p.eval("ed.textContent"),
+        "a\nX b",
+        "typing must insert at the line start, before the indentation"
+    );
+}
+
+#[test]
 fn contenteditable_enter_respects_block_types_and_list_exit() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">
@@ -1148,6 +1672,123 @@ fn contenteditable_enter_respects_block_types_and_list_exit() {
     assert_eq!(
         p.eval("var s=window.getSelection(); [s.anchorNode===ed.children[0], s.anchorOffset].join(':')"),
         "true:0"
+    );
+}
+
+#[test]
+fn contenteditable_slotted_host_click_second_word_places_caret_at_offset_three() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <div id="host" style="width:320px;margin:0;padding:0"></div>
+        <script>
+            window.host = document.getElementById('host');
+            window.ed = document.createElement('span');
+            ed.id = 'ed';
+            ed.setAttribute('contenteditable', 'true');
+            ed.style.cssText = 'display:inline-block;font-size:20px;font-family:monospace;line-height:28px;white-space:pre';
+            ed.textContent = 'ab cd';
+            host.appendChild(ed);
+            window.root = host.attachShadow({mode: 'open'});
+            root.innerHTML = '<section style="display:block;width:300px;font-size:20px;font-family:monospace;line-height:28px"><slot></slot></section>';
+            window.slot = root.querySelector('slot');
+        </script>
+        </body>"#,
+    );
+    // The light-DOM editor is distributed into the slot beneath a plain
+    // block wrapper in the component's shadow tree.
+    assert_eq!(
+        p.eval("[ed.assignedSlot === slot, ed.isContentEditable].join(',')"),
+        "true,true",
+        "fixture must distribute the editor into the slot"
+    );
+    p.eval("ed.focus(); window.getSelection().collapse(ed.firstChild, 3)");
+    let caret_word2 = {
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref().expect("layout"));
+        let zoom = tab.zoom;
+        ferrum_js::content_editable::focused_caret_rect(tab.js.as_mut().expect("js"), &layout, zoom)
+            .expect("caret at the second word of the slotted editor")
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.click(
+        vp.x + caret_word2.x,
+        vp.y + caret_word2.y + caret_word2.height * 0.5,
+    );
+    assert_eq!(
+        p.eval("var s = window.getSelection(); s.anchorNode === ed.firstChild ? s.anchorOffset : -1"),
+        "3",
+        "clicking the second word of a slotted editor must place the caret at offset 3"
+    );
+    p.type_text("Z");
+    assert_eq!(
+        p.eval("ed.textContent"),
+        "ab Zcd",
+        "typing must insert at the clicked position inside the slotted editor"
+    );
+}
+
+#[test]
+fn contenteditable_slotted_light_editor_select_all_backspace_keeps_shadow_structure() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <div id="host" style="width:320px;margin:0;padding:0"></div>
+        <script>
+            window.host = document.getElementById('host');
+            window.light = document.createElement('span');
+            light.id = 'light';
+            light.setAttribute('contenteditable', 'true');
+            light.style.cssText = 'display:inline-block;font-size:20px;font-family:monospace;line-height:28px;white-space:pre';
+            light.textContent = 'hello';
+            host.appendChild(light);
+            window.root = host.attachShadow({mode: 'open'});
+            root.innerHTML = '<div contenteditable="true" style="display:block;width:300px;font-size:20px;font-family:monospace;line-height:28px"><slot></slot></div>';
+            window.slot = root.querySelector('slot');
+            window.shadowBefore = root.innerHTML;
+        </script>
+        </body>"#,
+    );
+    assert_eq!(
+        p.eval("[light.assignedSlot === slot, light.isContentEditable, root.firstChild.contains(slot)].join(',')"),
+        "true,true,true",
+        "fixture must distribute the light editor into an editable shadow wrapper"
+    );
+    // Click inside the slotted light-DOM editor: the caret must stay in its
+    // text, and the light editor must become the active/focused node.
+    p.eval("light.focus(); window.getSelection().collapse(light.firstChild, 2)");
+    let caret = {
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref().expect("layout"));
+        let zoom = tab.zoom;
+        ferrum_js::content_editable::focused_caret_rect(tab.js.as_mut().expect("js"), &layout, zoom)
+            .expect("caret inside the slotted light editor")
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.click(vp.x + caret.x, vp.y + caret.y + caret.height * 0.5);
+    assert_eq!(p.eval("document.activeElement.id"), "light");
+    assert_eq!(
+        p.eval("var s = window.getSelection(); s.anchorNode === light.firstChild ? s.anchorOffset : -1"),
+        "2",
+        "clicking the slotted light editor must place the caret inside its text"
+    );
+    // Ctrl+A selects the light editor's own DOM children (its text), never the
+    // shadow slot; Backspace then deletes only that text.
+    p.key(Key::Char('a'), 65, Modifiers { ctrl: true, ..Default::default() }, None);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode === light, s.anchorOffset, s.focusNode === light, s.focusOffset].join(':')"),
+        "true:0:true:1",
+        "Ctrl+A in the slotted light editor must select its real DOM children"
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("light.textContent"), "");
+    assert_eq!(
+        p.eval("[slot.parentNode === root.firstChild, light.parentNode === host, document.activeElement.id].join(',')"),
+        "true,true,light",
+        "the light editor and its shadow wrapper/slot must stay in place"
+    );
+    assert_eq!(
+        p.eval("root.innerHTML === shadowBefore"),
+        "true",
+        "select-all + Backspace must not modify the component's shadow tree"
     );
 }
 
@@ -2447,3 +3088,4 @@ fn contenteditable_p2_review_nested_merge_order_and_islands() {
     assert_eq!(p.eval("ed.childNodes.length"), "3");
     assert_eq!(p.eval("ed.lastChild.data"), "x");
 }
+
