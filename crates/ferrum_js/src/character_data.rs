@@ -184,6 +184,7 @@ fn detach_node(rt: &mut JsRuntime, node: NodeId) {
     if rt.doc.nodes[node.0].parent.is_none() {
         return;
     }
+    rt.caret_placeholders.remove(&node);
     forget_temporary_nbsp(rt, node);
     crate::frames::live::detach_in_mirror(rt, node);
     detach_node_local(rt, node);

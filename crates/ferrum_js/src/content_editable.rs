@@ -627,12 +627,17 @@ fn detach_node(rt: &mut JsRuntime, node: NodeId) {
     {
         return;
     }
+    rt.caret_placeholders.remove(&node);
+    rt.temporary_nbsp.remove(&node);
     crate::frames::live::detach_in_mirror(rt, node);
     detach_node_local(rt, node);
 }
 
 /// Detaches a node locally without touching its mirror; used after a
-/// single-turn mirror helper already applied the same removal.
+/// single-turn mirror helper already applied the same removal. Bookkeeping
+/// such as `caret_placeholders` and `temporary_nbsp` is intentionally kept
+/// here: callers that re-attach the node (moves and splits) must not lose the
+/// editor metadata, while real removals clear it in `detach_node`.
 fn detach_node_local(rt: &mut JsRuntime, node: NodeId) {
     if rt
         .doc
@@ -643,8 +648,6 @@ fn detach_node_local(rt: &mut JsRuntime, node: NodeId) {
     {
         return;
     }
-    rt.caret_placeholders.remove(&node);
-    rt.temporary_nbsp.remove(&node);
     notify_dom_pre_remove(rt, node);
     rt.doc.detach(node);
     rt.dom_mutated = true;
@@ -732,7 +735,10 @@ fn move_node_preserving_ranges(
                 ));
             }
         }
-        detach_node(rt, node);
+        // Preserve caret-placeholder and temporary-NBSP bookkeeping: the node
+        // is re-attached right below, so this is a move, not a removal.
+        crate::frames::live::detach_in_mirror(rt, node);
+        detach_node_local(rt, node);
     }
     insert_node_at(rt, new_parent, node, before);
     let fallback_index = rt
@@ -1461,7 +1467,7 @@ fn backspace_merge_blocks(
     // Caret stays at the merge junction (end of the previous content), before
     // the moved children of the block being removed.
     let caret = block_end_point(rt, host, prev_block);
-    move_children_after(rt, block, None, prev_block);
+    move_children_for_merge(rt, prev_block, block);
     detach_node(rt, block);
     caret
 }
@@ -1485,7 +1491,7 @@ fn forward_merge_blocks(
             }
         }
     }
-    move_children_after(rt, next_block, None, block);
+    move_children_for_merge(rt, block, next_block);
     detach_node(rt, next_block);
     if cur_empty {
         return block_start_point(rt, host, block);
@@ -1969,21 +1975,89 @@ fn create_paragraph_block(rt: &mut JsRuntime, tag: &str) -> NodeId {
     block
 }
 
-fn move_children_after(
-    rt: &mut JsRuntime,
-    block: NodeId,
-    after: Option<NodeId>,
-    target: NodeId,
-) {
-    let mut sib = match after {
-        Some(node) => rt.doc.nodes.get(node.0).and_then(|n| n.next_sibling),
-        None => rt.doc.nodes.get(block.0).and_then(|n| n.first_child),
-    };
-    while let Some(s) = sib {
-        let next = rt.doc.nodes.get(s.0).and_then(|n| n.next_sibling);
-        move_node_preserving_ranges(rt, s, target, None);
-        sib = next;
+/// True when `node` is a block-level HTML element or contains one in its
+/// subtree. Used to decide whether children may be moved into a phrasing-only
+/// container during a block merge.
+fn subtree_has_block_level(rt: &JsRuntime, node: NodeId) -> bool {
+    let mut stack = vec![node];
+    for _ in 0..4096 {
+        let Some(id) = stack.pop() else { break };
+        if let Some(el) = rt.doc.as_element(id)
+            && el.namespace == Namespace::Html
+            && is_block_tag(&el.tag_name)
+        {
+            return true;
+        }
+        stack.extend(rt.doc.children(id));
     }
+    false
+}
+
+/// HTML phrasing-only containers that must never receive block descendants
+/// when adjacent blocks are merged.
+fn block_accepts_block_children(rt: &JsRuntime, node: NodeId) -> bool {
+    rt.doc.as_element(node).is_none_or(|el| {
+        el.namespace != Namespace::Html
+            || !matches!(
+                el.tag_name.as_str(),
+                "p" | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "summary"
+            )
+    })
+}
+
+/// Moves children of `source` into `target` during a block merge. Block-level
+/// children are always kept out of phrasing-only containers (such as `<p>`):
+/// compatible mergeable blocks are unwrapped recursively and their content
+/// merged into `target`. Further blocks and non-mergeable blocks (for example
+/// a table or list) are moved as siblings before `anchor` in source order, so
+/// a phrasing-only `target` never gets invalid block descendants. `source`
+/// itself is detached by the caller.
+fn move_children_for_merge(rt: &mut JsRuntime, target: NodeId, source: NodeId) {
+    move_children_for_merge_with(rt, target, source, source, true);
+}
+
+fn move_children_for_merge_with(
+    rt: &mut JsRuntime,
+    target: NodeId,
+    source: NodeId,
+    anchor: NodeId,
+    allow_merge_first: bool,
+) {
+    let mut can_append = true;
+    let mut can_merge_first = allow_merge_first;
+    for child in rt.doc.children(source) {
+        if !subtree_has_block_level(rt, child) {
+            if can_append {
+                move_node_preserving_ranges(rt, child, target, None);
+            } else {
+                let parent = parent_of(rt, target).unwrap_or(target);
+                move_node_preserving_ranges(rt, child, parent, Some(anchor));
+            }
+            continue;
+        }
+        if block_accepts_block_children(rt, target) {
+            move_node_preserving_ranges(rt, child, target, None);
+            continue;
+        }
+        if can_merge_first && block_level_child_mergeable(rt, child) {
+            can_merge_first = false;
+            move_children_for_merge_with(rt, target, child, anchor, true);
+            detach_node(rt, child);
+            continue;
+        }
+        can_merge_first = false;
+        can_append = false;
+        let parent = parent_of(rt, target).unwrap_or(target);
+        move_node_preserving_ranges(rt, child, parent, Some(anchor));
+    }
+}
+
+fn block_level_child_mergeable(rt: &JsRuntime, child: NodeId) -> bool {
+    rt.doc.as_element(child).is_some_and(|el| {
+        el.namespace == Namespace::Html
+            && is_block_tag(&el.tag_name)
+            && mergeable_block_tag(&el.tag_name)
+    })
 }
 
 /// ASCII whitespace that HTML collapses. U+00A0 (NBSP) and other non-ASCII
@@ -2324,10 +2398,7 @@ fn split_block_at_point(
         for child in kids.into_iter().skip(off) {
             move_node_preserving_ranges(rt, child, new_block, None);
         }
-        if rt.doc.children(new_block).is_empty() {
-            let br = make_br(rt);
-            insert_node_at(rt, new_block, br, None);
-        }
+        let _ = ensure_block_caret_placeholder(rt, host, new_block);
         return Some(Point {
             node: new_block,
             offset: 0,
@@ -2431,11 +2502,47 @@ fn split_block_at_point(
 
     let next = rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling);
     insert_node_at(rt, block_parent, new_block, next);
-    if rt.doc.children(new_block).is_empty() {
-        let br = make_br(rt);
-        insert_node_at(rt, new_block, br, None);
+    Some(ensure_block_caret_placeholder(rt, host, new_block))
+}
+
+/// True when the block subtree already contains a visible `<br>`.
+fn block_contains_br(rt: &JsRuntime, block: NodeId) -> bool {
+    let mut stack = vec![block];
+    for _ in 0..4096 {
+        let Some(node) = stack.pop() else { break };
+        for child in rt.doc.children(node) {
+            if is_invisible_subtree(rt, child) {
+                continue;
+            }
+            if rt
+                .doc
+                .as_element(child)
+                .is_some_and(|el| el.tag_name == "br")
+            {
+                return true;
+            }
+            stack.push(child);
+        }
     }
-    Some(block_start_point(rt, host, new_block))
+    false
+}
+
+/// Inserts a caret placeholder (`<br>`) at the start of a freshly created
+/// trailing block when its moved content is visually empty (only comments or
+/// empty/whitespace-only inline wrappers) and no break already creates a line.
+/// Returns the block start point so the caret does not attach to the comment
+/// or empty anchor.
+fn ensure_block_caret_placeholder(
+    rt: &mut JsRuntime,
+    host: NodeId,
+    new_block: NodeId,
+) -> Point {
+    if block_is_visually_empty(rt, new_block) && !block_contains_br(rt, new_block) {
+        let br = make_br(rt);
+        let before = rt.doc.nodes.get(new_block.0).and_then(|n| n.first_child);
+        insert_node_at(rt, new_block, br, before);
+    }
+    block_start_point(rt, host, new_block)
 }
 
 fn insert_paragraph_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option<Point> {
@@ -2783,7 +2890,13 @@ fn char_after_point(rt: &JsRuntime, host: NodeId, point: Point) -> Option<char> 
 
 /// Chrome inserts U+00A0 for a space that would otherwise collapse: at the
 /// start/end of a block line, next to another space, or between inline breaks.
+/// Inside whitespace-preserving contexts (`white-space: pre`/`pre-wrap`/
+/// `pre-line`/`break-spaces`) an ordinary U+0020 already survives, so the
+/// typed space is kept as-is instead of changing document content.
 fn space_needs_nbsp(rt: &JsRuntime, host: NodeId, point: Point) -> bool {
+    if node_preserves_whitespace(rt, point.node) {
+        return false;
+    }
     let before = char_before_point(rt, host, point);
     let after = char_after_point(rt, host, point);
     let whitespace = |c: char| c.is_whitespace();
@@ -3737,6 +3850,10 @@ pub(crate) struct CompositionState {
     /// first update `start..end` is the user's original selection, not
     /// intermediate composition text, so cancel/end must not delete it.
     pub applied: bool,
+    /// Tree mutation generation of the host's document when the session
+    /// started. Used before the first update to notice DOM edits that moved
+    /// the live selection away from the recorded original selection.
+    pub tree_generation: u64,
 }
 
 fn host_focused(rt: &JsRuntime, host: NodeId) -> bool {
@@ -3782,6 +3899,7 @@ fn composition_is_current(rt: &JsRuntime, state: &CompositionState) -> bool {
             && current.data == state.data
             && current.selected_text == state.selected_text
             && current.applied == state.applied
+            && current.tree_generation == state.tree_generation
     })
 }
 
@@ -3816,49 +3934,87 @@ fn finish_composition_for_host(
     true
 }
 
-/// Verifies that the recorded composition range still contains the expected
-/// text inside the focused host. Selection changes by event listeners are
-/// allowed because callers apply the recorded range explicitly; DOM changes
-/// that invalidate the range/contents make callers finish the session instead
-/// of deleting unrelated text.
-fn composition_state_valid(rt: &JsRuntime, host: NodeId, state: &CompositionState) -> bool {
-    if state.host != host
-        || !connected_to_document(rt, host)
-        || !is_editing_host(rt, host)
-        || !host_focused(rt, host)
-    {
-        return false;
+/// Bounds for an edit in a composition session.
+///
+/// Before the first update the live selection is authoritative: handlers may
+/// have edited `Text` before the caret, which shifts the live range, and the
+/// recorded `state.start..end` coordinates become stale. When the session or a
+/// handler has not mutated the document, a selection-only change keeps the
+/// bounds captured before the handler (`initial`), so listeners cannot
+/// redirect the edit to unrelated text. A missing live caret invalidates the
+/// session without inserting.
+///
+/// After at least one update applied composition text, the recorded range must
+/// still contain exactly `state.data` (or the original selected text when the
+/// update cleared the composition); handlers may change the selection but
+/// never redirect the edit to unrelated text.
+fn composition_edit_bounds(
+    rt: &JsRuntime,
+    host: NodeId,
+    state: &CompositionState,
+    initial: Option<(Point, Point)>,
+) -> Option<(Point, Point)> {
+    if !composition_host_valid(rt, host, state) {
+        return None;
     }
-    if !valid_point(rt, state.start) || !valid_point(rt, state.end) {
-        return false;
+    if !state.applied {
+        // Before the first update the saved range is only the user's original
+        // selection. A handler may have edited Text before the caret (shifting
+        // the live selection); once the document mutated, the live selection
+        // is authoritative. A handler that only changes the selection keeps
+        // `initial` bounds, and a host with no live caret invalidates the
+        // session so no stale offset is ever used.
+        if rt.doc.tree_mutation_generation(host) != state.tree_generation {
+            return current_points(rt, host);
+        }
+        let current = current_points(rt, host)?;
+        return Some(initial.unwrap_or(current));
     }
-    if !host_contains(rt, host, state.start.node)
-        || !host_contains(rt, host, state.end.node)
-        || !position_editable(rt, host, state.start.node)
-        || !position_editable(rt, host, state.end.node)
-    {
-        return false;
+    if !composition_points_editable(rt, host, state.start, state.end) {
+        return None;
     }
     if state.start == state.end {
-        return state.data.is_empty();
+        return state.data.is_empty().then_some((state.start, state.end));
     }
     if state.data.is_empty() {
-        return range_text_between(rt, state.start, state.end) == state.selected_text;
+        return (range_text_between(rt, state.start, state.end) == state.selected_text)
+            .then_some((state.start, state.end));
     }
     if state.start.node != state.end.node
         || !kind_is_text(rt, state.start.node)
         || !kind_is_text(rt, state.end.node)
     {
-        return false;
+        return None;
     }
     let Some(text) = text_owned(rt, state.start.node) else {
-        return false;
+        return None;
     };
     if state.start.offset > state.end.offset || state.end.offset > utf16_len(&text) {
-        return false;
+        return None;
     }
     let recorded = utf16_slice(&text, state.start.offset, state.end.offset);
-    recorded.as_str() == state.data.as_str()
+    (recorded.as_str() == state.data.as_str()).then_some((state.start, state.end))
+}
+
+fn composition_host_valid(rt: &JsRuntime, host: NodeId, state: &CompositionState) -> bool {
+    state.host == host
+        && connected_to_document(rt, host)
+        && is_editing_host(rt, host)
+        && host_focused(rt, host)
+}
+
+fn composition_points_editable(
+    rt: &JsRuntime,
+    host: NodeId,
+    start: Point,
+    end: Point,
+) -> bool {
+    valid_point(rt, start)
+        && valid_point(rt, end)
+        && host_contains(rt, host, start.node)
+        && host_contains(rt, host, end.node)
+        && position_editable(rt, host, start.node)
+        && position_editable(rt, host, end.node)
 }
 
 fn composition_state_from_caret(
@@ -3896,6 +4052,7 @@ pub fn composition_start(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
     ensure_caret_in_host(rt, host);
     let (start, end) = selection_points_or_start(rt, host);
     let selected_text = range_text_between(rt, start, end);
+    let tree_generation = rt.doc.tree_mutation_generation(host);
     let state = CompositionState {
         host,
         start,
@@ -3903,6 +4060,7 @@ pub fn composition_start(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
         data: String::new(),
         selected_text,
         applied: false,
+        tree_generation,
     };
     rt.composition = Some(state.clone());
     let canceled = dispatch_composition_event(rt, host, "compositionstart", data, true);
@@ -3918,9 +4076,11 @@ pub fn composition_start(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
 /// Updates the active composition text. Event order follows the current UI
 /// Events pipeline: `beforeinput` (composition inputType, non-cancelable,
 /// isComposing=true) → `compositionupdate` (non-cancelable) → DOM edit →
-/// `input` (isComposing=true). The recorded composition range is revalidated
-/// after every handler and used explicitly for the edit, so listeners cannot
-/// redirect it to unrelated text. Returns false on stale/reset/error.
+/// `input` (isComposing=true). Before the first update the live selection
+/// provides the bounds (a handler may have edited Text before the caret);
+/// after it the recorded composition range is revalidated after every handler
+/// and used explicitly, so listeners cannot redirect the edit to unrelated
+/// text. Returns false on stale/reset/error.
 pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
     if !connected_to_document(rt, host) || !is_editing_host(rt, host) || !host_focused(rt, host) {
         finish_composition_for_host(rt, host, None);
@@ -3934,13 +4094,13 @@ pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool 
     else {
         return false;
     };
-    if !composition_state_valid(rt, host, &state) {
+    let Some(mut bounds) = composition_edit_bounds(rt, host, &state, None) else {
         finish_composition_if_current(rt, &state);
         return false;
-    }
+    };
     let has_old = state.applied && (state.start != state.end || !state.data.is_empty());
     let delete_kind =
-        data.is_empty() && (has_old || (!state.applied && state.start != state.end));
+        data.is_empty() && (has_old || (!state.applied && bounds.0 != bounds.1));
     let kind = if delete_kind {
         "deleteCompositionText"
     } else {
@@ -3952,7 +4112,8 @@ pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool 
     } else {
         Some(data.to_owned())
     };
-    set_selection_directed(rt, host, state.start, state.end);
+    set_selection_directed(rt, host, bounds.0, bounds.1);
+    let initial = (!state.applied).then_some(bounds);
     let canceled = dispatch_beforeinput_event(rt, host, kind, event_data.clone(), true, false);
     if canceled {
         return false;
@@ -3960,25 +4121,27 @@ pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool 
     if !composition_is_current(rt, &state) {
         return false;
     }
-    if !composition_state_valid(rt, host, &state) {
+    let Some(next_bounds) = composition_edit_bounds(rt, host, &state, initial) else {
         finish_composition_if_current(rt, &state);
         return false;
-    }
+    };
+    bounds = next_bounds;
     let _ = dispatch_composition_event(rt, host, "compositionupdate", data, false);
     if !composition_is_current(rt, &state) {
         return false;
     }
-    if !composition_state_valid(rt, host, &state) {
+    let Some(next_bounds) = composition_edit_bounds(rt, host, &state, Some(bounds)) else {
         finish_composition_if_current(rt, &state);
         return false;
-    }
+    };
+    bounds = next_bounds;
     let changed = apply_dom_edit_with_range(
         rt,
         host,
         kind,
         inserted,
         false,
-        Some((state.start, state.end)),
+        Some(bounds),
     );
     if !changed {
         return false;
@@ -4019,7 +4182,7 @@ pub fn composition_update(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool 
     if !composition_is_current(rt, &active) {
         return false;
     }
-    if !composition_state_valid(rt, host, &active) {
+    if composition_edit_bounds(rt, host, &active, None).is_none() {
         finish_composition_if_current(rt, &active);
         return false;
     }
@@ -4043,10 +4206,10 @@ pub fn composition_end(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
     else {
         return false;
     };
-    if !composition_state_valid(rt, host, &state) {
+    let Some(mut bounds) = composition_edit_bounds(rt, host, &state, None) else {
         finish_composition_for_host(rt, host, Some(data));
         return false;
-    }
+    };
     let taken = rt.composition.take();
     if !taken.as_ref().is_some_and(|s| s.host == host) {
         rt.composition = taken;
@@ -4079,23 +4242,25 @@ pub fn composition_end(rt: &mut JsRuntime, host: NodeId, data: &str) -> bool {
     } else {
         Some(data.to_owned())
     };
-    set_selection_directed(rt, host, state.start, state.end);
+    set_selection_directed(rt, host, bounds.0, bounds.1);
+    let initial = (!state.applied).then_some(bounds);
     let canceled = dispatch_beforeinput_event(rt, host, kind, event_data.clone(), true, false);
     if canceled {
         emit_composition_end(rt, host, data);
         return false;
     }
-    if !composition_state_valid(rt, host, &state) {
+    let Some(next_bounds) = composition_edit_bounds(rt, host, &state, initial) else {
         emit_composition_end(rt, host, data);
         return false;
-    }
+    };
+    bounds = next_bounds;
     let changed = apply_dom_edit_with_range(
         rt,
         host,
         kind,
         inserted,
         false,
-        Some((state.start, state.end)),
+        Some(bounds),
     );
     if !changed {
         emit_composition_end(rt, host, data);
@@ -4123,10 +4288,10 @@ pub fn composition_cancel(rt: &mut JsRuntime, host: NodeId) -> bool {
     else {
         return false;
     };
-    if !composition_state_valid(rt, host, &state) {
+    let Some(mut bounds) = composition_edit_bounds(rt, host, &state, None) else {
         finish_composition_for_host(rt, host, Some(""));
         return false;
-    }
+    };
     let taken = rt.composition.take();
     if !taken.as_ref().is_some_and(|s| s.host == host) {
         rt.composition = taken;
@@ -4137,24 +4302,26 @@ pub fn composition_cancel(rt: &mut JsRuntime, host: NodeId) -> bool {
         emit_composition_end(rt, host, "");
         return true;
     }
-    set_selection_directed(rt, host, state.start, state.end);
+    set_selection_directed(rt, host, bounds.0, bounds.1);
+    let initial = (!state.applied).then_some(bounds);
     let canceled =
         dispatch_beforeinput_event(rt, host, "deleteCompositionText", None, true, false);
     if canceled {
         emit_composition_end(rt, host, "");
         return false;
     }
-    if !composition_state_valid(rt, host, &state) {
+    let Some(next_bounds) = composition_edit_bounds(rt, host, &state, initial) else {
         emit_composition_end(rt, host, "");
         return false;
-    }
+    };
+    bounds = next_bounds;
     let changed = apply_dom_edit_with_range(
         rt,
         host,
         "deleteCompositionText",
         "",
         false,
-        Some((state.start, state.end)),
+        Some(bounds),
     );
     if !changed {
         emit_composition_end(rt, host, "");

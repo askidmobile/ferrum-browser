@@ -2215,3 +2215,92 @@ fn contenteditable_p2_review_regressions() {
     assert_eq!(p.eval("ed.textContent"), "a b");
     assert_eq!(p.eval("ed.firstChild.data.charCodeAt(1)"), "32");
 }
+
+#[test]
+fn contenteditable_p2_review_followups() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:220px;font-size:16px"></div>
+        <script>
+            window.ed = document.getElementById('ed');
+            window.mutateComposition = false;
+        </script></body>"#,
+    );
+
+    // 1. Before the first compositionupdate a beforeinput handler that edits
+    // Text before the caret moves the live caret; the insert uses the live
+    // range instead of stale saved coordinates.
+    p.eval(
+        "ed.innerHTML='abcd'; ed.focus(); window.getSelection().collapse(ed.firstChild,2); ed.addEventListener('beforeinput', e => { if (e.inputType === 'insertCompositionText' && mutateComposition) { mutateComposition = false; ed.firstChild.insertData(0, 'X'); } }); mutateComposition = true",
+    );
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_start(""));
+    p.tick();
+    assert!(p.app.cur_tab_mut().composition_update("あ"));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "Xabあcd");
+    assert_eq!(p.eval("window.getSelection().anchorOffset"), "4");
+    assert!(p.app.cur_tab_mut().composition_end("あ"));
+    p.tick();
+    assert_eq!(p.eval("ed.textContent"), "Xabあcd");
+
+    // 2. In whitespace-preserving content a typed space stays U+0020 instead of
+    // being replaced by U+00A0.
+    p.eval("ed.innerHTML='<pre>a</pre>'; ed.focus(); window.getSelection().collapse(ed.firstChild.firstChild,1)");
+    p.type_text(" ");
+    assert_eq!(p.eval("ed.textContent"), "a ");
+    assert_eq!(p.eval("ed.textContent.charCodeAt(1)"), "32");
+    p.eval(
+        "ed.innerHTML='<p id=p style=\"white-space:pre-wrap\">a</p>'; ed.focus(); window.getSelection().collapse(document.getElementById('p').firstChild,1)",
+    );
+    p.type_text(" ");
+    assert_eq!(p.eval("ed.textContent"), "a ");
+    assert_eq!(p.eval("ed.textContent.charCodeAt(1)"), "32");
+
+    // 3. Enter after text followed only by a comment creates a visually empty
+    // block with a placeholder break and the caret at that block's start.
+    p.eval(
+        "ed.innerHTML='<p id=p>a<!--anchor--></p>'; ed.focus(); window.getSelection().collapse(document.getElementById('p').firstChild,1)",
+    );
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(p.eval("ed.children[0].innerHTML"), "a");
+    assert_eq!(p.eval("ed.children[1].innerHTML"), "<br><!--anchor-->");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode===ed.children[1], s.anchorOffset].join(':')"),
+        "true:0"
+    );
+    p.type_text("Z");
+    assert_eq!(p.eval("ed.children[1].innerHTML"), "Z<br><!--anchor-->");
+
+    // 4. Moving a Text node with an editor NBSP mark during Enter keeps that
+    // mark, so typing after the space still rebalances it to U+0020.
+    p.eval("ed.innerHTML='<p>abc</p>'; ed.focus(); window.getSelection().collapse(ed.firstChild.firstChild,3)");
+    p.type_text(" ");
+    assert_eq!(p.eval("ed.textContent"), "abc\u{00A0}");
+    p.eval("window.getSelection().collapse(ed.firstChild.firstChild,1)");
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(p.eval("ed.children[0].textContent"), "a");
+    assert_eq!(p.eval("ed.children[1].textContent"), "bc\u{00A0}");
+    p.eval(
+        "var t=ed.children[1].firstChild; window.getSelection().collapse(t, t.data.length)",
+    );
+    p.type_text("x");
+    assert_eq!(p.eval("ed.children[1].textContent"), "bc x");
+    assert_eq!(p.eval("ed.children[1].textContent.charCodeAt(2)"), "32");
+
+    // 5. Delete at the end of a paragraph whose next block wraps its own
+    // paragraph merges the inner text without creating invalid nesting.
+    p.eval(
+        "ed.innerHTML='<p id=a>a</p><div id=b><p id=c>b</p></div>'; ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,1)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.innerHTML"), "<p id=\"a\">ab</p>");
+    assert_eq!(p.eval("ed.querySelectorAll('p').length"), "1");
+    assert_eq!(p.eval("ed.querySelector('p').textContent"), "ab");
+    assert_eq!(
+        p.eval("var s=window.getSelection(); [s.anchorNode.data, s.anchorOffset].join(':')"),
+        "ab:1"
+    );
+}
