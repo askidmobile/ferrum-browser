@@ -185,7 +185,7 @@ struct PageState {
     preload_consumers: HashMap<PreloadKey, Vec<(HttpRequest, NetResourceKind)>>,
     preload_links: HashMap<NodeId, PreloadKey>,
     pending_link_events: VecDeque<(NodeId, &'static str, Option<PreloadKey>)>,
-    last_link_scan_gen: u64,
+    last_link_scan: Option<ScanKey>,
     window_load_fired: bool,
     document_interactive: bool,
     ordered_scripts: VecDeque<PendingScript>,
@@ -553,7 +553,7 @@ impl Tab {
             preload_consumers: std::mem::take(&mut self.preload_consumers),
             preload_links: std::mem::take(&mut self.preload_links),
             pending_link_events: std::mem::take(&mut self.pending_link_events),
-            last_link_scan_gen: self.last_link_scan_gen,
+            last_link_scan: self.last_link_scan,
             window_load_fired: self.window_load_fired,
             document_interactive: self.document_interactive,
             ordered_scripts: std::mem::take(&mut self.ordered_scripts),
@@ -649,7 +649,7 @@ impl Tab {
         self.preload_consumers = state.preload_consumers;
         self.preload_links = state.preload_links;
         self.pending_link_events = state.pending_link_events;
-        self.last_link_scan_gen = state.last_link_scan_gen;
+        self.last_link_scan = state.last_link_scan;
         self.window_load_fired = state.window_load_fired;
         self.document_interactive = state.document_interactive;
         self.ordered_scripts = state.ordered_scripts;
@@ -839,7 +839,7 @@ impl Tab {
         self.preload_consumers.clear();
         self.preload_links.clear();
         self.pending_link_events.clear();
-        self.last_link_scan_gen = u64::MAX;
+        self.last_link_scan = None;
         self.has_hover_rules = false;
         self.has_fixed_bg = false;
         self.hover_style_dirty = false;
