@@ -2246,8 +2246,14 @@ fn enrich_hit(
         .and_then(|map| map.get(&hit_node))
         .is_some_and(|st| st.cursor_pointer);
 
+    // Activation targets follow the composed event path (DOM Standard
+    // "dispatch", activation target): a light-DOM node distributed into a
+    // shadow slot activates the wrapper (a/label/button/summary) in the
+    // shadow tree that receives it. `event_path(node, true)` yields the
+    // assigned slot, the shadow-tree elements, the shadow root's host and
+    // the host's light-tree ancestors in nearest-first order.
     let mut chain = vec![hit_node];
-    chain.extend(doc.ancestors(hit_node));
+    chain.extend(doc.event_path(hit_node, true));
 
     for &nid in &chain {
         if let Some(el) = doc.as_element(nid) {
@@ -2273,14 +2279,31 @@ fn enrich_hit(
                 }
             } else if el.tag_name == "label" && form_input.is_none() {
                 // HTML `<label for="id">` or wrapping `<label><input></label>` forwards click focus!
+                // The label's control stays inside the label's own tree (Chrome 159
+                // measurement: a light label never resolves an input inside a shadow root).
                 if let Some(target_id) = el.get_attr("for") {
-                    if let Some(tid) = doc.get_element_by_id(target_id) {
-                        form_input = Some(tid);
+                    let root = doc.tree_root(nid);
+                    let tree_root = matches!(doc.nodes[root.0].kind, ferrum_html::NodeKind::Document)
+                        || doc.shadow(root).is_some();
+                    if tree_root {
+                        let found = if root == doc.root() {
+                            doc.get_element_by_id(target_id)
+                        } else {
+                            doc.descendants(root).into_iter().find(|&n| {
+                                doc.as_element(n)
+                                    .is_some_and(|e| e.id.as_deref() == Some(target_id))
+                            })
+                        };
+                        form_input = found.filter(|&nid| {
+                            doc.as_element(nid).is_some_and(|e| {
+                                matches!(e.tag_name.as_str(), "input" | "textarea" | "select" | "button")
+                            })
+                        });
                     }
                 } else {
                     for desc in doc.descendants(nid) {
                         if let Some(del) = doc.as_element(desc)
-                            && matches!(del.tag_name.as_str(), "input" | "textarea" | "select")
+                            && matches!(del.tag_name.as_str(), "input" | "textarea" | "select" | "button")
                         {
                             form_input = Some(desc);
                             break;
