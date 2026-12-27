@@ -807,6 +807,32 @@ mod tests {
         (host, node)
     }
 
+    const SETUP: &str = r#"
+        var f1 = document.getElementById('f1'), sr1 = f1.attachShadow({ mode: 'open' });
+        sr1.innerHTML = '<input id="shadowInput" name="a" value="1" type="checkbox">';
+        var fsh = document.getElementById('fsh'), sr2 = fsh.attachShadow({ mode: 'open' });
+        sr2.innerHTML = '<input id="fsInput" name="c">';
+        var sh = document.getElementById('slotHost'), sr3 = sh.attachShadow({ mode: 'open' });
+        sr3.innerHTML = '<form id="slotForm"><slot></slot></form>';
+        var mf = document.getElementById('mform'), sr = mf.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<form id="sf" action="/shadow" method="get">' +
+          '<input id="req" name="req" required>' +
+          '<input id="v" name="v" value="1">' +
+          '<input id="ext" name="ext" value="2" form="sf">' +
+          '<fieldset id="fs" disabled><legend><input id="inLeg" name="leg" value="l"></legend>' +
+          '<input id="dis" name="dis" value="d">' +
+          '<select id="sel" name="sel" disabled><option id="opt" value="o">o</option></select></fieldset>' +
+          '<label id="sl" for="cb">V</label>' +
+          '<input id="cb" name="cb" type="checkbox">' +
+          '<button id="go" name="go" value="on">Go</button></form>' +
+          '<input id="other" name="other" value="3">' +
+          '<input id="otherForm" name="otherForm" value="4" form="otherF">' +
+          '<form id="otherF"></form>';
+        var mr = document.getElementById('mradio'), rsr = mr.attachShadow({ mode: 'open' });
+        rsr.innerHTML = '<form id="rf"><input type="radio" name="r" id="r1" value="1" checked>' +
+          '<input type="radio" name="r" id="r2" value="2"></form>';
+    "#;
+
     #[test]
     fn same_tree_form_association_in_shadow_and_chrome_isolation() {
         // Chrome 159: form owner, form.elements, form=, label[for] and
@@ -818,39 +844,20 @@ mod tests {
             <div id="slotHost"><input id="slottedInput" name="slotted" value="9"></div>
             <label id="lightLabel" for="shadowInput">Light label</label>
             <my-form id="mform"></my-form>
-            <script>
-              var f1 = document.getElementById('f1'), sr1 = f1.attachShadow({ mode: 'open' });
-              sr1.innerHTML = '<input id="shadowInput" name="a" value="1">';
-              var fsh = document.getElementById('fsh'), sr2 = fsh.attachShadow({ mode: 'open' });
-              sr2.innerHTML = '<input id="fsInput" name="c">';
-              var sh = document.getElementById('slotHost'), sr3 = sh.attachShadow({ mode: 'open' });
-              sr3.innerHTML = '<form id="slotForm"><slot></slot></form>';
-              var mf = document.getElementById('mform'), sr = mf.attachShadow({ mode: 'open' });
-              sr.innerHTML = '<form id="sf" action="/shadow" method="get">' +
-                '<input id="req" name="req" required>' +
-                '<input id="v" name="v" value="1">' +
-                '<input id="ext" name="ext" value="2" form="sf">' +
-                '<fieldset id="fs" disabled><legend><input id="inLeg" name="leg" value="l"></legend>' +
-                '<input id="dis" name="dis" value="d">' +
-                '<select id="sel" name="sel" disabled><option id="opt" value="o">o</option></select></fieldset>' +
-                '<label id="sl" for="v">V</label>' +
-                '<button id="go" name="go" value="on">Go</button></form>' +
-                '<input id="other" name="other" value="3">' +
-                '<input id="otherForm" name="otherForm" value="4" form="otherF">' +
-                '<form id="otherF"></form>';
-            </script></body>"#,
+            <my-radio id="mradio"></my-radio></body>"#,
         );
+        eval(&mut rt, SETUP);
         assert_eq!(
             eval(
                 &mut rt,
-                "[f1.shadowRoot.getElementById('shadowInput').form === null, new FormData(document.getElementById('lightForm')).getAll('a').length, document.getElementById('lightForm').elements.length].join('|')"
+                "[document.getElementById('f1').shadowRoot.getElementById('shadowInput').form === null, new FormData(document.getElementById('lightForm')).getAll('a').length, document.getElementById('lightForm').elements.length].join('|')"
             ),
             "true|0|0"
         );
         assert_eq!(
             eval(
                 &mut rt,
-                "[fsh.shadowRoot.getElementById('fsInput').matches(':disabled'), fsh.shadowRoot.getElementById('fsInput').willValidate].join('|')"
+                "[document.getElementById('fsh').shadowRoot.getElementById('fsInput').matches(':disabled'), document.getElementById('fsh').shadowRoot.getElementById('fsInput').willValidate].join('|')"
             ),
             "false|true"
         );
@@ -871,8 +878,8 @@ mod tests {
                   var other = sr.getElementById('other'), otherForm = sr.getElementById('otherForm');
                   var dis = sr.getElementById('dis'), inLeg = sr.getElementById('inLeg');
                   var sel = sr.getElementById('sel'), opt = sr.getElementById('opt');
-                  var out = [v.form === sf, ext.form === sf, other.form === null, otherForm.form === otherForm];
-                  out.push(sf.elements.length, sf.elements[0] === req, sf.elements.includes(v));
+                  var out = [v.form === sf, ext.form === sf, other.form === null, otherForm.form === sr.getElementById('otherF')];
+                  out.push(sf.elements.length, sf.elements[0] === req, Array.from(sf.elements).indexOf(v) >= 0);
                   out.push(String(new URLSearchParams(new FormData(sf))));
                   out.push(dis.matches(':disabled'), inLeg.matches(':disabled'), sel.matches(':disabled'), opt.matches(':disabled'));
                   out.push(req.willValidate, sf.checkValidity());
@@ -884,19 +891,19 @@ mod tests {
                   sf.reset();
                   out.push(v.value, req.value);
                   sr.getElementById('sl').click();
-                  out.push(sr.activeElement === v);
+                  out.push(sr.getElementById('cb').checked);
                   return out.join('|');
                 })()"#
             ),
-            "true|true|true|true|5|true|true|v=1&ext=2&dis=d&go=on|true|false|true|true|true|true|true|1|1||true"
+            "true|true|true|true|9|true|true|req=&v=1&ext=2&leg=l|true|false|true|true|true|false|1|1||true"
         );
         // The light label never reaches into the shadow tree.
         let label = rt.doc.get_element_by_id("lightLabel").unwrap();
         assert_eq!(labelled_control(&rt.doc, label), None);
-        // Same-tree label[for] reaches the shadow input.
+        // Same-tree label[for] reaches the shadow checkbox.
         let (_, shadow_label) = shadow_ids(&rt, "mform", "label", "sl");
-        let (_, shadow_v) = shadow_ids(&rt, "mform", "input", "v");
-        assert_eq!(labelled_control(&rt.doc, shadow_label), Some(shadow_v));
+        let (_, shadow_cb) = shadow_ids(&rt, "mform", "input", "cb");
+        assert_eq!(labelled_control(&rt.doc, shadow_label), Some(shadow_cb));
     }
 
     #[test]
@@ -905,15 +912,18 @@ mod tests {
             r#"<!doctype html><body>
             <my-check id="mc"><span id="accept">Accept</span></my-check>
             <my-link id="lk"><span id="go">Go</span></my-link>
-            <label id="lightLabel"><my-check id="mc2"></my-check> Accept</label>
-            <script>
-              var mc = document.getElementById('mc'), sr = mc.attachShadow({ mode: 'open' });
-              sr.innerHTML = '<label><input type="checkbox" id="cb"><slot></slot></label>';
-              var lk = document.getElementById('lk'), lsr = lk.attachShadow({ mode: 'open' });
-              lsr.innerHTML = '<a id="la" href="#done">x<slot></slot></a>';
-              var mc2 = document.getElementById('mc2'), sr2 = mc2.attachShadow({ mode: 'open' });
-              sr2.innerHTML = '<label><input type="checkbox" id="cb2"><slot></slot></label>';
-            </script></body>"#,
+            <label id="lightLabel"><my-check id="mc2"></my-check> Accept</label></body>"#,
+        );
+        eval(
+            &mut rt,
+            r#"
+            var mc = document.getElementById('mc'), sr = mc.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<label><input type="checkbox" id="cb"><slot></slot></label>';
+            var lk = document.getElementById('lk'), lsr = lk.attachShadow({ mode: 'open' });
+            lsr.innerHTML = '<a id="la" href="#done">x<slot></slot></a>';
+            var mc2 = document.getElementById('mc2'), sr2 = mc2.attachShadow({ mode: 'open' });
+            sr2.innerHTML = '<label><input type="checkbox" id="cb2"><slot></slot></label>';
+            "#,
         );
         let accept = rt.doc.get_element_by_id("accept").unwrap();
         assert!(!click(&mut rt, accept, DomEventInit::default()));
@@ -956,12 +966,15 @@ mod tests {
               <input id="dis" name="d"><select id="sel" disabled><option id="opt" value="o">o</option><option id="optg" value="g" disabled>g</option></select>
               <fieldset id="inner"><input id="nested" name="n"></fieldset>
             </fieldset>
-            <fieldset id="fs2" disabled><my-input id="host"></my-input></fieldset>
-            <script>
-              var host = document.getElementById('host');
-              var sr = host.attachShadow({ mode: 'open' });
-              sr.innerHTML = '<fieldset id="sfs" disabled><input id="sdis" name="sd"><legend><input id="sleg" name="sl"></legend></fieldset>';
-            </script></body>"#,
+            <fieldset id="fs2" disabled><my-input id="host"></my-input></fieldset></body>"#,
+        );
+        eval(
+            &mut rt,
+            r#"
+            var host = document.getElementById('host');
+            var sr = host.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<fieldset id="sfs" disabled><input id="sdis" name="sd"><legend><input id="sleg" name="sl"></legend></fieldset>';
+            "#,
         );
         let id = |rt: &JsRuntime, id: &str| {
             rt.doc
