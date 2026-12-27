@@ -447,7 +447,13 @@ impl Tab {
     /// current name, not the stale pre-dispatch value.
     fn dispatch_page_event(&mut self, event_type: &str, persisted: bool) {
         if let Some(js) = &mut self.js {
-            js.dispatch_page_transition_event(event_type, persisted);
+            // Lifecycle handlers may call into same-origin child frames
+            // (`iframe.contentWindow.init()`), which requires the live child
+            // links that only exist while `with_children` holds the child
+            // runtimes.
+            self.frames.with_children(js, |js| {
+                js.dispatch_page_transition_event(event_type, persisted);
+            });
         }
         self.capture_window_name_from_js();
         for child in self.frames.child_tabs_mut() {
@@ -479,7 +485,9 @@ impl Tab {
     /// still receive the single `persisted=false` event.
     fn refuse_cached_pagehide(&mut self) {
         if let Some(js) = &mut self.js {
-            js.dispatch_page_transition_event("pagehide", false);
+            self.frames.with_children(js, |js| {
+                js.dispatch_page_transition_event("pagehide", false);
+            });
         }
         // The fallback unload handler runs outside `dispatch_page_event`;
         // capture a name it may have changed before the runtime is dropped.
@@ -775,6 +783,15 @@ impl Tab {
             // WebSocket, storage or observer work) that makes the page unsafe
             // to cache. Explicitly notify the page that this unload is not
             // persisted instead of silently keeping the earlier claim.
+            self.refuse_cached_pagehide();
+            return false;
+        }
+        // pagehide listeners may allocate and retain memory (for example
+        // ArrayBuffers or canvas backing stores) that the pre-dispatch
+        // estimate never saw. Recompute the snapshot size and enforce the
+        // byte budget again before admitting the page.
+        let bytes = estimate_live_page_bytes(self);
+        if !self.bfcache.can_admit(document, bytes) {
             self.refuse_cached_pagehide();
             return false;
         }

@@ -5071,13 +5071,11 @@ impl Tab {
                     self.navigation_network = Some((resp.timing, resp.status));
                     self.loaded_from_cache = resp.from_cache;
                     // `Cache-Control: no-store` forbids retaining the document
-                    // for the back/forward page cache, like Chrome. Store it on
-                    // the pending navigation; `install_document` commits it.
-                    self.navigation_no_store = resp.header("cache-control").is_some_and(|value| {
-                        value.split(',').any(|part| {
-                            part.split('=').next().unwrap_or("").trim().eq_ignore_ascii_case("no-store")
-                        })
-                    });
+                    // for the back/forward page cache, like Chrome. Inspect
+                    // every `Cache-Control` field because repeated fields are
+                    // preserved by the parsers. Store it on the pending
+                    // navigation; `install_document` commits it.
+                    self.navigation_no_store = resp.cache_control_no_store();
                     let final_url = resp.final_url.clone();
                     let doc_origin = final_url.web_origin();
                     let mut policy = if let Some(ctx) = &self.frames.context {
@@ -9353,7 +9351,9 @@ impl Tab {
                 );
             });
             js.navigation_event("loadEventEnd");
-            js.dispatch_page_transition_event("pageshow", false);
+            self.frames.with_children(js, |js| {
+                js.dispatch_page_transition_event("pageshow", false);
+            });
             ran_any = true;
         }
 

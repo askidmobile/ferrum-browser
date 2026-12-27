@@ -201,6 +201,50 @@ window.addEventListener('pageshow', e => {
 });
 </script></body></html>"##;
 
+const PAGE_ALLOC_HIDE: &str = r##"<!doctype html><html><head><title>page-alloc-hide</title></head><body>
+<div id="alloc">alloc</div>
+<script>
+window.allocHideLog = [];
+window.addEventListener('pagehide', e => {
+  window.allocHideLog.push(String(e.persisted));
+  localStorage.setItem('allocHideLog', window.allocHideLog.join(','));
+  if (e.persisted) {
+    window.__retainedBuffers = [];
+    for (let i = 0; i < 3; i++) {
+      window.__retainedBuffers.push(new ArrayBuffer(64 * 1024 * 1024));
+    }
+  }
+});
+window.addEventListener('pageshow', e => { window.showPersisted = e.persisted; });
+</script></body></html>"##;
+
+const PAGE_IFRAME_INIT: &str = r##"<!doctype html><html><head><title>page-iframe-init</title></head><body>
+<iframe id="child" src="/child-init" style="width:200px;height:100px"></iframe>
+<script>
+function recordInit(phase, persisted) {
+  var child = document.getElementById('child');
+  try {
+    var result = child.contentWindow.init();
+    var count = child.contentWindow.__inits;
+    localStorage.setItem('iframeInit_' + phase, phase + ':' + persisted + ':' + result + ':' + count);
+  } catch (err) {
+    localStorage.setItem('iframeInit_' + phase, phase + ':err:' + err.name + ':' + err.message);
+  }
+}
+window.addEventListener('pageshow', function (e) { recordInit('show', e.persisted); });
+window.addEventListener('pagehide', function (e) { recordInit('hide', e.persisted); });
+</script></body></html>"##;
+
+const PAGE_CHILD_INIT: &str = r##"<!doctype html><html><head><title>child-init</title></head><body>
+<div id="child">child</div>
+<script>
+window.__inits = 0;
+window.init = function () {
+  window.__inits++;
+  return 'init-' + window.__inits;
+};
+</script></body></html>"##;
+
 const PAGE_PUSH: &str = r##"<!doctype html><html><head><title>page-push</title><style>
 html,body{margin:0}body{min-height:2200px}
 </style></head><body><div id="p">push</div>
@@ -372,6 +416,32 @@ fn serve_connection(mut stream: TcpStream, hits: Arc<Mutex<Vec<String>>>) {
             "text/html; charset=utf-8",
             simple_page("page-nostore", "nostore"),
             "no-store",
+        ),
+        // Repeated `Cache-Control` fields: `header()` sees only the first one,
+        // so `no-store` must be found by scanning every field.
+        "/nostore-multi" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            simple_page("page-nostore-multi", "nostore-multi"),
+            "private\r\nCache-Control: no-store",
+        ),
+        "/alloc-hide" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_ALLOC_HIDE.to_owned(),
+            "no-cache",
+        ),
+        "/iframe-init" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_IFRAME_INIT.to_owned(),
+            "no-cache",
+        ),
+        "/child-init" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            PAGE_CHILD_INIT.to_owned(),
+            "no-cache",
         ),
         "/full" => (
             "200 OK",
@@ -1242,6 +1312,98 @@ fn no_store_document_is_not_cached_on_back() {
         "a Cache-Control: no-store document must not be page-cached; Back reloads it"
     );
     assert_eq!(fixture.hits("/nostore"), 2);
+}
+
+#[test]
+fn repeated_cache_control_no_store_field_blocks_page_cache() {
+    let fixture = Fixture::start();
+    let url_nostore = format!("{}/nostore-multi", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_nostore);
+    h.wait_title("page-nostore-multi");
+    h.settle();
+    assert_eq!(fixture.hits("/nostore-multi"), 1);
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    assert_eq!(
+        h.app.cur_tab().bfcache_page_count(),
+        0,
+        "only page-b may be parked; the repeated no-store field forbids caching page-nostore-multi"
+    );
+    h.back();
+    h.wait_title("page-nostore-multi");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/nostore-multi"),
+        2,
+        "a repeated Cache-Control: no-store field must block page-cache admission; Back reloads the document"
+    );
+}
+
+#[test]
+fn pagehide_allocations_above_budget_refuse_page_cache() {
+    let fixture = Fixture::start();
+    let url_alloc = format!("{}/alloc-hide", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_alloc);
+    h.wait_title("page-alloc-hide");
+    h.settle();
+    assert_eq!(h.app.cur_tab().bfcache_page_count(), 0);
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(
+        h.eval("String(localStorage.getItem('allocHideLog'))"),
+        "true,false",
+        "a page whose pagehide persisted allocation exceeds the budget must be refused with pagehide(false)"
+    );
+    assert_eq!(fixture.hits("/alloc-hide"), 1);
+    h.back();
+    h.wait_title("page-alloc-hide");
+    h.settle();
+    assert_eq!(
+        fixture.hits("/alloc-hide"),
+        2,
+        "a pagehide handler that retains more than the 192 MiB cache budget must not be page-cached; Back reloads the page"
+    );
+}
+
+#[test]
+fn lifecycle_handlers_call_same_origin_iframe_functions() {
+    let fixture = Fixture::start();
+    let url_init = format!("{}/iframe-init", fixture.base);
+    let url_b = format!("{}/b", fixture.base);
+    let mut h = Harness::open(&url_init);
+    h.wait_title("page-iframe-init");
+    h.pump_until(|app| {
+        app.cur_tab()
+            .embedded_tabs()
+            .any(|tab| tab.title == "child-init" && !tab.is_loading())
+    });
+    h.settle();
+    h.pump_until(|app| app.cur_tab().embedded_tabs().count() == 1);
+    assert_eq!(
+        h.eval("String(localStorage.getItem('iframeInit_show'))"),
+        "show:false:init-1:1",
+        "the initial pageshow handler must reach the live child runtime function"
+    );
+    h.navigate(&url_b);
+    h.wait_title("page-b");
+    h.settle();
+    assert_eq!(
+        h.eval("String(localStorage.getItem('iframeInit_hide'))"),
+        "hide:false:init-2:2",
+        "the pagehide handler must reach the live child runtime function"
+    );
+    h.back();
+    h.wait_title("page-iframe-init");
+    h.settle();
+    assert_eq!(
+        h.eval("String(localStorage.getItem('iframeInit_show'))"),
+        "show:false:init-1:1",
+        "the reloaded document's pageshow handler must reach the new live child runtime function"
+    );
+    assert_eq!(fixture.hits("/iframe-init"), 2);
 }
 
 #[test]
