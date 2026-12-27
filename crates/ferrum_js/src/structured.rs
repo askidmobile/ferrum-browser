@@ -323,6 +323,10 @@ impl Encoder {
     }
 }
 impl Snapshot {
+    /// Serialized snapshot size estimate used by host page-cache accounting.
+    pub fn estimated_bytes(&self) -> usize {
+        self.size
+    }
     pub fn capture(rt: &mut JsRuntime, value: &JsVal, limit: usize) -> Result<Self, JsVal> {
         Self::capture_for(rt, value, limit, false, HashMap::new())
     }

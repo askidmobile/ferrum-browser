@@ -247,6 +247,22 @@ impl FontSystem {
         self.metrics_epoch
     }
 
+    /// Approximate memory held by decoded fonts and cached glyph bitmaps.
+    pub fn storage_bytes(&self) -> usize {
+        self.store
+            .fonts
+            .iter()
+            .fold(0usize, |sum, font| sum.saturating_add(font.storage_bytes()))
+            .saturating_add(self.store.glyph_bytes)
+            .saturating_add(
+                self.custom_fonts
+                    .values()
+                    .flatten()
+                    .count()
+                    .saturating_mul(64),
+            )
+    }
+
     fn invalidate_selection(&mut self) {
         self.metrics_epoch = next_metrics_epoch();
         self.shaping.invalidate();

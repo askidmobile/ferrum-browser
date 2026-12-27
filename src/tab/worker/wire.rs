@@ -144,6 +144,11 @@ pub(super) struct Init {
     pub popup: TabPopupInit,
     pub net_epoch_id: u32,
     pub net_clock_base_ms: u64,
+    /// Profile-scoped key for the shared processed-resource cache.
+    pub resource_cache_scope: u64,
+    /// Host-issued ephemeral base range for this document process; the
+    /// renderer derives opaque-context scopes as `base | offset`.
+    pub ephemeral_scope_base: u64,
 }
 wire_fields!(Init {
     tab,
@@ -156,7 +161,9 @@ wire_fields!(Init {
     user_activated,
     popup,
     net_epoch_id,
-    net_clock_base_ms
+    net_clock_base_ms,
+    resource_cache_scope,
+    ephemeral_scope_base
 });
 wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance});
 wire_enum!(NetReqState{0=>Queued,1=>Pending,2=>Streaming,3=>Done,4=>Failed,5=>Canceled,6=>Opaque});
@@ -224,7 +231,8 @@ wire_fields!(Status {
     dirty_pixels_pct,
     telemetry_seq,
     renderer_epoch,
-    window_name
+    window_name,
+    cache_scopes
 });
 wire_fields!(NetLogEntry {
     id,
@@ -477,7 +485,11 @@ impl Update {
             && (!(0.1..=10.0).contains(&s.zoom)
                 || s.title.len() > 16384
                 || s.matches > u32::MAX as usize
-                || s.active_match.is_some_and(|i| i >= s.matches))
+                || s.active_match.is_some_and(|i| i >= s.matches)
+                || s.cache_scopes.len() > 64
+                || s.cache_scopes
+                    .iter()
+                    .any(|&scope| !crate::resource_cache::is_ephemeral_scope(scope)))
         {
             return Err(ipc::invalid());
         }

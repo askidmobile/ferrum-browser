@@ -38,6 +38,9 @@ struct GuardData {
 }
 
 pub(crate) struct Template {
+    /// Runtime that captured this template; templates embed runtime-local
+    /// `ObjId`/`EnvId`/shape indices and must never bind in another runtime.
+    runtime_id: u16,
     slots: Box<[Slot]>,
     arrays: Box<[TemplateArray]>,
     guards: Box<[GuardTemplate]>,
@@ -131,7 +134,7 @@ fn validate_guard(rt: &JsRuntime, array_id: ObjId, g: &GuardTemplate) -> Option<
 }
 
 impl Template {
-    fn capture_table(plan: &Plan<'_>) -> Option<Self> {
+    fn capture_table(plan: &Plan<'_>, runtime_id: u16) -> Option<Self> {
         let meta = plan.table.as_ref()?;
         if !plan.closures.is_empty()
             || plan.append.is_some()
@@ -210,6 +213,7 @@ impl Template {
         })
         .ok()?;
         Some(Self {
+            runtime_id,
             slots,
             arrays: Box::new([]),
             guards: Box::new([]),
@@ -226,9 +230,9 @@ impl Template {
         })
     }
 
-    fn capture(plan: &Plan<'_>) -> Option<Self> {
+    fn capture(plan: &Plan<'_>, runtime_id: u16) -> Option<Self> {
         if plan.table.is_some() {
-            return Self::capture_table(plan);
+            return Self::capture_table(plan, runtime_id);
         }
         let inputs = plan.inputs.as_ref()?;
         if !plan.closures.is_empty()
@@ -324,6 +328,7 @@ impl Template {
         })
         .ok()?;
         Some(Self {
+            runtime_id,
             slots,
             arrays: arrays.into_boxed_slice(),
             guards,
@@ -507,7 +512,9 @@ impl<'a> Plan<'a> {
         this_val: &JsVal,
         hot: &'a LoopHot,
     ) -> Option<Self> {
-        if let Some(t) = hot.template.get() {
+        if let Some(t) = hot.template.get()
+            && t.runtime_id == rt.runtime_id
+        {
             if let Some(p) = t.bind(rt, env) {
                 return Some(p);
             }
@@ -519,7 +526,7 @@ impl<'a> Plan<'a> {
         }
         let mut plan = Self::compile(rt, env, test, body, step, this_val)?;
         if hot.template.get().is_none()
-            && let Some(template) = Template::capture(&plan)
+            && let Some(template) = Template::capture(&plan, rt.runtime_id)
             && hot.template.set(Box::new(template)).is_ok()
         {
             plan.template = hot.template.get().map(Box::as_ref);

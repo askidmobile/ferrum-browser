@@ -766,6 +766,15 @@ fn paint(
 ) -> io::Result<()> {
     let http = HttpClient::for_renderer(link.peer());
     let mut store = BrowserStorage::in_memory();
+    store.resource_cache_scope = init.resource_cache_scope;
+    // Host-issued ephemeral base for this document process: scopes of opaque
+    // sandboxed frames derive from it as `base | offset`, so renderers never
+    // collide and never share artifacts. The base travels with the tab so
+    // every opaque frame of this document draws offsets from the same range.
+    if !crate::resource_cache::set_ephemeral_scope_base(init.ephemeral_scope_base) {
+        return Err(ipc::invalid());
+    }
+    store.ephemeral_scope_base = init.ephemeral_scope_base;
     store.settings.js_enabled = init.js;
     store.settings.search_template = init.search_template;
     store.settings.default_zoom = init.zoom;
@@ -802,6 +811,7 @@ fn paint(
     let mut scratch = Vec::new();
     let mut last_ack = None;
     let mut reported = (0, 0);
+    let mut last_cache_scopes = renderer.tab.ephemeral_cache_scopes();
     let mut motion = motion::MotionPump::default();
     let mut held_for_input = false;
     while let Some(work) = pipe.work() {
@@ -867,7 +877,19 @@ fn paint(
                 continue;
             }
             held_for_input = false;
-            std::mem::take(&mut state.output)
+            let mut out = std::mem::take(&mut state.output);
+            // A sandboxed iframe can appear or disappear without a paint or
+            // loading change; publish its ephemeral cache scopes so the UI
+            // shell can release them when the tab closes.
+            let cache_scopes = renderer.tab.ephemeral_cache_scopes();
+            if cache_scopes != last_cache_scopes
+                || out.status.as_ref().is_some_and(|s| s.cache_scopes != cache_scopes)
+            {
+                last_cache_scopes = cache_scopes;
+                let status = out.status.get_or_insert_with(|| Status::new(&renderer.tab));
+                status.cache_scopes = last_cache_scopes.clone();
+            }
+            out
         };
         // A page repaint needs UI pixels, but not another copy of the NV12
         // planes if the direct pump already filled the same hole.

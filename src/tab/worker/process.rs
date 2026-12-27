@@ -59,6 +59,10 @@ pub(super) fn start(
         popup,
         net_epoch_id: 0,
         net_clock_base_ms: 0,
+        resource_cache_scope: store.resource_cache_scope(),
+        // Filled by host::launch before every document process: each
+        // document gets its own ephemeral base range from the host.
+        ephemeral_scope_base: 0,
     };
     let result = host::launch(pipe.clone(), http, store, init, session_storage);
     if let Err(error) = result {

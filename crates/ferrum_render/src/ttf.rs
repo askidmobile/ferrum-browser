@@ -9,6 +9,7 @@ pub(crate) mod opentype;
 mod variation;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const EDGE_LIMIT: usize = 32_768;
 struct Outline<'a> {
@@ -53,9 +54,44 @@ struct TableRecord {
     length: usize,
 }
 
+/// Reason a font buffer was rejected by [`TrueTypeFont::from_sfnt_data`].
+/// [`TrueTypeFont::from_bytes`] keeps returning `String` for compatibility
+/// with its existing callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtfError(String);
+
+impl TtfError {
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for TtfError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TtfError {}
+
+impl From<String> for TtfError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+impl From<&str> for TtfError {
+    fn from(message: &str) -> Self {
+        Self(message.to_owned())
+    }
+}
+
 #[derive(Clone)]
 pub struct TrueTypeFont {
-    data: Vec<u8>,
+    /// Immutable sfnt bytes owned by the font. Shared (`Arc`) so a
+    /// processed-resource artifact blob can reuse the same allocation instead
+    /// of keeping a second copy of a multi-megabyte font.
+    data: Arc<[u8]>,
     variations: Option<variation::Tables>,
     layout: opentype::Tables,
     pub units_per_em: u16,
@@ -77,18 +113,34 @@ pub struct TrueTypeFont {
 impl TrueTypeFont {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
         let data = crate::woff::unpack(data)?;
+        Self::from_sfnt_bytes(data.into()).map_err(|err| err.message().to_owned())
+    }
+
+    /// Parses an already-unpacked sfnt buffer (TrueType `.ttf` / `true`) in
+    /// the exact layout `woff::unpack` produces, without WOFF decompression.
+    /// `bytes` is stored as one shared allocation (no copy of the font data).
+    pub fn from_sfnt_data(bytes: Arc<[u8]>) -> Result<Self, TtfError> {
+        if bytes.starts_with(b"wOFF") || bytes.starts_with(b"wOF2") {
+            return Err(TtfError::from(
+                "Expected unpacked sfnt data, not a WOFF container",
+            ));
+        }
+        Self::from_sfnt_bytes(bytes)
+    }
+
+    fn from_sfnt_bytes(data: Arc<[u8]>) -> Result<Self, TtfError> {
         if data.len() < 12 {
-            return Err(String::from("TTF file too short"));
+            return Err(TtfError::from("TTF file too short"));
         }
         let sfnt = read_u32(&data, 0);
         if sfnt != 0x0001_0000 && sfnt != 0x7472_7565
         /* 'true' */
         {
-            return Err(format!("Unsupported sfnt version 0x{sfnt:08X}"));
+            return Err(format!("Unsupported sfnt version 0x{sfnt:08X}").into());
         }
         let num_tables = read_u16(&data, 4) as usize;
         if num_tables > 512 || data.len() < 12 + num_tables * 16 {
-            return Err(String::from("Truncated TTF table directory"));
+            return Err(TtfError::from("Truncated TTF table directory"));
         }
 
         let mut tables: HashMap<[u8; 4], TableRecord> = HashMap::with_capacity(num_tables);
@@ -97,7 +149,7 @@ impl TrueTypeFont {
             let tag = [data[base], data[base + 1], data[base + 2], data[base + 3]];
             let offset = read_u32(&data, base + 8) as usize;
             let length = read_u32(&data, base + 12) as usize;
-            if offset + length > data.len()
+            if offset.checked_add(length).is_none_or(|end| end > data.len())
                 || tables.insert(tag, TableRecord { offset, length }).is_some()
             {
                 return Err("Invalid TTF table directory".into());
@@ -113,7 +165,7 @@ impl TrueTypeFont {
         let glyf = *tables.get(b"glyf").ok_or("Missing TTF 'glyf' table")?;
 
         if head.length < 54 || hhea.length < 36 || maxp.length < 6 {
-            return Err(String::from("Truncated required TTF metric tables"));
+            return Err(TtfError::from("Truncated required TTF metric tables"));
         }
 
         let units_per_em = read_u16(&data, head.offset + 18);
@@ -170,7 +222,24 @@ impl TrueTypeFont {
     }
 
     pub fn storage_bytes(&self) -> usize {
-        self.data.len() + 16 * self.kern_pairs.capacity() + self.layout.memory()
+        self.data.len()
+            + 16 * self.kern_pairs.capacity()
+            + self.layout.memory()
+            + self.variations.as_ref().map_or(0, |variations| variations.memory())
+    }
+
+    /// Raw sfnt bytes the font was parsed from (after WOFF/WOFF2 unpacking).
+    /// This is the exact buffer [`Self::from_sfnt_data`] accepts, so a font
+    /// artifact can be serialized and restored without re-running WOFF
+    /// decompression.
+    pub fn sfnt_data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Shared handle to the sfnt buffer, so an artifact blob can keep the font
+    /// bytes alive without cloning them.
+    pub fn sfnt_arc(&self) -> Arc<[u8]> {
+        Arc::clone(&self.data)
     }
 
     #[inline]

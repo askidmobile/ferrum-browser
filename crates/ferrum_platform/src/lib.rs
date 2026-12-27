@@ -15,6 +15,7 @@ pub mod js_kernels;
 pub mod js_vm;
 pub mod media;
 pub mod pixels;
+pub mod pipe;
 pub mod quic_crypto;
 pub mod worker;
 pub mod locale;
