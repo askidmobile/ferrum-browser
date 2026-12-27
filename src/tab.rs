@@ -4844,7 +4844,7 @@ impl Tab {
 
         let initial_focus_changed = if rt.focus_changed {
             rt.focus_changed = false;
-            self.interaction.focused = rt.focused_node_in_main_doc();
+            self.interaction.focused = rt.focused_node_in_main_realm();
             true
         } else if let Some(af) = autofocus_node {
             self.interaction.focused = Some(af);
@@ -5514,7 +5514,7 @@ impl Tab {
                             let mut script_visual = false;
                             if js.focus_changed {
                                 js.focus_changed = false;
-                                self.interaction.focused = js.focused_node_in_main_doc();
+                                self.interaction.focused = js.focused_node_in_main_realm();
                                 script_visual = true;
                             }
                             if js.dom_mutated {
@@ -9450,7 +9450,7 @@ impl Tab {
         if ran_any {
             if js.focus_changed {
                 js.focus_changed = false;
-                self.interaction.focused = js.focused_node_in_main_doc();
+                self.interaction.focused = js.focused_node_in_main_realm();
             }
             self.video_only_nodes.clear();
             self.needs_style_and_layout = true;
@@ -11308,10 +11308,6 @@ impl Tab {
             }
 
             let paint_rect = effective_dirty.unwrap_or(vp_rect);
-            // The real focused node: an editor inside a shadow root is
-            // retargeted to its host in `interaction.focused`, while the
-            // caret colour is resolved from the editing host.
-            let paint_focused = input::editing_focus_in(js, self.interaction.focused);
             paint_webpage_rects_fast(
                 Some(&self.svg_sprites),
                 painter,
@@ -11327,7 +11323,7 @@ impl Tab {
                     scroll_x: self.scroll_x,
                     scroll_y: self.scroll_y,
                     zoom: self.zoom,
-                    focused_node: paint_focused,
+                    focused_node: self.interaction.focused,
                     caret_visible,
                     caret_rect: content_editable_caret,
                     search_matches: &self.search_matches,
@@ -11698,7 +11694,7 @@ impl Tab {
         }
         if js.focus_changed {
             js.focus_changed = false;
-            let main_focused = js.focused_node_in_main_doc();
+            let main_focused = js.focused_node_in_main_realm();
             if self.interaction.focused != main_focused {
                 self.interaction.focused = main_focused;
                 self.layout_deferrable = false;
@@ -11917,7 +11913,7 @@ impl Tab {
         }
         if js.focus_changed {
             js.focus_changed = false;
-            let main_focused = js.focused_node_in_main_doc();
+            let main_focused = js.focused_node_in_main_realm();
             if self.interaction.focused != main_focused {
                 self.interaction.focused = main_focused;
                 self.layout_deferrable = false;
@@ -12326,7 +12322,7 @@ impl Tab {
             self.frames.pressed = Some(id);
             if let Some(js) = &mut self.js {
                 input::move_focus(js, Some(id), &mut self.edited_field);
-                self.interaction.focused = js.focused_node;
+                self.interaction.focused = js.focused_node_in_main_realm();
             }
             self.in_frame(id, |child| child.handle_mouse_down(vp, button, x, y, mods, fonts));
             self.needs_repaint = true;
@@ -12479,7 +12475,7 @@ impl Tab {
                     };
                     let next = if let Some(cap) = captured {
                         std::iter::once(cap)
-                            .chain(js.doc.ancestors(cap))
+                            .chain(js.doc.composed_ancestors(cap))
                             .find(|&n| {
                                 js.doc.as_element(n).is_some_and(|e| {
                                     matches!(e.tag_name.as_str(), "input" | "button" | "select" | "textarea")
@@ -12495,7 +12491,7 @@ impl Tab {
                                     // host may win, but an ancestor wrapper's
                                     // tabindex must not steal focus from it.
                                     return std::iter::once(h.node)
-                                        .chain(js.doc.ancestors(h.node))
+                                        .chain(js.doc.composed_ancestors(h.node))
                                         .take_while(|&n| n != host)
                                         .find(|&n| {
                                             js.doc.as_element(n).is_some_and(|e| {
@@ -12507,7 +12503,7 @@ impl Tab {
                                         .or(Some(host));
                                 }
                                 std::iter::once(h.node)
-                                    .chain(js.doc.ancestors(h.node))
+                                    .chain(js.doc.composed_ancestors(h.node))
                                     .find(|&n| {
                                         js.doc.as_element(n).is_some_and(|e| {
                                             e.get_attr("tabindex").is_some()

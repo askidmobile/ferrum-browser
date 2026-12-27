@@ -1474,6 +1474,37 @@ pub(crate) fn focused_node_for_root(rt: &JsRuntime, target_root: NodeId) -> Opti
     None
 }
 
+/// Resolves `rt.focused_node` into the document `target_root` without
+/// retargeting through shadow boundaries: a node inside a shadow tree keeps
+/// its real identity, and only an in-heap iframe boundary retargets focus to
+/// the embedding `<iframe>` element. Mirrors how the tab tracks the focused
+/// node (`interaction.focused`) for rendering, keyboard dispatch and `:focus`.
+pub(crate) fn focused_node_for_root_unretargeted(
+    rt: &JsRuntime,
+    target_root: NodeId,
+) -> Option<NodeId> {
+    let mut cur = rt.focused_node?;
+    for _ in 0..=MAX_REALM_DEPTH + 1 {
+        if rt.doc.composed_root(cur) == target_root {
+            return Some(cur);
+        }
+        let owner_doc = rt.doc.nodes.get(cur.0)?.owner_doc;
+        if owner_doc == rt.doc.root() {
+            return None;
+        }
+        let realm = rt.realms.active_realm_for_doc(owner_doc)?;
+        cur = rt.realms.meta(realm)?.frame_node?;
+    }
+    None
+}
+
+/// Resolves `rt.focused_node` into the top-level main document, keeping the
+/// real node inside main-document shadow trees and retargeting only across
+/// in-heap iframe boundaries to the embedding `<iframe>` element.
+pub(crate) fn focused_node_in_main_realm(rt: &JsRuntime) -> Option<NodeId> {
+    focused_node_for_root_unretargeted(rt, rt.doc.root())
+}
+
 /// WHATWG HTML §6.6.4 "has focus steps": `doc_nid` has focus iff the top-level
 /// window has focus and `doc_nid` is an inclusive ancestor of the focused
 /// browsing context.
@@ -4411,7 +4442,7 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
             out.detach(nid);
         }
     }
-    let focused = focused_node_for_root(rt, meta.document_root).and_then(|live| {
+    let focused = focused_node_for_root_unretargeted(rt, meta.document_root).and_then(|live| {
         mirror_to_live
             .iter()
             .find_map(|(&m, &l)| (l == live).then_some(m))
