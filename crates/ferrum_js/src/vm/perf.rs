@@ -600,6 +600,16 @@ pub(crate) fn account_kind_extra(kind: &ObjectKind, acc: &mut HeapAccountAcc) {
                 (entries.capacity() * std::mem::size_of::<crate::performance::Entry>()) as u64,
             );
         }
+        ObjectKind::WasmMemory(mem) => {
+            // A non-shared Wasm memory owns its backing store from creation;
+            // the ArrayBuffer wrapper joins the registry only once `.buffer`
+            // has been read. `add_buffer` dedups by the same `Rc` pointer the
+            // wrapper's `Storage::key` reports.
+            if let Some(data) = mem.local_data() {
+                let len = data.borrow().len();
+                acc.add_buffer(std::rc::Rc::as_ptr(&data).cast(), len);
+            }
+        }
         ObjectKind::TypedArray { view, .. } | ObjectKind::DataView { view } => {
             // A standalone typed array/DataView owns its backing `Storage`
             // without a separate ArrayBuffer wrapper object. Charge it once
@@ -889,6 +899,27 @@ mod tests {
         assert_eq!(acc.other_bytes, 0);
         acc.add_buffer(key, 4096);
         assert_eq!(acc.other_bytes, 4096, "reset must clear seen buffers");
+    }
+
+    #[test]
+    fn wasm_memory_backing_is_charged_before_its_buffer_is_read() {
+        let mut rt = runtime();
+        let before = rt.heap_memory_stats().total_bytes;
+        rt.eval_script("globalThis.mem = new WebAssembly.Memory({ initial: 16 });")
+            .unwrap();
+        let page = 16 * 64 * 1024;
+        let created = rt.heap_memory_stats().total_bytes;
+        assert!(
+            created.saturating_sub(before) >= page,
+            "a Wasm memory must be accounted from creation, before `.buffer` is read"
+        );
+        rt.eval_script("globalThis.view = new Uint8Array(mem.buffer);")
+            .unwrap();
+        let wrapped = rt.heap_memory_stats().total_bytes;
+        assert!(
+            wrapped < created.saturating_add(page),
+            "the `.buffer` wrapper must not charge the backing store twice"
+        );
     }
 
     #[test]
