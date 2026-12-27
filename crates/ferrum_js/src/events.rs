@@ -93,6 +93,10 @@ pub(crate) struct State {
     anim_attr_gen: Option<u64>,
     has_anim_attr: bool,
     pub(crate) pending_scroll: Vec<(u16, Option<NodeId>)>,
+    /// Queued `select` events for text controls (`input`, `textarea`).
+    /// Each selection change queues its own event task; entries hold the
+    /// realm that was active when the change happened.
+    pub(crate) pending_select: Vec<(u16, NodeId)>,
     /// Conservative superset of `NodeId`s present in `JsRuntime::node_listeners`
     /// so event dispatch and wheel checks skip non-listened ancestors with zero `String` allocations.
     pub(crate) listened_nodes: HashSet<NodeId>,
@@ -200,6 +204,7 @@ impl State {
     }
     pub(crate) fn busy(&self) -> bool {
         !self.pending_scroll.is_empty()
+            || !self.pending_select.is_empty()
             || self.signals.values().any(|s| s.deadline.is_some())
     }
 }
@@ -669,6 +674,59 @@ impl JsRuntime {
 
     pub fn has_pending_scroll_events(&self) -> bool {
         !self.events.pending_scroll.is_empty()
+    }
+
+    /// Queues a `select` event task for a text control after its selection
+    /// changed. Chrome 159 delivers it as a separate task: after promise jobs
+    /// of the current checkpoint and before later timers.
+    pub fn queue_select_event(&mut self, node: NodeId) {
+        if !self.scripting_enabled {
+            return;
+        }
+        self.events.pending_select.push((self.realms.current, node));
+    }
+
+    pub fn has_pending_select_events(&self) -> bool {
+        !self.events.pending_select.is_empty()
+    }
+
+    /// Dispatches all queued `select` events once per task turn.
+    pub fn flush_select_events(&mut self) -> bool {
+        if !self.scripting_enabled {
+            self.events.pending_select.clear();
+            return false;
+        }
+        if self.events.pending_select.is_empty() || self.agent_checkpoint_pending() {
+            return false;
+        }
+        let queued = std::mem::take(&mut self.events.pending_select);
+        let mut ran = false;
+        for (i, (realm, target)) in queued.iter().copied().enumerate() {
+            if self.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (ran && crate::interrupt::yield_requested())
+            {
+                self.events.pending_select = queued[i..].to_vec();
+                break;
+            }
+            if !self.is_live_context_realm(realm) {
+                continue;
+            }
+            self.with_realm(realm, |rt| {
+                let _ = crate::web_apis::dispatch_dom_event(
+                    rt,
+                    Some(target),
+                    crate::web_apis::DomEventInit {
+                        event_type: String::from("select"),
+                        bubbles: true,
+                        cancelable: false,
+                        ..Default::default()
+                    },
+                );
+            });
+            ran = true;
+        }
+        ran
     }
 
     /// Dispatches all queued coalesced `scroll` events once per frame tick.
@@ -1979,6 +2037,28 @@ pub(crate) fn legacy_event(rt: &mut JsRuntime, args: &[JsVal]) -> JsVal {
     set_event_field(rt, ev, "__initialized", JsVal::Bool(false));
     JsVal::Object(ev)
 }
+/// `composed` flag of trusted DOM events created by the engine.
+/// Measured in Chrome 159: interaction events cross shadow boundaries;
+/// form, resource, selection and state events stay inside their tree.
+pub(crate) fn composed_by_default(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "submit"
+            | "reset"
+            | "slotchange"
+            | "select"
+            | "scroll"
+            | "load"
+            | "error"
+            | "invalid"
+            | "change"
+            | "toggle"
+            | "beforetoggle"
+            | "close"
+            | "cancel"
+    )
+}
+
 pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
     let interface = match ty {
         "click" | "auxclick" | "contextmenu" => "PointerEvent",

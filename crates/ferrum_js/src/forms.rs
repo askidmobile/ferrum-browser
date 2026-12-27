@@ -206,7 +206,7 @@ fn emit(rt: &mut JsRuntime, id: NodeId, kind: &str, cancelable: bool) -> bool {
         Some(id),
         DomEventInit {
             event_type: kind.into(),
-            bubbles: kind != "invalid",
+            bubbles: !matches!(kind, "invalid" | "toggle"),
             cancelable,
             ..Default::default()
         },

@@ -976,7 +976,11 @@ impl Tab {
                 if mods.ctrl && !mods.alt {
                     match key {
                         Key::Char('a') => {
+                            let before = el.selection;
                             el.selection = Some((0, el.input_value.len()));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                             self.needs_repaint = true;
                             return true;
                         }
@@ -1072,7 +1076,11 @@ impl Tab {
                                 }
                                 _ => line_position(&el.input_value, caret, key, mods.ctrl),
                             };
+                            let before = el.selection;
                             el.selection = Some((if mods.shift { anchor } else { to }, to));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                             self.needs_repaint = true;
                             return true;
                         }
@@ -1658,7 +1666,11 @@ impl Tab {
                 match key {
                     Key::Char('a') => {
                         if let Some(el) = js.doc.as_element_mut(id) {
+                            let before = el.selection;
                             el.selection = Some((0, el.input_value.len()));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                         }
                         js.doc.mark_tree_mutated(id);
                         js.leave_realm(prev);
@@ -1735,7 +1747,11 @@ impl Tab {
                             _ => line_position(&value, caret, key, mods.ctrl),
                         };
                         if let Some(el) = js.doc.as_element_mut(id) {
+                            let before = el.selection;
                             el.selection = Some((if mods.shift { anchor } else { to }, to));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                         }
                         js.doc.mark_tree_mutated(id);
                         js.leave_realm(prev);

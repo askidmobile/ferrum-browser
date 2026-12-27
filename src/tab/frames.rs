@@ -3689,7 +3689,11 @@ impl Tab {
                         true,
                     )
                 {
+                    let before = el.selection;
                     el.selection = Some((el.selection_ends().0, pos));
+                    if el.selection != before {
+                        js.queue_select_event(live_node);
+                    }
                     js.doc.mark_tree_mutated(live_node);
                     js.doc.mark_dirty();
                 } else if self.mouse_buttons_mask & 1 != 0
