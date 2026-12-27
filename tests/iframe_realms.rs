@@ -8962,3 +8962,122 @@ fn quirks_parent_srcdoc_table_css_uses_child_own_mode() {
     );
     assert_eq!(res, "BackCompat|start");
 }
+
+#[test]
+fn written_doctype_is_honoured_only_before_parsing_has_content() {
+    // Chrome 159 (`doctypes_write_probe.py`, `out-doctypes-write.txt`): on an
+    // initial document a written DOCTYPE counts, even after a comment; once
+    // the document has content, or after an earlier unclosed write, it is
+    // ignored. `close()` starts a new stream, as does `open()`.
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.write('<!-- c --><!doctype html><p>b</p>'); document.compatMode"
+        ),
+        "CSS1Compat"
+    );
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.write('x<!doctype html><p>b</p>'); document.compatMode"
+        ),
+        "BackCompat"
+    );
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.write('<p>first</p>'); document.write('<!doctype html><p>b</p>'); document.compatMode"
+        ),
+        "BackCompat"
+    );
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.write('<p>first</p>'); document.close(); document.write('<!doctype html><p>b</p>'); document.compatMode"
+        ),
+        "CSS1Compat"
+    );
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.open(); document.write('<!-- c --><!doctype html><p>b</p>'); document.close(); document.compatMode"
+        ),
+        "CSS1Compat"
+    );
+}
+
+#[test]
+fn reopened_root_document_runs_written_scripts() {
+    // Three requests: the page, its favicon and the written external script.
+    let (base, root_srv) = server(3, move |req| {
+        if req.contains("GET /app.js") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.externalRan = [document.readyState, document.compatMode, !!document.getElementById('nw')].join('/');",
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="old">old</p></body>"#,
+        )
+    });
+
+    let mut page = Page::open(&base);
+
+    // The markup written after `document.open()` is parsed at `close()` and
+    // its scripts are connected there: the external one is queued for the
+    // host, the inline one waits behind it (parser order) and runs after it.
+    assert_eq!(
+        page.eval(
+            r##"
+        (() => {
+            document.open();
+            document.write('<script src="app.js"></script><p id="nw">new</p><script>window.inlineRan = [!!document.getElementById("nw"), document.readyState, document.compatMode].join("/");<\/script>');
+            document.close();
+            return [document.readyState, document.compatMode, document.getElementById('old') === null, !!document.getElementById('nw'), window.inlineRan].join('|');
+        })()"##
+        ),
+        "complete|BackCompat|true|true|"
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("[window.externalRan, window.inlineRan].join('|')"),
+        "complete/BackCompat/true|true/complete/BackCompat"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn parser_script_cannot_change_compat_mode_with_a_written_doctype() {
+    // Chrome 159: a DOCTYPE token is ignored once the parser left its
+    // "initial" state, so a script in `<body>` cannot switch a no-doctype
+    // page to standards.
+    let (base, root_srv) = server(1, move |_| {
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<html><body><script>document.write('<!doctype html>');</script><p>x</p></body></html>"#,
+        )
+    });
+
+    let mut page = Page::open(&base);
+    root_srv.join().unwrap();
+
+    assert_eq!(
+        page.eval("document.compatMode + '|' + (document.doctype === null)"),
+        "BackCompat|true"
+    );
+
+    let mut blank = Page::open("about:blank");
+    assert_eq!(
+        blank.eval("document.write('<!doctype html><p>a</p>'); document.compatMode"),
+        "CSS1Compat"
+    );
+}

@@ -2904,6 +2904,7 @@ fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
             doc_nid,
             Some(ferrum_html::CompatMode::Standards),
         );
+        rt.doc.set_write_stream_open(doc_nid, false);
         if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
             rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
         }
@@ -4502,22 +4503,50 @@ fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &s
 
 /// Detects a leading HTML DOCTYPE in markup written through `document.write()`
 /// on the root document (`parse_fragment` drops DOCTYPE tokens). Returns the
-/// parsed doctype data only when the DOCTYPE is the first non-whitespace token,
-/// matching the parser's leading-DOCTYPE rule.
+/// parsed doctype data only when the DOCTYPE is the first token besides
+/// whitespace and complete comments, matching the parser's "initial" mode.
 fn leading_doctype_from_html(html: &str) -> Option<ferrum_html::DoctypeData> {
-    let trimmed = html.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let lower = trimmed.get(..9)?.to_ascii_lowercase();
+    let mut rest = html;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let Some(after) = rest.strip_prefix("<!--") else {
+            break;
+        };
+        let end = after.find("-->")?;
+        rest = &after[end + 3..];
+    }
+    let lower = rest.get(..9)?.to_ascii_lowercase();
     if lower != "<!doctype" {
         return None;
     }
-    let end = trimmed.find('>')?;
-    let (name, public_id, system_id) =
-        ferrum_html::dom::parse_doctype_raw(&trimmed[9..end]);
+    let end = rest.find('>')?;
+    let (name, public_id, system_id) = ferrum_html::dom::parse_doctype_raw(&rest[9..end]);
     Some(ferrum_html::DoctypeData {
         name,
         public_id,
         system_id,
     })
+}
+
+/// True while the root document still holds nothing but comments, whitespace
+/// and an empty `html`/`head`/`body` skeleton: the parser's "initial" state.
+/// Ferrum materializes that skeleton for `about:blank` (Chrome has no
+/// elements there until the first token), so the skeleton is accepted.
+fn root_document_is_initial(rt: &JsRuntime, root: NodeId) -> bool {
+    fn bare(rt: &JsRuntime, id: NodeId, depth: u32) -> bool {
+        match &rt.doc.nodes[id.0].kind {
+            NodeKind::Comment(_) => true,
+            NodeKind::Text(text) => text.trim().is_empty(),
+            NodeKind::Element(data) => {
+                depth < 3
+                    && matches!(data.tag_name.as_str(), "html" | "head" | "body")
+                    && data.attributes.is_empty()
+                    && rt.doc.children(id).iter().all(|&c| bare(rt, c, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    rt.doc.children(root).iter().all(|&c| bare(rt, c, 0))
 }
 
 fn insert_main_write(rt: &mut JsRuntime, html: &str) {
@@ -4528,6 +4557,28 @@ fn insert_main_write(rt: &mut JsRuntime, html: &str) {
     // root blank document must let a leading DOCTYPE switch compat mode to
     // standards (Chrome model). Parse the full document once to detect it.
     let leading_doctype = leading_doctype_from_html(html);
+    // A written DOCTYPE is honoured only while the parser is still in its
+    // "initial" state, or as the first write of a new stream on a document
+    // that is not being parsed (Chrome then reopens the document
+    // implicitly). A DOCTYPE written by a parser script into a document that
+    // already has content, or after an earlier unclosed write, is ignored
+    // (Chrome 159: `<body><script>document.write('<!doctype html>')` on a
+    // no-doctype page keeps `BackCompat`). Checked before the fragment below
+    // is inserted.
+    let root = rt.doc.root();
+    let parser_script = rt
+        .current_script
+        .is_some_and(|sid| rt.doc.nodes[sid.0].owner_doc == root);
+    let accepts_doctype = leading_doctype.is_some() && {
+        let has_doctype = rt
+            .doc
+            .children(root)
+            .iter()
+            .any(|&c| matches!(rt.doc.nodes[c.0].kind, NodeKind::Doctype(_)));
+        !has_doctype
+            && (root_document_is_initial(rt, root)
+                || (!parser_script && !rt.doc.is_write_stream_open(root)))
+    };
     let frag = ferrum_html::parse_fragment(html, Namespace::Html);
     let active_sid = rt.current_script;
     let insert_target = active_sid.and_then(|sid| write_insert_target(rt, sid));
@@ -4545,19 +4596,27 @@ fn insert_main_write(rt: &mut JsRuntime, html: &str) {
     if let (Some(sid), Some(&last)) = (active_sid, inserted.last()) {
         advance_write_cursor(rt, sid, last);
     }
-    if let Some(dt) = leading_doctype {
-        if !rt
-            .doc
-            .children(rt.doc.root())
-            .iter()
-            .any(|&c| matches!(rt.doc.nodes[c.0].kind, NodeKind::Doctype(_)))
-        {
-            let dt_id = rt.doc.alloc_node(NodeKind::Doctype(Box::new(dt)));
-            rt.doc.nodes[dt_id.0].owner_doc = rt.doc.root();
-            let first = rt.doc.children(rt.doc.root()).into_iter().next();
-            rt.doc.insert_before(rt.doc.root(), dt_id, first);
-        }
+    if let (Some(dt), true) = (leading_doctype, accepts_doctype) {
+        let dt_id = rt.doc.alloc_node(NodeKind::Doctype(Box::new(dt)));
+        rt.doc.nodes[dt_id.0].owner_doc = root;
+        let first = rt.doc.children(root).into_iter().next();
+        rt.doc.insert_before(root, dt_id, first);
     }
+    // A write outside the parser opens an implicit stream: later writes of
+    // the same stream can no longer bring a DOCTYPE, exactly as in Chrome.
+    if !parser_script {
+        rt.doc.set_write_stream_open(root, true);
+    }
+    activate_written_root_nodes(rt, inserted);
+    rt.dom_mutated = true;
+}
+
+/// Connects nodes written into the root document: custom-element upgrades,
+/// connection callbacks and the scripts they carry. External and deferred
+/// inline scripts are queued as parser-inserted; an inline script runs at
+/// once when nothing is queued ahead of it. Used by `document.write()` and by
+/// `document.close()` on a reopened root document.
+fn activate_written_root_nodes(rt: &mut JsRuntime, inserted: Vec<NodeId>) {
     for imp in inserted {
         let mut blocking_scripts = Vec::new();
         for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
@@ -4668,7 +4727,6 @@ fn insert_main_write(rt: &mut JsRuntime, html: &str) {
             }
         }
     }
-    rt.dom_mutated = true;
 }
 
 fn require_document_this(rt: &mut JsRuntime, this: &JsVal) -> Result<NodeId, JsVal> {
@@ -4948,6 +5006,8 @@ pub(crate) fn install_document_prototype_methods(
         if !rt.doc.is_html_doc(doc_nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
+        // `close()` ends an implicit write stream of the root document too.
+        rt.doc.set_write_stream_open(doc_nid, false);
         if let Some(buf) = rt.open_doc_buffers.remove(&doc_nid) {
             for c in rt.doc.children(doc_nid) {
                 crate::realms::detach_subtree(rt, c);
@@ -4958,10 +5018,12 @@ pub(crate) fn install_document_prototype_methods(
             rt.doc.set_compat_override(doc_nid, None);
             let parsed = ferrum_html::parse_html(&buf);
             rt.doc.clear_children(doc_nid);
+            let mut imported = Vec::new();
             for child in parsed.children(parsed.root()) {
                 let imp = rt.doc.import_subtree(&parsed, child);
                 rt.doc.set_subtree_owner_doc(imp, doc_nid);
                 rt.doc.append_child(doc_nid, imp);
+                imported.push(imp);
             }
             if doc_nid != rt.doc.root() {
                 if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
@@ -4984,6 +5046,10 @@ pub(crate) fn install_document_prototype_methods(
                     rt.doc.mark_dirty();
                 }
             } else {
+                // Scripts of a reopened root document are connected here, when
+                // the buffered markup is parsed: inline scripts run and external
+                // ones are queued for the host, as for `document.write()`.
+                activate_written_root_nodes(rt, imported);
                 if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
                     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
                 }

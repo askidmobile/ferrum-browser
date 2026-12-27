@@ -341,6 +341,11 @@ pub struct DocNodeMeta {
     /// a DOCTYPE, and by mirrored documents copying the resolved mode of
     /// their source document.
     pub compat_override: Option<CompatMode>,
+    /// True while a root `document.write()` stream opened without
+    /// `document.open()` has not been closed by `document.close()`: only the
+    /// first write of such a stream may still carry a DOCTYPE (Chrome treats
+    /// it as an implicit `open()`; later ones go to the running parser).
+    pub write_stream_open: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1170,6 +1175,7 @@ impl Document {
                 wrapper_kind,
                 fixed_no_quirks: false,
                 compat_override: None,
+                write_stream_open: false,
             },
         );
     }
@@ -1189,6 +1195,7 @@ impl Document {
                     wrapper_kind: DocWrapperKind::HtmlDocument,
                     fixed_no_quirks: true,
                     compat_override: None,
+                    write_stream_open: false,
                 },
             );
         }
@@ -1200,6 +1207,22 @@ impl Document {
         self.doc_meta
             .get(&doc_id)
             .is_some_and(|meta| meta.fixed_no_quirks)
+    }
+
+    /// Opens or closes the implicit `document.write()` stream of a document
+    /// root. Only a root that already carries document metadata is updated.
+    pub fn set_write_stream_open(&mut self, doc_id: NodeId, open: bool) {
+        if let Some(meta) = self.doc_meta.get_mut(&doc_id) {
+            meta.write_stream_open = open;
+        }
+    }
+
+    /// Returns true while a `document.write()` stream opened without
+    /// `document.open()` has not been closed yet.
+    pub fn is_write_stream_open(&self, doc_id: NodeId) -> bool {
+        self.doc_meta
+            .get(&doc_id)
+            .is_some_and(|meta| meta.write_stream_open)
     }
 
     /// Sets or clears an explicit compatibility-mode override for a document
@@ -1217,6 +1240,7 @@ impl Document {
                     wrapper_kind: DocWrapperKind::HtmlDocument,
                     fixed_no_quirks: false,
                     compat_override: mode,
+                    write_stream_open: false,
                 },
             );
         }
