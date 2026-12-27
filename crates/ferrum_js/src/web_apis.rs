@@ -4535,10 +4535,34 @@ fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &s
     rt.dom_mutated = true;
 }
 
+/// Detects a leading HTML DOCTYPE in markup written through `document.write()`
+/// on the root document (`parse_fragment` drops DOCTYPE tokens). Returns the
+/// parsed doctype data only when the DOCTYPE is the first non-whitespace token,
+/// matching the parser's leading-DOCTYPE rule.
+fn leading_doctype_from_html(html: &str) -> Option<ferrum_html::DoctypeData> {
+    let trimmed = html.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let lower = trimmed.get(..9)?.to_ascii_lowercase();
+    if lower != "<!doctype" {
+        return None;
+    }
+    let end = trimmed.find('>')?;
+    let (name, public_id, system_id) =
+        ferrum_html::dom::parse_doctype_raw(&trimmed[9..end]);
+    Some(ferrum_html::DoctypeData {
+        name,
+        public_id,
+        system_id,
+    })
+}
+
 fn insert_main_write(rt: &mut JsRuntime, html: &str) {
     if html.is_empty() {
         return;
     }
+    // `parse_fragment` ignores DOCTYPE tokens, but `document.write()` on a
+    // root blank document must let a leading DOCTYPE switch compat mode to
+    // standards (Chrome model). Parse the full document once to detect it.
+    let leading_doctype = leading_doctype_from_html(html);
     let frag = ferrum_html::parse_fragment(html, Namespace::Html);
     let active_sid = rt.current_script;
     let insert_target = active_sid.and_then(|sid| write_insert_target(rt, sid));
@@ -4555,6 +4579,19 @@ fn insert_main_write(rt: &mut JsRuntime, html: &str) {
     }
     if let (Some(sid), Some(&last)) = (active_sid, inserted.last()) {
         advance_write_cursor(rt, sid, last);
+    }
+    if let Some(dt) = leading_doctype {
+        if !rt
+            .doc
+            .children(rt.doc.root())
+            .iter()
+            .any(|&c| matches!(rt.doc.nodes[c.0].kind, NodeKind::Doctype(_)))
+        {
+            let dt_id = rt.doc.alloc_node(NodeKind::Doctype(Box::new(dt)));
+            rt.doc.nodes[dt_id.0].owner_doc = rt.doc.root();
+            let first = rt.doc.children(rt.doc.root()).into_iter().next();
+            rt.doc.insert_before(rt.doc.root(), dt_id, first);
+        }
     }
     for imp in inserted {
         let mut blocking_scripts = Vec::new();
