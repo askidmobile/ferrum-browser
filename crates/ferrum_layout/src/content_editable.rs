@@ -213,7 +213,12 @@ fn align_run_window(
         .map(|&(_, d)| floor_char_boundary(dom_text, d.min(dom_text.len())))
         .unwrap_or(start_byte)
         .max(start_byte);
-    if end_byte > start_byte || logical.is_empty() {
+    // A partial alignment may start at a coincidental prefix: with a floated
+    // `::first-letter` the remaining `ab` of `aab` is a run of its own and
+    // would align to the first `a`. Only a run aligned up to its end is
+    // trusted before the literal lookup.
+    let complete = pairs.last().is_some_and(|&(r, _)| r == logical.len());
+    if (complete && end_byte > start_byte) || logical.is_empty() {
         return (pairs, start_byte, end_byte);
     }
     // Fallback for runs the alignment cannot place (`::first-letter`
@@ -1955,6 +1960,12 @@ mod tests {
         // Emoji surrogate pair: cursor after the emoji maps inside `мир`.
         let (_, start, end) = align_run_window("МИР", "😀 мир", 4);
         assert_eq!(&"😀 мир"[start..end], "мир");
+
+        // A floated `::first-letter` leaves the tail of `aab` as a run of its
+        // own: `ab` must not align to the coincidental first `a`.
+        let (_, start, end) = align_run_window("ab", "aab", 0);
+        assert_eq!((start, end), (1, 3));
+        assert_eq!(&"aab"[start..end], "ab");
     }
 
     #[test]
