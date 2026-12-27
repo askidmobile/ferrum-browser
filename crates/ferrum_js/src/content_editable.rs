@@ -2007,24 +2007,30 @@ fn block_accepts_block_children(rt: &JsRuntime, node: NodeId) -> bool {
 
 /// Moves children of `source` into `target` during a block merge. Block-level
 /// children are always kept out of phrasing-only containers (such as `<p>`):
-/// compatible mergeable blocks are unwrapped recursively and their content
-/// merged into `target`. Further blocks and non-mergeable blocks (for example
-/// a table or list) are moved as siblings before `anchor` in source order, so
-/// a phrasing-only `target` never gets invalid block descendants. `source`
+/// compatible mergeable, editable blocks are unwrapped recursively and their
+/// content merged into `target`. Further blocks and non-mergeable blocks (for
+/// example a table, list or a `contenteditable=false` island) are moved as
+/// siblings before `anchor` in source order, so a phrasing-only `target` never
+/// gets invalid block descendants and protected islands stay atomic. `source`
 /// itself is detached by the caller.
 fn move_children_for_merge(rt: &mut JsRuntime, target: NodeId, source: NodeId) {
     move_children_for_merge_with(rt, target, source, source, true);
 }
 
+/// Returns true when at least one child (directly or through a nested merge)
+/// was placed outside `target` as a sibling before `anchor`. Callers must
+/// switch following content to the same sibling position once that happens so
+/// source order is preserved across arbitrary nesting depth.
 fn move_children_for_merge_with(
     rt: &mut JsRuntime,
     target: NodeId,
     source: NodeId,
     anchor: NodeId,
     allow_merge_first: bool,
-) {
+) -> bool {
     let mut can_append = true;
     let mut can_merge_first = allow_merge_first;
+    let mut emitted_siblings = false;
     for child in rt.doc.children(source) {
         if !subtree_has_block_level(rt, child) {
             if can_append {
@@ -2032,6 +2038,7 @@ fn move_children_for_merge_with(
             } else {
                 let parent = parent_of(rt, target).unwrap_or(target);
                 move_node_preserving_ranges(rt, child, parent, Some(anchor));
+                emitted_siblings = true;
             }
             continue;
         }
@@ -2041,7 +2048,12 @@ fn move_children_for_merge_with(
         }
         if can_merge_first && block_level_child_mergeable(rt, child) {
             can_merge_first = false;
-            move_children_for_merge_with(rt, target, child, anchor, true);
+            // A nested merge that emitted sibling blocks switches the rest of
+            // this level to the same sibling position so source order holds.
+            if move_children_for_merge_with(rt, target, child, anchor, true) {
+                can_append = false;
+                emitted_siblings = true;
+            }
             detach_node(rt, child);
             continue;
         }
@@ -2049,14 +2061,20 @@ fn move_children_for_merge_with(
         can_append = false;
         let parent = parent_of(rt, target).unwrap_or(target);
         move_node_preserving_ranges(rt, child, parent, Some(anchor));
+        emitted_siblings = true;
     }
+    emitted_siblings
 }
 
+/// True when a block-level child of `source` may be unwrapped into `target`.
+/// Non-editable islands (including inherited `contenteditable="false"`) are
+/// never unwrapped: they are moved as atomic sibling blocks instead.
 fn block_level_child_mergeable(rt: &JsRuntime, child: NodeId) -> bool {
     rt.doc.as_element(child).is_some_and(|el| {
         el.namespace == Namespace::Html
             && is_block_tag(&el.tag_name)
             && mergeable_block_tag(&el.tag_name)
+            && is_content_editable(rt, child)
     })
 }
 

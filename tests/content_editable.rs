@@ -2341,3 +2341,109 @@ fn contenteditable_p2_review_followups() {
     assert_eq!(p.eval("ed.children[0].className"), "c");
     assert_eq!(p.eval("ed.children[0].id"), "p1");
 }
+
+#[test]
+fn contenteditable_p2_review_nested_merge_order_and_islands() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="ed" contenteditable="true" style="width:420px;height:220px;font-size:16px"></div>
+        <script>window.ed = document.getElementById('ed');</script></body>"#,
+    );
+
+    // 1. Recursive nested merges emit sibling blocks before the anchor; the
+    // outer level must switch following content to that sibling position too
+    // so text order stays `abcx` instead of appending `x` to the paragraph.
+    p.eval(
+        "ed.innerHTML='<p id=a>a</p><div><div><p id=b>b</p><p id=c>c</p></div>x</div>'; ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,1)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.innerHTML"), "<p id=\"a\">ab</p><p id=\"c\">c</p>x");
+    assert_eq!(p.eval("ed.textContent"), "abcx");
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(
+        p.eval("ed.children[1].id + ':' + ed.children[1].textContent"),
+        "c:c"
+    );
+    assert_eq!(p.eval("ed.lastChild.data"), "x");
+
+    // Same propagation at depth three.
+    p.eval(
+        "ed.innerHTML='<p id=a>a</p><div><div><div><p id=b>b</p><p id=c>c</p></div>x</div></div>'; ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,1)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(p.eval("ed.innerHTML"), "<p id=\"a\">ab</p><p id=\"c\">c</p>x");
+    assert_eq!(p.eval("ed.textContent"), "abcx");
+
+    // 2. A non-editable block child is never unwrapped into the editable
+    // paragraph; it is moved out as one atomic sibling block.
+    p.eval(
+        "ed.innerHTML='<p id=a>a</p><div><p contenteditable=\"false\">LOCK</p></div>'; ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,1)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("ed.innerHTML"),
+        "<p id=\"a\">a</p><p contenteditable=\"false\">LOCK</p>"
+    );
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(
+        p.eval("ed.children[1].tagName + ':' + ed.children[1].getAttribute('contenteditable') + ':' + ed.children[1].textContent"),
+        "P:false:LOCK"
+    );
+    p.type_text("X");
+    assert_eq!(p.eval("document.getElementById('a').textContent"), "aX");
+    assert_eq!(p.eval("ed.children[1].textContent"), "LOCK");
+
+    // Nested editable wrappers around the island must not unwrap it either.
+    p.eval(
+        "ed.innerHTML='<p id=a>a</p><div><div><p contenteditable=\"false\">LOCK</p></div></div>'; ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,1)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("ed.innerHTML"),
+        "<p id=\"a\">a</p><p contenteditable=\"false\">LOCK</p>"
+    );
+
+    // 3. Backspace at the start of a block after a non-editable island block
+    // keeps the island intact and non-editable.
+    p.eval(
+        "ed.innerHTML='<div><p contenteditable=\"false\">LOCK</p></div><p id=b>b</p>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("ed.innerHTML"),
+        "<div><p contenteditable=\"false\">LOCK</p>b</div>"
+    );
+    assert_eq!(
+        p.eval("ed.querySelector('p').getAttribute('contenteditable')"),
+        "false"
+    );
+    p.type_text("Z");
+    assert_eq!(p.eval("ed.querySelector('p').textContent"), "LOCK");
+    assert_eq!(p.eval("ed.textContent"), "LOCKZb");
+
+    // Backspace merging a block whose nested editable wrapper contains the
+    // island keeps the island atomic instead of folding LOCK into the prev p.
+    p.eval(
+        "ed.innerHTML='<p id=a>ab</p><div id=b>x<div><p contenteditable=\"false\">LOCK</p></div></div>'; ed.focus(); window.getSelection().collapse(document.getElementById('b').firstChild,0)",
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("ed.innerHTML"),
+        "<p id=\"a\">abx</p><p contenteditable=\"false\">LOCK</p>"
+    );
+    assert_eq!(p.eval("ed.textContent"), "abxLOCK");
+
+    // 4. An editable block before the island still merges; the island and the
+    // following host text keep their source order and stay intact.
+    p.eval(
+        "ed.innerHTML='<p id=a>a</p><div><p id=b>b</p><p contenteditable=\"false\">LOCK</p></div>x'; ed.focus(); window.getSelection().collapse(document.getElementById('a').firstChild,1)",
+    );
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(
+        p.eval("ed.innerHTML"),
+        "<p id=\"a\">ab</p><p contenteditable=\"false\">LOCK</p>x"
+    );
+    assert_eq!(p.eval("ed.textContent"), "abLOCKx");
+    assert_eq!(p.eval("ed.childNodes.length"), "3");
+    assert_eq!(p.eval("ed.lastChild.data"), "x");
+}
