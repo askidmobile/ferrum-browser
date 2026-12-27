@@ -1173,6 +1173,7 @@ pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
     if rt.focused_node == Some(nid) {
         return;
     }
+    crate::content_editable::reset_composition(rt);
     let prev = rt.focused_node;
     let old_chain = prev
         .map(|p| crate::realms::focused_child_realm_chain(rt, p))
@@ -1186,6 +1187,7 @@ pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
     rt.focused_node = Some(nid);
     rt.focus_changed = true;
     rt.dom_mutated = true;
+    rt.view.invalidate_interaction_styles();
     if let Some(p) = prev {
         rt.doc.mark_tree_mutated(p);
     }
@@ -1262,10 +1264,12 @@ pub(crate) fn blur_dom_node(rt: &mut JsRuntime, nid: NodeId) {
         cur == nid || crate::realms::focused_node_for_root(rt, owner_doc) == Some(nid)
     });
     if let Some(cur) = matching_focused {
+        crate::content_editable::reset_composition(rt);
         let old_chain = crate::realms::focused_child_realm_chain(rt, cur);
         rt.focused_node = None;
         rt.focus_changed = true;
         rt.dom_mutated = true;
+        rt.view.invalidate_interaction_styles();
         rt.doc.mark_tree_mutated(cur);
         rt.doc.mark_dirty();
         let cur_realm = crate::realms::active_realm_for_node(rt, cur).unwrap_or(rt.realms.current);
@@ -8255,6 +8259,10 @@ pub fn set_dom_node_prop(
             } else {
                 rt.doc.remove_attribute(nid, "selected");
             }
+            // `remove_attribute` returns early when no `selected` attribute is
+            // present, while `el.selected` above still changed. Mark the node
+            // explicitly so `:checked`/style caches observe the form-state flip.
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
             Ok(true)
         }

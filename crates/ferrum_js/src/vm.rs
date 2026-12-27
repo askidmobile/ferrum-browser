@@ -97,7 +97,9 @@ pub(crate) mod array;
 use crate::ast::*;
 #[cfg(test)]
 use crate::parser::parse_script;
-use crate::parser::{parse_script_with_origin, parse_script_with_origin_and_size, PreParsedScript};
+use crate::parser::{
+    MAX_AST_BYTES, parse_script_with_budget, parse_script_with_origin_and_size, PreParsedScript,
+};
 use crate::value::*;
 use ferrum_html::{Document, NodeId};
 use ferrum_image::ImageResource;
@@ -358,6 +360,10 @@ pub struct JsRuntime {
     pub(crate) channels: crate::channels::State,
     pub(crate) realtime: crate::realtime::State,
     pub(crate) fullscreen: crate::fullscreen::State,
+    /// Permissions-Policy gates for `clipboard-read` / `clipboard-write`.
+    /// Set by the embedder from the document policy; both start allowed.
+    pub(crate) clipboard_read_allowed: bool,
+    pub(crate) clipboard_write_allowed: bool,
     pub(crate) media: crate::media::State,
     pub(crate) crypto_jobs: crate::webcrypto::CryptoJobs,
     pub(crate) custom: crate::components::Registry,
@@ -442,12 +448,24 @@ pub struct JsRuntime {
     /// Embedder-provided parser pool for background module pre-parse jobs.
     /// When unset, module sources parse on the document thread as before.
     pub(crate) module_preparse_pool: Option<crate::vm::modules::ModuleParsePool>,
+    /// Per-script AST memory budget. Tabs derive it from the renderer memory
+    /// limit via [`crate::parser::ast_budget_for_memory_limit`]; standalone
+    /// embedders keep the [`MAX_AST_BYTES`] default.
+    pub(crate) ast_budget: usize,
     pub focused_node: Option<NodeId>,
     pub focus_changed: bool,
     /// Last visual X-goal for Up/Down caret movement inside an editing host.
     pub(crate) contenteditable_goal_x: Option<(NodeId, f32)>,
     /// Active IME composition session anchored in an editing host.
     pub(crate) composition: Option<crate::content_editable::CompositionState>,
+    /// Empty Text nodes created by our own line-break/Enter edits as caret
+    /// placeholders. Tracked explicitly so foreign empty Text anchors are
+    /// never mutated by typing.
+    pub(crate) caret_placeholders: std::collections::HashSet<NodeId>,
+    /// Per-Text offsets of U+00A0 characters inserted by this editor as
+    /// temporary collapsible spaces. Only these may be rebalanced back to
+    /// U+0020 when the space becomes interior; document/paste NBSP stays.
+    pub(crate) temporary_nbsp: FxHashMap<NodeId, std::collections::HashSet<usize>>,
     pub dark_mode: bool,
     pub reduced_motion: bool,
     /// When `true`, the embedder (`Tab` / `View` IPC) owns `reduced_motion` and
@@ -874,6 +892,8 @@ impl JsRuntime {
             channels: Default::default(),
             realtime: Default::default(),
             fullscreen: crate::fullscreen::State::with_initial(&initial_fullscreen),
+            clipboard_read_allowed: true,
+            clipboard_write_allowed: true,
             media: Default::default(),
             crypto_jobs: Default::default(),
             custom: Default::default(),
@@ -950,6 +970,8 @@ impl JsRuntime {
             focus_changed: false,
             contenteditable_goal_x: None,
             composition: None,
+            caret_placeholders: std::collections::HashSet::new(),
+            temporary_nbsp: fx_hash_map(),
             dark_mode: false,
             reduced_motion: false,
             reduced_motion_managed: false,
@@ -957,6 +979,7 @@ impl JsRuntime {
             navigator_languages_obj: None,
             csp: None,
             module_preparse_pool: None,
+            ast_budget: MAX_AST_BYTES,
             scripting_enabled: true,
             step_budget: 1_500_000,
             granted_catch_grace: false,
@@ -2154,6 +2177,39 @@ impl JsRuntime {
         self.module_preparse_pool = Some(pool);
     }
 
+    /// Sets the per-script AST budget for this runtime. Each tab derives it
+    /// from its renderer memory limit (`ferrum_js::parser::ast_budget_for_memory_limit`);
+    /// the default is [`MAX_AST_BYTES`]. The budget applies to every classic
+    /// script, `eval`, `new Function` and ES module parsed by this runtime and
+    /// is inherited by nested parses via the active script origin.
+    pub fn set_ast_budget(&mut self, budget: usize) {
+        self.ast_budget = budget;
+    }
+
+    /// Returns the per-script AST budget currently configured on this runtime.
+    pub fn ast_budget(&self) -> usize {
+        self.ast_budget
+    }
+
+    /// Returns the AST budget of the innermost active script/eval/function
+    /// frame (`ScriptOrigin` recorded by the outer parser), or the runtime
+    /// default when no parsed frame is active.
+    pub(crate) fn current_ast_budget(&self) -> usize {
+        for frame in self.active_calls.iter().rev() {
+            if let Some(origin) = frame.origin.as_deref() {
+                return origin.ast_budget();
+            }
+            if let Some(id) = frame.fn_obj
+                && let Some(obj) = self.heap.get(id.0)
+                && let ObjectKind::Function(JsFunction::User { ast, .. }) = &obj.kind
+                && let Some(src) = &ast.source
+            {
+                return src.origin.ast_budget();
+            }
+        }
+        self.ast_budget
+    }
+
     /// Updates the set of live host-managed named windows reachable in this
     /// tab's browsing-context group along with whether each is script-closable.
     pub fn set_host_named_windows(&mut self, names: &[(String, bool)]) {
@@ -2463,6 +2519,7 @@ impl JsRuntime {
 
     /// Override the `FERRUM_V2` execution-path switch for this runtime
     /// (differential testing and the coverage harness).
+    #[cfg(test)]
     pub(crate) fn set_v2_mode(&mut self, on: bool) {
         self.v2_mode = on;
     }
@@ -4239,7 +4296,8 @@ impl JsRuntime {
                 (!fallback_url.is_empty()).then_some(fallback_url.as_str())
             }
         };
-        let (stmts, origin, ast_bytes) = match parse_script_with_origin_and_size(source, effective_url) {
+        let (stmts, origin, ast_bytes) =
+            match parse_script_with_origin_and_size(source, effective_url, self.ast_budget) {
             Ok(s) => s,
             Err(e) => {
                 self.log_script_compile_error(&e);
@@ -4264,7 +4322,7 @@ impl JsRuntime {
         self.ident_cache.clear();
         let src = format!("(function(event) {{ {code}\n}})");
         let default_url = self.current_default_script_url();
-        let (stmts, _) = match parse_script_with_origin(&src, Some(&default_url)) {
+        let (stmts, _) = match parse_script_with_budget(&src, Some(&default_url), self.ast_budget) {
             Ok(s) => s,
             Err(e) => {
                 self.log_script_compile_error(&e);

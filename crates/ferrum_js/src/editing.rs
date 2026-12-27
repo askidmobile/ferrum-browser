@@ -9,7 +9,7 @@ use crate::clipboard_events::{
     dispatch_event, get_data_raw, is_modified, new_transfer, seed_text, text_transfer,
 };
 use crate::dom_traversal_range::{
-    self, RangeState, clone_range_fragment, compare_points, delete_range_contents,
+    RangeState, clone_range_fragment, compare_points, delete_range_contents,
     insert_node_at_range, node_length, range_to_string,
 };
 use crate::value::{JsString, JsVal, ObjId};
@@ -17,44 +17,9 @@ use crate::vm::JsRuntime;
 use crate::web_apis::{DomEventInit, dispatch_dom_event, unwrap_dom_node};
 use ferrum_html::{Namespace, NodeId, NodeKind};
 use ferrum_platform::ipc::Service;
+use std::ops::Range as ByteRange;
 
 const MAX_CLIPBOARD_TEXT: usize = 4 * 1024 * 1024;
-
-const BLOCK_TAGS: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "dd",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hr",
-    "li",
-    "main",
-    "nav",
-    "ol",
-    "p",
-    "pre",
-    "section",
-    "table",
-    "td",
-    "th",
-    "tr",
-    "ul",
-];
 
 #[derive(Debug, Clone)]
 pub struct ClipboardCopyResult {
@@ -65,9 +30,31 @@ pub struct ClipboardCopyResult {
     pub html: Option<String>,
     pub has_selection: bool,
     pub editable: bool,
+    /// Editable target and selection range captured before the `cut` event
+    /// was dispatched. Native default deletions must revalidate this exact
+    /// target after event handlers run instead of resolving whatever control
+    /// happens to be focused afterwards.
+    pub cut_target: Option<ClipboardCutTarget>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardCutTarget {
+    Text {
+        node: NodeId,
+        start: usize,
+        end: usize,
+    },
+    Dom {
+        doc_root: NodeId,
+        host: NodeId,
+        start_container: NodeId,
+        start_offset: usize,
+        end_container: NodeId,
+        end_offset: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardPasteResult {
     pub handled: bool,
     pub prevented: bool,
@@ -78,7 +65,6 @@ pub struct ClipboardPasteResult {
 struct DomTarget {
     doc_root: NodeId,
     host: NodeId,
-    plaintext: bool,
 }
 
 impl DomTarget {
@@ -107,6 +93,7 @@ struct CopyPayload {
     html: Option<String>,
     has_selection: bool,
     editable: bool,
+    cut_target: Option<ClipboardCutTarget>,
 }
 
 fn focused_node(rt: &JsRuntime) -> Option<NodeId> {
@@ -218,12 +205,11 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
     }
     for doc in candidate_doc_roots(rt) {
         if let Some((_range_idx, range)) = selection_for_root(rt, doc)
-            && let Some((host, plaintext)) = editing_target_for_selection(rt, &range)
+            && let Some((host, _)) = editing_target_for_selection(rt, &range)
         {
             return Some(ActiveEdit::Dom(DomTarget {
                 doc_root: doc,
                 host,
-                plaintext,
             }));
         }
     }
@@ -231,17 +217,13 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         return None;
     }
     if let Some(f) = focused_node(rt)
-        && let Some((host, plaintext)) = editing_host(rt, f)
+        && let Some((host, _)) = editing_host(rt, f)
     {
         let doc_root = document_root_for_node(rt, host);
         let len = node_length(&rt.doc, host);
         let _ =
             crate::selection::set_document_range(rt, doc_root, host, len, host, len, false)?;
-        return Some(ActiveEdit::Dom(DomTarget {
-            doc_root,
-            host,
-            plaintext,
-        }));
+        return Some(ActiveEdit::Dom(DomTarget { doc_root, host }));
     }
     let doc_root = rt.current_doc_root();
     if rt.design_mode_docs.get(&doc_root).copied().unwrap_or(false)
@@ -251,11 +233,7 @@ fn active_edit(rt: &mut JsRuntime, allow_fallback: bool) -> Option<ActiveEdit> {
         let len = node_length(&rt.doc, host);
         let _ =
             crate::selection::set_document_range(rt, doc_root, host, len, host, len, false)?;
-        return Some(ActiveEdit::Dom(DomTarget {
-            doc_root,
-            host,
-            plaintext: false,
-        }));
+        return Some(ActiveEdit::Dom(DomTarget { doc_root, host }));
     }
     None
 }
@@ -329,12 +307,18 @@ fn build_copy_payload(rt: &mut JsRuntime, fallback: &str) -> CopyPayload {
         let plain = el.input_value[range.clone()].to_owned();
         let has_selection = !range.is_empty();
         let editable = el.can_edit();
+        let cut_target = (editable && !range.is_empty()).then_some(ClipboardCutTarget::Text {
+            node: f,
+            start: range.start,
+            end: range.end,
+        });
         return CopyPayload {
             target: f,
             plain,
             html: None,
             has_selection,
             editable,
+            cut_target,
         };
     }
     let mut collapsed = None;
@@ -357,12 +341,23 @@ fn build_copy_payload(rt: &mut JsRuntime, fallback: &str) -> CopyPayload {
                     None
                 };
                 let has_selection = !collapsed_range || !plain.is_empty();
+                let cut_target = target_host.and_then(|(host, _)| {
+                    editable.then_some(ClipboardCutTarget::Dom {
+                        doc_root: *doc,
+                        host,
+                        start_container: range.start_container,
+                        start_offset: range.start_offset,
+                        end_container: range.end_container,
+                        end_offset: range.end_offset,
+                    })
+                });
                 return CopyPayload {
                     target,
                     plain,
                     html,
                     has_selection,
                     editable,
+                    cut_target,
                 };
             }
             if collapsed.is_none() {
@@ -372,6 +367,7 @@ fn build_copy_payload(rt: &mut JsRuntime, fallback: &str) -> CopyPayload {
                     html: None,
                     has_selection: false,
                     editable,
+                    cut_target: None,
                 });
             }
         }
@@ -395,6 +391,7 @@ fn build_copy_payload(rt: &mut JsRuntime, fallback: &str) -> CopyPayload {
             html: None,
             has_selection: true,
             editable,
+            cut_target: None,
         };
     }
     if let Some(payload) = collapsed {
@@ -418,6 +415,7 @@ fn build_copy_payload(rt: &mut JsRuntime, fallback: &str) -> CopyPayload {
         html: None,
         has_selection: false,
         editable,
+        cut_target: None,
     }
 }
 
@@ -572,191 +570,6 @@ fn insert_text_in_dom(rt: &mut JsRuntime, target: &DomTarget, text: &str) -> boo
     true
 }
 
-fn insert_break_in_dom(rt: &mut JsRuntime, target: &DomTarget) -> bool {
-    let Some((range_idx, r)) = target.range(rt) else {
-        return false;
-    };
-    if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
-        return false;
-    }
-    if !(r.start_container == r.end_container && r.start_offset == r.end_offset)
-        && !delete_range_in_dom(rt, range_idx)
-    {
-        return false;
-    }
-    let Some(range_idx) = target.range_index(rt) else {
-        return false;
-    };
-    let owner = rt.doc.nodes.get(target.host.0).map(|n| n.owner_doc).unwrap_or_else(|| rt.current_doc_root());
-    let br = rt.doc.create_element("br", Namespace::Html, Vec::new());
-    rt.doc.nodes[br.0].owner_doc = owner;
-    if insert_node_at_range(rt, range_idx, br).is_err() {
-        return false;
-    }
-    if let Some(parent) = rt.doc.nodes.get(br.0).and_then(|n| n.parent) {
-        let kids = rt.doc.children(parent);
-        if let Some(index) = kids.iter().position(|&c| c == br) {
-            let _ = crate::selection::set_document_range(
-                rt,
-                target.doc_root,
-                parent,
-                index + 1,
-                parent,
-                index + 1,
-                false,
-            );
-        }
-    }
-    rt.doc.mark_tree_mutated(target.host);
-    rt.dom_mutated = true;
-    true
-}
-
-fn is_block_tag(tag: &str) -> bool {
-    BLOCK_TAGS.contains(&tag)
-}
-
-fn nearest_block_below_host(rt: &JsRuntime, node: NodeId, host: NodeId) -> Option<NodeId> {
-    let mut cur = Some(node);
-    while let Some(id) = cur {
-        if id == host {
-            return None;
-        }
-        if let Some(el) = rt.doc.as_element(id)
-            && is_block_tag(&el.tag_name)
-        {
-            return Some(id);
-        }
-        cur = rt.doc.nodes.get(id.0).and_then(|n| n.parent);
-    }
-    None
-}
-
-/// Split the content from the caret to the end of `split_root` into a new
-/// block element. The returned node is the new block; the caret is moved to
-/// its start.
-fn split_block_tail(
-    rt: &mut JsRuntime,
-    target: &DomTarget,
-    split_root: NodeId,
-    new_block: NodeId,
-) -> bool {
-    let Some((_range_idx, start)) = target.range(rt) else {
-        return false;
-    };
-    if !rt.doc.contains(start.start_container) || !rt.doc.contains(split_root) {
-        return false;
-    }
-    let end_len = node_length(&rt.doc, split_root);
-    let at_end = compare_points(
-        &rt.doc,
-        start.start_container,
-        start.start_offset,
-        split_root,
-        end_len,
-    )
-    .is_some_and(|cmp| cmp >= 0);
-    let mut tail = Vec::new();
-    if !at_end {
-        let temp_idx = dom_traversal_range::alloc_range(
-            rt,
-            RangeState::new(start.start_container, start.start_offset, split_root, end_len),
-        );
-        let fragment = match clone_range_fragment(rt, temp_idx) {
-            Ok(fragment) => fragment,
-            Err(_) => {
-                dom_traversal_range::release_range(rt, temp_idx);
-                return false;
-            }
-        };
-        tail = rt.doc.children(fragment);
-        let deleted = delete_range_contents(rt, temp_idx).is_ok();
-        dom_traversal_range::release_range(rt, temp_idx);
-        if !deleted {
-            return false;
-        }
-    }
-    let owner = rt
-        .doc
-        .nodes
-        .get(target.host.0)
-        .map(|n| n.owner_doc)
-        .unwrap_or_else(|| rt.current_doc_root());
-    rt.doc.nodes[new_block.0].owner_doc = owner;
-    for child in tail {
-        rt.doc.append_child(new_block, child);
-    }
-    if rt.doc.children(new_block).is_empty() {
-        let br = rt.doc.create_element("br", Namespace::Html, Vec::new());
-        rt.doc.nodes[br.0].owner_doc = owner;
-        rt.doc.append_child(new_block, br);
-    }
-    // Insert after the split root (or append to editing host when splitting
-    // directly inside the host).
-    if split_root == target.host {
-        let index = rt.doc.children(target.host).len();
-        rt.doc.append_child(target.host, new_block);
-        dom_traversal_range::notify_dom_post_insert(rt, target.host, index);
-    } else {
-        let Some(parent) = rt.doc.nodes.get(split_root.0).and_then(|n| n.parent) else {
-            return false;
-        };
-        let kids = rt.doc.children(parent);
-        let Some(index) = kids.iter().position(|&c| c == split_root) else {
-            return false;
-        };
-        let next = kids.get(index + 1).copied();
-        rt.doc.insert_before(parent, new_block, next);
-        dom_traversal_range::notify_dom_post_insert(rt, parent, index + 1);
-    }
-    let _ = crate::selection::set_document_range(
-        rt,
-        target.doc_root,
-        new_block,
-        0,
-        new_block,
-        0,
-        false,
-    );
-    rt.doc.mark_tree_mutated(target.host);
-    rt.dom_mutated = true;
-    true
-}
-
-fn insert_paragraph_in_dom(rt: &mut JsRuntime, target: &DomTarget) -> bool {
-    let Some((range_idx, r)) = target.range(rt) else {
-        return false;
-    };
-    if !rt.doc.contains(r.start_container) || !rt.doc.contains(r.end_container) {
-        return false;
-    }
-    if !(r.start_container == r.end_container && r.start_offset == r.end_offset)
-        && !delete_range_in_dom(rt, range_idx)
-    {
-        return false;
-    }
-    let Some((_range_idx, caret)) = target.range(rt) else {
-        return false;
-    };
-    let Some(block) = nearest_block_below_host(rt, caret.start_container, target.host) else {
-        let new_block = rt.doc.create_element("div", Namespace::Html, Vec::new());
-        return split_block_tail(rt, target, target.host, new_block);
-    };
-    let Some(el) = rt.doc.as_element(block) else {
-        return false;
-    };
-    let tag = el.tag_name.clone();
-    let ns = el.namespace;
-    let attrs: Vec<(String, String)> = el
-        .attributes
-        .iter()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("id"))
-        .cloned()
-        .collect();
-    let new_block = rt.doc.create_element(&tag, ns, attrs);
-    split_block_tail(rt, target, block, new_block)
-}
-
 fn text_control_insert(
     rt: &mut JsRuntime,
     node: NodeId,
@@ -819,6 +632,21 @@ fn text_control_delete(
     data_transfer: Option<ObjId>,
     allow_collapsed_backward: bool,
 ) -> bool {
+    text_control_delete_matching(rt, node, input_type, data_transfer, allow_collapsed_backward, None)
+}
+
+/// Deletes from a text control after dispatching `beforeinput`. When
+/// `expected` is `Some`, the selection must still cover the exact byte range
+/// that was copied before the cut; a handler that collapsed or shifted it
+/// must not cause unrelated characters to be deleted.
+fn text_control_delete_matching(
+    rt: &mut JsRuntime,
+    node: NodeId,
+    input_type: &str,
+    data_transfer: Option<ObjId>,
+    allow_collapsed_backward: bool,
+    expected: Option<ByteRange<usize>>,
+) -> bool {
     let Some(el) = rt
         .doc
         .as_element(node)
@@ -831,6 +659,11 @@ fn text_control_delete(
     }
     let range = el.selection_range();
     if range.is_empty() && (!allow_collapsed_backward || range.start == 0) {
+        return false;
+    }
+    if let Some(expected) = expected.as_ref()
+        && (range.start != expected.start || range.end != expected.end)
+    {
         return false;
     }
     if dispatch_before_input(rt, node, input_type, None, data_transfer) {
@@ -847,6 +680,18 @@ fn text_control_delete(
         return false;
     };
     let mut range = el.selection_range();
+    // Revalidate after `beforeinput`: a handler may have collapsed or changed
+    // the selection. A collapsed or moved cut has nothing valid left to remove
+    // and must not expand backward into a character that was never copied
+    // (the previous `self.edit` path left it untouched). Backspace/Delete use
+    // `allow_collapsed_backward` and are allowed to delete one character.
+    if let Some(expected) = expected {
+        if range.start != expected.start || range.end != expected.end {
+            return false;
+        }
+    } else if range.is_empty() && !allow_collapsed_backward {
+        return false;
+    }
     if range.is_empty() {
         let prev = el.input_value[..range.start]
             .chars()
@@ -987,6 +832,7 @@ fn dom_insert_command(
         InsertKind::Text => Some(text),
         InsertKind::LineBreak | InsertKind::Paragraph => None,
     };
+    crate::content_editable::reset_composition(rt);
     if dispatch_before_input(rt, target.host, input_type, event_data, dt) {
         return false;
     }
@@ -996,57 +842,38 @@ fn dom_insert_command(
     let ActiveEdit::Dom(target) = fresh else {
         return false;
     };
-    let changed = match kind {
-        InsertKind::Text => {
-            let Some((range_idx, r)) = target.range(rt) else {
-                return false;
-            };
-            let has_selection = !(r.start_container == r.end_container
-                && r.start_offset == r.end_offset);
-            if has_selection && !delete_range_in_dom(rt, range_idx) {
-                return false;
-            }
-            if text.is_empty() {
-                true
-            } else {
-                insert_text_in_dom(rt, &target, text)
-            }
-        }
-        InsertKind::LineBreak => {
-            if target.plaintext {
-                let Some((range_idx, r)) = target.range(rt) else {
-                    return false;
-                };
-                let has_selection = !(r.start_container == r.end_container
-                    && r.start_offset == r.end_offset);
-                if has_selection && !delete_range_in_dom(rt, range_idx) {
-                    return false;
-                }
-                insert_text_in_dom(rt, &target, "\n")
-            } else {
-                insert_break_in_dom(rt, &target)
-            }
-        }
-        InsertKind::Paragraph => {
-            if target.plaintext {
-                let Some((range_idx, r)) = target.range(rt) else {
-                    return false;
-                };
-                let has_selection = !(r.start_container == r.end_container
-                    && r.start_offset == r.end_offset);
-                if has_selection && !delete_range_in_dom(rt, range_idx) {
-                    return false;
-                }
-                insert_text_in_dom(rt, &target, "\n")
-            } else {
-                insert_paragraph_in_dom(rt, &target)
-            }
-        }
+    let Some((_range_idx, r)) = target.range(rt) else {
+        return false;
     };
+    let start = crate::content_editable::Point {
+        node: r.start_container,
+        offset: r.start_offset,
+    };
+    let end = crate::content_editable::Point {
+        node: r.end_container,
+        offset: r.end_offset,
+    };
+    let (kind_name, insert) = match kind {
+        InsertKind::Text => ("insertText", text),
+        InsertKind::LineBreak => ("insertLineBreak", ""),
+        InsertKind::Paragraph => ("insertParagraph", ""),
+    };
+    let changed = crate::content_editable::apply_edit_range_command(
+        rt,
+        target.host,
+        kind_name,
+        insert,
+        false,
+        start,
+        end,
+    );
     if !changed {
         return false;
     }
     let host = target.host;
+    rt.doc.mark_tree_mutated(host);
+    rt.dom_mutated = true;
+    rt.view.invalidate();
     dispatch_input(rt, host, input_type, event_data, dt);
     true
 }
@@ -1164,6 +991,11 @@ pub fn clipboard_copy_event(
         html,
         has_selection: payload.has_selection,
         editable: payload.editable,
+        cut_target: if cut {
+            payload.cut_target
+        } else {
+            None
+        },
     }
 }
 
@@ -1180,6 +1012,109 @@ pub fn clipboard_paste_event(
         prevented,
         inserted: false,
     }
+}
+
+fn dom_cut_range_matches(range: &RangeState, target: ClipboardCutTarget) -> bool {
+    match target {
+        ClipboardCutTarget::Dom {
+            start_container,
+            start_offset,
+            end_container,
+            end_offset,
+            ..
+        } => {
+            range.start_container == start_container
+                && range.start_offset == start_offset
+                && range.end_container == end_container
+                && range.end_offset == end_offset
+        }
+        ClipboardCutTarget::Text { .. } => false,
+    }
+}
+
+/// Whether focus still belongs to the original contenteditable/designMode
+/// host. A cut handler that moved focus to another control must not cause the
+/// default deletion to run against the old selection.
+fn dom_focus_matches(rt: &JsRuntime, doc_root: NodeId, host: NodeId) -> bool {
+    let design_mode = rt.design_mode_docs.get(&doc_root).copied().unwrap_or(false);
+    let Some(f) = focused_node(rt) else {
+        // In `designMode` the document itself is editable and an active
+        // Selection does not require an element focus; without designMode a
+        // blurred or refocused document no longer matches the cut target.
+        return design_mode;
+    };
+    if f == host || editing_host(rt, f).is_some_and(|(h, _)| h == host) {
+        return true;
+    }
+    design_mode && document_root_for_node(rt, f) == doc_root
+}
+
+fn dom_cut_delete(rt: &mut JsRuntime, target: ClipboardCutTarget, selected: &str) -> bool {
+    let ClipboardCutTarget::Dom { doc_root, host, .. } = target else {
+        return false;
+    };
+    let current_range = |rt: &mut JsRuntime| -> Option<RangeState> {
+        if !dom_focus_matches(rt, doc_root, host) {
+            return None;
+        }
+        let Some(ActiveEdit::Dom(fresh)) = active_edit(rt, false) else {
+            return None;
+        };
+        if fresh.doc_root != doc_root || fresh.host != host {
+            return None;
+        }
+        let range = fresh.range(rt).map(|(_, range)| range)?;
+        if !dom_cut_range_matches(&range, target) {
+            return None;
+        }
+        Some(range)
+    };
+    if current_range(rt).is_none() {
+        return false;
+    }
+    let dt = text_transfer(rt, selected, None);
+    if dispatch_before_input(rt, host, "deleteByCut", None, Some(dt)) {
+        return false;
+    }
+    // Revalidate focus, the editing host and the exact copied range after
+    // `beforeinput`: a handler may have moved focus or collapsed/shifted the
+    // selection without cancelling the event. Only the range that was copied
+    // may be removed.
+    if current_range(rt).is_none() {
+        return false;
+    }
+    let Some(ActiveEdit::Dom(fresh)) = active_edit(rt, false) else {
+        return false;
+    };
+    let Some((range_idx, r)) = fresh.range(rt) else {
+        return false;
+    };
+    if fresh.doc_root != doc_root
+        || fresh.host != host
+        || !dom_cut_range_matches(&r, target)
+    {
+        return false;
+    }
+    if !delete_range_in_dom(rt, range_idx) {
+        return false;
+    }
+    if let Some((_after_idx, after)) = fresh.range(rt) {
+        if rt.doc.contains(after.start_container) && rt.doc.contains(after.end_container) {
+            let _ = crate::selection::set_document_range(
+                rt,
+                fresh.doc_root,
+                after.start_container,
+                after.start_offset,
+                after.start_container,
+                after.start_offset,
+                false,
+            );
+        }
+    }
+    rt.doc.mark_tree_mutated(fresh.host);
+    rt.dom_mutated = true;
+    dispatch_input(rt, fresh.host, "deleteByCut", None, Some(dt));
+    true
 }
 
 pub fn clipboard_default_cut(rt: &mut JsRuntime) -> bool {
@@ -1199,57 +1134,92 @@ pub fn clipboard_default_cut(rt: &mut JsRuntime) -> bool {
             if range.is_empty() {
                 return false;
             }
-            let selected = el.input_value[range].to_owned();
+            let selected = el.input_value[range.clone()].to_owned();
             let dt = text_transfer(rt, &selected, None);
-            text_control_delete(rt, node, "deleteByCut", Some(dt), false)
+            text_control_delete_matching(rt, node, "deleteByCut", Some(dt), false, Some(range))
         }
         ActiveEdit::Dom(target) => {
             let Some((_range_idx, r)) = target.range(rt) else {
                 return false;
             };
-            if r.start_container == r.end_container && r.start_offset == r.end_offset {
+            let selected = range_to_string(&rt.doc, &r);
+            // Nothing textual to put on the clipboard (e.g. an `<img>`-only
+            // selection): the cut must not destroy content.
+            if selected.is_empty() {
+                return false;
+            }
+            let expected = ClipboardCutTarget::Dom {
+                doc_root: target.doc_root,
+                host: target.host,
+                start_container: r.start_container,
+                start_offset: r.start_offset,
+                end_container: r.end_container,
+                end_offset: r.end_offset,
+            };
+            dom_cut_delete(rt, expected, &selected)
+        }
+    }
+}
+
+/// Completes a native cut for the target captured before its `cut` event was
+/// dispatched. A missing target refuses the deletion: native input paths
+/// always pass the captured target so a focus-changing handler cannot
+/// redirect the deletion to unrelated text.
+pub fn clipboard_default_cut_for(
+    rt: &mut JsRuntime,
+    target: Option<ClipboardCutTarget>,
+) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    match target {
+        ClipboardCutTarget::Text { node, start, end } => {
+            if rt.focused_node != Some(node) {
+                return false;
+            }
+            let Some(el) = rt
+                .doc
+                .as_element(node)
+                .filter(|el| el.is_text_control() && el.can_edit())
+            else {
+                return false;
+            };
+            let range = el.selection_range();
+            if range.start != start || range.end != end || range.is_empty() {
+                return false;
+            }
+            let selected = el.input_value[range.clone()].to_owned();
+            let dt = text_transfer(rt, &selected, None);
+            text_control_delete_matching(
+                rt,
+                node,
+                "deleteByCut",
+                Some(dt),
+                false,
+                Some(start..end),
+            )
+        }
+        ClipboardCutTarget::Dom { doc_root, host, .. } => {
+            if !dom_focus_matches(rt, doc_root, host) {
+                return false;
+            }
+            let Some(ActiveEdit::Dom(current)) = active_edit(rt, false) else {
+                return false;
+            };
+            if current.doc_root != doc_root || current.host != host {
+                return false;
+            }
+            let Some(r) = current.range(rt).map(|(_, r)| r) else {
+                return false;
+            };
+            if !dom_cut_range_matches(&r, target) {
                 return false;
             }
             let selected = range_to_string(&rt.doc, &r);
-            let dt = text_transfer(rt, &selected, None);
-            if dispatch_before_input(rt, target.host, "deleteByCut", None, Some(dt)) {
+            if selected.is_empty() {
                 return false;
             }
-            let Some(fresh) = active_edit(rt, false) else {
-                return false;
-            };
-            let ActiveEdit::Dom(fresh) = fresh else {
-                return false;
-            };
-            let Some(r) = fresh.range(rt).map(|(_, range)| range) else {
-                return false;
-            };
-            if r.start_container == r.end_container && r.start_offset == r.end_offset {
-                return false;
-            }
-            let Some(range_idx) = fresh.range_index(rt) else {
-                return false;
-            };
-            if !delete_range_in_dom(rt, range_idx) {
-                return false;
-            }
-            if let Some((_after_idx, after)) = fresh.range(rt) {
-                if rt.doc.contains(after.start_container) && rt.doc.contains(after.end_container) {
-                    let _ = crate::selection::set_document_range(
-                        rt,
-                        fresh.doc_root,
-                        after.start_container,
-                        after.start_offset,
-                        after.start_container,
-                        after.start_offset,
-                        false,
-                    );
-                }
-            }
-            rt.doc.mark_tree_mutated(fresh.host);
-            rt.dom_mutated = true;
-            dispatch_input(rt, fresh.host, "deleteByCut", None, Some(dt));
-            true
+            dom_cut_delete(rt, target, &selected)
         }
     }
 }
@@ -1333,25 +1303,92 @@ pub fn clipboard_input_transfer(rt: &mut JsRuntime, text: &str) -> ObjId {
     text_transfer(rt, text, None)
 }
 
-fn clipboard_authorized(rt: &JsRuntime, write: bool) -> bool {
-    if rt.realms.current != 0
-        || rt.realms.caller != 0
-        || rt.frames.opaque
-        || rt.http_client.renderer.is_none()
-        || !crate::webcrypto::is_secure_context(rt)
-    {
-        return false;
-    }
-    rt.fullscreen.transient() || crate::web_apis::clipboard::Shortcut::authorizes(rt, write)
+/// Common preconditions for any system clipboard access from script.
+/// Clipboard API access is deliberately top-level-only: a host-managed child
+/// `Tab` has `parent_frame_node` set, and in-heap realms already fail the
+/// realm checks below. Permissions-Policy only narrows this decision.
+fn clipboard_available(rt: &JsRuntime) -> bool {
+    rt.realms.current == 0
+        && rt.realms.caller == 0
+        && !rt.frames.opaque
+        && rt.frames.parent_frame_node.is_none()
+        && rt.http_client.renderer.is_some()
+        && crate::webcrypto::is_secure_context(rt)
 }
 
-fn system_clipboard_write(rt: &JsRuntime, text: &str) -> bool {
-    if !clipboard_authorized(rt, true)
-        || text.len() > MAX_CLIPBOARD_TEXT
-        || text.contains('\0')
-    {
+/// Reads require a trusted paste grant (`Shortcut::authorizes(rt, false)`).
+/// Ambient transient activation is deliberately not enough: during its 5 s
+/// window any click handler or timer could otherwise exfiltrate the clipboard.
+fn clipboard_read_grant(rt: &JsRuntime) -> bool {
+    clipboard_available(rt)
+        && rt.clipboard_allowed(false)
+        && crate::web_apis::clipboard::Shortcut::authorizes(rt, false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipboardWriteGrant {
+    Shortcut,
+    /// Transient activation version captured before event dispatch. Handlers
+    /// that spend activation (fullscreen, popup, `consume_user_activation`)
+    /// bump the serial, so the captured value can no longer authorize a write.
+    Transient(u64),
+}
+
+/// Writes may use a trusted copy/cut shortcut or transient user activation.
+/// A trusted shortcut wins when both are present; transient activation is
+/// reported only when it is actually the source of permission.
+fn clipboard_write_grant(rt: &JsRuntime) -> Option<ClipboardWriteGrant> {
+    if !clipboard_available(rt) || !rt.clipboard_allowed(true) {
+        return None;
+    }
+    if crate::web_apis::clipboard::Shortcut::authorizes(rt, true) {
+        Some(ClipboardWriteGrant::Shortcut)
+    } else if let Some(serial) = rt.fullscreen.activation_version() {
+        Some(ClipboardWriteGrant::Transient(serial))
+    } else {
+        None
+    }
+}
+
+/// Spends only the grant that authorized the operation: a shortcut is
+/// direction-checked (and rejects any pending `navigator.clipboard` promise),
+/// transient activation is consumed only when it was the source.
+fn consume_write_grant(rt: &mut JsRuntime, grant: ClipboardWriteGrant) {
+    match grant {
+        ClipboardWriteGrant::Shortcut => {
+            crate::web_apis::clipboard::Shortcut::consume(rt, true);
+        }
+        ClipboardWriteGrant::Transient(_) => rt.fullscreen.consume_transient(),
+    }
+}
+
+/// Revalidates a write grant captured before event dispatch. A `copy`/`cut`
+/// handler may spend transient activation (`requestFullscreen`, popups,
+/// top-level navigation) or otherwise invalidate the shortcut; a consumed
+/// grant must not authorize the clipboard IPC write that follows the handler.
+fn write_grant_still_valid(rt: &JsRuntime, grant: ClipboardWriteGrant) -> bool {
+    if !clipboard_available(rt) || !rt.clipboard_allowed(true) {
         return false;
     }
+    match grant {
+        ClipboardWriteGrant::Shortcut => crate::web_apis::clipboard::Shortcut::authorizes(rt, true),
+        ClipboardWriteGrant::Transient(serial) => {
+            rt.fullscreen.activation_version() == Some(serial)
+        }
+    }
+}
+
+fn read_clipboard_ipc(rt: &JsRuntime) -> Option<String> {
+    let renderer = rt.http_client.renderer.as_ref()?;
+    renderer
+        .peer
+        .request::<Option<String>>(Service::Clipboard, &(renderer.document, None::<String>))
+        .ok()
+        .flatten()
+        .filter(|s| s.len() <= MAX_CLIPBOARD_TEXT)
+}
+
+fn write_clipboard_ipc(rt: &JsRuntime, text: &str) -> bool {
     let Some(renderer) = rt.http_client.renderer.as_ref() else {
         return false;
     };
@@ -1363,52 +1400,100 @@ fn system_clipboard_write(rt: &JsRuntime, text: &str) -> bool {
         .is_some()
 }
 
-fn system_clipboard_read(rt: &JsRuntime) -> Option<String> {
-    if !clipboard_authorized(rt, false) {
-        return None;
-    }
-    let renderer = rt.http_client.renderer.as_ref()?;
-    renderer
-        .peer
-        .request::<Option<String>>(Service::Clipboard, &(renderer.document, None::<String>))
-        .ok()
-        .flatten()
-        .filter(|s| s.len() <= MAX_CLIPBOARD_TEXT)
-}
-
 fn command_copy(rt: &mut JsRuntime, cut: bool) -> bool {
-    if !clipboard_authorized(rt, true) {
+    if rt.events.clipboard_command {
         return false;
     }
+    let Some(grant) = clipboard_write_grant(rt) else {
+        return false;
+    };
+    rt.events.clipboard_command = true;
+    let outcome = command_copy_inner(rt, cut, grant);
+    rt.events.clipboard_command = false;
+    outcome
+}
+
+fn command_copy_inner(
+    rt: &mut JsRuntime,
+    cut: bool,
+    grant: ClipboardWriteGrant,
+) -> bool {
     let result = clipboard_copy_event(rt, cut, "");
     if result.prevented && !result.modified {
+        // The page canceled the clipboard event without replacing its data:
+        // report success and spend the one-shot grant, but issue no IPC write.
+        consume_write_grant(rt, grant);
         return true;
     }
+    // Cheap validations before spending the one-shot grant: an unsuccessful
+    // copy/cut (nothing selected, no editable context, only non-text content
+    // such as an `<img>`, or oversized/unsafe text) keeps the activation.
     if !result.has_selection && !result.editable && !result.modified {
         return false;
     }
-    if cut && !result.prevented {
-        if !result.editable {
-            return false;
-        }
-        if !clipboard_default_cut(rt) {
-            return false;
-        }
+    if cut && !result.prevented && !result.editable {
+        return false;
     }
     if result.plain.is_empty() && !result.modified {
         return false;
     }
-    system_clipboard_write(rt, &result.plain)
+    if result.plain.len() > MAX_CLIPBOARD_TEXT || result.plain.contains('\0') {
+        return false;
+    }
+    // Revalidate the captured grant after the event handlers ran and before
+    // touching the clipboard IPC. A `copy`/`cut` handler may have spent
+    // transient activation (`requestFullscreen`, popup) or invalidated the
+    // shortcut; a grant consumed by the handler must not authorize this write.
+    if !write_grant_still_valid(rt, grant) {
+        return false;
+    }
+    // Write first. A cut only removes the selection once the clipboard write
+    // actually succeeded, so a failed write (or a selection with no text,
+    // such as an `<img>`) never destroys content.
+    if !write_clipboard_ipc(rt, &result.plain) {
+        return false;
+    }
+    // Explicit contract: the one-shot write grant is spent after a successful
+    // clipboard write even when a cut's default deletion is canceled later.
+    // The write already happened; keeping the grant would authorize a second
+    // clipboard operation on the next tick or within the transient window.
+    consume_write_grant(rt, grant);
+    if cut && !result.prevented && result.editable {
+        // Explicit contract: `execCommand('cut')` returns true only when the
+        // selection was actually removed. The clipboard write already
+        // happened, so a canceled `beforeinput`, a replaced target or a
+        // selection shift keeps the content in place and reports false.
+        if !clipboard_default_cut_for(rt, result.cut_target) {
+            return false;
+        }
+    }
+    true
 }
 
 fn command_paste(rt: &mut JsRuntime) -> bool {
+    if rt.events.clipboard_command {
+        return false;
+    }
     if !has_editable_context(rt) {
         return false;
     }
-    if !clipboard_authorized(rt, false) {
+    if !clipboard_read_grant(rt) {
         return false;
     }
-    let Some(text) = system_clipboard_read(rt) else {
+    rt.events.clipboard_command = true;
+    let outcome = command_paste_inner(rt);
+    rt.events.clipboard_command = false;
+    outcome
+}
+
+fn command_paste_inner(rt: &mut JsRuntime) -> bool {
+    // Spend the read grant before the IPC read so a handler cannot use it to
+    // read again. Reads are shortcut-only; transient activation is not
+    // consumed by a read. The read happens before any page handler, so a
+    // handler spending the grant cannot authorize a later clipboard IPC for
+    // this command.
+    crate::web_apis::clipboard::Shortcut::consume(rt, false);
+    let Some(text) = read_clipboard_ipc(rt) else {
         return false;
     };
     let result = clipboard_paste_event(rt, &text, None);

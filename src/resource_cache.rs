@@ -808,12 +808,16 @@ pub(crate) fn decode_image_response(
 }
 
 /// Pre-parses a classic script response or reuses the cached AST.
+/// `ast_budget` is the loading tab's AST budget: it bounds the parse and is
+/// recorded on the script origin for nested parses.
 /// Parse failures are never cached as success.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_script_response(
     resp: &HttpResponse,
     scope: u64,
     generation: u64,
     cacheable: bool,
+    ast_budget: usize,
 ) -> Result<PreParsedScript, String> {
     let code = resp.text();
     let url = resp.final_url.to_string();
@@ -825,12 +829,15 @@ pub(crate) fn parse_script_response(
         cacheable,
         false,
         Some(generation),
+        ast_budget,
     )
 }
 
 /// `cacheable` reflects the owning document's cache eligibility: a document
 /// fetched with `no-store`/`private`, `cache_mode: no-store` or credentials
 /// must not populate the shared cache through its inline scripts either.
+/// `ast_budget` is the loading document's AST budget (see
+/// [`parse_script_response`]).
 pub(crate) fn parse_inline_script(
     scope: u64,
     generation: u64,
@@ -838,6 +845,7 @@ pub(crate) fn parse_inline_script(
     ordinal: u32,
     cacheable: bool,
     code: &str,
+    ast_budget: usize,
 ) -> Result<PreParsedScript, String> {
     // The key includes the block position so two inline scripts with the same
     // document URL never evict each other and identical code at different
@@ -851,9 +859,11 @@ pub(crate) fn parse_inline_script(
         cacheable,
         true,
         Some(generation),
+        ast_budget,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_script_text(
     scope: u64,
     cache_url: String,
@@ -862,6 +872,7 @@ fn parse_script_text(
     cacheable: bool,
     inline: bool,
     generation: Option<u64>,
+    ast_budget: usize,
 ) -> Result<PreParsedScript, String> {
     // Capture the clear epoch before parsing if the caller did not already
     // capture it before dispatching the background work.
@@ -875,11 +886,15 @@ fn parse_script_text(
         } else {
             lookup_script(scope, &cache_url, variant, &digest, len)
         };
-        if let Some(script) = cached {
+        if let Some(mut script) = cached {
+            // The cached AST was parsed under the budget of whichever tab
+            // loaded it first; nested parses in this document follow the
+            // budget of the tab that receives the clone.
+            script.set_ast_budget(ast_budget);
             return Ok(script);
         }
     }
-    let parsed = ferrum_js::pre_parse_script_with_url(code, Some(origin_url));
+    let parsed = ferrum_js::pre_parse_script_with_budget(code, Some(origin_url), ast_budget);
     if let Ok(script) = &parsed
         && cacheable
     {
@@ -1024,8 +1039,8 @@ mod tests {
         let second = http_response(url, "application/javascript", b"var a = 2;\n", false);
         assert_eq!(first.body.len(), second.body.len());
         let generation = scope_generation(scope);
-        let _ = parse_script_response(&first, scope, generation, true).unwrap();
-        let other = parse_script_response(&second, scope, generation, true).unwrap();
+        let _ = parse_script_response(&first, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
+        let other = parse_script_response(&second, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
         let mut rt = ferrum_js::JsRuntime::new(
             ferrum_html::parse_html("<!doctype html><body></body>"),
             Url::parse("https://cache.test/").unwrap(),
@@ -1152,8 +1167,8 @@ mod tests {
             false,
         );
         let generation = scope_generation(scope);
-        let first = parse_script_response(&resp, scope, generation, true).unwrap();
-        let second = parse_script_response(&resp, scope, generation, true).unwrap();
+        let first = parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
+        let second = parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
         assert_eq!(stats_for_scope(scope).script_hits, 1);
 
         let mut rt1 = ferrum_js::JsRuntime::new(
@@ -1203,9 +1218,9 @@ mod tests {
             false,
         );
         let generation = scope_generation(scope);
-        let first = parse_script_response(&resp, scope, generation, true).unwrap();
+        let first = parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
         // Second runtime gets its AST from the cache (cold clone).
-        let second = parse_script_response(&resp, scope, generation, true).unwrap();
+        let second = parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
         assert_eq!(stats_for_scope(scope).script_hits, 1);
         let mut results = Vec::new();
         for program in [first, second] {
@@ -1237,8 +1252,8 @@ mod tests {
             false,
         );
         let generation = scope_generation(scope);
-        assert!(parse_script_response(&resp, scope, generation, true).is_err());
-        assert!(parse_script_response(&resp, scope, generation, true).is_err());
+        assert!(parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).is_err());
+        assert!(parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).is_err());
         let stats = stats_for_scope(scope);
         assert_eq!(stats.script_hits, 0);
         assert_eq!(stats.script_misses, 2);
@@ -1257,7 +1272,7 @@ mod tests {
         for (ordinal, code) in [a, b].into_iter().enumerate() {
             let dig = content_digest(code.as_bytes());
             let variant = variant_tag(&dig, code.len());
-            let _ = parse_inline_script(scope, generation, doc, ordinal as u32, true, code).unwrap();
+            let _ = parse_inline_script(scope, generation, doc, ordinal as u32, true, code, ferrum_js::MAX_AST_BYTES).unwrap();
             let key_url = format!("{doc}#inline-{ordinal}");
             assert!(
                 lookup_inline_script(scope, &key_url, variant, &dig, code.len()).is_some(),
@@ -1270,7 +1285,7 @@ mod tests {
         // A parse that started before a clear must not repopulate the cache.
         let stale_generation = scope_generation(scope);
         clear_scope(scope);
-        let _ = parse_inline_script(scope, stale_generation, doc, 2, true, "var late = 3;").unwrap();
+        let _ = parse_inline_script(scope, stale_generation, doc, 2, true, "var late = 3;", ferrum_js::MAX_AST_BYTES).unwrap();
         assert_eq!(
             stats_for_scope(scope).entries,
             0,
@@ -1289,7 +1304,7 @@ mod tests {
         let generation = scope_generation(scope);
         for body in [first.as_slice(), second.as_slice()] {
             let resp = http_response(url, "application/javascript", body, false);
-            let _ = parse_script_response(&resp, scope, generation, true).unwrap();
+            let _ = parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
         }
         // Both variants remain addressable.
         let dig_a = content_digest(first);
@@ -1423,7 +1438,7 @@ mod tests {
         );
         let stale = scope_generation(scope);
         clear_all();
-        assert!(parse_script_response(&resp, scope, stale, true).is_ok());
+        assert!(parse_script_response(&resp, scope, stale, true, ferrum_js::MAX_AST_BYTES).is_ok());
         assert_eq!(
             stats_for_scope(scope).entries,
             0,
@@ -1443,7 +1458,7 @@ mod tests {
         let generation = scope_generation(scope);
         for body in &bodies {
             let resp = http_response(url, "application/javascript", body, false);
-            let _ = parse_script_response(&resp, scope, generation, true).unwrap();
+            let _ = parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
         }
         assert_eq!(stats_for_scope(scope).entries, MAX_VARIANTS);
         let first = &bodies[0];
@@ -1469,14 +1484,14 @@ mod tests {
         let generation = scope_generation(scope);
         let code = "var block = 1;";
         for ordinal in 0..MAX_INLINE_PER_DOCUMENT as u32 {
-            let _ = parse_inline_script(scope, generation, doc, ordinal, true, code).unwrap();
+            let _ = parse_inline_script(scope, generation, doc, ordinal, true, code, ferrum_js::MAX_AST_BYTES).unwrap();
         }
         assert_eq!(stats_for_scope(scope).entries, MAX_INLINE_PER_DOCUMENT);
         // A changed block with the same `#inline-0` identity is accepted at the
         // cap: it replaces the block instead of being silently dropped, and it
         // does not add a stale extra variant.
         let changed = "var block = 2;";
-        let _ = parse_inline_script(scope, generation, doc, 0, true, changed).unwrap();
+        let _ = parse_inline_script(scope, generation, doc, 0, true, changed, ferrum_js::MAX_AST_BYTES).unwrap();
         assert_eq!(stats_for_scope(scope).entries, MAX_INLINE_PER_DOCUMENT);
         let key_url = format!("{doc}#inline-0");
         let changed_digest = content_digest(changed.as_bytes());
@@ -1561,12 +1576,12 @@ mod tests {
         let variant = variant_tag(&digest, code.len());
         // Storing the same block repeatedly must not create extra entries.
         for _ in 0..3 {
-            let _ = parse_inline_script(scope, generation, doc, 0, true, code).unwrap();
+            let _ = parse_inline_script(scope, generation, doc, 0, true, code, ferrum_js::MAX_AST_BYTES).unwrap();
         }
         assert_eq!(stats_for_scope(scope).entries, 1);
         // Distinct ordinals up to the cap are kept; the cap then rejects more.
         for ordinal in 1..(MAX_INLINE_PER_DOCUMENT as u32 + 4) {
-            let _ = parse_inline_script(scope, generation, doc, ordinal, true, code).unwrap();
+            let _ = parse_inline_script(scope, generation, doc, ordinal, true, code, ferrum_js::MAX_AST_BYTES).unwrap();
         }
         let stats = stats_for_scope(scope);
         assert_eq!(
@@ -1596,7 +1611,7 @@ mod tests {
         let digest = content_digest(code.as_bytes());
         let variant = variant_tag(&digest, code.len());
         for url in [doc, other] {
-            let _ = parse_inline_script(scope, generation, url, 0, true, code).unwrap();
+            let _ = parse_inline_script(scope, generation, url, 0, true, code, ferrum_js::MAX_AST_BYTES).unwrap();
         }
         assert_eq!(stats_for_scope(scope).entries, 2);
         let site = SiteDataScope::site(&Url::parse("https://a.example.com/").unwrap()).unwrap();
@@ -1619,7 +1634,7 @@ mod tests {
             globalThis.total = sum;
         "#;
         let resp = http_response("https://cache.test/clone.js", "application/javascript", source, false);
-        let parsed = parse_script_response(&resp, scope, scope_generation(scope), true).unwrap();
+        let parsed = parse_script_response(&resp, scope, scope_generation(scope), true, ferrum_js::MAX_AST_BYTES).unwrap();
         let mut first = ferrum_js::JsRuntime::new(
             ferrum_html::parse_html("<!doctype html><body></body>"),
             Url::parse("https://cache.test/").unwrap(),
@@ -1641,6 +1656,148 @@ mod tests {
     }
 
     #[test]
+    fn cold_cloned_scripts_get_distinct_tagged_template_sites() {
+        let _guard = exclusive();
+        let scope = 900_140;
+        let source = br#"
+            globalThis.__templateSeen = globalThis.__templateSeen || [];
+            function __tag(strings) { __templateSeen.push(strings); return strings; }
+            function __useTemplate() { return __tag`a${1}b`; }
+            __useTemplate();
+        "#;
+        let resp = http_response(
+            "https://cache.test/template.js",
+            "application/javascript",
+            source,
+            false,
+        );
+        let generation = scope_generation(scope);
+        let first = parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
+        let second = parse_script_response(&resp, scope, generation, true, ferrum_js::MAX_AST_BYTES).unwrap();
+        assert_eq!(stats_for_scope(scope).script_hits, 1);
+
+        fn template_parts(
+            stmts: &[ferrum_js::ast::JsStmt],
+            out: &mut Vec<std::sync::Arc<ferrum_js::ast::TemplateParts>>,
+        ) {
+            for stmt in stmts {
+                match stmt {
+                    ferrum_js::ast::JsStmt::Expr(ferrum_js::ast::JsExpr::TaggedTemplate(tt))
+                    | ferrum_js::ast::JsStmt::Return(Some(
+                        ferrum_js::ast::JsExpr::TaggedTemplate(tt),
+                    )) => {
+                        out.push(std::sync::Arc::clone(&tt.parts));
+                    }
+                    ferrum_js::ast::JsStmt::FuncDecl(func) => template_parts(&func.body, out),
+                    ferrum_js::ast::JsStmt::Block(list) => template_parts(list, out),
+                    _ => {}
+                }
+            }
+        }
+        // Keep both parts allocations alive so the runtime cannot reuse the
+        // first allocation's address for the second parse site.
+        let mut first_parts = Vec::new();
+        template_parts(first.stmts(), &mut first_parts);
+        let mut second_parts = Vec::new();
+        template_parts(second.stmts(), &mut second_parts);
+        assert_eq!(first_parts.len(), 1);
+        assert_eq!(second_parts.len(), 1);
+        assert!(
+            !std::sync::Arc::ptr_eq(&first_parts[0], &second_parts[0]),
+            "a cached cold clone must not share the original's TemplateParts"
+        );
+
+        let mut rt = ferrum_js::JsRuntime::new(
+            ferrum_html::parse_html("<!doctype html><body></body>"),
+            Url::parse("https://cache.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.eval_pre_parsed(first).unwrap();
+        let value = |rt: &mut ferrum_js::JsRuntime, expr: &str| {
+            let value = rt.eval_script(expr).unwrap();
+            rt.val_to_string(&value)
+        };
+        assert_eq!(value(&mut rt, "String(__templateSeen.length)"), "1");
+        // A second load of the same cached script is a separate parse site:
+        // it must receive its own template object, not the first load's.
+        rt.eval_pre_parsed(second).unwrap();
+        assert_eq!(value(&mut rt, "String(__templateSeen.length)"), "2");
+        assert_eq!(
+            value(&mut rt, "String(__templateSeen[1] === __templateSeen[0])"),
+            "false",
+            "separate cold clones must not share a template object"
+        );
+        // Re-entering the second parse site keeps its own template object.
+        assert_eq!(
+            value(&mut rt, "String(__useTemplate() === __templateSeen[1])"),
+            "true"
+        );
+        assert_eq!(value(&mut rt, "String(__templateSeen.length)"), "3");
+        assert_eq!(
+            value(&mut rt, "String(__templateSeen[2] === __templateSeen[0])"),
+            "false"
+        );
+        drop(first_parts);
+        drop(second_parts);
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn cached_script_follows_the_loading_tabs_ast_budget() {
+        let _guard = exclusive();
+        let scope = 900_141;
+        let mib = 1024 * 1024;
+        let resp = http_response(
+            "https://cache.test/budget.js",
+            "application/javascript",
+            b"function f() { return eval('1 + 1'); }",
+            false,
+        );
+        let generation = scope_generation(scope);
+        let first = parse_script_response(&resp, scope, generation, true, 512 * mib).unwrap();
+        assert_eq!(first.ast_budget(), 512 * mib);
+        assert!(first.ast_bytes() > 0);
+        assert_eq!(stats_for_scope(scope).script_misses, 1);
+        // The stored AST was parsed under the first tab's budget; a hit hands
+        // out a clone bound to the loading tab's own budget.
+        let cached = parse_script_response(&resp, scope, generation, true, 1024 * mib).unwrap();
+        assert_eq!(
+            cached.ast_budget(),
+            1024 * mib,
+            "a cache hit re-binds the loading tab's budget"
+        );
+        assert_eq!(cached.ast_bytes(), first.ast_bytes());
+        let again = parse_script_response(&resp, scope, generation, true, 256 * mib).unwrap();
+        assert_eq!(again.ast_budget(), 256 * mib, "each hit binds its own budget");
+        assert_eq!(first.ast_budget(), 512 * mib, "earlier clones are independent");
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn generation_guard_drops_late_style_after_clear_origin() {
+        let _guard = exclusive();
+        let scope = 900_141;
+        let css = "body{color:red}";
+        let url = "https://a.example.com/site.css";
+        let digest = content_digest(css.as_bytes());
+        let variant = variant_tag(&digest, css.len());
+        let sheet = ferrum_css::parse_stylesheet(css);
+        let stale = scope_generation(scope);
+        let site = SiteDataScope::site(&Url::parse("https://a.example.com/").unwrap()).unwrap();
+        clear_origin(scope, &site);
+        // The style parse captured `stale` before a site-data clear; it must
+        // not repopulate the cleared scope.
+        store_style(scope, stale, url, variant, digest, css.len(), &sheet);
+        assert_eq!(stats_for_scope(scope).entries, 0);
+        assert!(lookup_style(scope, url, variant, &digest, css.len()).is_none());
+        let fresh = scope_generation(scope);
+        store_style(scope, fresh, url, variant, digest, css.len(), &sheet);
+        assert_eq!(stats_for_scope(scope).entries, 1);
+        assert!(lookup_style(scope, url, variant, &digest, css.len()).is_some());
+        clear_scope(scope);
+    }
+
+    #[test]
     fn cacheable_false_skips_lookup_and_store() {
         let _guard = exclusive();
         let scope = 900_123;
@@ -1651,8 +1808,8 @@ mod tests {
             false,
         );
         let generation = scope_generation(scope);
-        assert!(parse_script_response(&resp, scope, generation, false).is_ok());
-        assert!(parse_script_response(&resp, scope, generation, false).is_ok());
+        assert!(parse_script_response(&resp, scope, generation, false, ferrum_js::MAX_AST_BYTES).is_ok());
+        assert!(parse_script_response(&resp, scope, generation, false, ferrum_js::MAX_AST_BYTES).is_ok());
         let stats = stats_for_scope(scope);
         assert_eq!(stats.entries, 0);
         assert_eq!(stats.script_hits, 0);

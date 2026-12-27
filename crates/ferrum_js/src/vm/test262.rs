@@ -18,7 +18,8 @@ impl JsRuntime {
                 return Err(rt.throw_str("TypeError: evalScript requires script source"));
             };
             let url = rt.current_default_script_url();
-            let (script, origin) = parse_script_with_origin(source, Some(&url))
+            let budget = rt.current_ast_budget();
+            let (script, origin) = parse_script_with_budget(source, Some(&url), budget)
                 .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
             // Script semantics, including persistent global lexical bindings.
             // A nested invocation shares its caller's remaining budget.

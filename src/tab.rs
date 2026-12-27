@@ -45,6 +45,12 @@ pub fn tab_memory_limit_bytes() -> u64 {
     })
 }
 
+/// Per-script AST memory budget for tab scripts, derived from the adaptive
+/// per-tab memory limit: never below 256 MiB and never above 1 GiB.
+pub(crate) fn tab_ast_budget() -> usize {
+    ferrum_js::parser::ast_budget_for_memory_limit(tab_memory_limit_bytes())
+}
+
 mod input;
 mod pointer;
 pub(crate) mod pool;
@@ -971,6 +977,11 @@ pub struct Tab {
     pub http: HttpClient,
     /// Profile-scoped key for the shared processed-resource cache.
     resource_cache_scope: u64,
+    /// Ephemeral descendant scopes reported by this tab's renderer thread.
+    /// A UI shell has no iframe tree of its own; sandboxed iframes live in
+    /// the renderer's `Tab`, so the renderer reports their scopes for the
+    /// shell's tab-close and last-tab cleanup.
+    worker_cache_scopes: Vec<u64>,
     tx: Sender<NetWorkerMsg>,
     rx: Receiver<NetWorkerMsg>,
     loading: Arc<()>,
@@ -1372,9 +1383,60 @@ impl Tab {
     /// cache scope to `out`.
     pub(crate) fn collect_cache_scopes(&self, out: &mut Vec<u64>) {
         out.push(self.resource_cache_scope);
+        out.extend_from_slice(&self.worker_cache_scopes);
         for child in self.frames.child_tabs() {
             child.collect_cache_scopes(out);
         }
+    }
+
+    /// Appends the ephemeral scopes owned by this tab's descendant frame
+    /// tree (including the tab's own scope when it is an opaque context).
+    /// A renderer reports this list to the UI shell for tab-close cleanup.
+    pub(crate) fn ephemeral_cache_scopes(&self) -> Vec<u64> {
+        // Fast path for the common page with no sandboxed frames: skip the
+        // allocation on every rendered frame.
+        if !crate::resource_cache::is_ephemeral_scope(self.resource_cache_scope)
+            && self.frames.child_tabs().next().is_none()
+        {
+            return Vec::new();
+        }
+        let mut all = Vec::new();
+        self.collect_cache_scopes(&mut all);
+        let mut out: Vec<u64> = all
+            .into_iter()
+            .filter(|&scope| crate::resource_cache::is_ephemeral_scope(scope))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Replaces the ephemeral scopes reported by this tab's background
+    /// renderer. Scopes no longer referenced by any tab of this tree are
+    /// released immediately.
+    pub(crate) fn replace_worker_cache_scopes(&mut self, scopes: Vec<u64>) {
+        let mut next: Vec<u64> = scopes
+            .into_iter()
+            .filter(|&scope| crate::resource_cache::is_ephemeral_scope(scope))
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        let retired = std::mem::replace(&mut self.worker_cache_scopes, next);
+        if retired.is_empty() {
+            return;
+        }
+        let mut live = Vec::new();
+        self.collect_cache_scopes(&mut live);
+        crate::resource_cache::release_ephemeral_scopes(&retired, &live);
+    }
+
+    /// Releases the ephemeral scopes of this tab and all descendants when
+    /// its renderer thread is torn down (the renderer owns the actual frame
+    /// tree of a worker tab).
+    pub(crate) fn release_ephemeral_cache_scopes(&self) {
+        let mut scopes = Vec::new();
+        self.collect_cache_scopes(&mut scopes);
+        crate::resource_cache::release_ephemeral_scopes(&scopes, &[]);
     }
 
     /// Releases ephemeral scopes of dropped child tabs that no surviving tab
@@ -1605,6 +1667,7 @@ impl Tab {
             restore_scroll: None,
             http,
             resource_cache_scope,
+            worker_cache_scopes: Vec::new(),
             tx,
             rx,
             loading: Arc::new(()),
@@ -3591,6 +3654,7 @@ impl Tab {
             let resource_cache_generation =
                 crate::resource_cache::scope_generation(resource_cache_scope);
             let request_no_store = request_blocks_processed_cache(&req);
+            let ast_budget = tab_ast_budget();
             let font_origin = matches!(kind,NetResourceKind::WebFont)
                 .then(||(self.url.clone(),self.csp.clone()));
             ferrum_net::dispatch_http(
@@ -3716,6 +3780,7 @@ impl Tab {
                                             resource_cache_scope,
                                             resource_cache_generation,
                                             cacheable && !js_profiling_allowed,
+                                            ast_budget,
                                         )
                                     })
                                     .ok();
@@ -3745,6 +3810,7 @@ impl Tab {
                                                     resource_cache_scope,
                                                     resource_cache_generation,
                                                     cacheable && !js_profiling_allowed,
+                                                    ast_budget,
                                                 )
                                             })
                                             .ok();
@@ -4248,6 +4314,7 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        rt.set_ast_budget(tab_ast_budget());
         rt.view.cascade.set_cpu_pressure_probe(ferrum_platform::system::cpu_saturated);
         // Fetched ES modules pre-parse on the shared parser pool so the
         // document thread receives ready programs (see vm::send_module_fetch).
@@ -4308,6 +4375,11 @@ impl Tab {
         }
         if !self.frames.is_visual_mirror {
             rt.restrict_fullscreen(self.allow_fullscreen);
+            let doc_origin = final_url.web_origin();
+            rt.restrict_clipboard(
+                self.permissions_policy.allows_self("clipboard-read", &doc_origin),
+                self.permissions_policy.allows_self("clipboard-write", &doc_origin),
+            );
         }
         rt.images.clone_from(&self.images);
         let top = self
@@ -4698,6 +4770,7 @@ impl Tab {
                         let (tx, rx) = mpsc::channel();
                         let src = inline_code.clone();
                         let doc_url = rt.base_url.to_string();
+                        let ast_budget = rt.ast_budget();
                         let wake = self.net_waker.clone();
                         let cache_scope = self.resource_cache_scope;
                         let cache_generation =
@@ -4712,6 +4785,7 @@ impl Tab {
                                 ordinal,
                                 cache_inline,
                                 &src,
+                                ast_budget,
                             );
                             if tx.send(parsed).is_ok() && let Some(wake) = wake {
                                 wake();
@@ -7890,6 +7964,12 @@ impl Tab {
                 Rc::make_mut(&mut self.styles).extend(motion_only_updates);
                 js.view.styles = Rc::clone(&self.styles);
             }
+            js.view
+                .cascade
+                .note_hover_committed(&js.doc, &js.view.sources.interaction);
+            let visual = js.doc.visual_generation;
+            let layout = js.doc.layout_generation;
+            js.view.mark_interaction_styles_synced(visual, layout);
             return;
         }
         if tree.affects_typographic_pseudo_runs(&changed) {
@@ -8065,6 +8145,12 @@ impl Tab {
             js.view.styles = Rc::clone(&self.styles);
         }
         js.view.layout = Some(Rc::clone(tree));
+        js.view
+            .cascade
+            .note_hover_committed(&js.doc, &js.view.sources.interaction);
+        let visual = js.doc.visual_generation;
+        let layout = js.doc.layout_generation;
+        js.view.mark_interaction_styles_synced(visual, layout);
         self.video_only_nodes.clear();
         if localized_hover_ok {
             let new_styles_ptr = Rc::as_ptr(&self.styles) as usize;
@@ -8934,7 +9020,11 @@ impl Tab {
             }
             ReadyScript::Source { code, url, muted } => {
                 let saved_cs = js.push_current_script(Some(nid));
-                let parsed = ferrum_js::pre_parse_script_with_url(&code, Some(&url));
+                let parsed = ferrum_js::pre_parse_script_with_budget(
+                    &code,
+                    Some(&url),
+                    js.ast_budget(),
+                );
                 let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
@@ -12338,8 +12428,11 @@ impl Tab {
                 );
                 if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
                     let editable_host = if captured.is_none() {
-                        hit.as_ref()
-                            .and_then(|h| ferrum_js::content_editable::editing_host(js, h.node))
+                        hit.as_ref().and_then(|h| {
+                            ferrum_js::content_editable::editing_host(js, h.node).or_else(|| {
+                                ferrum_js::content_editable::enclosing_editing_host(js, h.node)
+                            })
+                        })
                     } else {
                         None
                     };
@@ -12355,10 +12448,14 @@ impl Tab {
                             })
                     } else {
                         hit.as_ref().and_then(|h| {
-                            h.form_input
-                                .or_else(|| {
-                                    std::iter::once(h.node)
+                            h.form_input.or_else(|| {
+                                if let Some(host) = editable_host {
+                                    // A focusable descendant below the editing
+                                    // host may win, but an ancestor wrapper's
+                                    // tabindex must not steal focus from it.
+                                    return std::iter::once(h.node)
                                         .chain(js.doc.ancestors(h.node))
+                                        .take_while(|&n| n != host)
                                         .find(|&n| {
                                             js.doc.as_element(n).is_some_and(|e| {
                                                 e.get_attr("tabindex").is_some()
@@ -12366,11 +12463,24 @@ impl Tab {
                                                         && e.get_attr("href").is_some())
                                             })
                                         })
-                                })
-                                .or(editable_host)
+                                        .or(Some(host));
+                                }
+                                std::iter::once(h.node)
+                                    .chain(js.doc.ancestors(h.node))
+                                    .find(|&n| {
+                                        js.doc.as_element(n).is_some_and(|e| {
+                                            e.get_attr("tabindex").is_some()
+                                                || (e.tag_name == "a"
+                                                    && e.get_attr("href").is_some())
+                                        })
+                                    })
+                            })
                         })
                     }
                     .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                    if editable_host.is_some() {
+                        ferrum_js::content_editable::reset_composition(js);
+                    }
                     if captured.is_none()
                         && let (Some(id), Some(layout), Some(h)) = (next, &self.layout, &hit)
                         && id == h.node
@@ -16412,6 +16522,32 @@ mod scroll_blit_tests {
         assert_eq!(tab_memory_limit_for_total_ram(Some(64 * GIB)), 8 * GIB);
         assert_eq!(tab_memory_limit_for_total_ram(Some(128 * GIB)), 8 * GIB);
         assert!(tab_memory_limit_bytes() >= 2 * GIB);
+        let budget = tab_ast_budget();
+        assert!(budget >= ferrum_js::MAX_AST_BYTES);
+        assert!(budget <= ferrum_js::MAX_AST_BUDGET_CAP);
+        assert!(budget >= 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tab_scripts_parse_with_limit_derived_ast_budget() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 420., 320.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><body><script>document.title = 'budget:' + (1 + 2)</script></body>".into(),
+            None, None, &mut storage,
+        );
+        let js = tab.js.as_ref().expect("inline script creates a runtime");
+        assert_eq!(js.ast_budget(), tab_ast_budget());
+        assert!(
+            js.ast_budget() >= 512 * 1024 * 1024,
+            "tab runtime must use the memory-limit-derived AST budget"
+        );
+        assert_eq!(
+            tab.doc().unwrap().title().as_deref(),
+            Some("budget:3")
+        );
     }
 
     #[test]
@@ -17361,6 +17497,7 @@ mod resource_cache_tab_tests {
                 ordinal,
                 false,
                 &big,
+                ferrum_js::MAX_AST_BYTES,
             )
             .unwrap();
         }
@@ -17382,6 +17519,7 @@ mod resource_cache_tab_tests {
             0,
             true,
             &big,
+            ferrum_js::MAX_AST_BYTES,
         )
         .unwrap();
         assert!(

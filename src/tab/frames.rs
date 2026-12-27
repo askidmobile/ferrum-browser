@@ -640,14 +640,11 @@ impl Tab {
         let src_origin = self.container_src_origin(id, inherit.parent_realm);
         let parent_origin = self.url.web_origin();
         let mut parent_permissions = self.permissions_policy.clone();
-        if inherit.parent_realm != 0
-            && self
-                .js
-                .as_ref()
-                .is_some_and(|js| !js.realm_allows_fullscreen(inherit.parent_realm))
-        {
-            parent_permissions.deny_feature("fullscreen");
-        }
+        deny_in_heap_feature_restrictions(
+            &mut parent_permissions,
+            self.js.as_ref(),
+            inherit.parent_realm,
+        );
         let initial_parent_frames = self.build_parent_frame_entries(inherit.parent_realm, id);
         let initial_top_frames = self.build_top_frame_entries(
             inherit.parent_realm,
@@ -785,6 +782,19 @@ impl Tab {
             }
             Source::Blank(_) => {
                 let blank_url = Url::parse("about:blank").expect("about:blank is valid");
+                // An about:blank child inherits the parent's Permissions-Policy
+                // (including container `allow`), so policy denials propagate.
+                let child_policy = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+                    &parent_permissions,
+                    &parent_origin,
+                    container_allow.as_deref(),
+                    container_allow_fullscreen,
+                    src_origin.as_deref(),
+                    &parent_origin,
+                    opaque,
+                );
+                tab.allow_fullscreen = child_policy.allows_self("fullscreen", &parent_origin);
+                tab.permissions_policy = child_policy;
                 tab.with_parent_in_realm(inherit.parent_realm, &mut self.js, |frame| {
                     frame.install_html_document(
                         blank_url,
@@ -1452,6 +1462,11 @@ impl Tab {
                     ctx.initial_top_frames = top_entries.clone();
                     ctx.initial_parent_window_name = self_window_name.clone();
                     ctx.initial_top_window_name = top_window_name_raw.clone();
+                    // Dynamic `allow`/`allowfullscreen` changes are stored for
+                    // future child navigations and live in-heap checks. An
+                    // already-committed child Tab keeps the `permissions_policy`
+                    // and runtime clipboard/fullscreen flags computed at commit;
+                    // recomputing those live is a known T-018 P3 remainder.
                     ctx.container_allow = container_allow;
                     ctx.container_allow_fullscreen = container_allow_fs;
                     ctx.src_origin = container_src_origin;
@@ -3943,6 +3958,7 @@ impl Tab {
                         if let Some(fid) = focus_target
                             && ferrum_js::content_editable::is_editing_host(js, fid)
                         {
+                            ferrum_js::content_editable::reset_composition(js);
                             if let Some((live_text, off)) = live_editable_caret {
                                 ferrum_js::content_editable::place_caret(
                                     js,
@@ -5992,8 +6008,16 @@ fn scroll_mirror_chain(
 
 fn resolve_live_focus_target(js: &JsRuntime, start: NodeId) -> Option<NodeId> {
     let doc = &js.doc;
+    let editing_host = ferrum_js::content_editable::editing_host(js, start)
+        .or_else(|| ferrum_js::content_editable::enclosing_editing_host(js, start));
     let mut cur = Some(start);
     while let Some(id) = cur {
+        if editing_host == Some(id) {
+            // Inside an editing host the host wins over wrapper ancestors with
+            // tabindex (and its own tabindex): clicking editable content or a
+            // non-editable island must focus the editing host, not the wrapper.
+            return Some(id);
+        }
         if let Some(el) = doc.as_element(id) {
             let focusable = matches!(
                 el.tag_name.as_str(),
@@ -6027,7 +6051,7 @@ fn resolve_live_focus_target(js: &JsRuntime, start: NodeId) -> Option<NodeId> {
         }
         cur = doc.nodes.get(id.0).and_then(|n| n.parent);
     }
-    ferrum_js::content_editable::editing_host(js, start)
+    editing_host
 }
 
 #[cfg(test)]
@@ -6284,5 +6308,261 @@ mod resource_cache_scope_tests {
             }
         }
         tab.cache_scope()
+    }
+}
+
+/// Propagates `allow` denials from an intermediate in-heap iframe ancestor
+/// chain into the parent permissions policy used to embed a child Tab. Only
+/// denials propagate; clipboard API stays top-level-only regardless.
+fn deny_in_heap_feature_restrictions(
+    parent_permissions: &mut ferrum_js::fullscreen::PermissionsPolicy,
+    js: Option<&JsRuntime>,
+    parent_realm: u16,
+) {
+    if parent_realm == 0 {
+        return;
+    }
+    let Some(js) = js else {
+        return;
+    };
+    for feature in ["fullscreen", "clipboard-read", "clipboard-write"] {
+        if !js.realm_allows_feature(parent_realm, feature) {
+            parent_permissions.deny_feature(feature);
+        }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_policy_tests {
+    use super::*;
+    use ferrum_platform::ipc::{Peer, Service};
+
+    #[test]
+    fn nested_in_heap_allow_denial_propagates_to_child_policy() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body>
+                <iframe id="outer" allow="clipboard-read 'none'; clipboard-write 'none'"></iframe>
+                </body>"#,
+            ),
+            Url::parse("https://example.test/parent.html").unwrap(),
+            HttpClient::new(),
+        );
+        rt.connect_initial_blank_iframes();
+        let outer = rt.doc.get_element_by_id("outer").unwrap();
+        let outer_realm = rt.realm_for_frame(outer).expect("outer iframe realm");
+        rt.eval_script(
+            r#"
+            const outer = document.getElementById('outer');
+            const doc = outer.contentDocument;
+            const f = doc.createElement('iframe');
+            f.id = 'inner';
+            f.setAttribute('allow', 'clipboard-read; clipboard-write');
+            f.setAttribute('srcdoc', '<!doctype html><p>inner</p>');
+            doc.body.appendChild(f);
+            "#,
+        )
+        .unwrap();
+        let inner = {
+            let root = rt.realm_doc_root(outer_realm).unwrap();
+            rt.doc
+                .descendant_ids(root)
+                .find(|&n| rt.doc.get_attribute(n, "id").as_deref() == Some("inner"))
+                .expect("nested iframe node")
+        };
+        let inner_realm = rt.realm_for_frame(inner).expect("nested in-heap realm");
+        assert_ne!(inner_realm, outer_realm);
+        assert!(!rt.realm_allows_feature(inner_realm, "clipboard-read"));
+        assert!(!rt.realm_allows_feature(inner_realm, "clipboard-write"));
+        assert!(rt.realm_allows_feature(inner_realm, "fullscreen"));
+
+        let mut parent = ferrum_js::fullscreen::PermissionsPolicy::default();
+        deny_in_heap_feature_restrictions(&mut parent, Some(&rt), outer_realm);
+        assert!(!parent.allows_self("clipboard-read", "https://example.test"));
+        assert!(!parent.allows_self("clipboard-write", "https://example.test"));
+        assert!(parent.allows_self("fullscreen", "https://example.test"));
+        // A permissive container grant on the embedded child must not restore
+        // a feature denied by an intermediate in-heap `allow` attribute.
+        let child = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+            &parent,
+            "https://example.test",
+            Some("clipboard-read *; clipboard-write *"),
+            false,
+            None,
+            "https://example.test",
+            false,
+        );
+        assert!(!child.allows_self("clipboard-read", "https://example.test"));
+        assert!(!child.allows_self("clipboard-write", "https://example.test"));
+        // Source::Blank and srcdoc children without a container allow attribute
+        // still inherit the intermediate denial (same policy branch as embed).
+        let blank_child = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+            &parent,
+            "https://example.test",
+            None,
+            false,
+            None,
+            "https://example.test",
+            false,
+        );
+        assert!(!blank_child.allows_self("clipboard-read", "https://example.test"));
+        assert!(!blank_child.allows_self("clipboard-write", "https://example.test"));
+        // Control: allowed parent + explicit container allow grants read.
+        let allowed = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+            &ferrum_js::fullscreen::PermissionsPolicy::default(),
+            "https://example.test",
+            Some("clipboard-read *"),
+            false,
+            None,
+            "https://example.test",
+            false,
+        );
+        assert!(allowed.allows_self("clipboard-read", "https://example.test"));
+        // Explicit container `'none'` denies even when the parent allows.
+        let container_denied = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+            &ferrum_js::fullscreen::PermissionsPolicy::default(),
+            "https://example.test",
+            Some("clipboard-read 'none'"),
+            false,
+            None,
+            "https://example.test",
+            false,
+        );
+        assert!(!container_denied.allows_self("clipboard-read", "https://example.test"));
+    }
+
+    #[test]
+    fn intermediate_in_heap_fullscreen_denial_propagates_to_child_policy() {
+        let mut rt = JsRuntime::new(
+            ferrum_html::parse_html(
+                r#"<!doctype html><body>
+                <iframe id="outer" allow="fullscreen 'none'"></iframe>
+                </body>"#,
+            ),
+            Url::parse("https://example.test/parent.html").unwrap(),
+            HttpClient::new(),
+        );
+        rt.connect_initial_blank_iframes();
+        let outer = rt.doc.get_element_by_id("outer").unwrap();
+        let outer_realm = rt.realm_for_frame(outer).expect("outer iframe realm");
+        assert!(!rt.realm_allows_fullscreen(outer_realm));
+        rt.eval_script(
+            r#"
+            const outer = document.getElementById('outer');
+            const doc = outer.contentDocument;
+            const f = doc.createElement('iframe');
+            f.id = 'inner';
+            f.setAttribute('allow', 'fullscreen *');
+            f.setAttribute('srcdoc', '<!doctype html><p>inner</p>');
+            doc.body.appendChild(f);
+            "#,
+        )
+        .unwrap();
+        let inner = {
+            let root = rt.realm_doc_root(outer_realm).unwrap();
+            rt.doc
+                .descendant_ids(root)
+                .find(|&n| rt.doc.get_attribute(n, "id").as_deref() == Some("inner"))
+                .expect("nested iframe node")
+        };
+        let inner_realm = rt.realm_for_frame(inner).expect("nested in-heap realm");
+        assert_ne!(inner_realm, outer_realm);
+        assert!(!rt.realm_allows_fullscreen(outer_realm));
+        assert!(!rt.realm_allows_fullscreen(inner_realm));
+        assert!(!rt.realm_allows_feature(inner_realm, "fullscreen"));
+        assert!(rt.realm_allows_feature(inner_realm, "clipboard-read"));
+
+        let mut parent = ferrum_js::fullscreen::PermissionsPolicy::default();
+        deny_in_heap_feature_restrictions(&mut parent, Some(&rt), inner_realm);
+        assert!(!parent.allows_self("fullscreen", "https://example.test"));
+        // A permissive container grant on the embedded child Tab must not
+        // restore fullscreen denied by the intermediate in-heap `allow`.
+        let child = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+            &parent,
+            "https://example.test",
+            Some("fullscreen *"),
+            true,
+            None,
+            "https://example.test",
+            false,
+        );
+        assert!(!child.allows_self("fullscreen", "https://example.test"));
+        // Control: without the intermediate denial a permissive allow and
+        // `allowfullscreen` do permit fullscreen.
+        let allowed = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+            &ferrum_js::fullscreen::PermissionsPolicy::default(),
+            "https://example.test",
+            Some("fullscreen *"),
+            true,
+            None,
+            "https://example.test",
+            false,
+        );
+        assert!(allowed.allows_self("fullscreen", "https://example.test"));
+    }
+
+    #[test]
+    fn iframe_clipboard_api_fails_closed_in_host_managed_child_tab() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/parent.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 640., 480.);
+        tab.install_html_document(
+            url,
+            r#"<!doctype html><body>
+                <iframe id="child" allow="clipboard-read; clipboard-write" srcdoc="<!doctype html><body><input id='field' value='abcdef'></body>"></iframe>
+            </body>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        let child = tab.doc().unwrap().get_element_by_id("child").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            tab.tick(&mut storage);
+            if !tab.is_loading() && tab.embedded_tabs().count() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(tab.embedded_tabs().count(), 1);
+        let entry = tab.frames.children.get_mut(&child).expect("child tab");
+        let child_tab = &mut *entry.tab;
+        assert!(child_tab
+            .permissions_policy
+            .allows_self("clipboard-read", "https://example.test"));
+        assert!(child_tab
+            .permissions_policy
+            .allows_self("clipboard-write", "https://example.test"));
+        let cjs = child_tab.js.as_mut().expect("child runtime");
+        // Give the child a working renderer peer so only the iframe gate can
+        // refuse; any clipboard IPC attempt would panic.
+        let mut client = HttpClient::for_renderer(Peer::new(|kind, _| {
+            assert!(matches!(kind, Service::Clipboard));
+            panic!("iframe clipboard API must not call the clipboard IPC")
+        }));
+        client.renderer.as_mut().unwrap().document = 71;
+        cjs.http_client.renderer = client.renderer.take();
+        // Simulate transient user activation inside the frame; even then the
+        // page-visible clipboard commands and navigator.clipboard fail closed.
+        cjs.note_user_input();
+        let out = cjs
+            .eval_script(
+                r#"
+                const field = document.getElementById('field');
+                field.focus();
+                field.setSelectionRange(0, 2);
+                document.execCommand('copy') + '|' + document.execCommand('cut') + '|' + document.execCommand('paste');
+                "#,
+            )
+            .unwrap();
+        assert_eq!(cjs.val_to_string(&out), "false|false|false");
+        let _ = cjs
+            .eval_script(
+                "window.st='pending'; navigator.clipboard.readText().then(() => window.st='ok', e => window.st=e.name);",
+            )
+            .unwrap();
+        let st = cjs.eval_script("window.st").unwrap();
+        assert_eq!(cjs.val_to_string(&st), "NotAllowedError");
     }
 }
