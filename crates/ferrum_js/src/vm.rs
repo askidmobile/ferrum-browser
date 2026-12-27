@@ -5439,6 +5439,14 @@ impl JsRuntime {
                     *ran_any = true;
                     self.granted_catch_grace = false;
                     crate::mutations::notify(self);
+                    // Chrome 159 (probe 11): slotchange is delivered right
+                    // after the MutationObserver callbacks and before promise
+                    // jobs those callbacks queued.
+                    if self.doc.has_shadow_trees()
+                        && crate::components::shadow::notify(self)
+                    {
+                        *jobs_left -= 1;
+                    }
                 }
                 None => {
                     // A slotchange listener can enqueue promises or cause

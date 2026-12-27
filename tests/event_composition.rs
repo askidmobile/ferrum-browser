@@ -363,3 +363,35 @@ fn dialog_open_property_does_not_fire_events_like_chrome_159() {
         "t:true:true | f:false:false"
     );
 }
+
+#[test]
+fn slotchange_runs_after_mutation_observer_callbacks_before_their_promises() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <div id="host"></div>
+        <script>
+          window.log = [];
+          const host = document.getElementById('host');
+          const sr = host.attachShadow({mode: 'open'});
+          sr.innerHTML = '<slot></slot>';
+          const slot = sr.querySelector('slot');
+          const mo = new MutationObserver(() => {
+            log.push('mo');
+            Promise.resolve().then(() => log.push('mo-promise'));
+          });
+          mo.observe(host, {childList: true, subtree: true});
+          slot.addEventListener('slotchange', (e) => {
+            log.push('slotchange:' + e.bubbles + ':' + e.composed + ':' + (e.target === slot));
+            Promise.resolve().then(() => log.push('sc-promise'));
+          });
+          Promise.resolve().then(() => log.push('outer-promise'));
+          window.run = () => { host.appendChild(document.createElement('b')); log.push('after-append'); };
+        </script></body>"#,
+    );
+    p.eval("run()");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        "after-append | outer-promise | mo | slotchange:true:false:true | mo-promise | sc-promise"
+    );
+}
