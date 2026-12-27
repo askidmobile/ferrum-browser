@@ -655,7 +655,7 @@ fn measure_pipe(rounds: usize, out: &mut String) -> f64 {
 /// One blob transfer over a fresh anonymous pipe pair; returns elapsed
 /// milliseconds and bytes moved.
 fn pipe_transfer(blob: &Arc<Vec<u8>>) -> std::io::Result<(f64, usize)> {
-    let (mut reader, mut writer) = create_pipe_pair()?;
+    let (mut reader, mut writer) = ferrum_platform::pipe::pair()?;
     let payload = Arc::clone(blob);
     let expected = payload.len();
     let start = Instant::now();
@@ -680,23 +680,6 @@ fn pipe_transfer(blob: &Arc<Vec<u8>>) -> std::io::Result<(f64, usize)> {
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(total, expected);
     Ok((ms, total))
-}
-
-#[cfg(windows)]
-fn create_pipe_pair() -> std::io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
-    // Same pipe geometry as the renderer transport: 4 MiB kernel buffer.
-    let (read, write) = ferrum_platform::sandbox::pipe()?;
-    let reader: Box<dyn Read + Send> = Box::new(std::fs::File::from(read));
-    let writer: Box<dyn Write + Send> = Box::new(std::fs::File::from(write));
-    Ok((reader, writer))
-}
-
-#[cfg(not(windows))]
-fn create_pipe_pair() -> std::io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
-    let (read, write) = std::io::pipe()?;
-    let reader: Box<dyn Read + Send> = Box::new(read);
-    let writer: Box<dyn Write + Send> = Box::new(write);
-    Ok((reader, writer))
 }
 
 fn measure_ipc(rounds: usize, out: &mut String, summary: &mut Vec<(String, f64)>) {

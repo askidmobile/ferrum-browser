@@ -284,7 +284,7 @@ cargo build --release --locked --example resource_cache_probe
 3. **Изображения** — `ferrum_image::decode_image_resource` (мс на мегапиксель), `ImageResource::retained_bytes()` до и после `prewarm_mip_pyramid()`; prewarm измеряется на свежей декодированной картинке.
 4. **Шрифт** — `ferrum_render::TrueTypeFont::from_bytes` (распаковка WOFF2 → sfnt и разбор; отдельной публичной функции `woff::unpack` нет, поэтому в число входит и разбор sfnt), `TrueTypeFont::storage_bytes()`; без `--font` — синтетический WOFF2 из `tests/web_fonts.rs`.
 5. **SHA-256** — `ferrum_net::Sha2::Sha256.hash` (та же реализация, которой `resource_cache::content_digest` считает ключи) на буфере 16 МиБ.
-6. **Труба renderer** — `ferrum_platform::sandbox::pipe()` (доступна как `pub` для стенда), та же пара анонимных труб с буфером 4 МиБ, что используется для IPC renderer; блобы 1, 8 и 32 МиБ, writer и reader в двух потоках, МиБ/с от настенного времени. На не-Windows сборках используется `std::io::pipe()` (другой размер буфера); на Windows стенд не пропускается.
+6. **Труба renderer** — `ferrum_platform::pipe::pair()` (переносимый API: на Windows — та же пара анонимных труб с буфером 4 МиБ, что используется для IPC renderer; на других платформах — `std::io::pipe()` с другим размером буфера); блобы 1, 8 и 32 МиБ, writer и reader в двух потоках, МиБ/с от настенного времени.
 7. **IPC-кодек** — `ferrum_platform::ipc::Encoder::blob` / `Decoder` на пакете с блобом 8 МиБ (заголовок 17 байт, `MAX_PACKET = 72 МиБ`).
 8. **Сводка** — для каждого артефакта «мс повторной обработки на 1 МБ переданных байт артефакта», основа для оценки точки безубыточности транспорта.
 
