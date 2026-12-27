@@ -4,7 +4,7 @@
 //! on background worker threads and moved into `JsRuntime` in O(1), and use
 //! iterative `Drop` so arbitrarily deep/chained trees never overflow the stack.
 
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Lock-free monomorphic inline cache slot embedded in `JsExpr::Member`.
@@ -361,6 +361,8 @@ pub struct ScriptOrigin {
     parent_byte_offset: u32,
     resolved_base: std::sync::OnceLock<(u32, u32)>,
     line_table: std::sync::OnceLock<LineTable>,
+    /// AST budget the owning parse ran with; modules and nested parses inherit it.
+    scope_budget: AtomicUsize,
 }
 
 impl ScriptOrigin {
@@ -378,6 +380,7 @@ impl ScriptOrigin {
             parent_byte_offset: 0,
             resolved_base: std::sync::OnceLock::new(),
             line_table: std::sync::OnceLock::new(),
+            scope_budget: AtomicUsize::new(crate::parser::MAX_AST_BYTES),
         })
     }
 
@@ -395,6 +398,7 @@ impl ScriptOrigin {
             parent_byte_offset,
             resolved_base: std::sync::OnceLock::new(),
             line_table: std::sync::OnceLock::new(),
+            scope_budget: AtomicUsize::new(crate::parser::MAX_AST_BYTES),
         })
     }
 
@@ -421,7 +425,19 @@ impl ScriptOrigin {
             parent_byte_offset: self.parent_byte_offset,
             resolved_base: std::sync::OnceLock::new(),
             line_table: std::sync::OnceLock::new(),
+            scope_budget: AtomicUsize::new(self.scope_budget.load(Ordering::Relaxed)),
         })
+    }
+
+    /// Records the AST budget this origin's script was parsed with.
+    pub(crate) fn set_ast_budget(&self, budget: usize) {
+        self.scope_budget.store(budget, Ordering::Relaxed);
+    }
+
+    /// Returns the AST budget nested parses (`eval`, `new Function`, modules)
+    /// inherit while this origin is the active script context.
+    pub fn ast_budget(&self) -> usize {
+        self.scope_budget.load(Ordering::Relaxed)
     }
 
     /// Binds a lexer-recorded `sourceURL` pragma (bounded, control characters removed).

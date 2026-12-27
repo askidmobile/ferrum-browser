@@ -45,6 +45,12 @@ pub fn tab_memory_limit_bytes() -> u64 {
     })
 }
 
+/// Per-script AST memory budget for tab scripts, derived from the adaptive
+/// per-tab memory limit: never below 256 MiB and never above 1 GiB.
+pub(crate) fn tab_ast_budget() -> usize {
+    ferrum_js::parser::ast_budget_for_memory_limit(tab_memory_limit_bytes())
+}
+
 mod input;
 mod pointer;
 pub(crate) mod pool;
@@ -3648,6 +3654,7 @@ impl Tab {
             let resource_cache_generation =
                 crate::resource_cache::scope_generation(resource_cache_scope);
             let request_no_store = request_blocks_processed_cache(&req);
+            let ast_budget = tab_ast_budget();
             let font_origin = matches!(kind,NetResourceKind::WebFont)
                 .then(||(self.url.clone(),self.csp.clone()));
             ferrum_net::dispatch_http(
@@ -3773,6 +3780,7 @@ impl Tab {
                                             resource_cache_scope,
                                             resource_cache_generation,
                                             cacheable && !js_profiling_allowed,
+                                            ast_budget,
                                         )
                                     })
                                     .ok();
@@ -3802,6 +3810,7 @@ impl Tab {
                                                     resource_cache_scope,
                                                     resource_cache_generation,
                                                     cacheable && !js_profiling_allowed,
+                                                    ast_budget,
                                                 )
                                             })
                                             .ok();
@@ -4305,6 +4314,7 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        rt.set_ast_budget(tab_ast_budget());
         rt.view.cascade.set_cpu_pressure_probe(ferrum_platform::system::cpu_saturated);
         // Fetched ES modules pre-parse on the shared parser pool so the
         // document thread receives ready programs (see vm::send_module_fetch).
@@ -4760,6 +4770,7 @@ impl Tab {
                         let (tx, rx) = mpsc::channel();
                         let src = inline_code.clone();
                         let doc_url = rt.base_url.to_string();
+                        let ast_budget = rt.ast_budget();
                         let wake = self.net_waker.clone();
                         let cache_scope = self.resource_cache_scope;
                         let cache_generation =
@@ -4774,6 +4785,7 @@ impl Tab {
                                 ordinal,
                                 cache_inline,
                                 &src,
+                                ast_budget,
                             );
                             if tx.send(parsed).is_ok() && let Some(wake) = wake {
                                 wake();
@@ -9008,7 +9020,11 @@ impl Tab {
             }
             ReadyScript::Source { code, url, muted } => {
                 let saved_cs = js.push_current_script(Some(nid));
-                let parsed = ferrum_js::pre_parse_script_with_url(&code, Some(&url));
+                let parsed = ferrum_js::pre_parse_script_with_budget(
+                    &code,
+                    Some(&url),
+                    js.ast_budget(),
+                );
                 let _ = js.eval_external_script(parsed, muted);
                 js.pop_current_script(saved_cs);
                 js.clear_write_cursor(nid);
@@ -12412,8 +12428,11 @@ impl Tab {
                 );
                 if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
                     let editable_host = if captured.is_none() {
-                        hit.as_ref()
-                            .and_then(|h| ferrum_js::content_editable::editing_host(js, h.node))
+                        hit.as_ref().and_then(|h| {
+                            ferrum_js::content_editable::editing_host(js, h.node).or_else(|| {
+                                ferrum_js::content_editable::enclosing_editing_host(js, h.node)
+                            })
+                        })
                     } else {
                         None
                     };
@@ -12429,10 +12448,14 @@ impl Tab {
                             })
                     } else {
                         hit.as_ref().and_then(|h| {
-                            h.form_input
-                                .or_else(|| {
-                                    std::iter::once(h.node)
+                            h.form_input.or_else(|| {
+                                if let Some(host) = editable_host {
+                                    // A focusable descendant below the editing
+                                    // host may win, but an ancestor wrapper's
+                                    // tabindex must not steal focus from it.
+                                    return std::iter::once(h.node)
                                         .chain(js.doc.ancestors(h.node))
+                                        .take_while(|&n| n != host)
                                         .find(|&n| {
                                             js.doc.as_element(n).is_some_and(|e| {
                                                 e.get_attr("tabindex").is_some()
@@ -12440,11 +12463,24 @@ impl Tab {
                                                         && e.get_attr("href").is_some())
                                             })
                                         })
-                                })
-                                .or(editable_host)
+                                        .or(Some(host));
+                                }
+                                std::iter::once(h.node)
+                                    .chain(js.doc.ancestors(h.node))
+                                    .find(|&n| {
+                                        js.doc.as_element(n).is_some_and(|e| {
+                                            e.get_attr("tabindex").is_some()
+                                                || (e.tag_name == "a"
+                                                    && e.get_attr("href").is_some())
+                                        })
+                                    })
+                            })
                         })
                     }
                     .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                    if editable_host.is_some() {
+                        ferrum_js::content_editable::reset_composition(js);
+                    }
                     if captured.is_none()
                         && let (Some(id), Some(layout), Some(h)) = (next, &self.layout, &hit)
                         && id == h.node
@@ -16486,6 +16522,32 @@ mod scroll_blit_tests {
         assert_eq!(tab_memory_limit_for_total_ram(Some(64 * GIB)), 8 * GIB);
         assert_eq!(tab_memory_limit_for_total_ram(Some(128 * GIB)), 8 * GIB);
         assert!(tab_memory_limit_bytes() >= 2 * GIB);
+        let budget = tab_ast_budget();
+        assert!(budget >= ferrum_js::MAX_AST_BYTES);
+        assert!(budget <= ferrum_js::MAX_AST_BUDGET_CAP);
+        assert!(budget >= 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tab_scripts_parse_with_limit_derived_ast_budget() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 420., 320.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><body><script>document.title = 'budget:' + (1 + 2)</script></body>".into(),
+            None, None, &mut storage,
+        );
+        let js = tab.js.as_ref().expect("inline script creates a runtime");
+        assert_eq!(js.ast_budget(), tab_ast_budget());
+        assert!(
+            js.ast_budget() >= 512 * 1024 * 1024,
+            "tab runtime must use the memory-limit-derived AST budget"
+        );
+        assert_eq!(
+            tab.doc().unwrap().title().as_deref(),
+            Some("budget:3")
+        );
     }
 
     #[test]
@@ -17435,6 +17497,7 @@ mod resource_cache_tab_tests {
                 ordinal,
                 false,
                 &big,
+                ferrum_js::MAX_AST_BYTES,
             )
             .unwrap();
         }
@@ -17456,6 +17519,7 @@ mod resource_cache_tab_tests {
             0,
             true,
             &big,
+            ferrum_js::MAX_AST_BYTES,
         )
         .unwrap();
         assert!(

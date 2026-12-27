@@ -34,6 +34,7 @@ impl Parser<'_> {
     pub(super) fn interpolation(&mut self, source: &str, outer_pos: u32) -> Result<JsExpr, String> {
         let parent_origin = self.script_origin();
         let sub_origin = ScriptOrigin::new_subslice(Arc::from(source), parent_origin, outer_pos);
+        sub_origin.set_ast_budget(self.max_ast_bytes);
         let mapped_pos = self
             .pos_override
             .map_or(outer_pos, |base| base.saturating_add(outer_pos));

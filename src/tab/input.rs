@@ -39,6 +39,7 @@ pub(super) fn move_focus(js: &mut JsRuntime, next: Option<NodeId>, edited: &mut 
     if js.focused_node == next {
         return;
     }
+    ferrum_js::content_editable::reset_composition(js);
     let prev = js.focused_node.take();
     let old_chain = prev
         .map(|o| js.focused_child_realm_chain(o))
@@ -1585,6 +1586,14 @@ impl Tab {
         if ferrum_js::forms::disabled(&js.doc, id) {
             return self.mirror_keyboard_scroll(realm, key, mods);
         }
+        if matches!(key, Key::Up | Key::Down)
+            && !mods.alt
+            && ferrum_js::content_editable::is_editing_host(js, id)
+        {
+            // Up/Down stay inside the editing host using the child realm's
+            // published mirror layout instead of falling back to DOM order.
+            js.ensure_child_layout(realm);
+        }
         let Some(prev) = js.enter_active_realm(realm) else {
             return false;
         };
@@ -1597,7 +1606,9 @@ impl Tab {
             return true;
         }
         if ferrum_js::content_editable::is_editing_host(js, id) {
-            let handled = ferrum_js::content_editable::handle_key(js, id, key, mods, repeat);
+            let handled = ferrum_js::content_editable::handle_key_with_mirror_layout(
+                js, id, realm, key, mods, repeat, self.zoom,
+            );
             if handled {
                 js.doc.mark_dirty();
                 js.leave_realm(prev);
