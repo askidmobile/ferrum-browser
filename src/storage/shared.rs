@@ -38,6 +38,8 @@ impl BrowserStorage {
             persistent: self.persistent,
             replica: true,
             resource_cache_scope: self.resource_cache_scope,
+            ephemeral_scope_base: self.ephemeral_scope_base,
+            ephemeral_owner: self.ephemeral_owner,
             bookmarks: super::default_bookmarks(BrowserSettings::default().language),
             history: Vec::new(),
             downloads: Vec::new(),

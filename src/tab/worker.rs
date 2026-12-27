@@ -3212,9 +3212,14 @@ impl Tab {
     ) -> Self {
         let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        // A top-level tab owns its ephemeral base range in the UI process;
+        // the same base goes to the renderer document process and threaded
+        // renderer, so opaque contexts of the tab never collide with others.
+        shell.ensure_ephemeral_base();
         if popup.sandbox.is_some_and(|sb| !sb.allow_same_origin) {
             // Opaque sandbox: isolate this tab's processed-resource cache.
-            shell.resource_cache_scope = crate::resource_cache::ephemeral_scope();
+            shell.resource_cache_scope =
+                crate::resource_cache::ephemeral_scope_for(shell.ephemeral_scope_base);
         }
         if let Some(session) = session_storage {
             shell.session_storage = session;
@@ -3242,6 +3247,8 @@ impl Tab {
         let pipe = Pipe::with_waker(view, ui_wake);
         let mut profile = store.for_tab();
         profile.resource_cache_scope = shell.resource_cache_scope;
+        profile.ephemeral_scope_base = shell.ephemeral_scope_base;
+        profile.ephemeral_owner = shell.ephemeral_owner();
         let target = url.clone();
         let endpoint = pipe.clone();
         let task = thread::Builder::new()
