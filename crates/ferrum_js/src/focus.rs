@@ -240,30 +240,6 @@ impl<'a> FocusCtx<'a> {
         self.focus_delegate_inner(host, trigger, 0)
     }
 
-    /// True when `id` is a delegating shadow host with no focusable
-    /// descendant: callers treat it as the fallback focus target so the host
-    /// focuses itself when nothing in its shadow tree can take focus.
-    fn is_fallback_focus_host(&self, id: NodeId) -> bool {
-        is_delegating_host(self.doc, id).is_some()
-            && self.focus_delegate(id, FocusTrigger::Other).is_none()
-            && self.focusable_host_fallback(id)
-    }
-
-    /// Checks shared by a delegating host used as the fallback focus target
-    /// when its shadow root has no focusable descendant.
-    fn focusable_host_fallback(&self, id: NodeId) -> bool {
-        let Some(el) = self.doc.as_element(id) else {
-            return false;
-        };
-        if is_hidden_input(el) {
-            return false;
-        }
-        if crate::forms::disabled(self.doc, id) || is_hidden_or_inert_flat(self.doc, id) {
-            return false;
-        }
-        self.is_rendered(id)
-    }
-
     fn autofocus_target(&self, id: NodeId) -> Option<NodeId> {
         let el = self.doc.as_element(id)?;
         if el.get_attr("autofocus").is_none() {
@@ -272,13 +248,13 @@ impl<'a> FocusCtx<'a> {
         if is_hidden_or_inert_flat(self.doc, id) {
             return None;
         }
+        if is_delegating_host(self.doc, id).is_some() {
+            // A delegating shadow host autofocus resolves to its focus
+            // delegate; with no delegate the host is not focusable at all.
+            return self.focus_delegate(id, FocusTrigger::Other);
+        }
         if self.is_focusable_area(id) {
             return Some(id);
-        }
-        if is_delegating_host(self.doc, id).is_some() {
-            return self
-                .focus_delegate(id, FocusTrigger::Other)
-                .or_else(|| self.focusable_host_fallback(id).then_some(id));
         }
         None
     }
@@ -286,16 +262,16 @@ impl<'a> FocusCtx<'a> {
 
 /// True when `id` is a focusable area in the current document state.
 pub fn is_focusable_area(rt: &JsRuntime, id: NodeId) -> bool {
-    let ctx = FocusCtx {
+    FocusCtx {
         doc: &rt.doc,
         rt: Some(rt),
-    };
-    ctx.is_focusable_area(id) || ctx.is_fallback_focus_host(id)
+    }
+    .is_focusable_area(id)
 }
 
 /// Resolves the focus delegate of a shadow host whose root delegates focus.
 /// Returns `None` when `host` does not delegate or has no focusable
-/// descendant (a delegating host is then not focusable at all).
+/// descendant: a delegating host is never focusable itself.
 pub fn focus_delegate(rt: &JsRuntime, host: NodeId, trigger: FocusTrigger) -> Option<NodeId> {
     FocusCtx {
         doc: &rt.doc,

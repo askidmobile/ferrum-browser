@@ -598,20 +598,11 @@ impl Tab {
                 }
                 let delegating = ferrum_js::focus::is_delegating_host(&js.doc, id).is_some();
                 if delegating {
-                    if ferrum_js::focus::focus_delegate(
-                        js,
-                        id,
-                        ferrum_js::focus::FocusTrigger::Other,
-                    )
-                    .is_some()
-                    {
-                        // A shadow host whose root delegates focus is not a
-                        // sequential stop; its focusable descendants (including
-                        // the first focusable, i.e. the focus delegate) are.
-                        continue;
-                    }
-                    // No focusable descendant: the host itself is the
-                    // fallback focus target and remains a sequential stop.
+                    // A shadow host whose root delegates focus is never itself
+                    // a sequential stop: with a delegate its focusable
+                    // descendants (including the first focusable) are stops,
+                    // without a delegate the host is not focusable at all.
+                    continue;
                 }
                 let index = ferrum_js::focus::tabindex_value(&js.doc, id);
                 if index.is_some_and(|i| i < 0) {

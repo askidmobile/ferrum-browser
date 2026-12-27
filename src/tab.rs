@@ -12542,10 +12542,10 @@ impl Tab {
                                             {
                                                 return Some(delegate);
                                             }
-                                            // No focusable descendant in the
-                                            // delegating shadow root: the host
-                                            // itself is the fallback target.
-                                            return Some(n);
+                                            // A delegating host without a focus
+                                            // delegate is not focusable at all:
+                                            // do not climb past it to outer hosts.
+                                            return None;
                                         } else if el.get_attr("tabindex").is_some()
                                             || matches!(
                                                 el.tag_name.as_str(),

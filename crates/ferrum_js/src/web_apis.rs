@@ -3444,8 +3444,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         // Focusing a shadow host whose root delegates focus runs the
         // focusing steps for the host: an already-focused area inside its
         // shadow tree stays focused, otherwise the focus delegate is used.
-        // When the shadow root has no focusable descendant the host itself
-        // is the fallback target.
+        // With no focusable descendant the host is not focusable itself and
+        // the call does nothing, even when it has a tabindex attribute.
         if let Some(shadow_root) = crate::focus::is_delegating_host(&rt.doc, nid) {
             if rt
                 .focused_node
@@ -3453,13 +3453,14 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             {
                 return Ok(JsVal::Undefined);
             }
-            if let Some(delegate) = crate::focus::focus_delegate(
+            let Some(delegate) = crate::focus::focus_delegate(
                 rt,
                 nid,
                 crate::focus::FocusTrigger::Other,
-            ) {
-                nid = delegate;
-            }
+            ) else {
+                return Ok(JsVal::Undefined);
+            };
+            nid = delegate;
         }
         focus_dom_node(rt, nid);
         Ok(JsVal::Undefined)

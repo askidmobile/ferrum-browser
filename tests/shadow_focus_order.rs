@@ -193,7 +193,7 @@ fn delegates_focus_host_focuses_delegate_and_is_not_a_tab_stop() {
 }
 
 #[test]
-fn delegates_focus_without_focusable_descendant_focuses_host_itself() {
+fn delegates_focus_without_focusable_descendant_does_not_focus_the_host() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">
         <button id="before" style="display:block;width:120px;height:24px">before</button>
@@ -205,23 +205,55 @@ fn delegates_focus_without_focusable_descendant_focuses_host_itself() {
             root.innerHTML = '<span id="sp">only text</span>';
         </script></body>"#,
     );
-    // Tab: the host is the fallback stop and takes focus itself.
+    // Tab: the host is not a stop and has no focus delegate.
     p.tab(false);
     assert_eq!(active_info(&mut p), "before/-");
     p.tab(false);
-    assert_eq!(active_info(&mut p), "h/-");
+    assert_eq!(active_info(&mut p), "after/-");
+
+    // h.focus() does nothing, even with tabindex="0".
+    p.eval("document.getElementById('before').focus()");
+    assert_eq!(active_info(&mut p), "before/-");
+    p.eval("document.getElementById('h').focus()");
+    assert_eq!(active_info(&mut p), "before/-");
+
+    // Clicking the host does nothing either.
+    p.eval("document.activeElement.blur()");
+    assert_eq!(p.eval("document.activeElement.tagName"), "BODY");
+    p.click_node("h", 0.5, 0.5);
+    assert_eq!(active_info(&mut p), "BODY/-");
+}
+
+#[test]
+fn delegates_focus_without_shadow_focusable_keeps_slotted_stop() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="h" tabindex="0" style="display:block;width:220px;height:60px;padding:10px;background:#eee">
+            <button id="slotted" style="display:block;width:120px;height:24px">slotted</button>
+        </div>
+        <button id="after" style="display:block;width:120px;height:24px">after</button>
+        <script>
+            const h = document.getElementById('h');
+            const root = h.attachShadow({mode: 'open', delegatesFocus: true});
+            // Shadow tree has no focusable area; only a slot.
+            root.innerHTML = '<slot></slot>';
+        </script></body>"#,
+    );
+    // The slotted button is not a focus delegate (focus delegate only looks
+    // at the shadow tree), but it remains a sequential stop.
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "slotted/-");
     p.tab(false);
     assert_eq!(active_info(&mut p), "after/-");
 
-    // h.focus() focuses the host itself.
-    p.eval("document.getElementById('after').focus()");
+    // h.focus() has no delegate: nothing changes.
     p.eval("document.getElementById('h').focus()");
-    assert_eq!(active_info(&mut p), "h/-");
+    assert_eq!(active_info(&mut p), "after/-");
 
-    // Clicking the host focuses the host itself.
+    // Clicking the slotted button focuses it directly (not via the host).
     p.eval("document.activeElement.blur()");
-    p.click_node("h", 0.5, 0.5);
-    assert_eq!(active_info(&mut p), "h/-");
+    p.click_node("slotted", 0.5, 0.5);
+    assert_eq!(active_info(&mut p), "slotted/-");
 }
 
 #[test]
