@@ -358,6 +358,10 @@ pub struct JsRuntime {
     pub(crate) channels: crate::channels::State,
     pub(crate) realtime: crate::realtime::State,
     pub(crate) fullscreen: crate::fullscreen::State,
+    /// Permissions-Policy gates for `clipboard-read` / `clipboard-write`.
+    /// Set by the embedder from the document policy; both start allowed.
+    pub(crate) clipboard_read_allowed: bool,
+    pub(crate) clipboard_write_allowed: bool,
     pub(crate) media: crate::media::State,
     pub(crate) crypto_jobs: crate::webcrypto::CryptoJobs,
     pub(crate) custom: crate::components::Registry,
@@ -882,6 +886,8 @@ impl JsRuntime {
             channels: Default::default(),
             realtime: Default::default(),
             fullscreen: crate::fullscreen::State::with_initial(&initial_fullscreen),
+            clipboard_read_allowed: true,
+            clipboard_write_allowed: true,
             media: Default::default(),
             crypto_jobs: Default::default(),
             custom: Default::default(),
