@@ -4806,12 +4806,19 @@ impl JsRuntime {
     /// the tick returns. Later ticks handle remaining documents and any changes
     /// the listener made to the same document.
     ///
+    /// With no queued document this returns before draining anything, so a
+    /// tick that did not schedule `selectionchange` never spends an extra
+    /// microtask slice after the tick's regular checkpoint.
+    ///
     /// No extra `yield_requested`/deadline check is needed after
     /// `dispatch_task`: at most one document is delivered per tick, so if the
     /// listener's microtasks exhaust the bounded checkpoint, `ran_any` is true
     /// and the next tick delivers the remaining queued documents.
     fn deliver_selectionchange(&mut self) -> bool {
         if crate::interrupt::requested() || crate::interrupt::yield_requested() {
+            return false;
+        }
+        if !self.has_pending_selectionchange() {
             return false;
         }
         if self.agent_checkpoint_pending() || self.has_pending_microtasks() {
