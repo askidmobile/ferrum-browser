@@ -2952,41 +2952,6 @@ fn update_open_doc_compat(rt: &mut JsRuntime, doc_nid: NodeId) {
     rt.doc.set_compat_override(doc_nid, Some(mode));
 }
 
-/// Replaces the current realm document's children with markup produced by a
-/// `javascript:` URL string result. The document keeps its own URL and origin;
-/// its compatibility mode is resolved from the new markup's DOCTYPE unless
-/// the document is an `about:srcdoc` fixed no-quirks document.
-pub(crate) fn replace_document_with_javascript_html(rt: &mut JsRuntime, markup: &str) {
-    let doc_nid = rt.current_doc_root();
-    for c in rt.doc.children(doc_nid) {
-        crate::realms::detach_subtree(rt, c);
-    }
-    rt.open_doc_buffers.remove(&doc_nid);
-    rt.doc.set_compat_override(doc_nid, None);
-    rt.doc.clear_children(doc_nid);
-    let parsed = ferrum_html::parse_html(markup);
-    for child in parsed.children(parsed.root()) {
-        let imp = rt.doc.import_subtree(&parsed, child);
-        rt.doc.set_subtree_owner_doc(imp, doc_nid);
-        rt.doc.append_child(doc_nid, imp);
-    }
-    if doc_nid != rt.doc.root() {
-        if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-            crate::realms::update_child_csp_and_base_url(rt, realm);
-            crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
-            if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
-                crate::realms::finish_child_document_lifecycle(rt, realm);
-            }
-        }
-    } else {
-        for c in rt.doc.children(doc_nid) {
-            process_connected_nodes(rt, c);
-        }
-    }
-    rt.doc.mark_dirty();
-    rt.dom_mutated = true;
-}
-
 pub(crate) fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
     if let JsVal::Object(oid) = val
         && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
