@@ -23,7 +23,6 @@ pub use controls::{
 pub use content_editable::{
     ContentEditableGeometry, content_editable_caret_color, content_editable_caret_rect,
     content_editable_caret_rect_at, content_editable_offset, content_editable_vertical_step,
-    content_editable_vertical_target,
 };
 pub mod layout;
 pub mod paint_and_hit;

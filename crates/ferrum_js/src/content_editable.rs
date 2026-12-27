@@ -3854,20 +3854,10 @@ fn move_caret_vertical_mirror(
         let Some(mnode) = live_to_mirror.get(&focus.node).copied() else {
             return false;
         };
-        let computed_goal = stored_goal.or_else(|| {
-            ferrum_layout::content_editable_caret_rect_at(
-                layout.as_ref(),
-                &mut rt.fonts,
-                mirror_doc.as_ref(),
-                mhost,
-                mnode,
-                focus.offset,
-                zoom,
-            )
-            .map(|rect| rect.x)
-        });
-        let goal_x = computed_goal.unwrap_or(0.0);
-        let Some((mirror_node, offset)) = ferrum_layout::content_editable_vertical_target(
+        // One geometry pass per key press, as in the non-mirror path: the
+        // caret and the vertical target share the same host run index and
+        // line contexts.
+        let Some((caret, target)) = ferrum_layout::content_editable_vertical_step(
             layout.as_ref(),
             &mut rt.fonts,
             mirror_doc.as_ref(),
@@ -3876,17 +3866,23 @@ fn move_caret_vertical_mirror(
             focus.offset,
             zoom,
             down,
-            goal_x,
+            stored_goal,
         ) else {
+            return false;
+        };
+        let Some((mirror_node, offset)) = target else {
             return false;
         };
         let Some(&live_node) = mirror_to_live.get(&mirror_node) else {
             return false;
         };
-        (Point {
-            node: live_node,
-            offset,
-        }, computed_goal)
+        (
+            Point {
+                node: live_node,
+                offset,
+            },
+            stored_goal.or(Some(caret.x)),
+        )
     };
     let (target, computed_goal) = mapped;
     let target = normalize_point(rt, host, target);

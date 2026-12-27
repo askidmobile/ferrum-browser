@@ -1588,23 +1588,6 @@ fn run_offset_at_x(
     dom_text[..dom_byte].encode_utf16().count()
 }
 
-/// Moves vertically one visual line from a collapsed point, preserving a
-/// visual `goal_x` when layouts are available.
-pub fn content_editable_vertical_target(
-    tree: &LayoutTree,
-    fonts: &mut FontSystem,
-    doc: &Document,
-    host: NodeId,
-    node: NodeId,
-    offset: usize,
-    zoom: f32,
-    down: bool,
-    goal_x: f32,
-) -> Option<(NodeId, usize)> {
-    let geometry = ContentEditableGeometry::new(tree, doc, host);
-    geometry.vertical_target(fonts, node, offset, zoom, down, goal_x)
-}
-
 /// Returns the current caret rectangle and the vertical-movement target from a
 /// single geometry pass, so one key press walks the host layout tree once. The
 /// caller can reuse `caret.x` as the preserved `goal_x` when `goal_x` is
