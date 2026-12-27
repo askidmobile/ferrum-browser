@@ -3575,6 +3575,7 @@ impl JsRuntime {
         live.extend(self.events.pointer_capture.pending.values().copied());
         live.extend(self.events.pending_scroll.iter().filter_map(|(_, node)| *node));
         live.extend(self.events.pending_select.iter().map(|(_, node)| *node));
+        live.extend(self.events.pending_toggle.iter().map(|(_, node, ..)| *node));
         live.extend(self.events.listened_nodes.iter().copied());
         live.extend(self.events.attr_handlers.keys().map(|key| key.node));
         if let Some(node) = self.focused_node {
@@ -3659,6 +3660,9 @@ impl JsRuntime {
         self.events
             .pending_select
             .retain(|(_, node)| !set.contains(node));
+        self.events
+            .pending_toggle
+            .retain(|(_, node, ..)| !set.contains(node));
         self.pending_selectionchange
             .retain(|doc_root| !set.contains(doc_root));
         self.events.listened_nodes.retain(|node| !set.contains(node));
@@ -4655,6 +4659,7 @@ impl JsRuntime {
             }
             // 1. Coalesced `select`/`scroll` events and active video/audio presentation first.
             dispatch!(self.flush_select_events());
+            dispatch!(self.flush_toggle_events());
             dispatch!(self.flush_scroll_events());
             if !crate::interrupt::yield_requested() {
                 dispatch!(crate::web_apis::codecs::tick(self));
@@ -4960,6 +4965,7 @@ impl JsRuntime {
             return ran_any;
         }
         dispatch!(self.flush_select_events());
+        dispatch!(self.flush_toggle_events());
         dispatch!(self.flush_scroll_events());
         if self.page_visible {
             dispatch!(crate::animations::tick(self, self.now_ms()));
@@ -5062,6 +5068,7 @@ impl JsRuntime {
         !self.reads.is_empty()
             || !self.pending_selectionchange.is_empty()
             || self.has_pending_select_events()
+            || self.has_pending_toggle_events()
             || self.gc_reclaim.busy()
             || !self.cleanups.is_empty()
             || self.scheduling.busy()

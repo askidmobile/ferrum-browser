@@ -2959,7 +2959,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
         }
         let val = crate::trusted::attribute(rt, nid, &name, &args[1])?;
+        let was_open = rt.doc.get_attribute(nid, "open").is_some();
         rt.doc.set_attribute(nid, &name, &val);
+        crate::forms::details_open_changed(rt, nid, &name, was_open);
         if name.eq_ignore_ascii_case("async") && is_html_script(rt, nid) {
             rt.force_async_scripts.remove(&nid);
         }
@@ -2991,7 +2993,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return result;
         }
         let name = rt.checked_text(arg0)?.to_string();
+        let was_open = rt.doc.get_attribute(nid, "open").is_some();
         crate::attributes::remove(rt, nid, &name);
+        crate::forms::details_open_changed(rt, nid, &name, was_open);
         rt.image_attr_changed(nid, &name);
         crate::media::attr_changed(rt, nid, &name);
         crate::realms::on_iframe_attr_changed(rt, nid, &name);
@@ -3031,8 +3035,12 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             crate::attributes::validate_and_extract_attr_qname(rt, ns_opt.as_deref(), &qname)?;
         let val = crate::trusted::attribute(rt, nid, local, &args[2])?;
         let ns_is_null = ns_opt.is_none();
+        let was_open = rt.doc.get_attribute(nid, "open").is_some();
         rt.doc
             .set_attribute_ns(nid, ns_opt.as_deref(), &qname, &val);
+        if ns_is_null {
+            crate::forms::details_open_changed(rt, nid, local, was_open);
+        }
         rt.image_attr_changed(nid, &qname);
         if ns_is_null && local == "async" && is_html_script(rt, nid) {
             rt.force_async_scripts.remove(&nid);
@@ -3087,7 +3095,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let local = rt.checked_text(&args[1])?.to_string();
         let ns_is_null = ns_opt.is_none();
         let had_attr = rt.doc.has_attribute_ns(nid, ns_opt.as_deref(), &local);
+        let was_open = rt.doc.get_attribute(nid, "open").is_some();
         crate::attributes::remove_ns(rt, nid, ns_opt.as_deref(), &local);
+        if ns_is_null {
+            crate::forms::details_open_changed(rt, nid, &local, was_open);
+        }
         // Keep the script-side image selection in sync with DOM attribute
         // removal regardless of the attribute namespace.
         if had_attr {
@@ -3323,9 +3335,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             Some(v) if !matches!(v, JsVal::Undefined) => v.to_bool(),
             _ => !exists,
         };
+        let was_open = rt.doc.get_attribute(nid, "open").is_some();
         if should_add {
             if !exists {
                 rt.doc.set_attribute(nid, &name, "");
+                crate::forms::details_open_changed(rt, nid, &name, was_open);
                 if name.eq_ignore_ascii_case("async") && is_html_script(rt, nid) {
                     rt.force_async_scripts.remove(&nid);
                 }
@@ -3335,6 +3349,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         } else {
             if exists {
                 crate::attributes::remove(rt, nid, &name);
+                crate::forms::details_open_changed(rt, nid, &name, was_open);
                 rt.dom_mutated = true;
             }
             Ok(JsVal::Bool(false))

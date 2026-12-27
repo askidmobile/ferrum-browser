@@ -97,6 +97,9 @@ pub(crate) struct State {
     /// Each selection change queues its own event task; entries hold the
     /// realm that was active when the change happened.
     pub(crate) pending_select: Vec<(u16, NodeId)>,
+    /// Pending asynchronous `toggle`/`close` events (`details`, `dialog`).
+    /// `(realm, node, kind, old_state, new_state)` where kind is `event_type`.
+    pub(crate) pending_toggle: Vec<(u16, NodeId, &'static str, &'static str, &'static str)>,
     /// Conservative superset of `NodeId`s present in `JsRuntime::node_listeners`
     /// so event dispatch and wheel checks skip non-listened ancestors with zero `String` allocations.
     pub(crate) listened_nodes: HashSet<NodeId>,
@@ -205,6 +208,7 @@ impl State {
     pub(crate) fn busy(&self) -> bool {
         !self.pending_scroll.is_empty()
             || !self.pending_select.is_empty()
+            || !self.pending_toggle.is_empty()
             || self.signals.values().any(|s| s.deadline.is_some())
     }
 }
@@ -723,6 +727,72 @@ impl JsRuntime {
                         ..Default::default()
                     },
                 );
+            });
+            ran = true;
+        }
+        ran
+    }
+
+    /// Queues an asynchronous `toggle`/`beforetoggle`/`close` event for `node`.
+    /// Repeated `toggle` changes in the same task coalesce into one event whose
+    /// `oldState` is the state before the first change and `newState` the
+    /// current state (Chrome 159: `open=true; open=false` → `closed>closed`).
+    pub fn queue_toggle_event(
+        &mut self,
+        node: NodeId,
+        kind: &'static str,
+        old_state: &'static str,
+        new_state: &'static str,
+    ) {
+        if !self.scripting_enabled {
+            return;
+        }
+        if kind == "toggle"
+            && let Some(entry) = self
+                .events
+                .pending_toggle
+                .iter_mut()
+                .find(|(_, target, k, ..)| *target == node && *k == kind)
+        {
+            entry.4 = new_state;
+            return;
+        }
+        self.events
+            .pending_toggle
+            .push((self.realms.current, node, kind, old_state, new_state));
+    }
+
+    pub fn has_pending_toggle_events(&self) -> bool {
+        !self.events.pending_toggle.is_empty()
+    }
+
+    /// Dispatches all queued asynchronous `toggle`/`close` events once per
+    /// task turn, in queue order.
+    pub fn flush_toggle_events(&mut self) -> bool {
+        if !self.scripting_enabled {
+            self.events.pending_toggle.clear();
+            return false;
+        }
+        if self.events.pending_toggle.is_empty() || self.agent_checkpoint_pending() {
+            return false;
+        }
+        let queued = std::mem::take(&mut self.events.pending_toggle);
+        let mut ran = false;
+        for (i, (realm, target, kind, old_state, new_state)) in
+            queued.iter().copied().enumerate()
+        {
+            if self.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (ran && crate::interrupt::yield_requested())
+            {
+                self.events.pending_toggle = queued[i..].to_vec();
+                break;
+            }
+            if !self.is_live_context_realm(realm) {
+                continue;
+            }
+            self.with_realm(realm, |rt| {
+                let _ = ctx_toggle(rt, target, kind, old_state, new_state);
             });
             ran = true;
         }
@@ -1639,7 +1709,7 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
             "CustomEvent", "UIEvent", "ProgressEvent",
             "StorageEvent", "MessageEvent", "MediaQueryListEvent", "CloseEvent",
             "ErrorEvent", "HashChangeEvent", "PopStateEvent", "TransitionEvent",
-            "AnimationEvent", "FormDataEvent", "PageTransitionEvent", "Event",
+            "AnimationEvent", "FormDataEvent", "PageTransitionEvent", "ToggleEvent", "Event",
         ] {
             if prototype(rt, name) == Some(p) {
                 return name;
@@ -1864,6 +1934,8 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
             "lengthComputable",
             "dataTransfer",
             "clipboardData",
+            "oldState",
+            "newState",
         ] {
             if (k == "dataTransfer" && interface != "InputEvent")
                 || (k == "clipboardData" && interface != "ClipboardEvent")
@@ -2059,6 +2131,27 @@ pub(crate) fn composed_by_default(kind: &str) -> bool {
     )
 }
 
+/// Creates and dispatches a ToggleEvent-shaped engine event (`toggle`,
+/// `beforetoggle`) or a plain `close` event with the historical states.
+pub(crate) fn ctx_toggle(
+    rt: &mut JsRuntime,
+    node: NodeId,
+    kind: &'static str,
+    old_state: &'static str,
+    new_state: &'static str,
+) -> bool {
+    let ev = create(rt, kind, true);
+    rt.set_prop_raw(ev, "bubbles", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "cancelable", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "composed", JsVal::Bool(false));
+    if kind != "close" {
+        set_event_field(rt, ev, "state", JsVal::str(new_state));
+        set_event_field(rt, ev, "oldState", JsVal::str(old_state));
+        set_event_field(rt, ev, "newState", JsVal::str(new_state));
+    }
+    dispatch_dom(rt, Some(node), ev)
+}
+
 pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
     let interface = match ty {
         "click" | "auxclick" | "contextmenu" => "PointerEvent",
@@ -2086,6 +2179,7 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
         "popstate" => "PopStateEvent",
         "formdata" => "FormDataEvent",
         "pagehide" | "pageshow" => "PageTransitionEvent",
+        "toggle" | "beforetoggle" => "ToggleEvent",
         _ => "Event",
     };
     create_as(rt, interface, ty, trusted)
@@ -2115,6 +2209,7 @@ const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
     ("SubmitEvent", &[("submitter",0), ("constructor",3)]),
     ("FormDataEvent", &[("formData",0), ("constructor",3)]),
     ("PageTransitionEvent", &[("persisted",0), ("constructor",3)]),
+    ("ToggleEvent", &[("state",0), ("oldState",0), ("newState",0), ("source",0), ("constructor",3)]),
 ];
 
 
@@ -2135,6 +2230,8 @@ fn event_attr_default(interface: &str, name: &str) -> JsVal {
         ("StorageEvent", "key" | "oldValue" | "newValue") => return JsVal::Null,
         ("StorageEvent", "url") => return JsVal::str(""),
         ("PageTransitionEvent", "persisted") => return JsVal::Bool(false),
+        ("ToggleEvent", "state" | "oldState" | "newState") => return JsVal::str("closed"),
+        ("ToggleEvent", "source") => return JsVal::Null,
         _ => {}
     }
     match name {
@@ -2415,6 +2512,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         ("SubmitEvent", "Event"),
         ("FormDataEvent", "Event"),
         ("PageTransitionEvent", "Event"),
+        ("ToggleEvent", "Event"),
     ] {
         let base = prototype(rt, parent).unwrap_or(rt.object_proto);
         let proto = rt.alloc_obj(Some(base), ObjectKind::Ordinary);

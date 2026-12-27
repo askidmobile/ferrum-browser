@@ -435,6 +435,39 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         }
         Ok(JsVal::Undefined)
     });
+    // HTMLDetailsElement.prototype.{open} — reflects the `open` attribute and
+    // queues the asynchronous `toggle` task when the state changes.
+    let details_proto = rt.dom_interfaces["HTMLDetailsElement"];
+    let details_open_get = rt.alloc_native_fn("get open", |rt, this, _| {
+        let Some(id) = crate::web_apis::unwrap_dom_node(rt, &this) else {
+            return Err(rt.throw_str("TypeError: expected HTMLDetailsElement"));
+        };
+        Ok(JsVal::Bool(rt.doc.get_attribute(id, "open").is_some()))
+    });
+    let details_open_set = rt.alloc_native_fn("set open", |rt, this, args| {
+        let Some(id) = crate::web_apis::unwrap_dom_node(rt, &this) else {
+            return Err(rt.throw_str("TypeError: expected HTMLDetailsElement"));
+        };
+        let open = args.first().is_some_and(JsVal::to_bool);
+        let was_open = rt.doc.get_attribute(id, "open").is_some();
+        if open {
+            rt.doc.set_attribute(id, "open", "");
+        } else {
+            rt.doc.remove_attribute(id, "open");
+        }
+        if was_open != open {
+            rt.queue_toggle_event(
+                id,
+                "toggle",
+                if was_open { "open" } else { "closed" },
+                if was_open { "closed" } else { "open" },
+            );
+        }
+        rt.dom_mutated = true;
+        Ok(JsVal::Undefined)
+    });
+    rt.heap[details_proto.0].accessor("open", details_open_get, true, true);
+    rt.heap[details_proto.0].accessor("open", details_open_set, false, true);
     let character = interface(rt, "CharacterData", node);
     let text = interface(rt, "Text", character);
     interface(rt, "CDATASection", text);

@@ -159,3 +159,87 @@ fn slotchange_and_details_toggle_do_not_bubble_or_cross_shadow() {
         "slotchange:true:false:false | toggle:false:false:false"
     );
 }
+
+#[test]
+fn details_toggle_is_async_and_coalesces_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <details id="d"><summary>S</summary>B</details>
+        <details id="e"><summary id="s">S</summary>B</details>
+        <script>
+          window.log = [];
+          const d = document.getElementById('d');
+          const e = document.getElementById('e');
+          d.addEventListener('toggle', ev => log.push('d:' + ev.oldState + '>' + ev.newState + ':' + (ev instanceof ToggleEvent) + ':' + ev.bubbles + ':' + ev.composed));
+          e.addEventListener('toggle', ev => log.push('e:' + ev.oldState + '>' + ev.newState));
+        </script></body>"#,
+    );
+    // Property assignment changes the attribute synchronously but queues toggle.
+    assert_eq!(
+        p.eval(
+            r#"
+        d.open = true; log.push('after-open-prop'); log.join(' | ')
+        "#
+        ),
+        "after-open-prop"
+    );
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        "after-open-prop | d:closed>open:true:false:false"
+    );
+    // Same-task oscillation coalesces into one event: closed>closed.
+    p.eval(
+        r#"
+        log.length = 0;
+        d.open = true; d.open = false; log.push('sync');
+        "#
+    );
+    p.settle();
+    assert_eq!(p.eval("log.join(' | ')"), "sync | d:open>closed");
+    // setAttribute/removeAttribute/toggleAttribute also schedule toggle.
+    p.eval(
+        r#"
+        log.length = 0;
+        d.setAttribute('open', ''); log.push('set');
+        "#
+    );
+    p.settle();
+    assert_eq!(p.eval("log.join(' | ')"), "set | d:closed>open");
+    p.eval(
+        r#"
+        log.length = 0;
+        d.toggleAttribute('open'); log.push('toggleAttr');
+        "#
+    );
+    p.settle();
+    assert_eq!(p.eval("log.join(' | ')"), "toggleAttr | d:open>closed");
+    p.eval(
+        r#"
+        log.length = 0;
+        d.setAttribute('open', ''); d.removeAttribute('open'); d.setAttribute('open', '');
+        "#
+    );
+    p.settle();
+    assert_eq!(p.eval("log.join(' | ')"), "d:closed>open");
+    // Summary click changes state synchronously and delivers toggle later.
+    assert_eq!(
+        p.eval(
+            r#"
+        log.length = 0;
+        document.getElementById('s').click(); log.push('after-click:' + e.open);
+        "#
+        ),
+        ""
+    );
+    assert_eq!(
+        p.eval(
+            r#"
+        e.open
+        "#
+        ),
+        "true"
+    );
+    p.settle();
+    assert_eq!(p.eval("log.join(' | ')"), "after-click:true | e:closed>open");
+}

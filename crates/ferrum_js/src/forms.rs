@@ -217,6 +217,32 @@ pub fn changed(rt: &mut JsRuntime, id: NodeId) {
     emit(rt, id, "input", false);
     emit(rt, id, "change", false);
 }
+
+/// Called after an attribute mutation so `<details>` that changed its `open`
+/// state queues the asynchronous `toggle` task (Chrome 159). Other elements
+/// and attributes are ignored.
+pub fn details_open_changed(rt: &mut JsRuntime, id: NodeId, name: &str, was_open: bool) {
+    if !name.eq_ignore_ascii_case("open") {
+        return;
+    }
+    if !rt
+        .doc
+        .as_element(id)
+        .is_some_and(|e| e.tag_name == "details")
+    {
+        return;
+    }
+    let open = rt.doc.get_attribute(id, "open").is_some();
+    if open == was_open {
+        return;
+    }
+    rt.queue_toggle_event(
+        id,
+        "toggle",
+        if was_open { "open" } else { "closed" },
+        if open { "open" } else { "closed" },
+    );
+}
 fn validate(rt: &mut JsRuntime, id: NodeId, report: bool) -> bool {
     let ids = if rt
         .doc
@@ -642,13 +668,21 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
                     .as_element(parent)
                     .is_some_and(|e| e.tag_name == "details")
             {
-                if rt.doc.get_attribute(parent, "open").is_some() {
+                let was_open = rt.doc.get_attribute(parent, "open").is_some();
+                if was_open {
                     rt.doc.remove_attribute(parent, "open");
                 } else {
                     rt.doc.set_attribute(parent, "open", "");
                 }
                 rt.dom_mutated = true;
-                emit(rt, parent, "toggle", false);
+                // Chrome 159: toggling <details> from a summary click queues
+                // the `toggle` task; the attribute change itself is synchronous.
+                rt.queue_toggle_event(
+                    parent,
+                    "toggle",
+                    if was_open { "open" } else { "closed" },
+                    if was_open { "closed" } else { "open" },
+                );
             }
         }
         _ => {}
