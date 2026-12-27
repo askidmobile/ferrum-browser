@@ -39,6 +39,12 @@ struct SheetCache {
     sheets: Rc<[Rc<Stylesheet>]>,
 }
 
+/// Per-event-turn allowance for forced style-only recomputes after the
+/// style/layout time budget is exhausted.
+const STYLE_FLUSH_BUDGET: u8 = 8;
+/// Extra geometry measurements reserved for pending style-only layout changes.
+const STYLE_MEASUREMENT_BUDGET: u8 = 2;
+
 #[derive(Default)]
 pub struct StyleSources {
     inline: HashMap<NodeId, (String, Rc<Stylesheet>)>,
@@ -442,6 +448,9 @@ impl View {
         self.visual_generation = None;
         self.style_generation = None;
         self.pending_style_layout = false;
+        self.pending_style_layout_nodes.clear();
+        self.pending_style_layout_ancestors.clear();
+        self.pending_style_layout_all = false;
         self.fallback_styles.clear();
         self.fallback_key = None;
         self.prepared = false;
@@ -479,9 +488,81 @@ impl View {
     pub(crate) fn begin_tick(&mut self) {
         self.layout_cost = Duration::ZERO;
         self.pending_measurements = 3;
+        self.pending_style_flushes = STYLE_FLUSH_BUDGET;
+        self.pending_style_measurements = STYLE_MEASUREMENT_BUDGET;
         self.positioned_measurements = 2;
         self.overflow_measurements = 16;
     }
+
+    /// Collects active stylesheets for `doc`. `StyleSources::collect_at` caches
+    /// the collected list across style-only reads until a stylesheet-affecting
+    /// input changes (document epoch, layout generation, viewport/dark/reduced,
+    /// scripting, shadow flag, external revision/order, CSP content).
+    fn style_sheets(
+        &mut self,
+        doc: &Document,
+        scripting: bool,
+        csp: Option<&ferrum_net::CspPolicy>,
+        viewport: MediaViewport,
+    ) -> Rc<[Rc<Stylesheet>]> {
+        self.sources.collect_at(doc, scripting, csp, viewport)
+    }
+
+    /// Records that `node` had a layout-affecting style change in a style-only
+    /// flush. Keeps the changed nodes and their ancestors so a read is related
+    /// when it targets a changed node, its ancestor, or its descendant, while
+    /// unrelated siblings stay unrelated.
+    pub(crate) fn record_pending_style_layout(&mut self, doc: &Document, node: NodeId) {
+        if !self.pending_style_layout {
+            self.pending_style_layout = true;
+            self.pending_style_layout_nodes.clear();
+            self.pending_style_layout_ancestors.clear();
+            self.pending_style_layout_all = false;
+        }
+        if self.pending_style_layout_all {
+            return;
+        }
+        if self.pending_style_layout_nodes.contains(&node) {
+            return;
+        }
+        if self.pending_style_layout_nodes.len() >= 256 {
+            self.pending_style_layout_all = true;
+            self.pending_style_layout_nodes.clear();
+            self.pending_style_layout_ancestors.clear();
+            return;
+        }
+        self.pending_style_layout_nodes.insert(node);
+        let mut cur = doc.assigned_slot(node).or_else(|| {
+            doc.nodes
+                .get(node.0)
+                .and_then(|n| n.parent)
+        });
+        let mut steps = 0usize;
+        let limit = doc.nodes.len().saturating_add(8);
+        while let Some(id) = cur {
+            self.pending_style_layout_ancestors.insert(id);
+            if self.pending_style_layout_ancestors.len() > 256 {
+                self.pending_style_layout_all = true;
+                self.pending_style_layout_nodes.clear();
+                self.pending_style_layout_ancestors.clear();
+                return;
+            }
+            steps += 1;
+            if steps > limit {
+                // A malformed/very deep chain: treat all nodes as affected
+                // instead of silently dropping ancestors above a fixed cap.
+                self.pending_style_layout_all = true;
+                self.pending_style_layout_nodes.clear();
+                self.pending_style_layout_ancestors.clear();
+                return;
+            }
+            cur = doc
+                .assigned_slot(id)
+                .or_else(|| doc.nodes.get(id.0).and_then(|n| n.parent))
+                .or_else(|| doc.shadow(id).map(|root| root.host));
+        }
+    }
+
     pub fn capture(
         &mut self,
         doc: &Document,
@@ -495,6 +576,9 @@ impl View {
         self.style_generation = Some(doc.visual_generation);
         self.layout_generation = Some(doc.layout_generation);
         self.pending_style_layout = false;
+        self.pending_style_layout_nodes.clear();
+        self.pending_style_layout_ancestors.clear();
+        self.pending_style_layout_all = false;
         self.capture_epoch = self.capture_epoch.wrapping_add(1).max(1);
         self.prepared = false;
         self.observers.dirty = true;
@@ -1308,6 +1392,150 @@ impl JsRuntime {
         );
     }
 
+    fn next_layout_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+        doc.assigned_slot(node)
+            .or_else(|| doc.nodes.get(node.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(node).map(|root| root.host))
+    }
+
+    /// True when an ancestor of `node` clips or scrolls overflow (`overflow:
+    /// hidden/clip/auto/scroll`), or when `node` can contribute to the
+    /// document viewport's scrollable overflow. An absolute box extends the
+    /// scrollable overflow of its scroll container (which can clamp the saved
+    /// scroll offset when it shrinks); in the root document it also extends
+    /// the document scroll range (or participates in a shared scrollable
+    /// overflow ancestor). `fresh` is the newly computed cascade; `previous`
+    /// covers entries missing from it (e.g. detached/display:none). Malformed
+    /// or very deep chains are treated conservatively.
+    fn out_of_flow_change_can_clamp_scroll(
+        doc: &Document,
+        fresh: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        previous: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        node: NodeId,
+    ) -> bool {
+        let mut cur = Self::next_layout_parent(doc, node);
+        let mut steps = 0usize;
+        let limit = doc.nodes.len().saturating_add(8);
+        while let Some(id) = cur {
+            if let Some(style) = fresh.get(&id).or_else(|| previous.get(&id))
+                && (super::scrollable(style.overflow_x)
+                    || super::scrollable(style.overflow_y)
+                    || style.overflow_hidden)
+            {
+                return true;
+            }
+            steps += 1;
+            if steps > limit {
+                return true;
+            }
+            cur = Self::next_layout_parent(doc, id);
+        }
+        // Every root document can scroll its viewport; an out-of-flow box
+        // contributes to that scrollable overflow (unless it is viewport-fixed,
+        // which is handled separately above) and can clamp the document scroll
+        // offset when it shrinks.
+        true
+    }
+
+    /// True when an ancestor establishes a containing block for fixed
+    /// descendants (transform/filter/contain/will-change/perspective). Such a
+    /// `position: fixed` box is laid out like an absolute box and participates
+    /// in its ancestors' scrollable overflow.
+    fn has_containing_block_ancestor(
+        doc: &Document,
+        fresh: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        previous: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        node: NodeId,
+    ) -> bool {
+        let mut cur = Self::next_layout_parent(doc, node);
+        let mut steps = 0usize;
+        let limit = doc.nodes.len().saturating_add(8);
+        while let Some(id) = cur {
+            if let Some(style) = fresh.get(&id).or_else(|| previous.get(&id))
+                && style.establishes_containing_block()
+            {
+                return true;
+            }
+            steps += 1;
+            if steps > limit {
+                return true;
+            }
+            cur = Self::next_layout_parent(doc, id);
+        }
+        false
+    }
+
+    /// Whether a layout-affecting style change on an out-of-flow node can be
+    /// treated as isolated from flow siblings and scroll clamping.
+    fn out_of_flow_change_is_isolated(
+        doc: &Document,
+        fresh: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        previous: &HashMap<NodeId, ferrum_css::ComputedStyle>,
+        node: NodeId,
+        old: &ferrum_css::ComputedStyle,
+        new: &ferrum_css::ComputedStyle,
+    ) -> bool {
+        use ferrum_css::Position;
+        let both_out_of_flow = matches!(old.position, Position::Fixed | Position::Absolute)
+            && matches!(new.position, Position::Fixed | Position::Absolute);
+        if !both_out_of_flow {
+            return false;
+        }
+        if old.position == Position::Fixed
+            && new.position == Position::Fixed
+            && !Self::has_containing_block_ancestor(doc, fresh, previous, node)
+        {
+            // Viewport-fixed boxes are excluded from scroll extents and content
+            // bounds, so they cannot move flow siblings or clamp scroll offsets.
+            return true;
+        }
+        // An absolute box (or fixed inside a transformed/containment ancestor)
+        // contributes to its ancestors' scrollable overflow and to the document
+        // viewport's scroll range. Shrinking it may clamp a saved scroll offset
+        // and shift flow siblings' viewport rectangles, so never isolate it.
+        !Self::out_of_flow_change_can_clamp_scroll(doc, fresh, previous, node)
+    }
+
+    /// True when pending style-only layout changes may affect `id`.
+    /// In-flow layout changes set `pending_style_layout_all` because siblings
+    /// and ancestors in the same formatting context can move; the per-node
+    /// sets are only a proven out-of-flow (fixed/absolute) fast path and the
+    /// reserved-quota eligibility check.
+    fn pending_style_layout_affects(&self, id: NodeId) -> bool {
+        if !self.view.pending_style_layout {
+            return false;
+        }
+        if self.view.pending_style_layout_all {
+            return true;
+        }
+        if self.view.pending_style_layout_nodes.contains(&id)
+            || self.view.pending_style_layout_ancestors.contains(&id)
+        {
+            return true;
+        }
+        let mut cur = self
+            .doc
+            .assigned_slot(id)
+            .or_else(|| self.doc.nodes.get(id.0).and_then(|n| n.parent));
+        let mut steps = 0usize;
+        let limit = self.doc.nodes.len().saturating_add(8);
+        while let Some(node) = cur {
+            if self.view.pending_style_layout_nodes.contains(&node) {
+                return true;
+            }
+            steps += 1;
+            if steps > limit {
+                return true;
+            }
+            cur = self
+                .doc
+                .assigned_slot(node)
+                .or_else(|| self.doc.nodes.get(node.0).and_then(|n| n.parent))
+                .or_else(|| self.doc.shadow(node).map(|root| root.host));
+        }
+        false
+    }
+
     pub(crate) fn flush_element_style(&mut self, id: NodeId) {
         let force_display = self.has_stale_display_animation_on_ancestor(id);
         self.flush_element_inner(id, force_display);
@@ -1333,10 +1561,27 @@ impl JsRuntime {
             self.with_realm(0, |rt| rt.flush_element_style_only(id));
             return;
         }
+        // Focus/hover/active can change without a DOM mutation. Refresh the
+        // interaction snapshot before any generation-equality early return,
+        // and note an unmarked ElementData edit that detached the cache entry.
+        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
+        let interaction_changed = !self
+            .view
+            .cascade
+            .interaction_matches(&self.view.sources.interaction);
+        let anchored = self
+            .view
+            .cascade
+            .node_entry_detached(&self.doc, id);
+        if interaction_changed || anchored {
+            self.view.invalidate_interaction_styles();
+        }
         let force_display = self.has_stale_display_animation_on_ancestor(id);
         if (self.view.visual_generation == Some(self.doc.visual_generation)
             || self.view.style_generation == Some(self.doc.visual_generation))
             && !force_display
+            && !interaction_changed
+            && !anchored
         {
             return;
         }
@@ -1344,12 +1589,28 @@ impl JsRuntime {
             self.flush_element_inner(id, force_display);
             return;
         }
-        if self.view.layout_cost >= Duration::from_millis(60)
+        let budgeted = self.view.layout_cost >= Duration::from_millis(60);
+        if budgeted
+            && !interaction_changed
+            && !anchored
             && self.view.styles.contains_key(&id)
             && !self.restyled_since_layout(id)
-            && !self.view.cascade.node_style_stale(&self.doc, id)
+            && !self.view.cascade.node_style_stale(
+                &self.doc,
+                id,
+                &self.view.sources.interaction,
+            )
         {
             return;
+        }
+        if budgeted {
+            // Bound style-only recomputes per event turn: mutation -> read
+            // loops on long lists or shadow trees must not run a full cascade
+            // on every read. The next paint publishes the final styles.
+            if self.view.pending_style_flushes == 0 {
+                return;
+            }
+            self.view.pending_style_flushes -= 1;
         }
         let previous_styles = Rc::clone(&self.view.styles);
         let started = Instant::now();
@@ -1359,7 +1620,7 @@ impl JsRuntime {
             dark_mode: self.dark_mode,
             reduced_motion: self.reduced_motion,
         };
-        let sheets = self.view.sources.collect_at(
+        let sheets = self.view.style_sheets(
             &self.doc,
             self.scripting_enabled,
             self.csp.as_ref(),
@@ -1372,7 +1633,6 @@ impl JsRuntime {
             self.flush_element_inner(id, force_display);
             return;
         }
-        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
         let styles = self.with_perf_stage(
             crate::PerfStage::Style,
             |rt| format!("Forced style ({} styled)", rt.view.cascade.style_count()),
@@ -1387,16 +1647,52 @@ impl JsRuntime {
                 s
             },
         );
-        let layout_changed = self.view.cascade.fresh_nodes().iter().any(|nid| {
-            match (previous_styles.get(nid), styles.get(nid)) {
+        let mut layout_changed_nodes: Vec<NodeId> = Vec::new();
+        let mut layout_spread = false;
+        for &nid in self.view.cascade.fresh_nodes() {
+            let changed = match (previous_styles.get(&nid), styles.get(&nid)) {
                 (Some(old), Some(new)) => {
-                    !old.same_data(new) && !ferrum_layout::is_paint_only_change(old, new)
+                    let layout_changed =
+                        !old.same_data(new) && !ferrum_layout::is_paint_only_change(old, new);
+                    if layout_changed {
+                        // A viewport-fixed element cannot shift flow siblings
+                        // or scroll extents; an absolute element only stays
+                        // isolated when no ancestor scrolls/clips overflow.
+                        let isolated = Self::out_of_flow_change_is_isolated(
+                            &self.doc,
+                            &styles,
+                            previous_styles.as_ref(),
+                            nid,
+                            old,
+                            new,
+                        );
+                        layout_spread |= !isolated;
+                    }
+                    layout_changed
                 }
-                _ => true,
+                _ => {
+                    layout_spread = true;
+                    true
+                }
+            };
+            if changed {
+                layout_changed_nodes.push(nid);
             }
-        });
-        if layout_changed {
-            self.view.pending_style_layout = true;
+        }
+        if !layout_changed_nodes.is_empty() {
+            if layout_spread {
+                // Without a layout-containment guarantee an in-flow style
+                // change may move arbitrary siblings/ancestors; treat every
+                // node as potentially affected and use the shared quota.
+                self.view.pending_style_layout = true;
+                self.view.pending_style_layout_all = true;
+                self.view.pending_style_layout_nodes.clear();
+                self.view.pending_style_layout_ancestors.clear();
+            } else {
+                for nid in layout_changed_nodes {
+                    self.view.record_pending_style_layout(&self.doc, nid);
+                }
+            }
         }
         self.view.styles = Rc::new(styles);
         self.view.fallback_styles.clear();
@@ -1420,7 +1716,15 @@ impl JsRuntime {
             self.node_bounds.remove(&id);
             return;
         }
-        if self.view.visual_generation == Some(self.doc.visual_generation) && !force_display_anim {
+        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
+        if self.view.visual_generation == Some(self.doc.visual_generation)
+            && !force_display_anim
+            && !self.view.pending_style_layout
+            && self
+                .view
+                .cascade
+                .interaction_matches(&self.view.sources.interaction)
+        {
             if !self.needs_transform_sync_for(Some(id)) || self.sync_animated_layers(Some(id)) {
                 return;
             }
@@ -1543,7 +1847,22 @@ impl JsRuntime {
             self.with_realm(0, |rt| rt.reflow_ex(target, rendering, force_display_anim));
             return;
         }
-        if self.view.visual_generation == Some(self.doc.visual_generation) && !force_display_anim {
+        // Focus/hover/active can change without a DOM mutation. Refresh the
+        // interaction snapshot before the generation-equality early return so
+        // budgeted geometry reads observe new `:focus`/`:hover` styles.
+        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
+        let interaction_current = self
+            .view
+            .cascade
+            .interaction_matches(&self.view.sources.interaction);
+        let target_detached = target
+            .is_some_and(|id| self.view.cascade.node_entry_detached(&self.doc, id));
+        if self.view.visual_generation == Some(self.doc.visual_generation)
+            && !force_display_anim
+            && interaction_current
+            && !target_detached
+            && !self.view.pending_style_layout
+        {
             if rendering {
                 return;
             }
@@ -1562,15 +1881,30 @@ impl JsRuntime {
             // A class, inline style or inherited custom property on a parent
             // can resize its descendants even if their own attributes did not
             // change. Reserve a few forced reads for these and new boxes.
-            if self.node_bounds.contains_key(&id)
-                && !self.view.pending_style_layout
-                && !self.restyled_since_layout(id)
-                && !self.view.cascade.node_style_stale(&self.doc, id)
+            let stale = self.view.cascade.node_style_stale(
+                &self.doc,
+                id,
+                &self.view.sources.interaction,
+            );
+            let restyled = self.restyled_since_layout(id);
+            let has_bounds = self.node_bounds.contains_key(&id);
+            let style_layout_affects = self.pending_style_layout_affects(id);
+            if has_bounds
+                && self.view.cascade.interaction_matches(&self.view.sources.interaction)
+                && !style_layout_affects
+                && !restyled
+                && !stale
             {
                 return;
             }
+            let style_layout_related = self.view.pending_style_layout
+                && (!has_bounds || restyled || stale || style_layout_affects);
             if self.view.pending_measurements > 0 {
                 self.view.pending_measurements -= 1;
+            } else if self.view.pending_style_measurements > 0 && style_layout_related {
+                // Separate allowance for style-only changes that moved layout,
+                // so unrelated reads cannot consume the general quota.
+                self.view.pending_style_measurements -= 1;
             } else if self.view.positioned_measurements > 0
                 && self.view.styles.get(&id).is_some_and(|style| {
                     matches!(style.position, ferrum_css::Position::Fixed | ferrum_css::Position::Absolute)
@@ -1595,10 +1929,9 @@ impl JsRuntime {
             dark_mode: self.dark_mode,
             reduced_motion: self.reduced_motion,
         };
-        let sheets = self.view.sources.collect_at(
+        let sheets = self.view.style_sheets(
             &self.doc, self.scripting_enabled, self.csp.as_ref(), vp,
         );
-        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
         let styles = self.with_perf_stage(
             crate::PerfStage::Style,
             |rt| style_stage_detail(rendering, rt.view.cascade.style_count()),
@@ -1789,6 +2122,9 @@ impl JsRuntime {
                                 rt.view.style_generation = Some(rt.doc.visual_generation);
                                 rt.view.layout_generation = Some(rt.doc.layout_generation);
                                 rt.view.pending_style_layout = false;
+                                rt.view.pending_style_layout_nodes.clear();
+                                rt.view.pending_style_layout_ancestors.clear();
+                                rt.view.pending_style_layout_all = false;
                                 rt.view.prepared = true;
                                 rt.view.paint_only_prepared = true;
                                 rt.view.fallback_styles.clear();
@@ -1804,6 +2140,9 @@ impl JsRuntime {
                                 rt.view.style_generation = Some(rt.doc.visual_generation);
                                 rt.view.layout_generation = Some(rt.doc.layout_generation);
                                 rt.view.pending_style_layout = false;
+                                rt.view.pending_style_layout_nodes.clear();
+                                rt.view.pending_style_layout_ancestors.clear();
+                                rt.view.pending_style_layout_all = false;
                                 rt.view.prepared = true;
                                 rt.view.paint_only_prepared =
                                     !rt.view.pending_paint_styles.is_empty() && pending_fresh;
@@ -2982,6 +3321,699 @@ mod tests {
             layout_ptr,
             "unrelated query must not rebuild the layout"
         );
+    }
+
+    #[test]
+    fn budgeted_style_reads_observe_focus_and_focus_within() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    #field { color: rgb(1, 2, 3); outline-color: rgb(4, 5, 6); }
+                    #field:focus { color: rgb(200, 10, 10); outline-color: rgb(20, 30, 40); }
+                    #wrap { background-color: rgb(250, 250, 250); }
+                    #wrap:focus-within { background-color: rgb(9, 8, 7); }
+                </style><div id="wrap"><input id="field"></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let res = rt
+            .eval_script(
+                r#"
+                var field = document.getElementById('field');
+                var wrap = document.getElementById('wrap');
+                field.focus();
+                [
+                    getComputedStyle(field).color,
+                    getComputedStyle(field).outlineColor,
+                    getComputedStyle(wrap).backgroundColor
+                ].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&res),
+            "rgb(200, 10, 10)|rgb(20, 30, 40)|rgb(9, 8, 7)"
+        );
+        assert_eq!(
+            rt.view.pending_style_flushes,
+            STYLE_FLUSH_BUDGET - 1,
+            "one style-only flush spent; subsequent reads in the same generation reuse it"
+        );
+    }
+
+    #[test]
+    fn budgeted_style_reads_see_relational_has_changes() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    #box:has(.flag) .target { color: rgb(200, 10, 20); }
+                    .target { color: rgb(1, 2, 3); }
+                </style><div id="box"><span id="flag"></span><span id="target" class="target">t</span></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let res = rt
+            .eval_script(
+                r#"
+                var flag = document.getElementById('flag');
+                var target = document.getElementById('target');
+                var out = [];
+                out.push(getComputedStyle(target).color);
+                flag.className = 'flag';
+                out.push(getComputedStyle(target).color);
+                flag.className = '';
+                out.push(getComputedStyle(target).color);
+                out.join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&res),
+            "rgb(1, 2, 3)|rgb(200, 10, 20)|rgb(1, 2, 3)"
+        );
+        assert!(rt.view.pending_style_flushes < STYLE_FLUSH_BUDGET);
+    }
+
+    #[test]
+    fn budgeted_style_flushes_are_bounded_for_shadow_dom_reads() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    .light { color: rgb(1, 2, 3); }
+                    .light.hot { color: rgb(9, 8, 7); }
+                </style><div id="host"><span id="light" class="light">x</span></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        let host = rt.doc.get_element_by_id("host").unwrap();
+        let shadow = rt
+            .doc
+            .attach_shadow(ferrum_html::ShadowRoot {
+                host,
+                closed: false,
+                declarative: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+            })
+            .unwrap();
+        let slot = rt
+            .doc
+            .create_element("slot", ferrum_html::Namespace::Html, Vec::new());
+        rt.doc.append_child(shadow, slot);
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let flushed = STYLE_FLUSH_BUDGET as usize;
+        let iterations = flushed + 4;
+        let script = format!(
+            r#"
+            var el = document.getElementById('light');
+            var out = [];
+            for (var i = 0; i < {iterations}; i++) {{
+                el.classList.toggle('hot');
+                out.push(getComputedStyle(el).color);
+            }}
+            out.join('|')
+            "#
+        );
+        let res = rt.eval_script(&script).unwrap();
+        let out = rt.val_to_string(&res);
+        let parts: Vec<&str> = out.split('|').collect();
+        assert_eq!(parts.len(), iterations);
+        for i in 0..flushed {
+            assert_eq!(parts[i], if i % 2 == 0 { "rgb(9, 8, 7)" } else { "rgb(1, 2, 3)" });
+        }
+        for value in &parts[flushed..] {
+            assert_eq!(*value, parts[flushed - 1], "flushes must stop at the per-tick budget");
+        }
+        assert_eq!(rt.view.pending_style_flushes, 0);
+        assert_ne!(
+            rt.view.style_generation,
+            Some(rt.doc.visual_generation),
+            "later mutations wait for the next paint/tick"
+        );
+    }
+
+    #[test]
+    fn pending_style_layout_tracks_flow_siblings_height_and_display() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    body { margin: 0; }
+                    #panel { height: 20px; width: 50px; color: rgb(1, 2, 3); }
+                    #panel.tall { height: 40px; }
+                    #next { height: 10px; }
+                    #gone { height: 15px; }
+                    #gone.off { display: none; }
+                    #after { height: 12px; }
+                </style><div id="panel"></div><div id="next"></div><div id="gone"></div><div id="after"></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let res = rt
+            .eval_script(
+                r#"
+                const top = id => Math.round(document.getElementById(id).getBoundingClientRect().top);
+                const byId = id => document.getElementById(id);
+                const out = [];
+                out.push(top('next'), top('after'));
+                byId('panel').classList.add('tall');
+                getComputedStyle(byId('panel')).color;
+                out.push(top('next'), top('after'));
+                byId('gone').classList.add('off');
+                getComputedStyle(byId('gone')).color;
+                out.push(top('next'), top('after'));
+                out.join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&res), "20|45|40|65|40|50");
+    }
+
+    #[test]
+    fn pending_style_layout_isolated_fixed_node_keeps_flow_siblings() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    body { margin: 0; }
+                    #fixed { position: fixed; top: 0; left: 0; width: 20px; height: 20px; color: rgb(1, 2, 3); }
+                    #fixed.tall { height: 40px; }
+                    #flow { height: 10px; }
+                </style><div id="fixed"></div><div id="flow"></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let fixed_id = rt.doc.get_element_by_id("fixed").unwrap();
+        rt.eval_script(
+            r#"
+            var f = document.getElementById('fixed');
+            f.classList.add('tall');
+            getComputedStyle(f).color;
+            "#,
+        )
+        .unwrap();
+        assert!(rt.view.pending_style_layout);
+        assert!(
+            !rt.view.pending_style_layout_all,
+            "fixed out-of-flow change must not mark the whole flow dirty"
+        );
+        assert!(rt.view.pending_style_layout_nodes.contains(&fixed_id));
+        let flow = rt
+            .eval_script(
+                r#"Math.round(document.getElementById('flow').getBoundingClientRect().top)"#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&flow), "0");
+        assert_eq!(
+            rt.view.pending_measurements, 3,
+            "an isolated sibling must not consume the general measurement quota"
+        );
+        let fixed_height = rt
+            .eval_script(
+                r#"Math.round(document.getElementById('fixed').getBoundingClientRect().height)"#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&fixed_height), "40");
+        assert_eq!(rt.view.pending_measurements, 2);
+        assert_eq!(rt.view.pending_style_measurements, STYLE_MEASUREMENT_BUDGET);
+    }
+
+    #[test]
+    fn pending_style_layout_absolute_shrink_inside_scroll_container_clamps_and_moves_siblings() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    body { margin: 0; }
+                    #scroller { position: relative; width: 100px; height: 60px; overflow: auto; }
+                    #abs { position: absolute; top: 100px; left: 0; width: 40px; height: 200px; }
+                    #abs.short { height: 20px; }
+                    #sibling { height: 30px; width: 40px; }
+                </style><div id="scroller"><div id="abs"></div><div id="sibling"></div></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let scroller = rt.doc.get_element_by_id("scroller").unwrap();
+        let abs = rt.doc.get_element_by_id("abs").unwrap();
+        // Scroll near the bottom: the absolute child extends scrollable overflow.
+        let before = rt
+            .eval_script(
+                r#"
+                var sc = document.getElementById('scroller');
+                sc.scrollTop = 100000;
+                var sib = document.getElementById('sibling');
+                [Math.round(sc.scrollHeight), Math.round(sc.scrollTop),
+                 Math.round(sib.getBoundingClientRect().top)].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&before), "300|240|-240");
+        // Style-only shrink of the absolute child must clamp scrollTop even
+        // when the following read targets an unchanged flow sibling.
+        rt.eval_script(
+            r#"
+            var abs = document.getElementById('abs');
+            abs.classList.add('short');
+            getComputedStyle(abs).color;
+            "#,
+        )
+        .unwrap();
+        assert!(
+            rt.view.pending_style_layout_all,
+            "an absolute change inside a scroll container is not isolated"
+        );
+        let after = rt
+            .eval_script(
+                r#"
+                var sc = document.getElementById('scroller');
+                var sib = document.getElementById('sibling');
+                [Math.round(sc.scrollHeight), Math.round(sc.scrollTop),
+                 Math.round(sib.getBoundingClientRect().top)].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&after), "120|60|-60");
+        assert_eq!(rt.view.pending_measurements, 2);
+        assert_eq!(rt.view.pending_style_measurements, STYLE_MEASUREMENT_BUDGET);
+        assert_eq!(
+            rt.view.offsets.get(&scroller).copied().unwrap_or_default(),
+            60.
+        );
+        let _ = abs;
+    }
+
+    #[test]
+    fn pending_style_layout_spends_reserved_quota_on_ancestor_and_descendant() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    body { margin: 0; }
+                    #panel { height: 20px; padding-top: 10px; width: 100px; color: rgb(1, 2, 3); }
+                    #panel.tall { height: 40px; padding-top: 30px; }
+                    #panel.m1 { width: 101px; }
+                    #panel.m2 { width: 102px; }
+                    #panel.m3 { width: 103px; }
+                    #child { height: 5px; }
+                </style><div id="panel"><div id="child"></div></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let res = rt
+            .eval_script(
+                r#"
+                const byId = id => document.getElementById(id);
+                const p = byId('panel'), c = byId('child'), b = document.body;
+                const height = el => Math.round(el.getBoundingClientRect().height);
+                const top = el => Math.round(el.getBoundingClientRect().top);
+                const out = [height(b), top(c)];
+                // Spend the three general forced-layout measurements.
+                p.classList.add('m1'); p.getBoundingClientRect().width;
+                p.classList.add('m2'); p.getBoundingClientRect().width;
+                p.classList.add('m3'); p.getBoundingClientRect().width;
+                p.classList.add('tall');
+                getComputedStyle(p).color;
+                out.push(height(b));
+                p.classList.remove('tall');
+                getComputedStyle(p).color;
+                out.push(top(c));
+                out.join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&res), "30|10|70|10");
+        assert_eq!(rt.view.pending_measurements, 0);
+        assert_eq!(
+            rt.view.pending_style_measurements, 0,
+            "ancestor + descendant reads must consume reserved style-layout quota"
+        );
+    }
+
+    #[test]
+    fn budgeted_reads_see_default_selected_and_select_option_state() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    option { color: rgb(1, 2, 3); }
+                    option:checked { color: rgb(200, 10, 10); }
+                </style><select id="sel"><option id="o1" selected>one</option><option id="o2">two</option></select>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let res = rt
+            .eval_script(
+                r#"
+                var s = document.getElementById('sel');
+                var o1 = document.getElementById('o1');
+                var o2 = document.getElementById('o2');
+                var out = [getComputedStyle(o1).color, getComputedStyle(o2).color];
+                s.selectedIndex = 1;
+                out.push(getComputedStyle(o1).color, getComputedStyle(o2).color);
+                o2.defaultSelected = false;
+                out.push(getComputedStyle(o2).color);
+                out.join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&res),
+            "rgb(200, 10, 10)|rgb(1, 2, 3)|rgb(1, 2, 3)|rgb(200, 10, 10)|rgb(1, 2, 3)"
+        );
+    }
+
+    #[test]
+    fn budgeted_reads_see_unmarked_in_place_option_state() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    option { color: rgb(1, 2, 3); }
+                    option:checked { color: rgb(200, 10, 10); }
+                </style><select id="sel"><option id="o1" selected>one</option></select>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        let o1 = rt.doc.get_element_by_id("o1").unwrap();
+        rt.flush_layout();
+        let initial = rt
+            .eval_script(r#"getComputedStyle(document.getElementById('o1')).color"#)
+            .unwrap();
+        assert_eq!(rt.val_to_string(&initial), "rgb(200, 10, 10)");
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        // Simulate an in-place `selected` write that bypasses DOM stamps.
+        rt.doc.as_element_mut(o1).unwrap().selected = false;
+        let res = rt
+            .eval_script(r#"getComputedStyle(document.getElementById('o1')).color"#)
+            .unwrap();
+        assert_eq!(rt.val_to_string(&res), "rgb(1, 2, 3)");
+    }
+
+    #[test]
+    fn budgeted_reads_see_mutation_deeper_than_ancestor_stamp_cap() {
+        let mut doc = parse_html(
+            r#"<style>
+                body { margin: 0; }
+                .deep { color: rgb(1, 2, 3); }
+                .deep.hot { color: rgb(200, 10, 10); }
+            </style><div id="root"></div>"#,
+        );
+        // The style cascade stops descending at depth 512, so #target sits at
+        // exactly that depth and still receives `.deep`. The ancestor chain to
+        // the Document root is longer than the old 512-step stamp cap, so this
+        // also verifies that the mutation stamp reaches the root.
+        let mut cur = doc.get_element_by_id("root").unwrap();
+        for _ in 0..509 {
+            let el = doc.create_element(
+                "div",
+                ferrum_html::Namespace::Html,
+                vec![("class".to_owned(), "deep".to_owned())],
+            );
+            doc.append_child(cur, el);
+            cur = el;
+        }
+        let target = doc.create_element(
+            "span",
+            ferrum_html::Namespace::Html,
+            vec![
+                ("id".to_owned(), "target".to_owned()),
+                ("class".to_owned(), "deep".to_owned()),
+            ],
+        );
+        doc.append_child(cur, target);
+        let mut rt = JsRuntime::new(
+            doc,
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        let initial = rt
+            .eval_script(r#"getComputedStyle(document.getElementById('target')).color"#)
+            .unwrap();
+        assert_eq!(rt.val_to_string(&initial), "rgb(1, 2, 3)");
+        let root_stamp = rt.doc.subtree_mutation(rt.doc.root());
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let res = rt
+            .eval_script(
+                r#"
+                var t = document.getElementById('target');
+                var out = [getComputedStyle(t).color];
+                t.classList.add('hot');
+                out.push(getComputedStyle(t).color);
+                out.join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&res),
+            "rgb(1, 2, 3)|rgb(200, 10, 10)"
+        );
+        assert_ne!(
+            rt.doc.subtree_mutation(rt.doc.root()),
+            root_stamp,
+            "deep mutation stamps must reach the Document root"
+        );
+    }
+
+    #[test]
+    fn pending_style_layout_records_ancestors_deeper_than_old_128_cap() {
+        let mut doc = parse_html("<!doctype html><html><body></body></html>");
+        let body = doc.body().unwrap();
+        let mut cur = body;
+        for _ in 0..140 {
+            let el = doc.create_element(
+                "div",
+                ferrum_html::Namespace::Html,
+                vec![("class".to_owned(), "deep".to_owned())],
+            );
+            doc.append_child(cur, el);
+            cur = el;
+        }
+        let leaf = doc.create_element(
+            "div",
+            ferrum_html::Namespace::Html,
+            vec![("id".to_owned(), "leaf".to_owned())],
+        );
+        doc.append_child(cur, leaf);
+        let mut rt = JsRuntime::new(
+            doc,
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        rt.view.record_pending_style_layout(&rt.doc, leaf);
+        assert!(rt.view.pending_style_layout);
+        assert!(
+            !rt.view.pending_style_layout_all,
+            "140 ancestors fit the per-node reserved-quota sets"
+        );
+        assert!(
+            rt.view.pending_style_layout_ancestors.contains(&body),
+            "ancestors above the old 128-step cap must stay recorded"
+        );
+        assert!(rt.pending_style_layout_affects(body));
+    }
+
+    #[test]
+    fn budgeted_style_reads_see_hover_interaction_without_dom_mutation() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    #item { color: rgb(1, 2, 3); width: 20px; height: 10px; }
+                    #item:hover { color: rgb(9, 8, 7); width: 40px; }
+                </style><div id="item"></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let item = rt.doc.get_element_by_id("item").unwrap();
+        // Simulate the pointer path updating hover interaction before events
+        // run: a synchronous handler must not reuse the pre-hover snapshot.
+        rt.view.sources.interaction.hovered.insert(item);
+        rt.view.invalidate_interaction_styles();
+        let res = rt
+            .eval_script(
+                r#"
+                var el = document.getElementById('item');
+                [getComputedStyle(el).color,
+                 Math.round(el.getBoundingClientRect().width)].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&res), "rgb(9, 8, 7)|40");
+    }
+
+    #[test]
+    fn style_sheets_cache_invalidates_on_text_media_adoption_and_viewport() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style id="s">#t { color: rgb(1, 2, 3); }</style>
+                <style id="dark" media="(prefers-color-scheme: dark)">#t { color: rgb(11, 12, 13); }</style>
+                <style id="reduce" media="(prefers-reduced-motion: reduce)">#t { color: rgb(21, 22, 23); }</style>
+                <div id="t"></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        // Keep the media-query inputs deterministic: `JsRuntime::new` seeds
+        // `reduced_motion` from the host OS, which must not affect this test.
+        rt.initialize_reduced_motion(false);
+        rt.dark_mode = false;
+        rt.flush_layout();
+        rt.view.invalidate();
+        rt.view.begin_tick();
+        let color = |rt: &mut JsRuntime| {
+            let v = rt
+                .eval_script(r#"getComputedStyle(document.getElementById('t')).color"#)
+                .unwrap();
+            rt.val_to_string(&v)
+        };
+        // Force a style-only recompute without touching the document or
+        // clearing the stylesheet cache directly, so a cache hit/miss depends
+        // on the key inputs compared by `style_sheets`.
+        let force_style = |rt: &mut JsRuntime| {
+            rt.view.style_generation = None;
+            rt.view.visual_generation = None;
+            rt.view.layout_cost = Duration::ZERO;
+            rt.view.pending_style_flushes = STYLE_FLUSH_BUDGET;
+        };
+        assert_eq!(color(&mut rt), "rgb(1, 2, 3)");
+
+        // Inline <style> text mutation.
+        rt.eval_script(r#"document.getElementById('s').textContent = '#t { color: rgb(9, 8, 7); }'"#)
+            .unwrap();
+        assert_eq!(color(&mut rt), "rgb(9, 8, 7)");
+
+        // media attribute disables/re-enables the sheet.
+        rt.eval_script(r#"document.getElementById('s').media = 'print'"#)
+            .unwrap();
+        assert_eq!(color(&mut rt), "rgb(0, 0, 0)");
+        rt.eval_script(r#"document.getElementById('s').media = ''"#)
+            .unwrap();
+        assert_eq!(color(&mut rt), "rgb(9, 8, 7)");
+
+        // Constructable adopted stylesheet.
+        rt.eval_script(
+            r#"
+            var sh = new CSSStyleSheet();
+            sh.replaceSync('#t { color: rgb(50, 60, 70); }');
+            document.adoptedStyleSheets = [sh];
+            "#,
+        )
+        .unwrap();
+        assert_eq!(color(&mut rt), "rgb(50, 60, 70)");
+        rt.eval_script("document.adoptedStyleSheets = [];").unwrap();
+        assert_eq!(color(&mut rt), "rgb(9, 8, 7)");
+
+        // Dark viewport input invalidates the cache key even when the
+        // document generation is unchanged.
+        rt.dark_mode = true;
+        force_style(&mut rt);
+        assert_eq!(color(&mut rt), "rgb(11, 12, 13)");
+        rt.dark_mode = false;
+        force_style(&mut rt);
+        assert_eq!(color(&mut rt), "rgb(9, 8, 7)");
+
+        // A reduced-motion switch likewise invalidates the cached sheets and
+        // activates the `prefers-reduced-motion: reduce` sheet.
+        rt.reduced_motion = true;
+        force_style(&mut rt);
+        assert_eq!(color(&mut rt), "rgb(21, 22, 23)");
+        rt.reduced_motion = false;
+        force_style(&mut rt);
+        assert_eq!(color(&mut rt), "rgb(9, 8, 7)");
+
+        // CSP policies bypass the cache and the policy check.
+        rt.csp = Some(ferrum_net::CspPolicy::parse("style-src 'none'"));
+        force_style(&mut rt);
+        assert_eq!(color(&mut rt), "rgb(0, 0, 0)");
+        rt.csp = None;
+        force_style(&mut rt);
+        assert_eq!(color(&mut rt), "rgb(9, 8, 7)");
+    }
+
+    #[test]
+    fn budgeted_style_reads_bound_mutation_loops_on_a_long_list() {
+        let mut html = String::from(
+            "<style>\
+             .item { color: rgb(1, 2, 3); background-color: rgb(250, 250, 250); }\
+             .list.hot .item { color: rgb(9, 8, 7); }\
+             </style><div id='list' class='list'>",
+        );
+        for i in 0..1000 {
+            html.push_str(&format!("<div class='item' id='i{i}'>x</div>"));
+        }
+        html.push_str("</div>");
+        let mut rt = JsRuntime::new(
+            parse_html(&html),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        rt.view.begin_tick();
+        rt.view.layout_cost = Duration::from_millis(200);
+        let flushed = STYLE_FLUSH_BUDGET as usize;
+        let iterations = flushed + 4;
+        let script = format!(
+            r#"
+            var list = document.getElementById('list');
+            var first = document.getElementById('i0');
+            var out = [];
+            for (var i = 0; i < {iterations}; i++) {{
+                list.classList.toggle('hot');
+                out.push(getComputedStyle(first).color);
+            }}
+            out.join('|')
+            "#
+        );
+        let res = rt.eval_script(&script).unwrap();
+        let out = rt.val_to_string(&res);
+        let parts: Vec<&str> = out.split('|').collect();
+        assert_eq!(parts.len(), iterations);
+        for i in 0..flushed {
+            assert_eq!(parts[i], if i % 2 == 0 { "rgb(9, 8, 7)" } else { "rgb(1, 2, 3)" });
+        }
+        for value in &parts[flushed..] {
+            assert_eq!(
+                *value, parts[flushed - 1],
+                "long-list mutation loop must stop flushing after the budget"
+            );
+        }
+        assert_eq!(rt.view.pending_style_flushes, 0);
+        assert_ne!(rt.view.style_generation, Some(rt.doc.visual_generation));
     }
 
     #[test]

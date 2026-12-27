@@ -53,7 +53,23 @@ pub struct View {
     /// published layout snapshot. Forced layout reads must still be allowed
     /// through the per-turn measurement budget until the next capture.
     pending_style_layout: bool,
+    /// Nodes whose layout-affecting style changed in a style-only flush since
+    /// the last published layout, plus their flat ancestors. Used so an
+    /// unrelated geometry read does not consume the per-turn measurement quota
+    /// reserved for style-layout changes.
+    pending_style_layout_nodes: HashSet<NodeId>,
+    pending_style_layout_ancestors: HashSet<NodeId>,
+    /// Set when too many nodes changed for exact tracking; treated as related.
+    pending_style_layout_all: bool,
     pending_measurements: u8,
+    /// Separate per-turn allowance for forced style-only recomputes after the
+    /// style/layout time budget is exhausted. Bounds mutation -> read loops
+    /// on long lists and shadow trees instead of recomputing on every read.
+    pending_style_flushes: u8,
+    /// Extra geometry measurements reserved for nodes whose style-only flush
+    /// changed a layout-affecting property, so unrelated reads cannot consume
+    /// the general measurement quota.
+    pending_style_measurements: u8,
     positioned_measurements: u8,
     overflow_measurements: u8,
     pub(crate) observers: crate::observers::Observations,
@@ -162,6 +178,33 @@ impl View {
         self.style_generation = Some(visual_generation);
         self.layout_generation = Some(layout_generation);
         self.pending_style_layout = false;
+        self.pending_style_layout_nodes.clear();
+        self.pending_style_layout_ancestors.clear();
+        self.pending_style_layout_all = false;
+    }
+
+    /// Invalidate the style snapshot when hover/active/focus interaction state
+    /// changed without a DOM mutation. Layout generations are dropped too so
+    /// geometry reads cannot reuse a layout built with the old interaction.
+    pub fn invalidate_interaction_styles(&mut self) {
+        self.style_generation = None;
+        self.visual_generation = None;
+        self.fallback_styles.clear();
+        self.fallback_key = None;
+        self.prepared = false;
+        self.paint_only_prepared = false;
+    }
+
+    /// Mark the script-side style/layout snapshot as synchronized after
+    /// `apply_hover_styles` patched the retained tree in place.
+    pub fn mark_interaction_styles_synced(
+        &mut self,
+        visual_generation: u64,
+        layout_generation: u64,
+    ) {
+        self.style_generation = Some(visual_generation);
+        self.visual_generation = Some(visual_generation);
+        self.layout_generation = Some(layout_generation);
     }
 
     pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {
@@ -539,7 +582,7 @@ fn position(rt: &JsRuntime, id: Option<NodeId>) -> (f32, f32) {
         rt.scroll_pos
     }
 }
-fn scrollable(overflow: ferrum_css::style::Overflow) -> bool {
+pub(super) fn scrollable(overflow: ferrum_css::style::Overflow) -> bool {
     use ferrum_css::style::Overflow;
     matches!(overflow, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
 }
