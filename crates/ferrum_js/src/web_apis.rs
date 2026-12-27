@@ -6768,9 +6768,9 @@ fn contenteditable_state(rt: &JsRuntime, nid: NodeId) -> ContentEditableState {
 }
 
 /// `HTMLElement.isContentEditable`: design mode of the element's document
-/// makes every connected element editable; otherwise the nearest
-/// `contenteditable` attribute with a true/false state decides, including
-/// across detached parent chains.
+/// makes every connected element editable (shadow trees included, as in
+/// Chrome); otherwise the nearest `contenteditable` attribute with a
+/// true/false state decides, including across detached parent chains.
 pub(crate) fn is_content_editable(rt: &JsRuntime, nid: NodeId) -> bool {
     let mut root = Some(nid);
     let mut doc = None;
@@ -6784,6 +6784,28 @@ pub(crate) fn is_content_editable(rt: &JsRuntime, nid: NodeId) -> bool {
     if doc.is_some_and(|d| rt.design_mode_docs.get(&d).copied().unwrap_or(false)) {
         return true;
     }
+    is_content_editable_by_attribute(rt, nid)
+}
+
+/// Editability the editing commands rely on: the `contenteditable` chain of
+/// the flat tree, plus `designMode` for the nodes of the document's own tree.
+/// Chrome keeps design mode out of shadow trees: an explicit editor inside a
+/// shadow root stays the editing host of its content while the document is
+/// in design mode, and plain shadow content is not editable there (only
+/// `isContentEditable` reports it as editable).
+pub(crate) fn is_editable_content(rt: &JsRuntime, nid: NodeId) -> bool {
+    let root = rt.doc.tree_root(nid);
+    if matches!(rt.doc.nodes.get(root.0).map(|n| &n.kind), Some(NodeKind::Document))
+        && rt.design_mode_docs.get(&root).copied().unwrap_or(false)
+    {
+        return true;
+    }
+    is_content_editable_by_attribute(rt, nid)
+}
+
+/// The `contenteditable` chain of the flat tree: the nearest attribute with a
+/// true/false state decides, including across detached parent chains.
+fn is_content_editable_by_attribute(rt: &JsRuntime, nid: NodeId) -> bool {
     let mut cur = Some(nid);
     while let Some(id) = cur {
         if rt.doc.as_element(id).is_some() {

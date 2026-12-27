@@ -14,7 +14,7 @@ use crate::dom_traversal_range::{
 use crate::selection;
 use crate::vm::JsRuntime;
 use crate::web_apis::{
-    DomEventInit, dispatch_dom_event, is_content_editable, process_connected_nodes,
+    DomEventInit, dispatch_dom_event, is_editable_content, process_connected_nodes,
 };
 use ferrum_html::{Namespace, NodeId, NodeKind};
 use ferrum_net::unicode::breaks::{next_grapheme, previous_grapheme, word_position};
@@ -85,6 +85,17 @@ fn design_mode_on(rt: &JsRuntime, doc_root: NodeId) -> bool {
     rt.design_mode_docs.get(&doc_root).copied().unwrap_or(false)
 }
 
+/// The document whose `designMode` covers `node`, if any. Design mode makes
+/// the document's own tree editable with the body as the editing host, but
+/// never reaches into a shadow tree: an explicit editor inside a shadow root
+/// stays the host of its content while the document is in design mode.
+fn design_mode_document(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
+    let root = rt.doc.tree_root(node);
+    matches!(rt.doc.nodes.get(root.0).map(|n| &n.kind), Some(NodeKind::Document))
+        .then_some(root)
+        .filter(|root| design_mode_on(rt, *root))
+}
+
 fn kind_is_text(rt: &JsRuntime, node: NodeId) -> bool {
     matches!(
         rt.doc.nodes.get(node.0).map(|n| &n.kind),
@@ -142,7 +153,7 @@ fn is_caret_placeholder(rt: &JsRuntime, node: NodeId) -> bool {
     rt.doc.nodes.get(node.0).and_then(|n| n.prev_sibling).is_some_and(|prev| {
         is_br(rt, prev)
             && rt.doc.as_element(parent).is_some_and(|el| {
-                el.tag_name != "br" && is_content_editable(rt, parent)
+                el.tag_name != "br" && is_editable_content(rt, parent)
             })
     })
 }
@@ -232,7 +243,7 @@ fn is_atomic_element(rt: &JsRuntime, node: NodeId) -> bool {
     if is_form_control_tag(&el.tag_name) || is_void_replaced_tag(&el.tag_name) {
         return true;
     }
-    !is_content_editable(rt, node)
+    !is_editable_content(rt, node)
 }
 
 /// True when `node` is still attached to a `Document` tree, including through
@@ -269,7 +280,7 @@ fn parent_of(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
 /// own tree: select-all, delete and insert only touch real DOM children of
 /// the editing host, never a slotted light-DOM editor or the light-DOM
 /// children of an editable shadow host. Editability itself is still resolved
-/// through the flat tree by `is_content_editable`.
+/// through the flat tree by `is_editable_content`.
 fn mutation_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     parent_of(rt, node)
 }
@@ -284,7 +295,7 @@ fn child_index(rt: &JsRuntime, parent: NodeId, child: NodeId) -> Option<usize> {
 /// True when `node` is an HTML editing host: the outermost editable element
 /// along its DOM tree (crossing a shadow root boundary to its host, but never
 /// a `<slot>`), or the body element when the document is in design mode.
-/// Editability is resolved through the flat tree by `is_content_editable`.
+/// Editability is resolved through the flat tree by `is_editable_content`.
 pub fn is_editing_host(rt: &JsRuntime, nid: NodeId) -> bool {
     let Some(el) = rt.doc.as_element(nid) else {
         return false;
@@ -292,23 +303,22 @@ pub fn is_editing_host(rt: &JsRuntime, nid: NodeId) -> bool {
     if el.namespace != Namespace::Html || is_form_control_tag(&el.tag_name) {
         return false;
     }
-    let doc_root = rt.doc.composed_root(nid);
-    if design_mode_on(rt, doc_root) {
+    if design_mode_document(rt, nid).is_some() {
         return rt.doc.body() == Some(nid)
             || (rt.doc.body().is_none() && rt.doc.document_element() == Some(nid));
     }
-    if !is_content_editable(rt, nid) {
+    if !is_editable_content(rt, nid) {
         return false;
     }
     let parent = mutation_parent(rt, nid);
     match parent {
-        Some(p) if rt.doc.as_element(p).is_some() => !is_content_editable(rt, p),
+        Some(p) if rt.doc.as_element(p).is_some() => !is_editable_content(rt, p),
         _ => true,
     }
 }
 
 /// Returns the editing host that owns `node`, if it is inside editable content.
-/// Editability is resolved through the flat tree (`is_content_editable`), but
+/// Editability is resolved through the flat tree (`is_editable_content`), but
 /// the host itself is found along the mutation chain (DOM parents plus the
 /// shadow host boundary, never through a `<slot>`) so select-all, delete and
 /// insert operate on its real DOM children.
@@ -316,8 +326,7 @@ pub fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     if !rt.doc.contains(node) || is_form_control(rt, node) {
         return None;
     }
-    let doc_root = rt.doc.composed_root(node);
-    if design_mode_on(rt, doc_root) {
+    if design_mode_document(rt, node).is_some() {
         return rt.doc.body().or_else(|| rt.doc.document_element());
     }
     let mut cur = Some(node);
@@ -337,7 +346,7 @@ pub fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
                 if is_form_control(rt, id) {
                     return None;
                 }
-                if is_content_editable(rt, id) {
+                if is_editable_content(rt, id) {
                     host = Some(id);
                 } else if host.is_some() {
                     break;
@@ -426,7 +435,7 @@ fn position_editable(rt: &JsRuntime, host: NodeId, node: NodeId) -> bool {
         };
         match &n.kind {
             NodeKind::Element(_) => {
-                if is_form_control(rt, id) || !is_content_editable(rt, id) {
+                if is_form_control(rt, id) || !is_editable_content(rt, id) {
                     return false;
                 }
             }
@@ -475,7 +484,7 @@ fn first_text_in(rt: &JsRuntime, host: NodeId, root: NodeId) -> Option<NodeId> {
             if is_skipped_subtree(rt, child) {
                 continue;
             }
-            if !is_content_editable(rt, child) {
+            if !is_editable_content(rt, child) {
                 continue;
             }
             if let Some(found) = first_text_in(rt, host, child) {
@@ -499,7 +508,7 @@ fn last_text_in(rt: &JsRuntime, host: NodeId, root: NodeId) -> Option<NodeId> {
             if is_skipped_subtree(rt, child) {
                 continue;
             }
-            if !is_content_editable(rt, child) {
+            if !is_editable_content(rt, child) {
                 continue;
             }
             if let Some(found) = last_text_in(rt, host, child) {
@@ -2120,7 +2129,7 @@ fn block_level_child_mergeable(rt: &JsRuntime, child: NodeId) -> bool {
         el.namespace == Namespace::Html
             && is_block_tag(&el.tag_name)
             && mergeable_block_tag(&el.tag_name)
-            && is_content_editable(rt, child)
+            && is_editable_content(rt, child)
     })
 }
 
@@ -4657,7 +4666,7 @@ mod tests {
     #[test]
     fn slotted_light_editor_select_all_deletes_text_not_shadow_structure() {
         let (mut rt, host, light, shadow, wrapper, slot, text) = slotted_editor_fixture(true);
-        assert!(is_content_editable(&rt, light), "light editor is editable");
+        assert!(crate::web_apis::is_content_editable(&rt, light), "light editor is editable");
         assert_eq!(
             editing_host(&rt, text),
             Some(light),
@@ -4715,7 +4724,6 @@ mod tests {
              </body>",
         );
         let host = rt.doc.get_element_by_id("host").unwrap();
-        let light = rt.doc.get_element_by_id("light").unwrap();
         let shadow = rt
             .doc
             .attach_shadow(ShadowRoot {
@@ -4793,10 +4801,108 @@ mod tests {
     }
 
     #[test]
+    fn design_mode_keeps_a_shadow_tree_editor_as_its_own_host() {
+        // Chrome 159: with `document.designMode = "on"` a position inside an
+        // explicit editor of a shadow root still resolves to that editor, not
+        // to the document body, and plain shadow content is not editable at
+        // all; only the light DOM gets the body as its editing host.
+        let mut rt = runtime(
+            "<!doctype html><body>\
+             <div id='host'><span id='light'>keep</span></div>\
+             <div id='plain'><span>h</span></div>\
+             </body>",
+        );
+        let host = rt.doc.get_element_by_id("host").unwrap();
+        let light = rt.doc.get_element_by_id("light").unwrap();
+        let plain_host = rt.doc.get_element_by_id("plain").unwrap();
+        let new_shadow = |rt: &mut JsRuntime, host: NodeId| {
+            rt.doc
+                .attach_shadow(ShadowRoot {
+                    host,
+                    closed: false,
+                    delegates_focus: false,
+                    manual: false,
+                    clonable: false,
+                    serializable: false,
+                    declarative: false,
+                })
+                .expect("shadow root")
+        };
+        let shadow = new_shadow(&mut rt, host);
+        let editor = rt.doc.create_element(
+            "div",
+            Namespace::Html,
+            vec![("contenteditable".into(), "true".into())],
+        );
+        let text = rt.doc.create_text("hello");
+        rt.doc.append_child(editor, text);
+        rt.doc.append_child(shadow, editor);
+        let plain_shadow = new_shadow(&mut rt, plain_host);
+        let plain = rt.doc.create_element("div", Namespace::Html, vec![]);
+        let plain_text = rt.doc.create_text("not editable");
+        rt.doc.append_child(plain, plain_text);
+        rt.doc.append_child(plain_shadow, plain);
+        let value = rt
+            .eval_script("document.designMode = 'on'; document.designMode;")
+            .expect("design mode");
+        assert_eq!(rt.val_to_string(&value), "on");
+        let body = rt.doc.body().expect("body");
+
+        assert_eq!(
+            editing_host(&rt, text),
+            Some(editor),
+            "the shadow-tree editor, not the document body, owns the position"
+        );
+        assert!(is_editing_host(&rt, editor));
+        assert!(is_editing_host(&rt, body));
+        assert!(
+            !is_editing_host(&rt, host),
+            "under design mode the light DOM has the body as its only editing host"
+        );
+        assert_eq!(editing_host(&rt, light), Some(body));
+        assert_eq!(
+            editing_host(&rt, plain_text),
+            None,
+            "design mode does not reach plain shadow content"
+        );
+        assert!(!is_editing_host(&rt, plain));
+        assert!(
+            crate::web_apis::is_content_editable(&rt, plain),
+            "`isContentEditable` still reports the design-mode state (Chrome)"
+        );
+
+        // Ctrl+A then Backspace with the caret in the shadow editor: only the
+        // editor's own content goes, the light DOM keeps its text.
+        rt.focused_node = Some(editor);
+        assert!(handle_key(
+            &mut rt,
+            editor,
+            Key::Char('a'),
+            Modifiers { ctrl: true, ..Default::default() },
+            false,
+        ));
+        let (sn, so, en, eo) = selection_bounds(&rt).expect("selection after select-all");
+        assert_eq!((sn, so, en, eo), (editor, 0, editor, 1));
+        assert!(handle_key(
+            &mut rt,
+            editor,
+            Key::Backspace,
+            Modifiers::default(),
+            false,
+        ));
+        assert!(
+            rt.doc.children(editor).iter().all(|&c| is_br(&rt, c)),
+            "the shadow editor's text must be gone (empty or placeholder <br>)"
+        );
+        assert_eq!(rt.doc.inner_html(host), "<span id=\"light\">keep</span>");
+        assert_eq!(rt.doc.children(plain), vec![plain_text], "plain shadow content untouched");
+    }
+
+    #[test]
     fn slotted_light_inherited_editor_inserts_text_in_light_scope() {
         let (mut rt, _host, light, shadow, wrapper, slot, text) = slotted_editor_fixture(false);
         assert!(
-            is_content_editable(&rt, light),
+            crate::web_apis::is_content_editable(&rt, light),
             "light editor inherits editability through the slot"
         );
         assert_eq!(

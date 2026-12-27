@@ -407,6 +407,20 @@ impl Tab {
         true
     }
 
+    /// The focused node keyboard editing works on. `interaction.focused` is
+    /// retargeted to the light tree, so an editor inside a shadow root
+    /// appears there as its host; the real focus owns the editing in that
+    /// case, so typing and key handling reach the shadow-tree editor instead
+    /// of the host or the design-mode body (as in Chrome).
+    fn editing_focus(&self) -> Option<NodeId> {
+        let js = self.js.as_ref()?;
+        let focused = self.interaction.focused?;
+        match js.focused_node {
+            Some(real) if js.doc.retarget(real, Some(js.doc.root())) == Some(focused) => Some(real),
+            _ => Some(focused),
+        }
+    }
+
     pub fn handle_char_input(&mut self, ch: char) -> bool {
         if let Some(w) = &self.worker {
             w.post(Command::Char(ch));
@@ -423,7 +437,7 @@ impl Tab {
         if std::mem::take(&mut self.suppress_char) || ch.is_control() {
             return false;
         }
-        let Some(id) = self.interaction.focused else {
+        let Some(id) = self.editing_focus() else {
             return false;
         };
         if let Some(host) = self
@@ -506,7 +520,7 @@ impl Tab {
             }
             return ok;
         }
-        let Some(id) = self.interaction.focused else {
+        let Some(id) = self.editing_focus() else {
             return false;
         };
         let Some(js) = &mut self.js else {
@@ -922,7 +936,7 @@ impl Tab {
             // the previous key in this frame.
             self.ensure_layout_inner();
         }
-        if let Some(id) = self.interaction.focused
+        if let Some(id) = self.editing_focus()
             && let Some(js) = &mut self.js
             && !ferrum_js::forms::disabled(&js.doc, id)
         {

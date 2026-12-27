@@ -418,6 +418,62 @@ fn contenteditable_inheritance_nested_hosts_and_design_mode() {
 }
 
 #[test]
+fn design_mode_click_in_shadow_editor_edits_the_shadow_tree() {
+    // Chrome 159: with designMode on, a click on the text of an explicit
+    // editor inside a shadow root places the caret in that editor and typing
+    // edits the shadow tree; the body stays the editing host of the light DOM.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="host"><span id="light">light</span></div>
+        <p id="after" style="font-size:20px;margin:0">after</p>
+        <script>
+            const root = document.getElementById('host').attachShadow({mode: 'open'});
+            root.innerHTML = '<div id="ed" contenteditable="true" style="font-size:20px">shadow</div>';
+            document.designMode = 'on';
+        </script></body>"#,
+    );
+    let editor = "document.getElementById('host').shadowRoot.getElementById('ed')";
+    let editor_text = || format!("{editor}.textContent");
+    let number = |p: &mut Page, name: &str| -> f32 {
+        p.eval(&format!("{editor}.getBoundingClientRect().{name}"))
+            .parse()
+            .unwrap()
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let left = number(&mut p, "left");
+    let top = number(&mut p, "top");
+    let height = number(&mut p, "height");
+    let width = number(&mut p, "width");
+    p.click(vp.x + left + width * 0.98, vp.y + top + height / 2.0);
+    assert_eq!(p.eval("document.activeElement.id"), "host");
+    p.type_text("!");
+    assert_eq!(p.eval(&editor_text()), "shadow!");
+    assert_eq!(p.eval("document.getElementById('light').textContent"), "light");
+    assert_eq!(p.eval("document.getElementById('after').textContent"), "after");
+
+    // Select-all and deletion with the caret in the shadow editor only touch
+    // the editor's own content.
+    p.key(
+        Key::Char('a'),
+        65,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval(&editor_text()), "");
+    assert_eq!(p.eval("document.getElementById('light').textContent"), "light");
+    assert_eq!(p.eval("document.getElementById('after').textContent"), "after");
+
+    // The light DOM is still edited through the body host.
+    p.click_node("after", 0.98, 0.5);
+    p.type_text("?");
+    assert_eq!(p.eval("document.getElementById('after').textContent"), "after?");
+}
+
+#[test]
 fn form_controls_still_edit_and_contenteditable_tab_order_interleaves() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">
@@ -2877,3 +2933,4 @@ fn contenteditable_p2_review_nested_merge_order_and_islands() {
     assert_eq!(p.eval("ed.childNodes.length"), "3");
     assert_eq!(p.eval("ed.lastChild.data"), "x");
 }
+
