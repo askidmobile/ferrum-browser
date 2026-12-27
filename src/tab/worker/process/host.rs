@@ -1110,6 +1110,7 @@ pub(super) fn launch(
         }
         init.net_epoch_id = next_child_net_epoch_id();
         init.net_clock_base_ms = crate::tab::net_now_ms();
+        init.resource_cache_scope = lock(&session).profile.resource_cache_scope();
         // Do not expose the previous URL, a form's body or the addresses
         // behind the Back/Forward buttons to this fresh process.
         let initial_blank = (init.popup.creator_base_url.is_some()

@@ -663,6 +663,10 @@ struct Status {
     telemetry_seq: u32,
     renderer_epoch: u32,
     window_name: Option<String>,
+    /// Ephemeral processed-cache scopes owned by this renderer's descendant
+    /// frame tree (sandboxed iframes live in the renderer's own `Tab`, not
+    /// in the UI shell). The shell releases them with the tab.
+    cache_scopes: Vec<u64>,
 }
 impl Status {
     fn new(tab: &Tab) -> Self {
@@ -720,6 +724,7 @@ impl Status {
                 }
                 (end > 0).then(|| n[..end].to_owned())
             }),
+            cache_scopes: tab.ephemeral_cache_scopes(),
         }
     }
 }
@@ -1940,6 +1945,9 @@ impl Client {
                 tab.tls_info = None;
                 tab.http_version = None;
                 tab.needs_repaint = true;
+                // The renderer thread is gone; drop its reported sandboxed
+                // frame scopes instead of holding them until tab close.
+                tab.replace_worker_cache_scopes(Vec::new());
                 return TabAction::TitleOrUrlChanged;
             }
         }
@@ -2099,6 +2107,7 @@ impl Client {
             tab.pending_requests = usize::from(status.loading);
             tab.interaction.focused = status.focused.map(NodeId);
             tab.hovered_link = status.link;
+            tab.replace_worker_cache_scopes(status.cache_scopes);
             if navigated || self.ack >= self.pending_scroll_serial.get() {
                 (tab.scroll_x, tab.scroll_y) = status.scroll;
             } else {
@@ -2432,6 +2441,17 @@ struct Renderer {
     last_inspector_panel: Option<DevToolsTab>,
     last_inspector_at: Option<Instant>,
     last_window_name: Option<String>,
+    /// Ephemeral cache scopes reported in the last `Status`, so any change in
+    /// the renderer's sandboxed-frame tree is published to the UI shell.
+    last_cache_scopes: Vec<u64>,
+}
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // The frame tree lives here, not in the UI shell: release the
+        // ephemeral scopes of sandboxed descendants before the renderer
+        // exits (also during a panic unwind in the renderer thread).
+        self.tab.release_ephemeral_cache_scopes();
+    }
 }
 impl Renderer {
     #[allow(clippy::too_many_arguments)]
@@ -2495,6 +2515,7 @@ impl Renderer {
             last_inspector_panel: None,
             last_inspector_at: None,
             last_window_name,
+            last_cache_scopes: Vec::new(),
         }
     }
     fn attach_media_waker(&mut self) {
@@ -3017,6 +3038,14 @@ impl Renderer {
         if win_name_changed {
             self.last_window_name = cur_win_name;
         }
+        // A sandboxed iframe can appear or disappear without a paint or
+        // loading-state change; publish its ephemeral cache scopes to the UI
+        // shell so closing the tab can release them.
+        let cache_scopes = tab.ephemeral_cache_scopes();
+        if cache_scopes != self.last_cache_scopes {
+            self.last_cache_scopes = cache_scopes;
+            report = true;
+        }
         report |=
             old != (
                 tab.nav_generation,
@@ -3183,6 +3212,10 @@ impl Tab {
     ) -> Self {
         let url = initial_request.url.clone();
         let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        if popup.sandbox.is_some_and(|sb| !sb.allow_same_origin) {
+            // Opaque sandbox: isolate this tab's processed-resource cache.
+            shell.resource_cache_scope = crate::resource_cache::ephemeral_scope();
+        }
         if let Some(session) = session_storage {
             shell.session_storage = session;
         }
@@ -3207,7 +3240,8 @@ impl Tab {
             gpu_video: false,
         };
         let pipe = Pipe::with_waker(view, ui_wake);
-        let profile = store.for_tab();
+        let mut profile = store.for_tab();
+        profile.resource_cache_scope = shell.resource_cache_scope;
         let target = url.clone();
         let endpoint = pipe.clone();
         let task = thread::Builder::new()
@@ -4617,6 +4651,140 @@ mod frame_present_tests {
         assert_eq!(
             dst.pixels, snapshot_before_gap,
             "delta gap recovery must preserve valid cached viewport pixels without blanking"
+        );
+    }
+}
+
+#[cfg(test)]
+mod worker_cache_scope_tests {
+    use super::*;
+
+    fn seed_image(scope: u64, url: &str) {
+        let body = b"scope-image";
+        let digest = crate::resource_cache::content_digest(body);
+        let image = ferrum_image::ImageResource::from(ferrum_image::RgbaImage::new(1, 1));
+        crate::resource_cache::store_image(
+            scope,
+            crate::resource_cache::scope_generation(scope),
+            url,
+            crate::resource_cache::variant_tag(&digest, body.len()),
+            digest,
+            body.len(),
+            &image,
+        );
+    }
+
+    #[test]
+    fn renderer_reports_and_releases_sandboxed_iframe_scopes_on_teardown() {
+        let _guard = crate::resource_cache::test_lock();
+        let view = View {
+            w: 400,
+            h: 240,
+            dark: false,
+            reduced_motion: false,
+            preserve_net_log: false,
+            lang: crate::i18n::Language::En,
+            caret: false,
+            visible: true,
+            focused: true,
+            panel: None,
+            gpu_video: false,
+        };
+        let pipe = Pipe::new(view);
+        let url = Url::parse("about:blank").unwrap();
+        let mut renderer = Renderer::new(
+            pipe,
+            1,
+            url.clone(),
+            HttpClient::new(),
+            BrowserStorage::in_memory(),
+            view,
+            false,
+            TabPopupInit::default(),
+            None,
+        );
+        renderer.tab.install_html_document(
+            url,
+            r#"<!doctype html><body><iframe sandbox="" srcdoc="<p>sand</p>"></iframe></body>"#
+                .into(),
+            None,
+            None,
+            &mut renderer.store,
+        );
+        let mut scopes = Vec::new();
+        for _ in 0..20 {
+            renderer.tab.tick(&mut renderer.store);
+            scopes.clear();
+            renderer.tab.collect_cache_scopes(&mut scopes);
+            if scopes
+                .iter()
+                .any(|&scope| crate::resource_cache::is_ephemeral_scope(scope))
+            {
+                break;
+            }
+        }
+        let ephemeral = scopes
+            .into_iter()
+            .find(|&scope| crate::resource_cache::is_ephemeral_scope(scope))
+            .expect("sandboxed iframe must own an ephemeral cache scope");
+        seed_image(ephemeral, "https://ephemeral.example/frame.png");
+        assert_eq!(crate::resource_cache::stats_for_scope(ephemeral).entries, 1);
+
+        // The renderer reports its sandboxed-frame scopes through Status so
+        // the UI shell can release them when the tab closes.
+        let status = Status::new(&renderer.tab);
+        assert!(
+            status.cache_scopes.contains(&ephemeral),
+            "renderer status must report its descendant ephemeral scopes"
+        );
+
+        // Dropping the renderer thread's state releases those scopes even if
+        // the shell never received a final Status.
+        drop(renderer);
+        assert_eq!(
+            crate::resource_cache::stats_for_scope(ephemeral).entries,
+            0,
+            "renderer teardown must release sandboxed iframe scopes"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn status_cache_scopes_wire_accepts_only_ephemeral_scopes() {
+        let _guard = crate::resource_cache::test_lock();
+        let url = Url::parse("about:blank").unwrap();
+        let tab = Tab::empty(
+            1,
+            url,
+            HttpClient::new(),
+            &BrowserStorage::in_memory(),
+            400.,
+            300.,
+        );
+        let ephemeral = crate::resource_cache::ephemeral_scope();
+        let mut status = Status::new(&tab);
+        status.cache_scopes = vec![ephemeral];
+        let out = Output {
+            status: Some(status),
+            ..Output::default()
+        };
+        let (update, _) = super::wire::Update::from_output(out, None, (0, 0), None, None, 0);
+        let checked = update.checked(1).expect("ephemeral scopes are valid");
+        assert_eq!(
+            checked.status.expect("status").cache_scopes,
+            vec![ephemeral]
+        );
+
+        let mut status = Status::new(&tab);
+        status.cache_scopes = vec![12345];
+        let out = Output {
+            status: Some(status),
+            ..Output::default()
+        };
+        let (update, _) = super::wire::Update::from_output(out, None, (0, 0), None, None, 0);
+        assert!(
+            update.checked(1).is_err(),
+            "profile scopes in a renderer report must be rejected"
         );
     }
 }

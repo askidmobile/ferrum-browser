@@ -77,12 +77,27 @@ pub(crate) fn format_compile_error(err: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A thread-safe (`Send + Sync + 'static`), pre-parsed classic JavaScript program
-/// produced on a background worker thread via [`pre_parse_script`] and evaluated in
-/// O(1) handoff via [`crate::JsRuntime::eval_pre_parsed`].
-#[derive(Debug, Clone)]
+/// produced on a background worker thread via [`pre_parse_script`] and evaluated
+/// via [`crate::JsRuntime::eval_pre_parsed`].
+///
+/// The AST is stored cold. [`PreParsedScript::clone`] performs a deep
+/// [`PreParsedScript::cold_clone`] so every runtime gets fresh runtime-side AST
+/// caches (inline caches, numeric-loop templates, quick bytecode sites) and a
+/// fresh `ScriptOrigin` instead of sharing caches with the first runtime.
+#[derive(Debug)]
 pub struct PreParsedScript {
+    /// Deep-cloned on `Clone` so every runtime gets fresh runtime-side AST
+    /// caches (inline caches, numeric-loop templates, quick bytecode sites).
     pub(crate) stmts: Vec<JsStmt>,
     pub(crate) origin: Arc<ScriptOrigin>,
+    /// Parser-charged AST memory estimate, used for cache accounting.
+    pub(crate) ast_bytes: usize,
+}
+
+impl Clone for PreParsedScript {
+    fn clone(&self) -> Self {
+        self.cold_clone()
+    }
 }
 
 impl PreParsedScript {
@@ -90,10 +105,36 @@ impl PreParsedScript {
         &self.stmts
     }
 
+    /// Source text plus parser-accounted AST footprint in bytes.
+    pub fn ast_bytes(&self) -> usize {
+        self.ast_bytes
+    }
+
+    /// Runtime-independent copy: deep-clones every statement/function and
+    /// resets all per-site runtime caches plus `ScriptOrigin` profile/lazy
+    /// tables. Used when handing a cached parse result to a new runtime.
+    pub fn cold_clone(&self) -> Self {
+        let mut ctx = crate::ast::ColdCloneCtx::new();
+        let stmts = ctx.cold_stmts(&self.stmts);
+        let origin = ctx.origin(&self.origin);
+        PreParsedScript {
+            stmts,
+            origin,
+            ast_bytes: self.ast_bytes,
+        }
+    }
+
     /// AST budget this script was pre-parsed with, inherited by nested
     /// parses (`eval`, `new Function`, modules) after evaluation.
     pub fn ast_budget(&self) -> usize {
         self.origin.ast_budget()
+    }
+
+    /// Re-binds the AST budget inherited by nested parses. A cached AST may
+    /// have been parsed under another tab's memory limit; the document that
+    /// receives it enforces its own.
+    pub fn set_ast_budget(&mut self, budget: usize) {
+        self.origin.set_ast_budget(budget);
     }
 }
 
@@ -126,8 +167,13 @@ pub fn pre_parse_script_with_budget(
     source_url: Option<&str>,
     max_ast_bytes: usize,
 ) -> Result<PreParsedScript, String> {
-    let (stmts, origin) = parse_script_with_budget(source, source_url, max_ast_bytes)?;
-    Ok(PreParsedScript { stmts, origin })
+    let (stmts, origin, ast_bytes) =
+        parse_script_with_origin_and_size(source, source_url, max_ast_bytes)?;
+    Ok(PreParsedScript {
+        stmts,
+        origin,
+        ast_bytes: ast_bytes.saturating_add(source.len()),
+    })
 }
 
 pub fn parse_script(source: &str) -> Result<Vec<JsStmt>, String> {
@@ -146,6 +192,21 @@ pub(crate) fn parse_script_with_budget(
         max_ast_bytes,
         source_url,
     )
+    .map(|(stmts, origin, _)| (stmts, origin))
+}
+
+pub(crate) fn parse_script_with_origin_and_size(
+    source: &str,
+    source_url: Option<&str>,
+    max_ast_bytes: usize,
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>, usize), String> {
+    parse_eval_with_origin_size(
+        source,
+        false,
+        EvalContext::default(),
+        source_url,
+        max_ast_bytes,
+    )
 }
 
 pub(crate) fn parse_eval(
@@ -163,6 +224,23 @@ pub(crate) fn parse_eval_with_origin_budget(
     source_url: Option<&str>,
     max_ast_bytes: usize,
 ) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
+    parse_eval_with_origin_size(
+        source,
+        inherited_strict,
+        context,
+        source_url,
+        max_ast_bytes,
+    )
+    .map(|(stmts, origin, _)| (stmts, origin))
+}
+
+pub(crate) fn parse_eval_with_origin_size(
+    source: &str,
+    inherited_strict: bool,
+    context: EvalContext,
+    source_url: Option<&str>,
+    max_ast_bytes: usize,
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>, usize), String> {
     parse_eval_full(source, inherited_strict, context, max_ast_bytes, source_url)
 }
 
@@ -174,7 +252,7 @@ pub fn parse_eval_with_budget(
     context: EvalContext,
     max_ast_bytes: usize,
 ) -> Result<Vec<JsStmt>, String> {
-    parse_eval_full(source, inherited_strict, context, max_ast_bytes, None).map(|(s, _)| s)
+    parse_eval_full(source, inherited_strict, context, max_ast_bytes, None).map(|(s, _, _)| s)
 }
 
 fn parse_eval_full(
@@ -183,7 +261,7 @@ fn parse_eval_full(
     context: EvalContext,
     max_ast_bytes: usize,
     source_url: Option<&str>,
-) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>), String> {
+) -> Result<(Vec<JsStmt>, Arc<ScriptOrigin>, usize), String> {
     let mut p = Parser {
         origin: None,
         source_url: source_url.map(str::to_owned),
@@ -225,7 +303,7 @@ fn parse_eval_full(
     let stmts = p.finish_stream(result)?;
     let origin = p.script_origin();
     origin.set_ast_budget(max_ast_bytes);
-    Ok((stmts, origin))
+    Ok((stmts, origin, p.ast_bytes))
 }
 
 /// Parse the parameter and body grammars with distinct boundaries. A
@@ -3016,6 +3094,140 @@ mod tests {
     }
 
     #[test]
+    fn long_binary_chain_cold_clones_without_stack_overflow() {
+        // 80_000 nested `a+b+...` expressions used to overflow the 4 MiB
+        // parser-worker stack during recursive `cold_clone()`. The parser and
+        // the cold clone now both walk such chains iteratively.
+        let terms = 80_000usize;
+        let mut source = String::with_capacity(terms * 2 + 2);
+        source.push_str("var total = a");
+        for _ in 1..terms {
+            source.push_str("+a");
+        }
+        source.push(';');
+        let parsed = pre_parse_script(&source).expect("long binary chain must parse");
+        let original_bytes = parsed.ast_bytes();
+        // Clone on a much smaller stack than the 4 MiB parser worker: a
+        // recursive walk over 80_000 nested binary expressions would overflow,
+        // while the explicit work-stack clone completes normally.
+        let cloned = std::thread::Builder::new()
+            .name("cold-clone-chain".to_owned())
+            .stack_size(512 * 1024)
+            .spawn(move || parsed.cold_clone())
+            .unwrap()
+            .join()
+            .expect("cold_clone of a long chain must not overflow a small stack");
+        assert_eq!(cloned.stmts().len(), 1);
+        assert_eq!(cloned.ast_bytes(), original_bytes);
+        assert!(cloned.ast_bytes() >= source.len());
+        assert!(original_bytes >= source.len());
+    }
+
+    #[test]
+    fn cold_clone_shares_one_fresh_origin_across_functions() {
+        let mut source = String::from("var a = 1;\n");
+        for i in 0..64 {
+            source.push_str(&format!("function f{i}() {{ return {i}; }}\n"));
+        }
+        let original = pre_parse_script(&source).expect("parse functions");
+        let cloned = original.cold_clone();
+        let mut origins = Vec::new();
+        for stmt in cloned.stmts() {
+            if let JsStmt::FuncDecl(func) = stmt {
+                let origin = func.source.as_ref().expect("function source").origin.clone();
+                assert_eq!(
+                    origin.line_col(0),
+                    (1, 1),
+                    "the shared origin's lazy line table resolves every function"
+                );
+                origins.push(origin);
+            }
+        }
+        assert_eq!(origins.len(), 64);
+        for origin in &origins {
+            assert!(
+                Arc::ptr_eq(origin, &origins[0]),
+                "every function of one cold clone must share one fresh ScriptOrigin and line table"
+            );
+            assert!(
+                Arc::ptr_eq(origin, &cloned.origin),
+                "function origins must be the script's cloned origin"
+            );
+        }
+        // It is fresh relative to the original, not the same Arc.
+        let mut original_functions = 0usize;
+        for stmt in original.stmts() {
+            if let JsStmt::FuncDecl(func) = stmt {
+                let original_origin = &func.source.as_ref().expect("function source").origin;
+                assert!(
+                    !Arc::ptr_eq(original_origin, &cloned.origin),
+                    "cold_clone must not reuse the original ScriptOrigin"
+                );
+                original_functions += 1;
+            }
+        }
+        assert_eq!(original_functions, 64);
+    }
+
+    #[test]
+    fn cold_clone_allocates_fresh_tagged_template_parts() {
+        // Runtime template-object identity is keyed by the parse site's
+        // `TemplateParts` allocation, so each cold clone must own distinct
+        // parts instead of sharing the cached AST's `Arc`.
+        let source = "tag`top${1}`;\nfunction wrap() { return tag`inner${2}`; }\nwrap();\n";
+        let original = pre_parse_script(source).expect("parse tagged templates");
+        let first = original.cold_clone();
+        let second = original.cold_clone();
+
+        fn parts<'a>(stmts: &'a [JsStmt], out: &mut Vec<&'a Arc<TemplateParts>>) {
+            for stmt in stmts {
+                match stmt {
+                    JsStmt::Expr(JsExpr::TaggedTemplate(tt))
+                    | JsStmt::Return(Some(JsExpr::TaggedTemplate(tt))) => out.push(&tt.parts),
+                    JsStmt::FuncDecl(func) => parts(&func.body, out),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut original_parts = Vec::new();
+        parts(original.stmts(), &mut original_parts);
+        let mut first_parts = Vec::new();
+        parts(first.stmts(), &mut first_parts);
+        let mut second_parts = Vec::new();
+        parts(second.stmts(), &mut second_parts);
+        assert_eq!(original_parts.len(), 2);
+        assert_eq!(first_parts.len(), 2);
+        assert_eq!(second_parts.len(), 2);
+        for index in 0..2 {
+            assert_eq!(first_parts[index].raw, original_parts[index].raw);
+            assert_eq!(first_parts[index].cooked, original_parts[index].cooked);
+            assert!(
+                !Arc::ptr_eq(first_parts[index], original_parts[index]),
+                "cold_clone must not reuse the original tagged-template parts"
+            );
+            assert!(
+                !Arc::ptr_eq(first_parts[index], second_parts[index]),
+                "two cold clones must own separate tagged-template parts"
+            );
+        }
+        assert!(!Arc::ptr_eq(first_parts[0], first_parts[1]));
+    }
+
+    #[test]
+    fn ast_bytes_sums_source_text_and_ast() {
+        let source = "function add(a, b) { return a + b; } var total = add(1, 2);";
+        let parsed = pre_parse_script(source).expect("parse");
+        assert!(
+            parsed.ast_bytes() > source.len(),
+            "cache accounting must add AST estimate ({}) to source text ({})",
+            parsed.ast_bytes(),
+            source.len()
+        );
+        assert_eq!(parsed.cold_clone().ast_bytes(), parsed.ast_bytes());
+    }
+
+    #[test]
     fn compact_ast_and_streaming_lexer_sizes() {
         assert_eq!(std::mem::size_of::<LexTok>(), 16);
         assert_eq!(std::mem::size_of::<LexToken>(), 32);
@@ -3036,6 +3248,28 @@ mod tests {
         assert_eq!(ast_budget_for_memory_limit(8 * GIB), MAX_AST_BUDGET_CAP);
         assert_eq!(ast_budget_for_memory_limit(u64::MAX), MAX_AST_BUDGET_CAP);
         assert!(ast_budget_for_memory_limit(4 * GIB) >= 512 * MIB);
+    }
+
+    #[test]
+    fn cold_clone_keeps_the_ast_budget_and_footprint() {
+        let source = "function outer() { function inner() { return `t${1}`; } return inner; }";
+        let budget = MAX_AST_BYTES + 7;
+        let parsed = pre_parse_script_with_budget(source, None, budget).unwrap();
+        assert_eq!(parsed.ast_budget(), budget);
+        let default = pre_parse_script_with_url(source, None).unwrap();
+        assert_eq!(default.ast_budget(), MAX_AST_BYTES);
+        assert_eq!(default.ast_bytes(), parsed.ast_bytes());
+        // Nested parses of a cached clone inherit the budget of its parse.
+        assert_eq!(parsed.cold_clone().ast_budget(), budget);
+        assert_eq!(parsed.clone().ast_budget(), budget);
+        let mut rebound = parsed.clone();
+        rebound.set_ast_budget(5 * 1024 * 1024);
+        assert_eq!(rebound.ast_budget(), 5 * 1024 * 1024);
+        assert_eq!(
+            parsed.ast_budget(),
+            budget,
+            "re-binding a clone must not touch the clone it came from"
+        );
     }
 
     /// Deterministic dense-source generator matching the ~24x AST density
