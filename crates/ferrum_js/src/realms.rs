@@ -1302,7 +1302,7 @@ impl RealmTable {
             .flat_map(|m| [m.from_realm, m.to_realm])
     }
 
-    pub(crate) fn sweep(&mut self, realm_marked: &[bool], doc: &mut Document, open_doc_buffers: &mut HashMap<NodeId, String>) {
+    pub(crate) fn sweep(&mut self, realm_marked: &[bool], doc: &mut Document, open_doc_buffers: &mut HashMap<NodeId, String>, dropped_docs: &mut Vec<NodeId>) {
         for r in 1..self.slots.len() {
             if realm_marked.get(r).copied().unwrap_or(false) {
                 continue;
@@ -1319,6 +1319,7 @@ impl RealmTable {
             self.location_by_obj.remove(&slot.meta.location);
             open_doc_buffers.remove(&slot.meta.document_root);
             doc.clear_children(slot.meta.document_root);
+            dropped_docs.push(slot.meta.document_root);
             self.free_ids.push(r as RealmId);
         }
         while self.slots.len() > 1 && self.slots.last().is_some_and(Option::is_none) {

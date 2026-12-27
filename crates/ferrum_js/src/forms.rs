@@ -151,13 +151,21 @@ pub fn value(doc: &Document, id: NodeId) -> String {
     }
 }
 pub fn select_option(doc: &mut Document, id: NodeId, choice: Option<NodeId>) {
+    let mut changed_options: Vec<NodeId> = Vec::new();
     for option in options(doc, id) {
         if let Some(e) = doc.as_element_mut(option) {
-            e.selected = Some(option) == choice;
+            let selected = Some(option) == choice;
+            if e.selected != selected {
+                e.selected = selected;
+                changed_options.push(option);
+            }
         }
     }
     if let Some(el) = doc.as_element_mut(id) {
         el.dirty_value = true;
+    }
+    for option in changed_options {
+        doc.mark_tree_mutated(option);
     }
     doc.mark_tree_mutated(id);
 }

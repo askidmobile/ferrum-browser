@@ -369,13 +369,18 @@ impl Tab {
         }
         let was_empty = el.input_value.is_empty();
         el.replace_range(range, &text);
-        if was_empty != el.input_value.is_empty() && el.get_attr("placeholder").is_some() {
-            // Value changes are not attribute mutations. Invalidate the
-            // snapshot before a synchronous read in an input listener.
+        let placeholder_toggled =
+            was_empty != el.input_value.is_empty() && el.get_attr("placeholder").is_some();
+        el.user_edited = true;
+        // Value changes are not attribute mutations: bump the mutation stamps
+        // and layout/visual generations like the mirror path does, so a
+        // synchronous `getComputedStyle` in an input listener sees the new
+        // `:placeholder-shown`/state style.
+        js.doc.mark_tree_mutated(id);
+        if placeholder_toggled {
             js.view.invalidate();
             self.needs_style_and_layout = true;
         }
-        el.user_edited = true;
         self.edited_field = Some(id);
         self.frames.with_children(js, |js| {
             dispatch_dom_event(
