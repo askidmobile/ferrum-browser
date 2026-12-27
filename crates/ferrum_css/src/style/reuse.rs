@@ -2999,6 +2999,12 @@ struct Entry {
     /// shift the retained paths' positions and relationships, so order
     /// detection must compare the complete list.
     hidden_children: Vec<NodeId>,
+    /// Attribute snapshots for the ordinary (non-SVG) element children in
+    /// `hidden_children`. These children are pruned from the traversal, so
+    /// their own attribute mutations never reach an `Entry`; comparing the
+    /// snapshots in `prepare` detects a `+` / `~` / `:has()` style dependency
+    /// on a retained SVG path.
+    hidden_attr_stamps: Vec<HiddenAttrStamp>,
     sibling_mask: u8,
     sibling_trigger: u8,
     own_changed: bool,
@@ -3035,6 +3041,7 @@ impl Entry {
             children: Vec::new(),
             children_populated: false,
             hidden_children: Vec::new(),
+            hidden_attr_stamps: Vec::new(),
             sibling_mask,
             sibling_trigger: sibling_mask,
             own_changed: true,
@@ -3066,6 +3073,118 @@ impl Entry {
             &self.hidden_children
         }
     }
+
+    /// True when an ordinary (non-SVG) child of this hidden container changed
+    /// its attributes, class, style or subtree since the cached pass while a
+    /// retained SVG path or a sibling-sensitive selector can observe it. The
+    /// pruned sibling is not visited by `detect_attribute_changes` and has no
+    /// `Entry`, so its snapshot is the only place the delta is observed.
+    fn hidden_sibling_attributes_changed(
+        &self,
+        doc: &Document,
+        siblings: &SiblingIndex,
+        has_relational: bool,
+        lookup: &InteractionLookup<'_>,
+    ) -> bool {
+        if self.hidden_attr_stamps.is_empty() {
+            return false;
+        }
+        for stamp in &self.hidden_attr_stamps {
+            let Some(el) = doc.as_element(stamp.node) else {
+                return true;
+            };
+            if stamp.matches(doc, el, lookup) {
+                continue;
+            }
+            // Only a selector that can observe this sibling (`+`/`~` LHS
+            // compounds on either side of the change, or any active `:has()`)
+            // makes the retained SVG paths depend on the pruned sibling.
+            // Positional pseudos count elements and do not change match when
+            // an attribute changes.
+            if has_relational
+                || siblings.classify(&stamp.element) != 0
+                || siblings.classify(el) != 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Attribute/class/style/state snapshot of a pruned hidden sibling. Mirrors
+/// the `element_same` + `state` comparison used for styled entries and also
+/// records the subtree mutation stamp so text/`:empty` changes inside the
+/// pruned sibling are observed as well.
+struct HiddenAttrStamp {
+    node: NodeId,
+    element: ElementData,
+    state: State,
+    subtree_stamp: u64,
+}
+
+impl HiddenAttrStamp {
+    fn new(
+        node: NodeId,
+        element: &ElementData,
+        doc: &Document,
+        lookup: &InteractionLookup<'_>,
+    ) -> Self {
+        Self {
+            node,
+            element: element.clone(),
+            state: element_state(doc, node, element, lookup),
+            subtree_stamp: doc.subtree_mutation(node),
+        }
+    }
+
+    fn matches(&self, doc: &Document, el: &ElementData, lookup: &InteractionLookup<'_>) -> bool {
+        if self.subtree_stamp != doc.subtree_mutation(self.node) {
+            // Any stamped mutation below the pruned sibling (attributes,
+            // text, descendants) can flip a sibling or `:has()` dependency;
+            // the caller decides whether a selector observes it.
+            return false;
+        }
+        if self.element.ptr_eq(el) {
+            // An unchanged subtree stamp with the shared Arc proves neither
+            // attributes nor state changed. An unmarked in-place write detaches
+            // the Arc first, so it falls through to the field/state checks.
+            return true;
+        }
+        let element_same = self.element.tag_name == el.tag_name
+            && self.element.attributes == el.attributes
+            && self.element.attr_ns == el.attr_ns
+            && self.element.cssom_style == el.cssom_style;
+        element_same && self.state == element_state(doc, self.node, el, lookup)
+    }
+}
+
+/// Snapshots every pruned ordinary element child of a hidden container.
+/// Children that remain in the styled subset (direct SVG elements and their
+/// ancestors) have their own `Entry`; only the siblings filtered out of the
+/// traversal need a snapshot. Both lists are in document order.
+fn hidden_sibling_stamps(
+    doc: &Document,
+    full_children: &[NodeId],
+    styled_children: &[NodeId],
+    lookup: &InteractionLookup<'_>,
+) -> Vec<HiddenAttrStamp> {
+    let mut out = Vec::new();
+    let mut styled_index = 0usize;
+    for &id in full_children {
+        if styled_children.get(styled_index) == Some(&id) {
+            styled_index += 1;
+            continue;
+        }
+        let Some(el) = doc.as_element(id) else {
+            continue;
+        };
+        if el.namespace == Namespace::Svg || el.tag_name == "svg" {
+            continue;
+        }
+        out.push(HiddenAttrStamp::new(id, el, doc, lookup));
+    }
+    out
 }
 #[derive(Default)]
 pub(super) struct Elements {
@@ -3337,9 +3456,19 @@ impl Elements {
                 std::mem::swap(&mut entry.children, &mut scratch);
                 entry.children_populated = true;
                 if is_hidden {
-                    entry.hidden_children.extend(
-                        doc.child_ids(node).filter(|&id| doc.as_element(id).is_some()),
+                    let full: Vec<NodeId> = doc
+                        .child_ids(node)
+                        .filter(|&id| doc.as_element(id).is_some())
+                        .collect();
+                    let lookup = InteractionLookup::new(doc, interaction);
+                    let stamps = hidden_sibling_stamps(
+                        doc,
+                        &full,
+                        &entry.children,
+                        &lookup,
                     );
+                    entry.hidden_attr_stamps = stamps;
+                    entry.hidden_children = full;
                 }
             }
             self.entries.insert(node, entry);
@@ -3386,6 +3515,7 @@ impl Elements {
         let mut visit = vec![root];
         let mut order = Vec::new();
         let mut scratch: Vec<NodeId> = Vec::new();
+        let lookup = InteractionLookup::new(doc, interaction);
         while let Some(node) = visit.pop() {
             let Some(el) = doc.as_element(node) else {
                 continue;
@@ -3467,6 +3597,20 @@ impl Elements {
                 .style
                 .as_ref()
                 .is_some_and(|s| s.display == Display::None);
+            // Retained SVG paths inside a hidden container depend on their
+            // pruned siblings through sibling combinators, positional
+            // pseudos, `:has()` and inherited custom properties. Those
+            // siblings never receive an `Entry`, so compare their cached
+            // attribute snapshots here and invalidate the container's
+            // retained paths conservatively when any snapshot differs.
+            let hidden_sibling_changed = hidden_before
+                && subtree_mutated
+                && e.hidden_sibling_attributes_changed(
+                    doc,
+                    siblings,
+                    !relational.is_empty(),
+                    &lookup,
+                );
             if !hidden_before && e.svg_descendants == Some(false) {
                 e.svg_descendants = None;
             }
@@ -3491,12 +3635,18 @@ impl Elements {
             if skip_children {
                 e.children.clear();
                 e.hidden_children.clear();
+                e.hidden_attr_stamps.clear();
                 e.children_populated = false;
                 e.order_changed = false;
                 e.order_shape = OrderShape::Same;
             } else if self.dom_unchanged && e.children_populated {
                 e.order_changed = false;
                 e.order_shape = OrderShape::Same;
+                if hidden_before && hidden_sibling_changed {
+                    let stamps =
+                        hidden_sibling_stamps(doc, &e.hidden_children, &e.children, &lookup);
+                    e.hidden_attr_stamps = stamps;
+                }
             } else {
                 scratch.clear();
                 // A hidden container keeps the complete element-child list
@@ -3578,15 +3728,25 @@ impl Elements {
                 std::mem::swap(&mut e.children, &mut scratch);
                 e.children_populated = true;
                 if hidden_list {
+                    // Rebuilding the snapshots is only needed when the hidden
+                    // subtree mutated or its child list changed; an unrelated
+                    // mutation elsewhere leaves all stamps valid.
+                    if e.order_changed || subtree_mutated {
+                        let stamps =
+                            hidden_sibling_stamps(doc, &full_now, &e.children, &lookup);
+                        e.hidden_attr_stamps = stamps;
+                    }
                     e.hidden_children = full_now;
                 } else {
                     e.hidden_children.clear();
+                    e.hidden_attr_stamps.clear();
                 }
             }
             e.seen = true;
             e.own_changed = changed
                 || e.sheet_changed
                 || rescan_hidden_svg
+                || hidden_sibling_changed
                 || (!shadow_affected && e.style.is_none());
             e.subtree_changed = e.own_changed
                 || e.order_changed
@@ -9060,6 +9220,222 @@ mod tests {
         assert!(!removed.contains_key(&svg));
         assert_eq!(cache.nodes.entries.len(), removed.len());
         assert_eq!(cache.nodes.entries[&hide].svg_descendants, Some(false));
+    }
+
+    /// Assigning a class to an ordinary (non-SVG) sibling inside a hidden
+    /// container must restyle a retained SVG path matched through `+`: the
+    /// pruned sibling has no `Entry`, so its attribute snapshot on the
+    /// container is the only place the change is observed.
+    #[test]
+    fn hidden_svg_container_tracks_pruned_sibling_class_changes() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='hide' style='display:none'>\
+               <span id='lead'></span><svg id='s'><path id='p' d='M0 0'/></svg>\
+             </div>\
+             <div id='vis' class='card'>v</div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".active + svg { color: rgb(200, 5, 5); }\
+             .card { color: rgb(10, 20, 30); }\
+             .card.hot { color: rgb(80, 90, 100); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let lead = doc.get_element_by_id("lead").unwrap();
+        let svg = doc.get_element_by_id("s").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "pruned sibling class init");
+        assert_ne!(
+            initial[&svg].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "first-child SVG must not match `.active + svg` before the class is set"
+        );
+        assert_eq!(cache.nodes.entries.len(), initial.len());
+
+        doc.set_attribute(lead, "class", "active");
+        assert!(
+            cache.node_style_stale(&doc, svg, &state),
+            "pruned sibling mutation must make the retained SVG path stale"
+        );
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &after,
+            "pruned sibling class mutation",
+        );
+        assert_eq!(
+            after[&svg].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "retained SVG path must pick up `.active + svg` after the pruned span gains the class"
+        );
+        assert_eq!(cache.nodes.entries.len(), after.len());
+        assert!(
+            cache.fresh_nodes().contains(&svg),
+            "the retained SVG must be recomputed after the pruned sibling mutation"
+        );
+
+        doc.remove_attribute(lead, "class");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &restored,
+            "pruned sibling class removal",
+        );
+        assert_ne!(
+            restored[&svg].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "retained SVG path must drop `.active + svg` when the pruned span loses the class"
+        );
+    }
+
+    /// A `style` attribute change (layout-marked, not class) on a pruned
+    /// sibling must also invalidate the retained SVG path through `+`.
+    #[test]
+    fn hidden_svg_container_tracks_pruned_sibling_style_attribute_changes() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='hide' style='display:none'>\
+               <span id='lead'></span><svg id='s'><path id='p' d='M0 0'/></svg>\
+             </div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "span[style] + svg { color: rgb(200, 5, 5); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let lead = doc.get_element_by_id("lead").unwrap();
+        let svg = doc.get_element_by_id("s").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &initial,
+            "pruned sibling style attr init",
+        );
+        assert_ne!(initial[&svg].color, crate::CssColor::rgb(200, 5, 5));
+
+        doc.set_attribute(lead, "style", "color: rgb(1, 2, 3)");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &after,
+            "pruned sibling style attr mutation",
+        );
+        assert_eq!(
+            after[&svg].color,
+            crate::CssColor::rgb(200, 5, 5),
+            "style attribute on the pruned sibling must restyle `.active`-like `[style] + svg`"
+        );
+        assert_eq!(cache.nodes.entries.len(), after.len());
+
+        doc.remove_attribute(lead, "style");
+        let restored = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &restored,
+            "pruned sibling style attr removal",
+        );
+        assert_ne!(restored[&svg].color, crate::CssColor::rgb(200, 5, 5));
+    }
+
+    /// Subsequent-sibling (`~`) and relational (`:has(~ ...)`) selectors on a
+    /// pruned sibling must restyle the retained SVG as well, and a text-node
+    /// sibling change must still trigger `:empty`-based sibling invalidation.
+    #[test]
+    fn hidden_svg_container_tracks_pruned_sibling_subsequent_and_has() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='hide_a' style='display:none'>\
+               <span id='lead_a'>keep</span><svg id='s_a'><path id='p_a' d='M0 0'/></svg>\
+             </div>\
+             <div id='hide_b' style='display:none'>\
+               <svg id='s_b'><path id='p_b' d='M0 0'/></svg><span id='after_b'></span>\
+             </div>\
+             <div id='hide_c' style='display:none'>\
+               <span id='lead_c'>text</span><svg id='s_c'><path id='p_c' d='M0 0'/></svg>\
+             </div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".marked ~ svg { color: rgb(200, 5, 5); }\
+             svg:has(~ .late) { color: rgb(10, 20, 30); }\
+             span:empty + svg { color: rgb(30, 40, 50); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let lead_a = doc.get_element_by_id("lead_a").unwrap();
+        let s_a = doc.get_element_by_id("s_a").unwrap();
+        let s_b = doc.get_element_by_id("s_b").unwrap();
+        let after_b = doc.get_element_by_id("after_b").unwrap();
+        let lead_c = doc.get_element_by_id("lead_c").unwrap();
+        let s_c = doc.get_element_by_id("s_c").unwrap();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &initial, "subsequent/has init");
+        assert_ne!(initial[&s_a].color, crate::CssColor::rgb(200, 5, 5));
+        assert_ne!(initial[&s_b].color, crate::CssColor::rgb(10, 20, 30));
+        assert_ne!(initial[&s_c].color, crate::CssColor::rgb(30, 40, 50));
+
+        doc.set_attribute(lead_a, "class", "marked");
+        doc.set_attribute(after_b, "class", "late");
+        assert!(
+            cache.node_style_stale(&doc, s_a, &state),
+            "`+`/`~` LHS mutation on the pruned sibling must mark the SVG stale"
+        );
+        assert!(
+            cache.node_style_stale(&doc, s_b, &state),
+            "`:has(~ ...)` mutation on the following pruned sibling must mark the SVG stale"
+        );
+        let after_classes = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &after_classes,
+            "subsequent/has class mutation",
+        );
+        assert_eq!(after_classes[&s_a].color, crate::CssColor::rgb(200, 5, 5));
+        assert_eq!(after_classes[&s_b].color, crate::CssColor::rgb(10, 20, 30));
+        assert_eq!(cache.nodes.entries.len(), after_classes.len());
+
+        // Emptying the pruned span's text changes `:empty`, which is part of
+        // the `+` left-hand compound; the subtree stamp catches it.
+        doc.set_text_content(lead_c, "");
+        let after_text = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &after_text,
+            "pruned sibling text emptying",
+        );
+        assert_eq!(
+            after_text[&s_c].color,
+            crate::CssColor::rgb(30, 40, 50),
+            "emptying the pruned span must activate span:empty + svg"
+        );
+        assert_eq!(cache.nodes.entries.len(), after_text.len());
     }
 
     #[test]

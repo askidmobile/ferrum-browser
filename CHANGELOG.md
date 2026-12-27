@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### Исправление: мутации обрезанных сиблингов скрытых SVG-контейнеров (T-028)
+
+- `crates/ferrum_css/src/style/reuse.rs`: рядом с полным списком `Entry::hidden_children` добавлены снимки `hidden_attr_stamps` (`ElementData`, `State`, `subtree_mutation`) для обычных (pruned) детей скрытого `display:none` контейнера. При изменении атрибута, класса, `style` или текста внутри такого сиблинга `prepare` инвалидирует скрытый контейнер и его удержанные SVG-пути, если активны селекторы `+`/`~`/`:has()` (по старой и новой классификации `SiblingIndex`); позиционные псевдоклассы не зависят от атрибутов. Раньше мутация pruned-ребёнка не доходила до `Entry` и оставляла SVG-пути со старым стилем (сценарий `.active + svg`), теперь результат совпадает с полной каскадой.
+- Тесты: `hidden_svg_container_tracks_pruned_sibling_class_changes`, `hidden_svg_container_tracks_pruned_sibling_style_attribute_changes`, `hidden_svg_container_tracks_pruned_sibling_subsequent_and_has` (включая `:has(~ ...)` и `:empty` через текстовый узел); существующие `hidden_svg_container_tracks_ordinary_sibling_insertions`, `hidden_svg_container_tracks_child_removals`, `hidden_no_svg_container_rescans_after_svg_insertion`, `inherited_positional_custom_property_invalidates_consumers` сохраняют поведение. Прогон: результаты координатора.
+
 ### Сохранение компактных массивов и троттлинг учёта кучи JS (T-026)
 
 - `crates/ferrum_js/src/vm/array.rs`, `value/array.rs`, `vm/numeric_loop/compiler.rs`: `pop`, `splice`, `shift`/`unshift`, `fill` и дозапись numeric-loop сохраняют компактный `ArrayPayload` (`Inline0..4`/`Numbers`), когда результат остаётся плотным числовым; при дырках, нечисловых вставках, собственных свойствах/дескрипторах, Proxy, перехвате индексов прототипом или sealed/frozen срабатывает прежний общий путь. `fill` списывает `step_budget` пропорционально числу записываемых элементов на всех быстрых путях; `splice_dense` использует checked-арифметику. Публичный API `ArrayPayload::{filled_number, compact_numeric, splice_dense}` сужен до `pub(crate)`.
