@@ -2,6 +2,7 @@
 //! Promises / `async`-`await`, HTML5 Canvas 2D, WebGL 1/2, and WebAssembly APIs.
 
 pub mod ast;
+pub mod ast_wire;
 mod fastnum;
 mod interrupt;
 mod workers;
