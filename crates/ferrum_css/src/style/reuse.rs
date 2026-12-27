@@ -1204,17 +1204,38 @@ impl StyleCache {
     /// sibling combinator or positional invalidation, or relational `:has()`
     /// dependencies. Mirrors the cache's invalidation rules by inspecting
     /// cached entries and mutation stamps without running a cascade pass.
-    pub fn node_style_stale(&self, doc: &Document, id: NodeId) -> bool {
+    ///
+    /// Cost is O(depth) plus the node's child list in the common case, without
+    /// early `root_stamp` exits (so unmarked in-place state writes and very
+    /// deep mutations are still observed). `InteractionLookup` state probes can
+    /// walk ancestor chains per ancestor (worst-case O(depth²)); relational
+    /// evaluation (`STALE_RELATION_EVAL_LIMIT`, each call may scan a subtree)
+    /// and preceding-sibling scans (`STALE_SIBLING_SCAN_LIMIT`, counting every
+    /// visited node including text/comments) conservatively report stale once
+    /// their cap is exhausted.
+    pub fn node_style_stale(
+        &self,
+        doc: &Document,
+        id: NodeId,
+        interaction: &InteractionState,
+    ) -> bool {
         if self.doc_epoch != doc.epoch.get()
             || !self.summary_valid
             || self.nodes.entries.is_empty()
         {
             return true;
         }
-        let Some(interaction) = self.last_interaction.as_ref() else {
+        if !self.interaction_matches(interaction)
+            || self.last_fullscreen.as_deref() != Some(doc.fullscreen.as_slice())
+            || self.last_modal_dialogs.as_deref() != Some(doc.modal_dialogs.as_slice())
+            || !self.dirty_containers.is_empty()
+        {
+            // Interaction (`:focus`, `:hover`, `:active`), top-layer state or
+            // pending container measurements changed after the cached pass.
             return true;
-        };
-        let (within, active_chain) = interaction_sets(doc, interaction);
+        }
+        let lookup = InteractionLookup::new(doc, interaction);
+        let mut relation_budget = STALE_RELATION_EVAL_LIMIT;
         let mut node = id;
         loop {
             let Some(entry) = self.nodes.entries.get(&node) else {
@@ -1227,27 +1248,29 @@ impl StyleCache {
                 return true;
             };
             if self.index.relational.len() > MAX_RELATIONAL {
+                // Overflowing relation lists are handled by a full pass and
+                // must not be evaluated here; report stale conservatively.
                 return true;
             }
+            let subtree_unchanged =
+                doc.subtree_mutation(node) == entry.stamp && entry.element.ptr_eq(el);
             if !self.index.relational.is_empty()
-                && Relation::evaluate(&self.index.relational, doc, node, interaction)
-                    != entry.relations
+                && (!subtree_unchanged || self.relational_crosses_siblings())
+                && self.relation_eval_changed(doc, node, entry, &lookup, &mut relation_budget)
             {
                 // A `:has()` match on this node or an ancestor can flip after a
                 // descendant or following-sibling mutation.
                 return true;
             }
-            if self.entry_changed(doc, node, el, entry, interaction, &within, &active_chain) {
+            if self.entry_changed(doc, node, el, entry, &lookup) {
                 return true;
             }
-            if self.relational_crosses_siblings()
-                && doc.subtree_mutation(node) != entry.stamp
-            {
+            if self.relational_crosses_siblings() && !subtree_unchanged {
                 // Sibling-crossing `:has()` can depend on a following sibling
                 // that mutated without touching this subtree.
                 return true;
             }
-            if self.preceding_siblings_restyle(doc, node, interaction, &within, &active_chain) {
+            if self.preceding_siblings_restyle(doc, node, &lookup, &mut relation_budget) {
                 return true;
             }
             match flat_parent(doc, node) {
@@ -1255,6 +1278,25 @@ impl StyleCache {
                 _ => return false,
             }
         }
+    }
+
+    /// Evaluates `:has()` relation bits for `node`, consuming one unit of the
+    /// per-probe budget. Returns true when the bits changed or the budget is
+    /// exhausted (conservatively stale).
+    fn relation_eval_changed(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        entry: &Entry,
+        lookup: &InteractionLookup<'_>,
+        budget: &mut usize,
+    ) -> bool {
+        let Some(remaining) = budget.checked_sub(1) else {
+            return true;
+        };
+        *budget = remaining;
+        Relation::evaluate(&self.index.relational, doc, node, lookup.interaction)
+            != entry.relations
     }
 
     /// Compares a cached entry with the live element: own attributes/style,
@@ -1267,19 +1309,28 @@ impl StyleCache {
         node: NodeId,
         el: &ElementData,
         entry: &Entry,
-        interaction: &InteractionState,
-        within: &HashSet<NodeId>,
-        active_chain: &HashSet<NodeId>,
+        lookup: &InteractionLookup<'_>,
     ) -> bool {
         if positional_inline_style(el) {
-            return true;
+            // Inline `sibling-index()` / `sibling-count()` only changes when
+            // the sibling list changes, which stamps the parent's subtree.
+            let parent_changed = flat_parent(doc, node).is_none_or(|parent| {
+                self.nodes.entries.get(&parent).is_none_or(|pe| {
+                    doc.as_element(parent).is_none_or(|pel| {
+                        doc.subtree_mutation(parent) != pe.stamp || !pe.element.ptr_eq(pel)
+                    })
+                })
+            });
+            if parent_changed {
+                return true;
+            }
         }
         if doc.subtree_mutation(node) == entry.stamp && entry.element.ptr_eq(el) {
             // No mutation reached this subtree and the element data still
             // shares the cached allocation.
             return false;
         }
-        let state = element_state(doc, node, el, interaction, within, active_chain);
+        let state = element_state(doc, node, el, lookup);
         if entry.state != state {
             return true;
         }
@@ -1314,13 +1365,15 @@ impl StyleCache {
     /// Checks preceding siblings of `node` for mutations that can affect it
     /// through `+` / `~` combinators or relational selectors. Positional list
     /// changes are caught by comparing the parent's cached child list.
+    /// When only unchained `+` rules exist the nearest preceding element
+    /// sibling is the only possible source; longer `~`/chained scans are
+    /// capped and conservatively report stale.
     fn preceding_siblings_restyle(
         &self,
         doc: &Document,
         node: NodeId,
-        interaction: &InteractionState,
-        within: &HashSet<NodeId>,
-        active_chain: &HashSet<NodeId>,
+        lookup: &InteractionLookup<'_>,
+        relation_budget: &mut usize,
     ) -> bool {
         if self.index.relational.len() > MAX_RELATIONAL {
             return true;
@@ -1341,9 +1394,21 @@ impl StyleCache {
             return true;
         }
         let sibling_relations = self.relational_crosses_siblings();
+        // Chained `+` and `~` rules can be affected by any earlier sibling;
+        // plain `+` rules only inspect the nearest preceding element sibling.
+        let scan_all = sibling_relations
+            || self.siblings.all_subsequent
+            || !self.siblings.subsequent_lhs.is_empty();
+        let mut inspected = 0usize;
         let mut sibling = doc.nodes[node.0].prev_sibling;
         while let Some(id) = sibling {
             sibling = doc.nodes[id.0].prev_sibling;
+            // Count every visited sibling node (including text/comment nodes)
+            // so long non-element runs cannot evade the scan cap.
+            inspected += 1;
+            if inspected > STALE_SIBLING_SCAN_LIMIT {
+                return true;
+            }
             let Some(el) = doc.as_element(id) else {
                 continue;
             };
@@ -1354,16 +1419,17 @@ impl StyleCache {
                 && entry.element.ptr_eq(el);
             if unchanged {
                 if sibling_relations
-                    && Relation::evaluate(&self.index.relational, doc, id, interaction)
-                        != entry.relations
+                    && self.relation_eval_changed(doc, id, entry, lookup, relation_budget)
                 {
                     return true;
+                }
+                if !scan_all {
+                    break;
                 }
                 continue;
             }
             if !self.index.relational.is_empty()
-                && Relation::evaluate(&self.index.relational, doc, id, interaction)
-                    != entry.relations
+                && self.relation_eval_changed(doc, id, entry, lookup, relation_budget)
             {
                 return true;
             }
@@ -1374,10 +1440,16 @@ impl StyleCache {
                 | entry.sibling_mask
                 | self.siblings.classify(el);
             if mask == 0 {
+                if !scan_all {
+                    break;
+                }
                 continue;
             }
-            if self.entry_changed(doc, id, el, entry, interaction, within, active_chain) {
+            if self.entry_changed(doc, id, el, entry, lookup) {
                 return true;
+            }
+            if !scan_all {
+                break;
             }
         }
         false
@@ -1396,6 +1468,45 @@ impl StyleCache {
     pub fn last_recomputed(&self) -> usize { self.last_recomputed }
     pub fn line_height_epoch(&self) -> Option<u64> { self.line_height_epoch }
     pub fn fresh_nodes(&self) -> &[NodeId] { &self.last_fresh }
+
+    /// True when the last cascade was computed for this interaction state.
+    /// Hovered nodes are ignored when the stylesheet set has no `:hover` rules
+    /// (the pointer still tracks them for future state, without invalidating
+    /// style reads on every mouse move).
+    pub fn interaction_matches(&self, interaction: &InteractionState) -> bool {
+        let Some(last) = self.last_interaction.as_ref() else {
+            return false;
+        };
+        last.focused == interaction.focused
+            && last.active == interaction.active
+            && last.visited_hrefs == interaction.visited_hrefs
+            && (last.hovered == interaction.hovered || !self.hover.any_hover)
+    }
+
+    /// Records that a localized hover update was successfully applied to the
+    /// published snapshots (paint/layer-only). Keeps `last_interaction` and
+    /// `root_stamp` aligned with the entries without marking `summary_valid`
+    /// (the localized pass does not rebuild aggregate summary counters).
+    pub fn note_hover_committed(&mut self, doc: &Document, interaction: &InteractionState) {
+        self.last_interaction = Some(interaction.clone());
+        self.last_fullscreen = Some(doc.fullscreen.clone());
+        self.last_modal_dialogs = Some(doc.modal_dialogs.clone());
+        self.root_stamp = doc.subtree_mutation(doc.root());
+    }
+
+    /// O(1) probe for an unmarked in-place `ElementData` change or a stamped
+    /// mutation on `id`: the cache entry no longer shares the live element Arc
+    /// or its subtree stamp. Callers must not take a bare generation-equality
+    /// shortcut when this is true.
+    pub fn node_entry_detached(&self, doc: &Document, id: NodeId) -> bool {
+        let Some(entry) = self.nodes.entries.get(&id) else {
+            return false;
+        };
+        let Some(el) = doc.as_element(id) else {
+            return false;
+        };
+        doc.subtree_mutation(id) != entry.stamp || !entry.element.ptr_eq(el)
+    }
 
     /// Records line heights resolved from `fonts` (epoch) back into the
     /// persistent pure-cascade snapshot and cached entries.
@@ -2128,9 +2239,13 @@ impl StyleCache {
                 &parent_new_custom,
                 depth,
                 item,
+                item,
+                inlinify,
                 inlinify,
                 anc_filter,
                 &incoming,
+                false,
+                false,
                 false,
                 false,
                 &mut root_font_size,
@@ -2706,7 +2821,12 @@ impl StyleCache {
             }
         }
         // Hover recomputed nodes bypassed `compute`; drop the persistent pure
-        // map so the next full pass rebuilds a consistent base.
+        // map so the next full pass rebuilds consistent summary counters.
+        // `last_interaction`/`root_stamp` are updated only by
+        // `note_hover_committed` once the caller confirms the delta is
+        // paint/layer-only and the published snapshot was patched; a
+        // layout-affecting hover keeps them stale so geometry reads cannot
+        // early-return a stale layout.
         self.summary_valid = false;
         self.line_height_epoch = None;
         self.last_fresh.clear();
@@ -2985,13 +3105,22 @@ fn has_styled_child(doc: &Document, node: NodeId, styles: &HashMap<NodeId, Compu
     false
 }
 
+/// Maximum number of `Relation::evaluate` calls per `node_style_stale` probe.
+/// Each call may scan a subtree for `:root:has(...)` relations whose anchor
+/// bloom mask is empty; exhausting the budget conservatively reports stale.
+const STALE_RELATION_EVAL_LIMIT: usize = 16;
+/// Maximum preceding siblings visited per ancestor by a staleness probe.
+/// Every visited sibling node (including text/comment nodes) counts. Longer
+/// scans conservatively report stale instead of walking an unbounded list.
+const STALE_SIBLING_SCAN_LIMIT: usize = 256;
+
 /// Inline `sibling-index()` / `sibling-count()` values resolve from the live
 /// sibling index even when the element's own attributes are unchanged, so such
 /// elements must recompute on every reuse pass.
 fn positional_inline_style(el: &ElementData) -> bool {
-    let positional = |s: &str| {
-        contains_ascii_ci(s, "sibling-index") || contains_ascii_ci(s, "sibling-count")
-    };
+    const INDEX: &str = "sibling-index";
+    const COUNT: &str = "sibling-count";
+    let positional = |s: &str| contains_ascii_ci(s, INDEX) || contains_ascii_ci(s, COUNT);
     if el
         .cssom_style
         .as_ref()
@@ -3097,7 +3226,7 @@ impl Elements {
         let within: HashSet<_> = interaction
             .focused
             .into_iter()
-            .flat_map(|id| doc.ancestors(id))
+            .flat_map(|id| std::iter::once(id).chain(doc.ancestors(id)))
             .collect();
         let active_chain: HashSet<_> = interaction
             .active
@@ -3233,7 +3362,7 @@ impl Elements {
         let within: HashSet<_> = interaction
             .focused
             .into_iter()
-            .flat_map(|id| doc.ancestors(id))
+            .flat_map(|id| std::iter::once(id).chain(doc.ancestors(id)))
             .collect();
         let active_chain: HashSet<_> = interaction
             .active
@@ -3753,30 +3882,83 @@ enum Detection {
     },
 }
 
-fn interaction_sets(
-    doc: &Document,
-    interaction: &InteractionState,
-) -> (HashSet<NodeId>, HashSet<NodeId>) {
-    let within: HashSet<_> = interaction
-        .focused
-        .into_iter()
-        .flat_map(|id| doc.ancestors(id))
-        .collect();
-    let active_chain: HashSet<_> = interaction
-        .active
-        .into_iter()
-        .flat_map(|id| std::iter::once(id).chain(doc.event_path(id, true)))
-        .collect();
-    (within, active_chain)
+/// Allocation-free membership probes for the derived interaction sets used by
+/// [`element_state`] (`:focus-within` ancestors and the composed `:active`
+/// chain). Mirrors selector matching semantics without building HashSets on
+/// every staleness probe or attribute-change detection.
+struct InteractionLookup<'a> {
+    doc: &'a Document,
+    interaction: &'a InteractionState,
+}
+
+impl<'a> InteractionLookup<'a> {
+    fn new(doc: &'a Document, interaction: &'a InteractionState) -> Self {
+        Self { doc, interaction }
+    }
+
+    fn within(&self, node: NodeId) -> bool {
+        let Some(focused) = self.interaction.focused else {
+            return false;
+        };
+        if focused == node {
+            return true;
+        }
+        // Match `PseudoClass::FocusWithin`: walk the raw parent chain without
+        // an arbitrary 512-hop cutoff (bounded by the arena like the selector).
+        let mut cur = self.doc.nodes.get(focused.0).and_then(|n| n.parent);
+        let mut steps = 0usize;
+        let limit = self.doc.nodes.len();
+        while let Some(id) = cur {
+            if id == node {
+                return true;
+            }
+            steps += 1;
+            if steps > limit {
+                return false;
+            }
+            cur = self.doc.nodes.get(id.0).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    fn active(&self, node: NodeId) -> bool {
+        let Some(active) = self.interaction.active else {
+            return false;
+        };
+        if active == node {
+            return true;
+        }
+        // Match selector `:active` (`is_active_or_ancestor`): same
+        // slot/parent/shadow chain and arena-sized hop guard.
+        let mut cur = active;
+        let mut steps = 0usize;
+        let limit = self.doc.nodes.len();
+        loop {
+            let next = self
+                .doc
+                .assigned_slot(cur)
+                .or_else(|| self.doc.nodes.get(cur.0).and_then(|n| n.parent))
+                .or_else(|| self.doc.shadow(cur).map(|root| root.host));
+            let Some(next) = next else {
+                return false;
+            };
+            if next == node {
+                return true;
+            }
+            steps += 1;
+            if steps > limit {
+                return false;
+            }
+            cur = next;
+        }
+    }
 }
 
 fn element_state(
     doc: &Document,
     node: NodeId,
     el: &ElementData,
-    interaction: &InteractionState,
-    within: &HashSet<NodeId>,
-    active_chain: &HashSet<NodeId>,
+    lookup: &InteractionLookup<'_>,
 ) -> State {
     State {
         namespace: el.namespace,
@@ -3788,14 +3970,14 @@ fn element_state(
             el.disabled,
             is_empty_element(doc, node),
             doc.fullscreen.contains(&node),
-            interaction.focused == Some(node),
-            active_chain.contains(&node),
-            interaction.hovered.contains(&node),
-            within.contains(&node),
+            lookup.interaction.focused == Some(node),
+            lookup.active(node),
+            lookup.interaction.hovered.contains(&node),
+            lookup.within(node),
             el.tag_name == "a"
                 && el
                     .get_attr("href")
-                    .is_some_and(|h| interaction.visited_hrefs.contains(h)),
+                    .is_some_and(|h| lookup.interaction.visited_hrefs.contains(h)),
             doc.shadow_root(node).is_some(),
             doc.is_modal_dialog(node),
             doc.is_defined_element(node),
@@ -3851,7 +4033,7 @@ fn detect_attribute_changes(
         // (custom element registration, adopted sheets, ...): not provable.
         return Detection::Unsupported;
     }
-    let (within, active_chain) = interaction_sets(doc, interaction);
+    let lookup = InteractionLookup::new(doc, interaction);
     let mut stack = vec![html];
     let mut visited: Vec<NodeId> = Vec::new();
     let mut changes: Vec<DetectedChange> = Vec::new();
@@ -3890,7 +4072,7 @@ fn detect_attribute_changes(
         if child_index != entry.children.len() {
             return Detection::Unsupported;
         }
-        let state = element_state(doc, node, el, interaction, &within, &active_chain);
+        let state = element_state(doc, node, el, &lookup);
         if entry.state != state || positional_inline_style(el) {
             return Detection::Unsupported;
         }
@@ -4068,6 +4250,7 @@ fn build_subjects(
 ) -> Option<Vec<(CompoundSelector, usize, bool)>> {
     let mut subjects: Vec<(CompoundSelector, usize, bool)> = Vec::new();
     let mut media = HashMap::new();
+    let mut lang_dir_depth: Option<Option<usize>> = None;
     for sheet in sheets {
         for rule in &sheet.rules {
             if let Some(cond) = &rule.media_condition
@@ -4078,16 +4261,23 @@ fn build_subjects(
                 continue;
             }
             for sel in &rule.selectors {
-                if sel.parts.len() < 2 {
+                // The subject compound (the last one) is included: single
+                // compound selectors and pseudo arguments inside it can carry
+                // ancestor dependencies (`:where(.dark *)`) or inherited
+                // attribute dependencies (`:lang()`, `:dir()`) without an
+                // explicit ancestor compound.
+                let Some(last) = sel.parts.last() else {
                     continue;
-                }
-                let last = sel.parts.last()?;
-                let last_comb = sel.combinators.get(sel.parts.len() - 2);
+                };
+                let last_comb = sel.combinators.get(sel.parts.len().saturating_sub(2));
                 let sibling_chain = last_comb.is_some_and(|c| {
                     matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling)
                 });
                 let mut changed_depth: Option<(usize, bool)> = None;
-                for (i, part) in sel.parts[..sel.parts.len() - 1].iter().enumerate() {
+                for (i, part) in sel.parts[..sel.parts.len().saturating_sub(1)]
+                    .iter()
+                    .enumerate()
+                {
                     if let Some(part_depth) =
                         part_match_can_change(part, doc, changed, changed_index, changes)
                     {
@@ -4101,6 +4291,54 @@ fn build_subjects(
                         changed_depth = Some(match changed_depth {
                             Some((d, s)) => (d.min(part_depth), s || sibling),
                             None => (part_depth, sibling),
+                        });
+                    }
+                }
+                let mut needs_lang_dir = false;
+                for (i, part) in sel.parts.iter().enumerate() {
+                    let sibling = sibling_chain
+                        || sel
+                            .combinators
+                            .get(i..sel.parts.len().saturating_sub(1))
+                            .is_some_and(|tail| {
+                                tail.iter().any(|c| {
+                                    matches!(
+                                        c,
+                                        Combinator::NextSibling
+                                            | Combinator::SubsequentSibling
+                                    )
+                                })
+                            });
+                    match nested_pseudo_dependency(
+                        part,
+                        doc,
+                        changed,
+                        changed_index,
+                        changes,
+                        &mut needs_lang_dir,
+                    ) {
+                        Ok(Some(part_depth)) => {
+                            changed_depth = Some(match changed_depth {
+                                Some((d, s)) => (d.min(part_depth), s || sibling),
+                                None => (part_depth, sibling),
+                            });
+                        }
+                        Ok(None) => {}
+                        // Relational selectors are refused by the delta caller;
+                        // bail out conservatively if one is still reachable.
+                        Err(()) => return None,
+                    }
+                }
+                if needs_lang_dir {
+                    // Inherited attribute dependencies (`:lang()`, `:dir()`)
+                    // can flip any descendant; treat them conservatively as
+                    // sibling-affecting so the same depth rule applies.
+                    let depth =
+                        *lang_dir_depth.get_or_insert_with(|| lang_dir_change_depth(doc, changed));
+                    if let Some(part_depth) = depth {
+                        changed_depth = Some(match changed_depth {
+                            Some((d, _)) => (d.min(part_depth), true),
+                            None => (part_depth, true),
                         });
                     }
                 }
@@ -4121,6 +4359,93 @@ fn build_subjects(
         }
     }
     Some(subjects)
+}
+
+/// Depth of the closest changed root whose `lang`/`xml:lang`/`dir` attribute
+/// changed. `:lang()` and `:dir()` walk ancestors, so changing one of these
+/// attributes can flip a descendant's selector match without mutating it.
+fn lang_dir_change_depth(
+    doc: &Document,
+    changed: &[(NodeId, ElementData)],
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (id, old) in changed {
+        let Some(new) = doc.as_element(*id) else {
+            continue;
+        };
+        let attr_changed = |name: &str| old.get_attr(name) != new.get_attr(name);
+        if attr_changed("lang") || attr_changed("xml:lang") || attr_changed("dir") {
+            let depth = chain_len(doc, *id).unwrap_or(0);
+            best = Some(best.map_or(depth, |d| d.min(depth)));
+        }
+    }
+    best
+}
+
+/// Finds ancestor dependencies hidden inside functional pseudo-classes of
+/// `part`. Inner complex selectors (`:is`, `:where`, `:not`, ...) contribute
+/// their non-subject compounds as ordinary ancestor dependencies
+/// (`:where(.dark *)`), then recurse into nested pseudo-classes. `:lang()` /
+/// `:dir()` anywhere mark `needs_lang_dir`. `:has()` returns `Err` so the
+/// caller falls back to the full cascade.
+///
+/// Sibling combinators inside nested selectors (`.card:is(.hot + .card)`,
+/// `.card:where(.hot ~ .card) .leaf`, `:not(.a + .b)`) are intentionally not
+/// encoded here: `SiblingIndex::visit_complex` recurses into the same pseudo
+/// lists and records their left-hand compounds, so `detect_attribute_changes`
+/// marks the following siblings as forced roots (`is_changed_root` in
+/// `variable_delta_visit`). For descendant subjects the depth comparison still
+/// fires because the subject is deeper than the changed sibling.
+fn nested_pseudo_dependency(
+    part: &CompoundSelector,
+    doc: &Document,
+    changed: &[(NodeId, ElementData)],
+    changed_index: &HashMap<NodeId, usize>,
+    changes: &ChangedParts,
+    needs_lang_dir: &mut bool,
+) -> Result<Option<usize>, ()> {
+    let mut best: Option<usize> = None;
+    for pseudo in &part.pseudos {
+        match pseudo {
+            PseudoClass::Lang(_) | PseudoClass::Dir(_) => *needs_lang_dir = true,
+            PseudoClass::Is(list)
+            | PseudoClass::Where(list)
+            | PseudoClass::Not(list)
+            | PseudoClass::Host(list)
+            | PseudoClass::HostContext(list)
+            | PseudoClass::Slotted(list) => {
+                for inner in list {
+                    let subject_at = inner.parts.len().saturating_sub(1);
+                    for (index, inner_part) in inner.parts.iter().enumerate() {
+                        if index < subject_at
+                            && let Some(depth) = part_match_can_change(
+                                inner_part,
+                                doc,
+                                changed,
+                                changed_index,
+                                changes,
+                            )
+                        {
+                            best = Some(best.map_or(depth, |d| d.min(depth)));
+                        }
+                        if let Some(depth) = nested_pseudo_dependency(
+                            inner_part,
+                            doc,
+                            changed,
+                            changed_index,
+                            changes,
+                            needs_lang_dir,
+                        )? {
+                            best = Some(best.map_or(depth, |d| d.min(depth)));
+                        }
+                    }
+                }
+            }
+            PseudoClass::Has(_) => return Err(()),
+            _ => {}
+        }
+    }
+    Ok(best)
 }
 
 #[derive(Default, Clone)]
@@ -4445,12 +4770,16 @@ fn variable_delta_visit<'b>(
     parent_old_custom: &CustomProperties,
     parent_new_custom: &CustomProperties,
     depth: usize,
+    old_item: bool,
     item: bool,
+    old_inlinify: bool,
     inlinify: bool,
     filter_parent: Filter,
     incoming: &VarDeltaNames,
     parent_inherited_changed: bool,
     parent_only_color: bool,
+    parent_style_changed: bool,
+    root_font_changed: bool,
     root_font_size: &mut f32,
     index: &'b RuleIndex,
     viewport: MediaViewport,
@@ -4477,6 +4806,12 @@ fn variable_delta_visit<'b>(
         return None;
     }
     let is_changed_root = changed_index.contains_key(&node) || forced.contains(&node);
+    let is_root_html = node == doc.document_element().unwrap_or(node);
+    // The element's parent gained/lost flex/grid/contents/ruby blockification
+    // context since the cached pass: `adjust_box` can change `display` even
+    // though the element's own declarations are identical.
+    let box_context_changed = old_item != item || old_inlinify != inlinify;
+    let parent_dependent_changed = parent_style_changed && old_style.parent_dependent;
     let local_custom = old_style.custom_props != *parent_old_custom;
     let deps_hit = incoming.hits(old_style.var_deps.as_deref());
     let subject_hit = subjects.iter().any(|(part, ancestor_depth, sibling)| {
@@ -4495,6 +4830,8 @@ fn variable_delta_visit<'b>(
             || deps_hit
             || subject_hit
             || (local_custom && !incoming.names.is_empty())
+            || root_font_changed
+            || parent_dependent_changed
             || !entry.children.is_empty()
             || (parent_inherited_changed
                 && !(parent_only_color
@@ -4527,7 +4864,10 @@ fn variable_delta_visit<'b>(
     let forced_recompute = is_changed_root
         || deps_hit
         || subject_hit
-        || (local_custom && !incoming.names.is_empty());
+        || (local_custom && !incoming.names.is_empty())
+        || box_context_changed
+        || root_font_changed
+        || parent_dependent_changed;
     // Descendants that only inherit a changed `color` and have no own color
     // declaration (or variable dependency / selector change) can patch the
     // inherited color in place instead of running the full cascade for the node.
@@ -4560,7 +4900,7 @@ fn variable_delta_visit<'b>(
             node,
             parent_style,
             root_font_size,
-            node == doc.document_element().unwrap_or(node),
+            is_root_html,
             index,
             viewport,
             interaction,
@@ -4572,7 +4912,7 @@ fn variable_delta_visit<'b>(
         adjust_box(
             doc,
             node,
-            node == doc.document_element().unwrap_or(node),
+            is_root_html,
             item,
             inlinify,
             viewport,
@@ -4618,8 +4958,20 @@ fn variable_delta_visit<'b>(
         diff_custom_props(&old_style.custom_props, &new_style.custom_props)
     };
     let inherited_changed = inherited_props_differ(&old_style, &new_style);
+    let style_changed = !old_style.same_data(&new_style);
+    let next_root_font_changed = root_font_changed
+        || (is_root_html && old_style.font_size != new_style.font_size);
     let outgoing_only_color = inherited_changed
         && super::inherited_only_color_diff(&old_style, &new_style);
+    // Outgoing box/inlinification context for children, old and new. A
+    // parent turning into flex/grid/contents (or ruby) blockifies or inlinifies
+    // otherwise unchanged children.
+    let old_next_item = matches!(
+        old_style.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    ) || (old_item && old_style.display == Display::Contents);
+    let old_next_inlinify = old_style.display.is_ruby_container()
+        || (old_inlinify && matches!(old_style.display, Display::Contents | Display::Inline));
     let next_item = matches!(
         new_style.display,
         Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
@@ -4673,6 +5025,7 @@ fn variable_delta_visit<'b>(
                         let mut b_cand_buf: Vec<&IndexedRule> = Vec::with_capacity(64);
                         let mut b_budget = DeltaBudget::new(bin_weight);
                         let mut b_root_font = branch_root_font;
+                        let b_root_font_changed = next_root_font_changed;
                         for &child in bin {
                             let child_entry = entries.entries.get(&child)?;
                             if child_entry.never_reuse || child_entry.style.is_none() {
@@ -4685,12 +5038,16 @@ fn variable_delta_visit<'b>(
                                 &old_custom_for_children,
                                 &new_custom_for_children,
                                 depth + 1,
+                                old_next_item,
                                 next_item,
+                                old_next_inlinify,
                                 next_inlinify,
                                 filter,
                                 &outgoing,
                                 inherited_changed,
                                 outgoing_only_color,
+                                style_changed,
+                                b_root_font_changed,
                                 &mut b_root_font,
                                 index,
                                 viewport,
@@ -4789,12 +5146,16 @@ fn variable_delta_visit<'b>(
             &old_custom_for_children,
             &new_custom_for_children,
             depth + 1,
+            old_next_item,
             next_item,
+            old_next_inlinify,
             next_inlinify,
             filter,
             &outgoing,
             inherited_changed,
             outgoing_only_color,
+            style_changed,
+            next_root_font_changed,
             root_font_size,
             index,
             viewport,
@@ -8589,5 +8950,597 @@ mod tests {
             "retained SVG path must drop :nth-child(2) after the ordinary sibling is removed"
         );
         assert_eq!(cache.nodes.entries.len(), removed.len());
+    }
+
+    #[test]
+    fn incremental_delta_tracks_subject_pseudo_and_lang_dir_dependencies() {
+        let mut html = String::from(
+            "<!doctype html><html><body>\
+             <div class='card' id='c0'><p id='p0'>x</p></div>",
+        );
+        for i in 1..120 {
+            html.push_str(&format!("<div class='card' id='c{i}'><p id='p{i}'>x</p></div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            ".card:where(.dark, .dark *) { background-color: rgb(10, 20, 30); } \
+             .card { color: rgb(1, 2, 3); } \
+             p:lang(ru) { color: rgb(200, 10, 20); } \
+             p:dir(rtl) { font-weight: 800; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let html_id = doc.document_element().unwrap();
+        let c0 = doc.get_element_by_id("c0").unwrap();
+        let p0 = doc.get_element_by_id("p0").unwrap();
+
+        // The ancestor dependency lives inside the subject's `:where()`;
+        // toggling `html.dark` must recolor every `.card`.
+        doc.set_attribute(html_id, "class", "dark");
+        let dark = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &dark, "nested :where ancestor dependency");
+        assert_eq!(dark[&c0].background_color, crate::CssColor::rgb(10, 20, 30));
+        assert!(
+            cache.last_recomputed() * 3 < dark.len() * 2,
+            "nested :where subject update must stay localized ({} of {})",
+            cache.last_recomputed(),
+            dark.len()
+        );
+
+        doc.remove_attribute(html_id, "class");
+        let light = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &light, "nested :where removal");
+        assert_ne!(light[&c0].background_color, crate::CssColor::rgb(10, 20, 30));
+
+        // `:lang()` / `:dir()` read inherited attributes from ancestors.
+        doc.set_attribute(html_id, "lang", "ru");
+        let ru = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &ru, "lang ancestor selector");
+        assert_eq!(ru[&p0].color, crate::CssColor::rgb(200, 10, 20));
+
+        doc.set_attribute(html_id, "dir", "rtl");
+        let rtl = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &rtl, "dir ancestor selector");
+        assert_eq!(rtl[&p0].font_weight, 800);
+
+        doc.remove_attribute(html_id, "lang");
+        doc.remove_attribute(html_id, "dir");
+        let cleared = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &cleared, "lang/dir removal");
+        assert_ne!(cleared[&p0].font_weight, 800);
+    }
+
+    #[test]
+    fn incremental_delta_propagates_parent_box_context_inherit_and_rem() {
+        let mut html = String::from(
+            "<!doctype html><html><body>\
+             <div id='row' class='box'><span id='item' class='item'>a</span></div>\
+             <div id='paint' class='fill'><span id='ci' class='child-inherit'>b</span></div>\
+             <div id='fixed' class='fixed'><span id='rem' class='rem'>c</span></div>",
+        );
+        for i in 0..300 {
+            html.push_str(&format!("<div id='f{i}'>f{i}</div>"));
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(
+            "head { display: block; } \
+             .box { display: block; } \
+             .row { display: flex; } \
+             .item { display: inline; } \
+             .fill { background-color: rgb(1, 2, 3); } \
+             .hot { background-color: rgb(9, 8, 7); } \
+             .child-inherit { background-color: inherit; } \
+             .fixed { font-size: 12px; } \
+             .rem { width: 2rem; height: 1rem; } \
+             html.big { font-size: 20px; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        let html_id = doc.document_element().unwrap();
+        let row = doc.get_element_by_id("row").unwrap();
+        let item = doc.get_element_by_id("item").unwrap();
+        let paint = doc.get_element_by_id("paint").unwrap();
+        let ci = doc.get_element_by_id("ci").unwrap();
+        let rem = doc.get_element_by_id("rem").unwrap();
+        assert_eq!(initial[&item].display, Display::Inline);
+        assert_eq!(
+            initial[&ci].background_color,
+            crate::CssColor::rgb(1, 2, 3)
+        );
+        assert_eq!(initial[&rem].width, LengthVal::Px(32.0));
+
+        // Blockification: the parent becoming a flex container turns the
+        // otherwise unchanged `display: inline` span into a block box.
+        doc.set_attribute(row, "class", "box row");
+        let flexed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &flexed, "flex blockification");
+        assert_eq!(flexed[&row].display, Display::Flex);
+        assert_eq!(flexed[&item].display, Display::Block);
+        assert!(
+            cache.last_recomputed() < flexed.len() / 2,
+            "blockification delta must not recompute unrelated fillers ({} of {})",
+            cache.last_recomputed(),
+            flexed.len()
+        );
+
+        // Explicit `inherit` of a non-inherited property follows parent value
+        // changes even when every inherited property stays equal.
+        doc.set_attribute(paint, "class", "fill hot");
+        let inherited = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &inherited, "explicit background-color inherit");
+        assert_eq!(
+            inherited[&ci].background_color,
+            crate::CssColor::rgb(9, 8, 7)
+        );
+        assert!(
+            cache.last_recomputed() < inherited.len() / 2,
+            "explicit inherit delta must stay localized ({} of {})",
+            cache.last_recomputed(),
+            inherited.len()
+        );
+
+        // Root font-size changes alter `rem` values even below an element
+        // with a fixed font-size (no inherited property changes there).
+        doc.set_attribute(html_id, "class", "big");
+        let remmed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &remmed, "rem after root font-size change");
+        assert_eq!(remmed[&rem].width, LengthVal::Px(40.0));
+        assert_eq!(remmed[&rem].height, LengthVal::Px(20.0));
+    }
+
+    #[test]
+    fn incremental_delta_matches_full_cascade_for_random_attribute_toggles() {
+        let html = r#"<!doctype html><html><body>
+            <div id='root' class='card a'>
+              <span id='s0' class='item target'>t0</span>
+              <p id='p0' class='note'>p0</p>
+              <div id='wrap' class='card b'><span id='leaf' class='leaf'>l</span></div>
+              <div id='row' class='box'><span id='s1' class='item'>s1</span><span id='s2' class='item'>s2</span></div>
+              <div id='contentsbox' class='box'><span id='contentschild' class='item'>cc</span></div>
+              <div id='tbl' class='tbl'><div class='tr'><span class='item'>t</span></div></div>
+              <div id='rubybox' class='box'><span id='rubychild' class='item'>ru</span></div>
+              <div id='paint' class='fill'><span id='inh' class='child-inherit'>i</span><span id='allinh' class='all-inherit'>a</span></div>
+              <div id='fixed' class='fixed'><span id='rem' class='rem'>r</span></div>
+              <div id='x' class='x'>x</div>
+              <div id='y' class='y'>y<span id='z' class='z'>z</span></div>
+              <div id='badge' class='badge' data-on>badge</div>
+              <div id='special' class='special'>s</div>
+            </div></body></html>"#;
+        let sheet = Rc::new(parse_stylesheet(
+            "head { display: block; } \
+             :root { --ink: rgb(1, 2, 3); --pad: 4px; } \
+             html.dark { --ink: rgb(240, 240, 240); --pad: 8px; } \
+             html.big { font-size: 20px; } \
+             body { color: var(--ink); } \
+             .card:where(.dark, .dark *) { background-color: rgb(10, 20, 30); } \
+             .card { color: var(--ink); padding: var(--pad); } \
+             .card::before { content: 'x'; background-color: inherit; } \
+             p:lang(ru) { color: rgb(200, 10, 20); } \
+             p:dir(rtl) { font-weight: 800; } \
+             .box { display: block; } \
+             .row { display: flex; } \
+             .contents { display: contents; } \
+             .tbl { display: table; } \
+             .tr { display: table-row; } \
+             .ruby { display: ruby; } \
+             .item { display: inline; } \
+             .fill { background-color: rgb(1, 2, 3); } \
+             .hot { background-color: rgb(9, 8, 7); } \
+             .child-inherit { background-color: inherit; } \
+             .all-inherit { all: inherit; } \
+             .fixed { font-size: 12px; } \
+             .rem { width: 2rem; height: 1rem; } \
+             .follow { color: inherit; } \
+             .x + .y { border-top: 3px solid rgb(4, 5, 6); } \
+             .x ~ .y .z { width: 33px; } \
+             [data-on] .badge { font-weight: 700; } \
+             [data-flag='yes'] { color: rgb(7, 8, 9); } \
+             #special { color: rgb(11, 12, 13); } \
+             :is(.a, .b .c) .leaf { padding-left: 7px; } \
+             .note { height: 3px; width: 5px; } \
+             .note:not(.off) { height: 17px; } \
+             .note:not(.dark *) { width: 21px; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let classes = [
+            "dark", "big", "a", "b", "c", "off", "row", "flex", "fill", "hot", "x", "y",
+            "item", "target", "box", "card", "note", "special", "leaf", "badge", "follow",
+            "child-inherit", "all-inherit", "contents", "tbl", "ruby",
+        ];
+        let seeds = [0x2545_f491_4f6c_dd1d_u64, 0x9e37_79b9_7f4a_7c15, 0x1234_5678_9abc_def0];
+        let mut delta_steps = 0usize;
+        let mut total_steps = 0usize;
+        for (seed_index, mut seed) in seeds.into_iter().enumerate() {
+            let mut doc = parse_html(html);
+            let state = InteractionState::default();
+            let mut cache = StyleCache::default();
+            cache.compute(&doc, &sheets, vp, &state);
+            let html_id = doc.document_element().unwrap();
+            let body = doc.body().unwrap();
+            let ids = [
+                html_id,
+                body,
+                doc.get_element_by_id("root").unwrap(),
+                doc.get_element_by_id("s0").unwrap(),
+                doc.get_element_by_id("p0").unwrap(),
+                doc.get_element_by_id("wrap").unwrap(),
+                doc.get_element_by_id("leaf").unwrap(),
+                doc.get_element_by_id("row").unwrap(),
+                doc.get_element_by_id("s1").unwrap(),
+                doc.get_element_by_id("s2").unwrap(),
+                doc.get_element_by_id("contentsbox").unwrap(),
+                doc.get_element_by_id("contentschild").unwrap(),
+                doc.get_element_by_id("tbl").unwrap(),
+                doc.get_element_by_id("rubybox").unwrap(),
+                doc.get_element_by_id("rubychild").unwrap(),
+                doc.get_element_by_id("paint").unwrap(),
+                doc.get_element_by_id("inh").unwrap(),
+                doc.get_element_by_id("allinh").unwrap(),
+                doc.get_element_by_id("fixed").unwrap(),
+                doc.get_element_by_id("rem").unwrap(),
+                doc.get_element_by_id("x").unwrap(),
+                doc.get_element_by_id("y").unwrap(),
+                doc.get_element_by_id("z").unwrap(),
+                doc.get_element_by_id("badge").unwrap(),
+                doc.get_element_by_id("special").unwrap(),
+            ];
+            let p0 = doc.get_element_by_id("p0").unwrap();
+            let badge = doc.get_element_by_id("badge").unwrap();
+            let special = doc.get_element_by_id("special").unwrap();
+            let mut next = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as usize
+            };
+            for step in 0..70usize {
+                let node = ids[next() % ids.len()];
+                match next() % 10 {
+                    0..=4 => {
+                        let cls = classes[next() % classes.len()].to_owned();
+                        let mut list: Vec<String> = doc.as_element(node).unwrap().classes.clone();
+                        if let Some(pos) = list.iter().position(|c| c == &cls) {
+                            list.remove(pos);
+                        } else {
+                            list.push(cls);
+                        }
+                        doc.set_attribute(node, "class", &list.join(" "));
+                    }
+                    5 => {
+                        let target = [html_id, body, p0][next() % 3];
+                        let attr = if next() % 2 == 0 { "lang" } else { "xml:lang" };
+                        match next() % 3 {
+                            0 => doc.remove_attribute(target, attr),
+                            n => {
+                                let lang = if n == 1 { "ru" } else { "en" };
+                                doc.set_attribute(target, attr, lang);
+                            }
+                        }
+                    }
+                    6 => {
+                        let target = [html_id, body][next() % 2];
+                        match next() % 3 {
+                            0 => doc.remove_attribute(target, "dir"),
+                            1 => doc.set_attribute(target, "dir", "rtl"),
+                            _ => doc.set_attribute(target, "dir", "ltr"),
+                        }
+                    }
+                    7 => match next() % 4 {
+                        0 => doc.set_attribute(node, "data-on", ""),
+                        1 => doc.remove_attribute(node, "data-on"),
+                        2 => {
+                            let v = if next() % 2 == 0 { "yes" } else { "no" };
+                            doc.set_attribute(node, "data-flag", v);
+                        }
+                        _ => doc.remove_attribute(node, "data-flag"),
+                    },
+                    8 => {
+                        let target = if next() % 2 == 0 { special } else { badge };
+                        match next() % 3 {
+                            0 => doc.remove_attribute(target, "id"),
+                            1 => doc.set_attribute(target, "id", "special"),
+                            _ => doc.set_attribute(target, "id", "badge-id"),
+                        }
+                    }
+                    _ => {
+                        if next() % 2 == 0 {
+                            doc.remove_attribute(node, "style");
+                        } else {
+                            let style = match next() % 6 {
+                                0 => format!(
+                                    "color: rgb({}, {}, {})",
+                                    next() % 256,
+                                    next() % 256,
+                                    next() % 256
+                                ),
+                                1 => String::from("background-color: inherit"),
+                                2 => String::from("background: inherit"),
+                                3 => String::from("color: inherit !important"),
+                                4 => String::from("background-color: var(--missing, inherit)"),
+                                _ => String::from("all: inherit"),
+                            };
+                            doc.set_attribute(node, "style", &style);
+                        }
+                    }
+                }
+                let got = cache.compute(&doc, &sheets, vp, &state);
+                assert_exact(
+                    &doc,
+                    &sheets,
+                    vp,
+                    &state,
+                    &got,
+                    &format!("random attribute toggle seed {seed_index} step {step}"),
+                );
+                if cache.last_recomputed() < got.len() {
+                    delta_steps += 1;
+                }
+                total_steps += 1;
+            }
+        }
+        assert!(
+            delta_steps > 0,
+            "property test must exercise the localized delta at least once ({delta_steps}/{total_steps})"
+        );
+    }
+
+    #[test]
+    fn incremental_delta_lifts_pseudo_parent_dependent_flag() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='parent' class='parent'>\
+               <span id='child' class='child'></span>\
+               <span id='child2' class='child2'></span>\
+             </div></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".parent { background-color: rgb(1, 2, 3); } \
+             .parent.hot { background-color: rgb(9, 8, 7); } \
+             .child::before { content: 'x'; background-color: inherit; } \
+             .child2::before { content: 'y'; all: inherit; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        let parent = doc.get_element_by_id("parent").unwrap();
+        let child = doc.get_element_by_id("child").unwrap();
+        let child2 = doc.get_element_by_id("child2").unwrap();
+        assert!(initial[&child].parent_dependent, "::before inherit must lift parent_dependent");
+        assert!(initial[&child2].parent_dependent, "::before all:inherit must lift parent_dependent");
+
+        doc.set_attribute(parent, "class", "parent hot");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "pseudo inherit parent change");
+        assert!(
+            cache.last_recomputed() >= 3,
+            "parent and both pseudo hosts must recompute when parent changes, got {}",
+            cache.last_recomputed()
+        );
+    }
+
+    #[test]
+    fn incremental_delta_handles_nested_sibling_combinators_and_xml_lang() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='wrap'>\
+               <span id='lead'></span>\
+               <div id='card' class='card'><span id='leaf' class='leaf'>l</span></div>\
+             </div>\
+             <div id='pair'><span id='a'></span><span id='b' class='b'>b</span></div>\
+             <div id='pair2'><span id='attrlead'></span><span id='x' class='x'>x</span></div>\
+             <p id='p1'>one</p><p id='p2'>two</p>\
+             </body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".card:is(.hot + .card) { color: rgb(1, 2, 3); } \
+             .card:where(.hot ~ .card) .leaf { background-color: rgb(4, 5, 6); } \
+             .b:not(.a + .b) { font-weight: 700; } \
+             .x:not([data-hot] + .x) { color: rgb(7, 8, 9); } \
+             p:is(:lang(ru)) { color: rgb(10, 20, 30); } \
+             p:not(:lang(en)) { font-weight: 800; } \
+             p:is(:dir(rtl)) { width: 33px; }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        let html_id = doc.document_element().unwrap();
+        let lead = doc.get_element_by_id("lead").unwrap();
+        let card = doc.get_element_by_id("card").unwrap();
+        let leaf = doc.get_element_by_id("leaf").unwrap();
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let attrlead = doc.get_element_by_id("attrlead").unwrap();
+        let x = doc.get_element_by_id("x").unwrap();
+        let p1 = doc.get_element_by_id("p1").unwrap();
+
+        // Nested `:is(.hot + .card)` / `:where(.hot ~ .card) .leaf`.
+        assert_ne!(initial[&card].color, crate::CssColor::rgb(1, 2, 3));
+        doc.set_attribute(lead, "class", "hot");
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s1, "nested next-sibling :is");
+        assert_eq!(s1[&card].color, crate::CssColor::rgb(1, 2, 3));
+        assert_eq!(s1[&leaf].background_color, crate::CssColor::rgb(4, 5, 6));
+        doc.remove_attribute(lead, "class");
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s2, "nested sibling removal");
+        assert_ne!(s2[&leaf].background_color, crate::CssColor::rgb(4, 5, 6));
+
+        // `:not(.a + .b)` class and attribute variants.
+        assert_eq!(initial[&b].font_weight, 700);
+        doc.set_attribute(a, "class", "a");
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s3, ":not next-sibling class");
+        assert_ne!(s3[&b].font_weight, 700);
+        doc.remove_attribute(a, "class");
+        let s4 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s4, ":not next-sibling class removal");
+        assert_eq!(s4[&b].font_weight, 700);
+
+        assert_eq!(initial[&x].color, crate::CssColor::rgb(7, 8, 9));
+        doc.set_attribute(attrlead, "data-hot", "");
+        let s5 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s5, ":not next-sibling attribute");
+        assert_ne!(s5[&x].color, crate::CssColor::rgb(7, 8, 9));
+        doc.remove_attribute(attrlead, "data-hot");
+        let s6 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s6, ":not next-sibling attribute removal");
+        assert_eq!(s6[&x].color, crate::CssColor::rgb(7, 8, 9));
+
+        // `xml:lang` flowing through nested `:is()` / `:not()`.
+        assert_eq!(initial[&p1].font_weight, 800);
+        doc.set_attribute(html_id, "xml:lang", "en");
+        let s7 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s7, "nested :not(:lang(en)) with xml:lang");
+        assert_ne!(s7[&p1].font_weight, 800);
+        assert_ne!(s7[&p1].color, crate::CssColor::rgb(10, 20, 30));
+        doc.set_attribute(html_id, "xml:lang", "ru");
+        let s8 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s8, "nested :is(:lang(ru)) with xml:lang");
+        assert_eq!(s8[&p1].color, crate::CssColor::rgb(10, 20, 30));
+        assert_eq!(s8[&p1].font_weight, 800);
+        doc.set_attribute(html_id, "dir", "rtl");
+        let s9 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s9, "nested :is(:dir(rtl))");
+        assert_eq!(s9[&p1].width, LengthVal::Px(33.0));
+        doc.remove_attribute(html_id, "xml:lang");
+        doc.remove_attribute(html_id, "dir");
+        let s10 = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &s10, "nested lang/dir removal");
+        assert_eq!(s10[&p1].font_weight, 800);
+        assert_ne!(s10[&p1].width, LengthVal::Px(33.0));
+    }
+
+    #[test]
+    fn incremental_delta_keeps_working_for_focused_element() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body>\
+             <div id='f' class='f'>f<span id='c' class='c'>c</span></div><div id='o'>o</div>\
+             </body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            ".f { color: rgb(1, 2, 3); } .f.hot { color: rgb(9, 8, 7); } \
+             .f:focus-within { font-weight: 700; } \
+             .c { background-color: rgb(4, 5, 6); } .c.hot { background-color: rgb(44, 55, 66); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let f = doc.get_element_by_id("f").unwrap();
+        let child = doc.get_element_by_id("c").unwrap();
+        let state = InteractionState {
+            focused: Some(f),
+            ..Default::default()
+        };
+        let mut cache = StyleCache::default();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(initial[&f].font_weight, 700, "focused element is focus-within");
+        doc.set_attribute(f, "class", "f hot");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "focused element attribute delta");
+        assert_eq!(after[&f].color, crate::CssColor::rgb(9, 8, 7));
+        assert_eq!(after[&f].font_weight, 700);
+        assert!(
+            cache.last_recomputed() <= 2,
+            "focused element attribute change must use the delta, got {}",
+            cache.last_recomputed()
+        );
+        doc.set_attribute(child, "class", "c hot");
+        let descendant = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(
+            &doc,
+            &sheets,
+            vp,
+            &state,
+            &descendant,
+            "focused element descendant attribute delta",
+        );
+        assert_eq!(descendant[&child].background_color, crate::CssColor::rgb(44, 55, 66));
+        assert_eq!(descendant[&f].font_weight, 700);
+        assert!(
+            cache.last_recomputed() <= 2,
+            "mutating a descendant of a focused element must use the delta, got {}",
+            cache.last_recomputed()
+        );
+    }
+
+    #[test]
+    fn node_style_stale_detects_unmarked_in_place_option_state() {
+        let mut doc = parse_html(
+            "<!doctype html><html><body><select id='s'><option id='o' selected>o</option></select></body></html>",
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "option { color: rgb(1, 2, 3); } option:checked { color: rgb(200, 10, 10); }",
+        ));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let initial = cache.compute(&doc, &sheets, vp, &state);
+        let option = doc.get_element_by_id("o").unwrap();
+        assert_eq!(initial[&option].color, crate::CssColor::rgb(200, 10, 10));
+        assert!(!cache.node_style_stale(&doc, option, &state));
+        doc.as_element_mut(option).unwrap().selected = false;
+        assert!(
+            cache.node_style_stale(&doc, option, &state),
+            "in-place selected write must make the option stale"
+        );
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "unmarked option selected");
+        assert_eq!(after[&option].color, crate::CssColor::rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn node_style_stale_caps_comment_run_and_relation_evaluation() {
+        // 300 non-element preceding siblings with a `+` rule must hit the cap.
+        let mut html = String::from("<!doctype html><html><body><div id='p'>");
+        for _ in 0..300 {
+            html.push_str("<!--c-->");
+        }
+        html.push_str("<span id='t' class='target'>t</span></div></body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(".x + .target { color: rgb(1, 2, 3); }"));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let target = doc.get_element_by_id("t").unwrap();
+        assert!(
+            cache.node_style_stale(&doc, target, &state),
+            "long non-element sibling runs must stop at the scan cap conservatively"
+        );
+
+        // Deep node under a sibling-crossing `:has()` hits the 16-call budget.
+        let mut html = String::from("<!doctype html><html><body>");
+        for i in 0..20 {
+            html.push_str(&format!("<div class='chain' id='c{i}'>"));
+        }
+        html.push_str("<span id='deep'>d</span>");
+        for _ in 0..20 {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        let mut doc = parse_html(&html);
+        let sheet = Rc::new(parse_stylesheet(":has(+ .tail) { color: rgb(1, 2, 3); }"));
+        let sheets = [sheet];
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        let deep = doc.get_element_by_id("deep").unwrap();
+        assert!(
+            cache.node_style_stale(&doc, deep, &state),
+            "relation evaluation budget must conservatively report stale beyond 16 ancestors"
+        );
     }
 }
