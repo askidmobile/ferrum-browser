@@ -2235,3 +2235,277 @@ fn selection_html_copy_cross_node_editing_and_design_mode() {
         "true;true;aXbc;true;2;false"
     );
 }
+
+#[test]
+fn native_cut_rejects_collapsed_or_shifted_selection_after_beforeinput() {
+    let mut page = Page::new(
+        r#"<!doctype html><body>
+        <input id="field" value="abcdef">
+        <textarea id="area">abcdef</textarea>
+        </body>"#,
+    );
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    // A handler that collapses the selection to a nonzero offset without
+    // canceling must not let Ctrl+X expand backward and delete the character
+    // before the new caret (the copied text was `abc`, not `d`).
+    page.eval(
+        r#"
+        window.field = document.getElementById('field');
+        window.area = document.getElementById('area');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') field.setSelectionRange(4, 4);
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "4:4");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(writes.lock().unwrap()[0].as_deref(), Some("abc"));
+
+    // A handler that moves the selection to another non-collapsed range must
+    // not delete text beyond the copied range either.
+    page.eval(
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') field.setSelectionRange(2, 5);
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(page.eval("field.selectionStart + ':' + field.selectionEnd"), "2:5");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(writes.lock().unwrap()[1].as_deref(), Some("abc"));
+
+    // Same refusal for a textarea.
+    page.eval(
+        r#"
+        area.value = 'abcdef';
+        area.focus();
+        area.setSelectionRange(0, 3);
+        area.addEventListener('beforeinput', e => {
+            if (e.inputType === 'deleteByCut') area.setSelectionRange(1, 4);
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("area.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 3);
+    assert_eq!(writes.lock().unwrap()[2].as_deref(), Some("abc"));
+}
+
+#[test]
+fn exec_command_copy_popup_handler_spending_activation_blocks_write() {
+    let mut rt = runtime(
+        r#"<!doctype html><body><input id="field" value="abcdef"></body>"#,
+    );
+    let writes = install_clipboard_peer(&mut rt, Some(String::new()));
+    eval(
+        &mut rt,
+        r#"
+        window.field = document.getElementById('field');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.activationAfter = null;
+        field.addEventListener('copy', e => {
+            window.open('https://example.test/popup', '_blank');
+            activationAfter = navigator.userActivation.isActive;
+        }, { once: true });
+        "#,
+    );
+    // `execCommand('copy')` authorized only by transient activation; the copy
+    // handler opens a popup, spending that activation. The captured transient
+    // grant must not authorize the clipboard IPC write.
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "false");
+    assert_eq!(eval(&mut rt, "activationAfter"), "false");
+    assert!(writes.lock().unwrap().is_empty());
+    assert_eq!(eval(&mut rt, "field.value"), "abcdef");
+
+    // A fresh gesture still authorizes its own one-shot write.
+    eval(&mut rt, "field.focus(); field.setSelectionRange(0, 3);");
+    rt.note_user_input();
+    assert_eq!(eval(&mut rt, "document.execCommand('copy')"), "true");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(
+        writes.lock().unwrap().last().unwrap().as_deref(),
+        Some("abc")
+    );
+}
+
+#[test]
+fn native_cut_handler_running_in_child_iframe_links_runtime() {
+    let (base, server) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("204 No Content", "", "");
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body>
+        <input id="field" value="abcdef">
+        <iframe id="child" srcdoc="<!doctype html><body><script>
+          window.calls = 0;
+          window.ping = function() { window.calls++; return true; };
+        </script></body>"></iframe>
+        </body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    server.join().unwrap();
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    page.eval(
+        r#"
+        window.field = document.getElementById('field');
+        window.child = document.getElementById('child');
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.beforeinputChildCalls = null;
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType !== 'deleteByCut') return;
+            const pinged = child.contentWindow.ping();
+            beforeinputChildCalls = child.contentWindow.calls;
+            // The handler calls the child before deciding whether to cancel.
+            if (pinged) e.preventDefault();
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("beforeinputChildCalls"), "1");
+    assert_eq!(page.eval("field.value"), "abcdef");
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(writes.lock().unwrap()[0].as_deref(), Some("abc"));
+
+    // Default deletion that is not canceled also runs the `input` handler with
+    // the child runtime linked.
+    page.eval(
+        r#"
+        field.value = 'abcdef';
+        field.focus();
+        field.setSelectionRange(0, 3);
+        window.beforeinputChildCalls = null;
+        window.inputChildCalls = null;
+        field.addEventListener('beforeinput', e => {
+            if (e.inputType !== 'deleteByCut') return;
+            child.contentWindow.ping();
+            beforeinputChildCalls = child.contentWindow.calls;
+        }, { once: true });
+        field.addEventListener('input', e => {
+            if (e.inputType !== 'deleteByCut') return;
+            child.contentWindow.ping();
+            inputChildCalls = child.contentWindow.calls;
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    assert_eq!(page.eval("field.value"), "def");
+    assert_eq!(page.eval("beforeinputChildCalls"), "2");
+    assert_eq!(page.eval("inputChildCalls"), "3");
+    assert_eq!(writes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn native_cut_handler_focusing_another_control_keeps_original_target() {
+    let (base, server) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("204 No Content", "", "");
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body>
+            <input id="first" value="abcdef">
+            <input id="second" value="ghijkl">
+            </body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    server.join().unwrap();
+    let (mut client, writes) = clipboard_client(Some(String::new()));
+    let renderer = client.renderer.take().unwrap();
+    {
+        let tab = page.app.cur_tab_mut();
+        tab.http.renderer = Some(renderer.clone());
+        tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    }
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    page.eval(
+        r#"
+        window.first = document.getElementById('first');
+        window.second = document.getElementById('second');
+        first.focus();
+        first.setSelectionRange(0, 3);
+        first.addEventListener('cut', e => {
+            second.focus();
+            second.setSelectionRange(1, 4);
+        }, { once: true });
+        "#,
+    );
+    page.key(Key::Char('x'), 88, ctrl);
+    // Clipboard holds the original input's selection, but the default deletion
+    // must not remove the second control's selection or the original text.
+    assert_eq!(page.eval("first.value"), "abcdef");
+    assert_eq!(page.eval("second.value"), "ghijkl");
+    assert_eq!(
+        page.eval("second.selectionStart + ':' + second.selectionEnd"),
+        "1:4"
+    );
+    assert_eq!(writes.lock().unwrap().len(), 1);
+    assert_eq!(writes.lock().unwrap()[0].as_deref(), Some("abc"));
+
+    // Same refusal through execCommand('cut').
+    page.eval(
+        r#"
+        first.value = 'abcdef';
+        second.value = 'ghijkl';
+        first.focus();
+        first.setSelectionRange(0, 3);
+        first.addEventListener('cut', e => {
+            second.focus();
+            second.setSelectionRange(1, 4);
+        }, { once: true });
+        "#,
+    );
+    {
+        let js = page.app.cur_tab_mut().js.as_mut().unwrap();
+        js.note_user_input();
+    }
+    assert_eq!(page.eval("document.execCommand('cut')"), "false");
+    assert_eq!(page.eval("first.value"), "abcdef");
+    assert_eq!(page.eval("second.value"), "ghijkl");
+    assert_eq!(
+        page.eval("second.selectionStart + ':' + second.selectionEnd"),
+        "1:4"
+    );
+    assert_eq!(writes.lock().unwrap().len(), 2);
+    assert_eq!(writes.lock().unwrap()[1].as_deref(), Some("abc"));
+}

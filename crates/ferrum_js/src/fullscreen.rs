@@ -485,6 +485,11 @@ pub(crate) struct State {
     allowed: bool,
     activated: bool,
     gesture: Option<Instant>,
+    /// Monotonic counter bumped every time transient activation is granted or
+    /// consumed. A clipboard write captures it before dispatch and requires it
+    /// to stay unchanged afterwards, so any handler that spends activation
+    /// (fullscreen, popup, navigation) invalidates the captured grant.
+    activation_serial: u64,
     pub(crate) active_stack: Vec<NodeId>,
     pub(crate) completions: Vec<(ObjId, Option<NodeId>)>,
     pending: Vec<(&'static str, NodeId)>,
@@ -495,6 +500,7 @@ impl Default for State {
             allowed: true,
             activated: false,
             gesture: None,
+            activation_serial: 0,
             active_stack: Vec::new(),
             completions: Vec::new(),
             pending: Vec::new(),
@@ -525,13 +531,22 @@ impl State {
     pub(crate) fn note(&mut self) {
         self.activated = true;
         self.gesture = Some(Instant::now());
+        self.activation_serial = self.activation_serial.wrapping_add(1);
     }
     pub(crate) fn transient(&self) -> bool {
         self.gesture
             .is_some_and(|then| then.elapsed() < Duration::from_secs(5))
     }
     pub(crate) fn consume_transient(&mut self) {
+        if self.gesture.is_some() {
+            self.activation_serial = self.activation_serial.wrapping_add(1);
+        }
         self.gesture = None;
+    }
+    /// Version of the current transient activation. `None` when activation is
+    /// absent or exhausted.
+    pub(crate) fn activation_version(&self) -> Option<u64> {
+        self.transient().then_some(self.activation_serial)
     }
     fn event(&mut self, name: &'static str, node: NodeId) {
         if self.pending.len() < 512 {
@@ -671,7 +686,7 @@ impl JsRuntime {
         self.fullscreen.consume_transient();
     }
     pub fn leave_fullscreen(&mut self) {
-        self.fullscreen.gesture = None;
+        self.fullscreen.consume_transient();
         if let Some(node) = self.fullscreen.active_stack.last().copied() {
             let chain = ancestor_chain_nodes(self, node);
             self.fullscreen.active_stack.clear();
@@ -814,7 +829,7 @@ fn request(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
         rt.fullscreen.event("fullscreenerror", node);
         return denied(rt);
     }
-    rt.fullscreen.gesture = None;
+    rt.fullscreen.consume_transient();
     if rt.fullscreen.active_stack.last().copied() != Some(node) {
         rt.fullscreen.active_stack.retain(|&n| n != node);
         rt.fullscreen.active_stack.push(node);
