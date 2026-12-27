@@ -22,6 +22,186 @@ fn eval_str(rt: &mut JsRuntime, script: &str) -> String {
 }
 
 #[test]
+fn get_computed_style_tracks_nested_where_blockification_inherit_and_rem() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          .card:where(.dark, .dark *) { background-color: rgb(10, 20, 30); }
+          p:lang(ru) { color: rgb(200, 10, 20); }
+          .box { display: block; }
+          .row { display: flex; }
+          .item { display: inline; }
+          .fill { background-color: rgb(1, 2, 3); }
+          .hot { background-color: rgb(9, 8, 7); }
+          .child-inherit { background-color: inherit; }
+          .fixed { font-size: 12px; }
+          .rem { width: 2rem; }
+          html.big { font-size: 20px; }
+        </style></head><body>
+          <div id="card" class="card">card</div>
+          <div id="row" class="box"><span id="item" class="item">item</span></div>
+          <div id="paint" class="fill"><span id="ci" class="child-inherit">child</span></div>
+          <p id="p">text</p>
+          <div class="fixed"><span id="rem" class="rem">rem</span></div>
+        </body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const byId = id => document.getElementById(id);
+        const cs = id => getComputedStyle(byId(id));
+        const out = [];
+        out.push(cs('item').display);
+        byId('row').classList.add('row');
+        out.push(cs('item').display);
+        byId('paint').classList.add('hot');
+        out.push(cs('ci').backgroundColor);
+        document.documentElement.classList.add('big');
+        out.push(cs('rem').width);
+        document.documentElement.classList.add('dark');
+        out.push(cs('card').backgroundColor);
+        document.documentElement.lang = 'ru';
+        // `:lang()` resolves from the nearest ancestor language, so this `p`
+        // (no own `lang`) must follow `<html lang="ru">` through the delta.
+        out.push(cs('p').color);
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "inline|block|rgb(9, 8, 7)|40px|rgb(10, 20, 30)|rgb(200, 10, 20)"
+    );
+}
+
+#[test]
+fn get_computed_style_uses_attribute_delta_and_live_flow_after_style_only_reads() {
+    let mut html = String::from(
+        r#"<!doctype html><html><head><style>
+          body { margin: 0; }
+          .card:where(.dark, .dark *) { background-color: rgb(10, 20, 30); }
+          .card { color: rgb(1, 2, 3); }
+          p:lang(ru) { color: rgb(200, 10, 20); }
+          .box { display: block; }
+          .row { display: flex; }
+          .item { display: inline; }
+          .fill { background-color: rgb(1, 2, 3); }
+          .hot { background-color: rgb(9, 8, 7); }
+          .child-inherit { background-color: inherit; }
+          .fixed { font-size: 12px; }
+          .rem { width: 2rem; }
+          html.big { font-size: 20px; }
+          #go { width: 50px; height: 20px; }
+          #go.tall { height: 45px; }
+          #next { height: 10px; }
+        </style></head><body>
+          <div id="card" class="card">card</div>
+          <div id="row" class="box"><span id="item" class="item">item</span></div>
+          <div id="paint" class="fill"><span id="ci" class="child-inherit">child</span></div>
+          <p id="p">text</p>
+          <div class="fixed"><span id="rem" class="rem">rem</span></div>
+          <div id="go"></div><div id="next"></div>
+        "#,
+    );
+    for i in 0..400 {
+        html.push_str(&format!("<div class='filler' id='f{i}'>f</div>"));
+    }
+    html.push_str("</body></html>");
+    let mut rt = make_rt(&html);
+    // Prime the cascade and retained layout tree.
+    let _ = eval_str(&mut rt, "document.body.getBoundingClientRect().height");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const byId = id => document.getElementById(id);
+        const cs = id => getComputedStyle(byId(id));
+        const out = [];
+        byId('row').classList.add('row');
+        out.push(cs('item').display);
+        byId('paint').classList.add('hot');
+        out.push(cs('ci').backgroundColor);
+        document.documentElement.classList.add('big');
+        out.push(cs('rem').width);
+        document.documentElement.classList.add('dark');
+        out.push(cs('card').backgroundColor);
+        document.documentElement.lang = 'ru';
+        // `:lang()` follows the nearest ancestor language; #p has no own lang.
+        out.push(cs('p').color);
+        // Switching the language back off must restyle it again (not stale).
+        document.documentElement.lang = 'fr';
+        out.push(cs('p').color);
+        // The style-only height change must move the following flow sibling.
+        // Avoid absolute viewport coordinates (preceding blocks contribute
+        // their own heights/margins): compare against `#go`'s own bottom edge
+        // and require an exact +25px shift after `height: 20px -> 45px`.
+        const go = byId('go'), next = byId('next');
+        const box = el => el.getBoundingClientRect();
+        const flushed = () => Math.round(box(go).height);
+        const contiguous = () => Math.abs(box(next).top - box(go).bottom) < 0.5;
+        const nextTop = () => box(next).top;
+        out.push(flushed(), contiguous());
+        const topBefore = nextTop();
+        byId('go').classList.add('tall');
+        cs('go').color;
+        out.push(flushed(), contiguous(), Math.round(nextTop() - topBefore));
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "block|rgb(9, 8, 7)|40px|rgb(10, 20, 30)|rgb(200, 10, 20)|rgb(0, 0, 0)|20|true|45|true|25"
+    );
+
+    // A leaf class toggle on the long list must still use the localized delta
+    // rather than recomputing (or falling back to) the whole document.
+    let delta = eval_str(
+        &mut rt,
+        r#"
+        const target = document.getElementById('f200');
+        target.classList.add('hot');
+        getComputedStyle(target).backgroundColor
+        "#,
+    );
+    assert_eq!(delta, "rgb(9, 8, 7)");
+    assert!(
+        rt.view.cascade.last_recomputed() < rt.view.styles.len() / 2,
+        "style read should use the attribute delta (recomputed {}, total {})",
+        rt.view.cascade.last_recomputed(),
+        rt.view.styles.len()
+    );
+}
+
+#[test]
+fn computed_outline_color_resolves_alpha_currentcolor_inherit_and_initial() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          #parent { color: rgba(10, 20, 30, 0.5); outline-color: currentColor; }
+          #parent2 { color: rgb(1, 2, 3); outline-color: rgba(200, 100, 50, 0.25); }
+          #child { color: rgb(9, 8, 7); outline-color: inherit; }
+          #child2 { color: rgb(9, 8, 7); outline-color: inherit; }
+          #initial { color: rgb(4, 5, 6); outline-color: initial; }
+          #cc { color: rgb(7, 8, 9); outline-color: currentColor; }
+        </style></head><body>
+          <div id="parent"><span id="child"></span></div>
+          <div id="parent2"><span id="child2"></span><span id="child3" style="outline: inherit"></span></div>
+          <span id="initial"></span><span id="cc"></span>
+        </body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const cs = id => getComputedStyle(document.getElementById(id)).outlineColor;
+        [cs('parent'), cs('child'), cs('child2'), cs('child3'), cs('initial'), cs('cc')].join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        // `outline-color: inherit` from a parent `currentColor` keeps the
+        // `currentcolor` keyword and resolves against each child's own color.
+        // `outline: inherit` from an explicit parent color copies that color.
+        "rgba(10, 20, 30, 0.502)|rgb(9, 8, 7)|rgba(200, 100, 50, 0.251)|rgba(200, 100, 50, 0.251)|rgb(4, 5, 6)|rgb(7, 8, 9)"
+    );
+}
+
+#[test]
 fn css_color_supports_matches_computed_styles_and_keeps_valid_fallbacks() {
     let mut rt = make_rt(
         r#"<!doctype html>
