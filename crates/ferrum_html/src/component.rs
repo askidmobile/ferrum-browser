@@ -547,6 +547,32 @@ impl Document {
         }
         self.children(parent)
     }
+    /// Parent in the flattened tree that layout and style inheritance traverse:
+    /// a node distributed into a `<slot>` continues through that slot, an
+    /// unassigned light-DOM child of a shadow host or a slot fallback with
+    /// assigned nodes has no flattened parent, and a root of a shadow tree
+    /// continues through its host. Mirrors `flat_children`.
+    pub fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
+        if !self.has_shadow_trees() {
+            return self.nodes.get(node.0).and_then(|n| n.parent);
+        }
+        if let Some(slot) = self.assigned_slot(node) {
+            return Some(slot);
+        }
+        let Some(parent) = self.nodes.get(node.0).and_then(|n| n.parent) else {
+            return self.shadow(node).map(|shadow| shadow.host);
+        };
+        if self.shadow_root(parent).is_some() {
+            return None;
+        }
+        if self.is_slot(parent) && !self.assigned_nodes(parent).is_empty() {
+            return None;
+        }
+        if let Some(shadow) = self.shadow(parent) {
+            return Some(shadow.host);
+        }
+        Some(parent)
+    }
     pub fn flat_elements(&self, parent: NodeId) -> Vec<NodeId> {
         self.flat_children(parent)
             .into_iter()

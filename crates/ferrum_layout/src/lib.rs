@@ -21,8 +21,8 @@ pub use controls::{
     select_popup_hit_item, text_control_offset, SelectPopup, SelectPopupEntry, SelectPopupGeometry,
 };
 pub use content_editable::{
-    content_editable_caret_color, content_editable_caret_rect, content_editable_caret_rect_at,
-    content_editable_offset, content_editable_vertical_target,
+    ContentEditableGeometry, content_editable_caret_color, content_editable_caret_rect,
+    content_editable_caret_rect_at, content_editable_offset, content_editable_vertical_step,
 };
 pub mod layout;
 pub mod paint_and_hit;

@@ -9157,3 +9157,22 @@ fn target_blank_rel_opener_preserves_opener_for_click_programmatic_and_iframe() 
 
     drop(task);
 }
+
+#[test]
+fn shadow_tree_form_control_receives_typing_and_keys() {
+    // The tab keeps the focused node retargeted to the light tree (the host),
+    // but typing and keys must reach the real focused control inside the
+    // shadow root (Chrome).
+    let mut p = Page::new(
+        r#"<!doctype html><body><div id="host"></div><script>
+        const r = document.getElementById('host').attachShadow({mode:'open'});
+        r.innerHTML = '<input id="in">'; </script></body>"#,
+    );
+    let value = "document.getElementById('host').shadowRoot.getElementById('in').value";
+    p.eval("document.getElementById('host').shadowRoot.getElementById('in').focus()");
+    assert_eq!(p.eval("document.activeElement.id"), "host");
+    p.type_text("ab");
+    assert_eq!(p.eval(value), "ab");
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval(value), "a");
+}
