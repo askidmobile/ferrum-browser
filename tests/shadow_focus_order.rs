@@ -561,10 +561,10 @@ fn negative_tabindex_host_or_slot_excludes_scope_from_outside() {
     assert_eq!(active_info(&mut q), "h/y");
     q.tab(false);
     assert_eq!(active_info(&mut q), "b0/-");
+    // From outside the excluded host its scope is skipped in both
+    // directions: Shift+Tab from b0 goes to a0, not back into h.
     q.tab(true);
-    assert_eq!(active_info(&mut q), "h/y");
-    q.tab(true);
-    assert_eq!(active_info(&mut q), "h/x");
+    assert_eq!(active_info(&mut q), "a0/-");
     q.eval("document.getElementById('b0').focus()");
     q.tab(true);
     assert_eq!(active_info(&mut q), "a0/-");
