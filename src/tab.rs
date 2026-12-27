@@ -12571,6 +12571,20 @@ impl Tab {
                         })
                     }
                     .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                    let next = next.and_then(|n| {
+                        if ferrum_js::focus::is_delegating_host(&js.doc, n).is_some() {
+                            // A delegating host is never focused itself:
+                            // resolve its focus delegate (editing host click
+                            // path included) or report no focus target.
+                            ferrum_js::focus::focus_delegate(
+                                js,
+                                n,
+                                ferrum_js::focus::FocusTrigger::Click,
+                            )
+                        } else {
+                            Some(n)
+                        }
+                    });
                     if editable_host.is_some() {
                         ferrum_js::content_editable::reset_composition(js);
                     }

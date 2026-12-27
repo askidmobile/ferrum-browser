@@ -257,6 +257,68 @@ fn delegates_focus_without_shadow_focusable_keeps_slotted_stop() {
 }
 
 #[test]
+fn contenteditable_delegating_host_focuses_delegate_and_tabs_shadow_tree() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="before" style="display:block;width:120px;height:24px">before</button>
+        <div id="h" tabindex="0" contenteditable="true" style="display:block;width:220px;height:60px;padding:10px;background:#eee">ce</div>
+        <button id="after" style="display:block;width:120px;height:24px">after</button>
+        <script>
+            const h = document.getElementById('h');
+            h.attachShadow({mode: 'open', delegatesFocus: true}).innerHTML =
+                '<button id="d" style="display:block;width:120px;height:24px">d</button>';
+        </script></body>"#,
+    );
+    // Tab order: host is not a separate stop; the shadow button is a stop
+    // and retargets activeElement to the host (Chrome: host > d).
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "before/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/d");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "after/-");
+
+    // .focus() on the editing host delegates to the shadow button.
+    p.eval("document.getElementById('h').focus()");
+    assert_eq!(active_info(&mut p), "h/d");
+
+    // Clicking the editable host text delegates to the shadow button.
+    p.eval("document.activeElement.blur()");
+    p.click_node("h", 0.05, 0.5);
+    assert_eq!(active_info(&mut p), "h/d");
+}
+
+#[test]
+fn tag_focusable_host_rejects_attach_shadow_like_chrome() {
+    // Chrome rejects attachShadow on button/input/a/textarea/select/summary;
+    // such a control stays a normal focusable element and has no shadow tree.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="before" style="display:block;width:120px;height:24px">before</button>
+        <button id="h" style="display:block;width:160px;height:32px">host button</button>
+        <button id="after" style="display:block;width:120px;height:24px">after</button>
+        <script>
+            window.attachError = 'none';
+            try {
+                document.getElementById('h').attachShadow({mode: 'open', delegatesFocus: true});
+            } catch (e) {
+                window.attachError = e.name;
+            }
+        </script></body>"#,
+    );
+    assert_eq!(p.eval("attachError"), "NotSupportedError");
+    assert_eq!(p.eval("String(document.getElementById('h').shadowRoot === null)"), "true");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "before/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "after/-");
+    p.eval("document.getElementById('h').focus()");
+    assert_eq!(active_info(&mut p), "h/-");
+}
+
+#[test]
 fn nested_delegates_focus_resolves_focus_delegate_recursively() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">
