@@ -1892,12 +1892,12 @@ mod range_temp_tests {
         assert!(clone_range_fragment(&mut rt, 99).is_err());
         assert!(delete_range_contents(&mut rt, 99).is_err());
         assert_eq!(rt.ranges.len(), baseline);
-        rt.ranges.push(RangeState {
-            start_container: NodeId(usize::MAX),
-            start_offset: 0,
-            end_container: NodeId(usize::MAX),
-            end_offset: 0,
-        });
+        rt.ranges.push(RangeState::new(
+            NodeId(usize::MAX),
+            0,
+            NodeId(usize::MAX),
+            0,
+        ));
         let stale = rt.ranges.len() - 1;
         assert!(clone_range_fragment(&mut rt, stale).is_err());
         assert!(delete_range_contents(&mut rt, stale).is_err());
