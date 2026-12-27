@@ -407,7 +407,11 @@ impl Parser<'_> {
         Ok(m)
     }
 }
-pub(crate) fn parse_with_url(source: &str, source_url: Option<&str>) -> Result<Module, String> {
+pub(crate) fn parse_with_url_budget(
+    source: &str,
+    source_url: Option<&str>,
+    max_ast_bytes: usize,
+) -> Result<Module, String> {
     let mut parser = Parser {
         origin: None,
         source_url: source_url.map(str::to_owned),
@@ -426,12 +430,14 @@ pub(crate) fn parse_with_url(source: &str, source_url: Option<&str>) -> Result<M
         allow_return: false,
         strict: true,
         ast_bytes: 0,
-        max_ast_bytes: MAX_AST_BYTES,
+        max_ast_bytes,
         no_in: false,
     };
     let result = parser.module().and_then(|mut m| {
         parser.finish_cover()?;
-        m.origin = Some(parser.script_origin());
+        let origin = parser.script_origin();
+        origin.set_ast_budget(max_ast_bytes);
+        m.origin = Some(origin);
         Ok(m)
     });
     parser.finish_stream(result)

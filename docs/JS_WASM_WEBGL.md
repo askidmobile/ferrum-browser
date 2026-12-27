@@ -14,6 +14,7 @@
   - `SharedBuffer = Rc<RefCell<Vec<u8>>>` лежит в основе `ArrayBuffer`, `WebAssembly.Memory` и всех видов `TypedArray` (`Uint8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float32Array`, `Float64Array`) и `DataView`.
   - Запись байтов из скомпилированного кода WebAssembly мгновенно видна в JS `Float32Array` или `Uint8Array` без копирования (`zero-copy`) и может напрямую передаваться в `gl.bufferData(...)` или `gl.texImage2D(...)`.
 - **Защита от зависаний**: каждый цикл исполнения скрипта или кадра контролируется бюджетом инструкций, поэтому бесконечный цикл на странице не блокирует интерфейс браузера.
+- **Бюджет памяти AST**: разбор одного скрипта или модуля ограничен `ast_budget_for_memory_limit(лимит_памяти_вкладки)` — клиппингом `1/4` лимита к диапазону `[256 МиБ, 1 ГиБ]` (`ferrum_js::parser::MAX_AST_BYTES` и `MAX_AST_BUDGET_CAP`). Лимит вкладки берётся из `ferrum::tab::tab_memory_limit_bytes()` (`2/3/4/6/8 ГиБ` в зависимости от ОЗУ; по умолчанию `4 ГиБ`), поэтому при `4 ГиБ` бюджет равен `1 ГиБ` (реальный бандл ~40 МиБ, ~`500 МиБ` AST, разбирается), при `3 ГиБ` — `768 МиБ`, при `2 ГиБ` — `512 МиБ`. Превышение завершается `RangeError: JavaScript AST memory limit exceeded` до исчерпания памяти процесса. Инструменты, примеры и Test262-харнесс без вкладки (лимит `512 МиБ` Job Object) используют прежние `256 МиБ`. Бюджет наследуют `eval`, `new Function`, dynamic import, модули, `importScripts` и dedicated Worker.
 
 ### Паузы при освобождении памяти
 
