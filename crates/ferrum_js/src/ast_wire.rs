@@ -99,6 +99,9 @@ pub enum AstWireError {
     InvalidBigInt,
     /// A decoded boolean byte is not 0 or 1.
     InvalidBool(u8),
+    /// A `FunctionSource` span is reversed, out of bounds, or not aligned to
+    /// UTF-8 character boundaries of its origin text.
+    InvalidSpan,
 }
 
 impl std::fmt::Display for AstWireError {
@@ -123,6 +126,7 @@ impl std::fmt::Display for AstWireError {
             Self::InvalidRegex => f.write_str("AST wire: invalid regular expression"),
             Self::InvalidBigInt => f.write_str("AST wire: invalid BigInt magnitude"),
             Self::InvalidBool(byte) => write!(f, "AST wire: invalid boolean byte {byte}"),
+            Self::InvalidSpan => f.write_str("AST wire: invalid function source span"),
         }
     }
 }
@@ -557,6 +561,67 @@ mod tests {
         let default = pre_parse_script_with_url("var b = 2;", None).unwrap();
         let decoded_default = decode_script(&encode_script(&default).unwrap()).unwrap();
         assert_eq!(decoded_default.origin.resolved_url(), default.origin.resolved_url());
+    }
+
+    #[test]
+    fn rejects_invalid_function_source_spans() {
+        // A damaged blob with a reversed, out-of-bounds or non-UTF-8-boundary
+        // function span must be rejected on decode rather than panic later in
+        // `FunctionSource::as_str()`.
+        let source = "let s = 'é'; function f(a, b) { return a + b; } f(1, 2);";
+        let original = parsed(source);
+        let good = encode_script(&original).unwrap();
+        decode_script(&good).expect("uncorrupted blob must decode");
+
+        let header = Header::parse(&good).unwrap();
+        let start_pos = source.find("function f").expect("source has function f") as u32;
+        let params_start = (start_pos as usize
+            + source[start_pos as usize..]
+                .find('(')
+                .expect("source has parameter list")) as u32;
+        let end_pos = source.find("} f").expect("source has function closing brace") as u32 + 1;
+        // `encode_function_source` writes params_start, start and end as three
+        // adjacent u32 LE words; this triple locates the record uniquely.
+        let mut pattern = Vec::with_capacity(12);
+        pattern.extend_from_slice(&params_start.to_le_bytes());
+        pattern.extend_from_slice(&start_pos.to_le_bytes());
+        pattern.extend_from_slice(&end_pos.to_le_bytes());
+        let body_end = header.origins_offset;
+        let spans: Vec<usize> = (HEADER_SIZE..body_end.saturating_sub(12))
+            .filter(|&cursor| &good[cursor..cursor + 12] == pattern.as_slice())
+            .collect();
+        assert!(!spans.is_empty(), "encoded body must contain the span triple");
+        for &span in &spans {
+            let start_field = span + 4;
+            let end_field = span + 8;
+            // Reversed span: start > params_start.
+            let mut reversed = good.clone();
+            reversed[start_field..start_field + 4]
+                .copy_from_slice(&(params_start + 100).to_le_bytes());
+            assert_eq!(
+                decode_script(&reversed).unwrap_err(),
+                AstWireError::InvalidSpan,
+                "reversed span at {span} must fail"
+            );
+            // Out-of-bounds end.
+            let mut oob = good.clone();
+            oob[end_field..end_field + 4]
+                .copy_from_slice(&(source.len() as u32 + 1).to_le_bytes());
+            assert_eq!(
+                decode_script(&oob).unwrap_err(),
+                AstWireError::InvalidSpan,
+                "out-of-bounds span at {span} must fail"
+            );
+            // Start on the UTF-8 continuation byte of 'é' (byte 10 in the
+            // source): still <= params_start, but not a character boundary.
+            let mut boundary = good.clone();
+            boundary[start_field..start_field + 4].copy_from_slice(&10u32.to_le_bytes());
+            assert_eq!(
+                decode_script(&boundary).unwrap_err(),
+                AstWireError::InvalidSpan,
+                "non-UTF-8 boundary span at {span} must fail"
+            );
+        }
     }
 }
 
@@ -2728,6 +2793,20 @@ impl Decoder<'_> {
         let params_start = self.read_u32_le()?;
         let start = self.read_u32_le()?;
         let end = self.read_u32_le()?;
+        // `FunctionSource::as_str()` slices `origin.text[start..end]` and the
+        // VM tokenizes `start..params_start`; reject spans that would panic or
+        // point outside the origin text. The parser always produces
+        // `start <= params_start <= end`, both at UTF-8 boundaries.
+        let text = &*origin.text;
+        if start > params_start || params_start > end || end as usize > text.len() {
+            return Err(AstWireError::InvalidSpan);
+        }
+        if !text.is_char_boundary(start as usize)
+            || !text.is_char_boundary(params_start as usize)
+            || !text.is_char_boundary(end as usize)
+        {
+            return Err(AstWireError::InvalidSpan);
+        }
         Ok(Some(FunctionSource {
             origin,
             needs_arguments,
