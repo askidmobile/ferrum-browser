@@ -2182,12 +2182,6 @@ mod tests {
             CompatMode::Standards
         );
     }
-        // Parent document mode itself is unchanged by mirror metadata.
-        assert_eq!(
-            standards_outer.compat_mode(standards_outer.root(), "text/html"),
-            CompatMode::Standards
-        );
-    }
 
     #[test]
     fn install_copies_source_compat_mode_into_parent_mirror() {
