@@ -1968,8 +1968,8 @@ fn block_end_point(rt: &JsRuntime, host: NodeId, block: NodeId) -> Point {
     }
 }
 
-fn create_paragraph_block(rt: &mut JsRuntime, tag: &str) -> NodeId {
-    let block = rt.doc.create_element(tag, Namespace::Html, Vec::new());
+fn create_paragraph_block(rt: &mut JsRuntime, source: NodeId, tag: &str) -> NodeId {
+    let block = create_split_block(rt, source, tag);
     let br = make_br(rt);
     insert_node_at(rt, block, br, None);
     block
@@ -2352,6 +2352,24 @@ fn create_block_with_owner(rt: &mut JsRuntime, tag: &str, block: NodeId) -> Node
     node
 }
 
+/// Creates the trailing block for a split. When the split keeps the source
+/// tag (`p`→`p`, `div`→`div`, `li`→`li`, ...), the source block's attributes
+/// are copied except `id`, matching Chrome and the previous `execCommand`
+/// implementation; headings split into the default paragraph tag and do not
+/// inherit source attributes.
+fn create_split_block(rt: &mut JsRuntime, block: NodeId, split_tag: &str) -> NodeId {
+    let same_tag = rt
+        .doc
+        .as_element(block)
+        .is_some_and(|el| el.tag_name == split_tag);
+    if same_tag
+        && let Some(clone) = clone_inline_shallow(rt, block)
+    {
+        return clone;
+    }
+    create_block_with_owner(rt, split_tag, block)
+}
+
 fn create_block_with_owner_doc(rt: &mut JsRuntime, tag: &str, owner: NodeId) -> NodeId {
     let node = rt.doc.create_element(tag, Namespace::Html, Vec::new());
     rt.doc.nodes[node.0].owner_doc = owner;
@@ -2382,7 +2400,7 @@ fn split_block_at_point(
         return None;
     }
     let block_parent = parent_of(rt, block)?;
-    let new_block = create_block_with_owner(rt, split_tag, block);
+    let new_block = create_split_block(rt, block, split_tag);
     let mut path_child: NodeId;
     let mut child_kept: bool;
     let mut tail_nodes: Vec<NodeId> = Vec::new();
@@ -2586,7 +2604,7 @@ fn insert_paragraph_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option
     let parent = parent_of(rt, block)?;
 
     if at_end || (at_start && empty) {
-        let new_block = create_paragraph_block(rt, split_tag);
+        let new_block = create_paragraph_block(rt, block, split_tag);
         let next = rt.doc.nodes.get(block.0).and_then(|n| n.next_sibling);
         insert_node_at(rt, parent, new_block, next);
         return Some(Point {
@@ -2595,7 +2613,7 @@ fn insert_paragraph_at(rt: &mut JsRuntime, host: NodeId, point: Point) -> Option
         });
     }
     if at_start {
-        let new_block = create_paragraph_block(rt, split_tag);
+        let new_block = create_paragraph_block(rt, block, split_tag);
         insert_node_at(rt, parent, new_block, Some(block));
         return Some(Point {
             node: new_block,
@@ -3109,11 +3127,13 @@ fn apply_dom_edit_with_range(
                 set_caret_collapsed(rt, host, point);
                 return true;
             }
+            let mut substituted_nbsp = false;
             let effective;
             let insert = if kind == "insertText"
                 && insert == " "
                 && space_needs_nbsp(rt, host, point)
             {
+                substituted_nbsp = true;
                 effective = "\u{00A0}".to_owned();
                 effective.as_str()
             } else {
@@ -3123,10 +3143,10 @@ fn apply_dom_edit_with_range(
                 return had_selection;
             };
             if kind == "insertText" {
-                // Only NBSP characters written by this edit (temporary
-                // collapsible spaces) are rebalanced later; existing
-                // document/paste NBSPs must stay untouched.
-                if insert == "\u{00A0}" && kind_is_text(rt, caret.node) {
+                // Only NBSP characters introduced by our own U+0020 -> U+00A0
+                // substitution are temporary and may be rebalanced later;
+                // explicit U+00A0 input and document/paste NBSPs stay intact.
+                if substituted_nbsp && kind_is_text(rt, caret.node) {
                     let start = caret.offset.saturating_sub(utf16_len(insert));
                     crate::character_data::note_temporary_nbsp_insert(
                         rt,

@@ -2303,4 +2303,41 @@ fn contenteditable_p2_review_followups() {
         p.eval("var s=window.getSelection(); [s.anchorNode.data, s.anchorOffset].join(':')"),
         "ab:1"
     );
+
+    // 6. Only U+00A0 substituted for an ordinary typed space is tracked as a
+    // temporary NBSP. An explicit NBSP (execCommand insertText or native
+    // CharInput) stays U+00A0 when typing continues right after it.
+    p.eval("ed.innerHTML='a'; ed.focus(); window.getSelection().collapse(ed.firstChild,1)");
+    assert_eq!(
+        p.eval("document.execCommand('insertText', false, '\\u00A0')"),
+        "true"
+    );
+    p.type_text("x");
+    assert_eq!(p.eval("ed.textContent"), "a\u{00A0}x");
+    assert_eq!(p.eval("ed.firstChild.data.charCodeAt(1)"), "160");
+
+    p.eval("ed.innerHTML='a'; ed.focus(); window.getSelection().collapse(ed.firstChild,1)");
+    p.type_text("\u{00A0}");
+    p.type_text("x");
+    assert_eq!(p.eval("ed.textContent"), "a\u{00A0}x");
+    assert_eq!(p.eval("ed.firstChild.data.charCodeAt(1)"), "160");
+
+    // 7. Splitting a block with the same tag copies its attributes except
+    // `id`, so `white-space: pre-wrap` and classes survive the Enter.
+    p.eval(
+        "ed.innerHTML='<p style=\"white-space:pre-wrap\" class=\"c\" id=\"p1\">a  b</p>'; ed.focus(); window.getSelection().collapse(document.getElementById('p1').firstChild,1)",
+    );
+    assert_eq!(p.eval("document.execCommand('insertParagraph')"), "true");
+    assert_eq!(p.eval("ed.children.length"), "2");
+    assert_eq!(p.eval("ed.children[1].tagName"), "P");
+    assert_eq!(p.eval("ed.children[1].className"), "c");
+    assert_eq!(
+        p.eval("ed.children[1].getAttribute('style')"),
+        "white-space:pre-wrap"
+    );
+    assert_eq!(p.eval("ed.children[1].hasAttribute('id')"), "false");
+    assert_eq!(p.eval("ed.children[1].textContent"), "  b");
+    assert_eq!(p.eval("ed.children[0].textContent"), "a");
+    assert_eq!(p.eval("ed.children[0].className"), "c");
+    assert_eq!(p.eval("ed.children[0].id"), "p1");
 }
