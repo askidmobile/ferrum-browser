@@ -90,6 +90,37 @@ pub struct Query {
     axes: u8,
     tests: Condition,
 }
+
+impl Query {
+    /// Approximate heap footprint of this container query (for cache budgets).
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.name.as_ref().map_or(0, |n| n.len().saturating_add(24)));
+        bytes = bytes.saturating_add(self.tests.estimated_bytes());
+        bytes
+    }
+}
+
+impl Condition {
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            Condition::All(list) | Condition::Any(list) => list.iter().fold(
+                std::mem::size_of::<Self>(),
+                |acc, item| acc.saturating_add(item.estimated_bytes()),
+            ),
+            Condition::Not(inner) => std::mem::size_of::<Self>()
+                .saturating_add(inner.estimated_bytes()),
+            Condition::Style(name, value) => std::mem::size_of::<Self>()
+                .saturating_add(name.len().saturating_add(24))
+                .saturating_add(value.as_ref().map_or(0, |v| v.len().saturating_add(24))),
+            Condition::Size(_, tests) => tests.iter().fold(
+                std::mem::size_of::<Self>(),
+                |acc, (_, value)| acc.saturating_add(value.len().saturating_add(32)),
+            ),
+            Condition::Orientation(_) => std::mem::size_of::<Self>(),
+        }
+    }
+}
 #[derive(Debug, Clone)]
 enum Condition {
     All(Vec<Self>),

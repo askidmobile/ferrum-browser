@@ -59,6 +59,7 @@ pub(super) fn start(
         popup,
         net_epoch_id: 0,
         net_clock_base_ms: 0,
+        resource_cache_scope: store.resource_cache_scope(),
     };
     let result = host::launch(pipe.clone(), http, store, init, session_storage);
     if let Err(error) = result {
