@@ -14,7 +14,7 @@ use crate::dom_traversal_range::{
 };
 use crate::value::{JsString, JsVal, ObjId};
 use crate::vm::JsRuntime;
-use crate::web_apis::{DomEventInit, dispatch_dom_event, unwrap_dom_node};
+use crate::web_apis::{DomEventInit, dispatch_dom_event, is_content_editable, unwrap_dom_node};
 use ferrum_html::{Namespace, NodeId, NodeKind};
 use ferrum_platform::ipc::Service;
 
@@ -114,8 +114,25 @@ fn focused_node(rt: &JsRuntime) -> Option<NodeId> {
         .filter(|&n| rt.doc.nodes.get(n.0).is_some())
 }
 
-fn composed_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
-    rt.doc.flat_parent(node)
+/// Parent in the editing tree used by commands: ordinary DOM parents within
+/// one tree, then the host at a shadow root boundary (the pre-flat
+/// `composed_parent`). Unlike `Document::flat_parent`, a distributed node
+/// never continues through its `<slot>`, so an editable node distributed into
+/// a component keeps its mutations inside its own DOM children. Editability
+/// is still resolved through the flat tree by `is_content_editable`.
+fn mutation_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
+    let Some(parent) = rt.doc.nodes.get(node.0).and_then(|n| n.parent) else {
+        if !rt.doc.has_shadow_trees() {
+            return None;
+        }
+        return rt.doc.shadow(node).map(|shadow| shadow.host);
+    };
+    if rt.doc.has_shadow_trees()
+        && let Some(shadow) = rt.doc.shadow(parent)
+    {
+        return Some(shadow.host);
+    }
+    Some(parent)
 }
 
 fn document_root_for_node(rt: &JsRuntime, node: NodeId) -> NodeId {
@@ -162,10 +179,16 @@ fn candidate_doc_roots(rt: &JsRuntime) -> Vec<NodeId> {
 }
 
 /// Nearest editable host for `node`: the closest `contenteditable=true` /
-/// `plaintext-only` element, or the document body under `designMode`.
-/// Explicit `contenteditable=false` stops the walk.
+/// `plaintext-only` element along the mutation chain (DOM parents plus the
+/// shadow host boundary, never a `<slot>`), or the document body under
+/// `designMode`. Explicit `contenteditable=false` stops the walk. When no
+/// element on that chain carries an explicit attribute but the node is
+/// editable through flat-tree inheritance (a light-DOM node distributed into
+/// an editable shadow wrapper), the outermost editable element of that DOM
+/// chain becomes the host so commands stay inside its real children.
 fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<(NodeId, bool)> {
     let mut cur = Some(node);
+    let mut inherited: Option<NodeId> = None;
     while let Some(id) = cur {
         match rt.doc.nodes.get(id.0).map(|n| &n.kind) {
             Some(NodeKind::Document) => {
@@ -173,7 +196,9 @@ fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<(NodeId, bool)> {
                     let host = document_body(rt, id).unwrap_or(id);
                     return Some((host, false));
                 }
-                return None;
+                return inherited.map(|host| {
+                    (host, crate::content_editable::is_plaintext_only(rt, host))
+                });
             }
             Some(NodeKind::Element(el)) if el.namespace == Namespace::Html => {
                 if let Some(raw) = el.get_attr("contenteditable") {
@@ -187,12 +212,15 @@ fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<(NodeId, bool)> {
                         return None;
                     }
                 }
+                if is_content_editable(rt, id) {
+                    inherited = Some(id);
+                }
             }
             _ => {}
         }
-        cur = composed_parent(rt, id);
+        cur = mutation_parent(rt, id);
     }
-    None
+    inherited.map(|host| (host, crate::content_editable::is_plaintext_only(rt, host)))
 }
 
 fn selection_for_root(rt: &JsRuntime, doc_root: NodeId) -> Option<(usize, RangeState)> {
@@ -631,7 +659,7 @@ fn nearest_block_below_host(rt: &JsRuntime, node: NodeId, host: NodeId) -> Optio
         {
             return Some(id);
         }
-        cur = composed_parent(rt, id);
+        cur = mutation_parent(rt, id);
     }
     None
 }

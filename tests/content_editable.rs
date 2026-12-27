@@ -1288,3 +1288,68 @@ fn contenteditable_slotted_host_click_second_word_places_caret_at_offset_three()
         "typing must insert at the clicked position inside the slotted editor"
     );
 }
+
+#[test]
+fn contenteditable_slotted_light_editor_select_all_backspace_keeps_shadow_structure() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <div id="host" style="width:320px;margin:0;padding:0"></div>
+        <script>
+            window.host = document.getElementById('host');
+            window.light = document.createElement('span');
+            light.id = 'light';
+            light.setAttribute('contenteditable', 'true');
+            light.style.cssText = 'display:inline-block;font-size:20px;font-family:monospace;line-height:28px;white-space:pre';
+            light.textContent = 'hello';
+            host.appendChild(light);
+            window.root = host.attachShadow({mode: 'open'});
+            root.innerHTML = '<div contenteditable="true" style="display:block;width:300px;font-size:20px;font-family:monospace;line-height:28px"><slot></slot></div>';
+            window.slot = root.querySelector('slot');
+            window.shadowBefore = root.innerHTML;
+        </script>
+        </body>"#,
+    );
+    assert_eq!(
+        p.eval("[light.assignedSlot === slot, light.isContentEditable, root.firstChild.contains(slot)].join(',')"),
+        "true,true,true",
+        "fixture must distribute the light editor into an editable shadow wrapper"
+    );
+    // Click inside the slotted light-DOM editor: the caret must stay in its
+    // text, and the light editor must become the active/focused node.
+    p.eval("light.focus(); window.getSelection().collapse(light.firstChild, 2)");
+    let caret = {
+        let tab = p.app.cur_tab_mut();
+        let layout = std::rc::Rc::clone(tab.layout.as_ref().expect("layout"));
+        let zoom = tab.zoom;
+        ferrum_js::content_editable::focused_caret_rect(tab.js.as_mut().expect("js"), &layout, zoom)
+            .expect("caret inside the slotted light editor")
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.click(vp.x + caret.x, vp.y + caret.y + caret.height * 0.5);
+    assert_eq!(p.eval("document.activeElement.id"), "light");
+    assert_eq!(
+        p.eval("var s = window.getSelection(); s.anchorNode === light.firstChild ? s.anchorOffset : -1"),
+        "2",
+        "clicking the slotted light editor must place the caret inside its text"
+    );
+    // Ctrl+A selects the light editor's own DOM children (its text), never the
+    // shadow slot; Backspace then deletes only that text.
+    p.key(Key::Char('a'), 65, Modifiers { ctrl: true, ..Default::default() }, None);
+    assert_eq!(
+        p.eval("var s = window.getSelection(); [s.anchorNode === light, s.anchorOffset, s.focusNode === light, s.focusOffset].join(':')"),
+        "true:0:true:1",
+        "Ctrl+A in the slotted light editor must select its real DOM children"
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("light.textContent"), "");
+    assert_eq!(
+        p.eval("[slot.parentNode === root.firstChild, light.parentNode === host, document.activeElement.id].join(',')"),
+        "true,true,light",
+        "the light editor and its shadow wrapper/slot must stay in place"
+    );
+    assert_eq!(
+        p.eval("root.innerHTML === shadowBefore"),
+        "true",
+        "select-all + Backspace must not modify the component's shadow tree"
+    );
+}

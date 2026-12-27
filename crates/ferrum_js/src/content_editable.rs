@@ -141,10 +141,26 @@ fn parent_of(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     rt.doc.nodes.get(node.0).and_then(|n| n.parent)
 }
 
-/// Flat-tree parent used by contenteditable inheritance; see
-/// `Document::flat_parent`.
-fn composed_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
-    rt.doc.flat_parent(node)
+/// Parent in the editing tree used by mutations: ordinary DOM parents within
+/// one tree, then the host at a shadow root boundary (the pre-flat
+/// `composed_parent`). Unlike `Document::flat_parent`, a distributed node
+/// never continues through its `<slot>`: a light-DOM node stays in its own
+/// DOM chain, so select-all, delete and insert only touch real DOM children
+/// of its editing host. Editability itself is still resolved through the flat
+/// tree by `is_content_editable`.
+fn mutation_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
+    let Some(parent) = parent_of(rt, node) else {
+        if !rt.doc.has_shadow_trees() {
+            return None;
+        }
+        return rt.doc.shadow(node).map(|shadow| shadow.host);
+    };
+    if rt.doc.has_shadow_trees()
+        && let Some(shadow) = rt.doc.shadow(parent)
+    {
+        return Some(shadow.host);
+    }
+    Some(parent)
 }
 
 fn child_index(rt: &JsRuntime, parent: NodeId, child: NodeId) -> Option<usize> {
@@ -154,9 +170,10 @@ fn child_index(rt: &JsRuntime, parent: NodeId, child: NodeId) -> Option<usize> {
         .position(|&c| c == child)
 }
 
-/// True when `node` is an HTML editing host: the outermost element whose
-/// `contenteditable` attribute is in the true/plaintext-only state, or the
-/// body element when the document is in design mode.
+/// True when `node` is an HTML editing host: the outermost editable element
+/// along its DOM tree (crossing a shadow root boundary to its host, but never
+/// a `<slot>`), or the body element when the document is in design mode.
+/// Editability is resolved through the flat tree by `is_content_editable`.
 pub fn is_editing_host(rt: &JsRuntime, nid: NodeId) -> bool {
     let Some(el) = rt.doc.as_element(nid) else {
         return false;
@@ -172,7 +189,7 @@ pub fn is_editing_host(rt: &JsRuntime, nid: NodeId) -> bool {
     if !is_content_editable(rt, nid) {
         return false;
     }
-    let parent = composed_parent(rt, nid);
+    let parent = mutation_parent(rt, nid);
     match parent {
         Some(p) if rt.doc.as_element(p).is_some() => !is_content_editable(rt, p),
         _ => true,
@@ -180,6 +197,10 @@ pub fn is_editing_host(rt: &JsRuntime, nid: NodeId) -> bool {
 }
 
 /// Returns the editing host that owns `node`, if it is inside editable content.
+/// Editability is resolved through the flat tree (`is_content_editable`), but
+/// the host itself is found along the mutation chain (DOM parents plus the
+/// shadow host boundary, never through a `<slot>`) so select-all, delete and
+/// insert operate on its real DOM children.
 pub fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     if !rt.doc.contains(node) || is_form_control(rt, node) {
         return None;
@@ -215,16 +236,29 @@ pub fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
             }
             _ => {}
         }
-        cur = composed_parent(rt, id);
+        cur = mutation_parent(rt, id);
     }
     host
 }
 
-fn is_plaintext_only(rt: &JsRuntime, host: NodeId) -> bool {
-    rt.doc
-        .as_element(host)
-        .and_then(|el| el.get_attr("contenteditable"))
-        .is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"))
+/// True when the editing host is `contenteditable="plaintext-only"`. A host
+/// without its own attribute (a light-DOM node editable only through a
+/// slotted shadow wrapper) inherits the state along the flat-tree ancestors.
+pub(crate) fn is_plaintext_only(rt: &JsRuntime, host: NodeId) -> bool {
+    let mut cur = Some(host);
+    for _ in 0..4096 {
+        let Some(id) = cur else { break };
+        if let Some(el) = rt
+            .doc
+            .as_element(id)
+            .filter(|el| el.namespace == Namespace::Html)
+            && let Some(raw) = el.get_attr("contenteditable")
+        {
+            return raw.eq_ignore_ascii_case("plaintext-only");
+        }
+        cur = rt.doc.flat_parent(id);
+    }
+    false
 }
 
 fn host_contains(rt: &JsRuntime, host: NodeId, node: NodeId) -> bool {
@@ -245,7 +279,7 @@ fn host_contains(rt: &JsRuntime, host: NodeId, node: NodeId) -> bool {
             NodeKind::Document | NodeKind::DocumentFragment => return false,
             _ => {}
         }
-        cur = composed_parent(rt, id);
+        cur = mutation_parent(rt, id);
     }
     false
 }
@@ -273,7 +307,7 @@ fn position_editable(rt: &JsRuntime, host: NodeId, node: NodeId) -> bool {
             NodeKind::Document | NodeKind::DocumentFragment => return false,
             _ => {}
         }
-        cur = composed_parent(rt, id);
+        cur = mutation_parent(rt, id);
     }
     false
 }
@@ -376,6 +410,14 @@ fn end_of_host(rt: &JsRuntime, host: NodeId) -> Point {
     }
 }
 
+/// Document root that owns the live `Selection` for `host`. Selections are
+/// stored per composed document, so a host inside a shadow tree still resolves
+/// to the top-level document. Tree-scope isolation of edits is enforced by
+/// `host_contains`/`position_editable` walking the mutation chain instead.
+fn selection_doc_root(rt: &JsRuntime, host: NodeId) -> NodeId {
+    rt.doc.composed_root(host)
+}
+
 fn normalize_point(rt: &JsRuntime, host: NodeId, p: Point) -> Point {
     if !host_contains(rt, host, p.node) || !position_editable(rt, host, p.node) {
         return start_of_host(rt, host);
@@ -384,7 +426,7 @@ fn normalize_point(rt: &JsRuntime, host: NodeId, p: Point) -> Point {
 }
 
 fn current_points(rt: &JsRuntime, host: NodeId) -> Option<(Point, Point)> {
-    let doc_root = rt.doc.composed_root(host);
+    let doc_root = selection_doc_root(rt, host);
     let (range, _) = selection::doc_selection_state(rt, doc_root)?;
     let start = Point {
         node: range.start_container,
@@ -422,14 +464,14 @@ fn selection_points_or_start(rt: &JsRuntime, host: NodeId) -> (Point, Point) {
 
 fn set_caret_collapsed(rt: &mut JsRuntime, host: NodeId, point: Point) {
     let p = normalize_point(rt, host, point);
-    let doc_root = rt.doc.composed_root(host);
+    let doc_root = selection_doc_root(rt, host);
     selection::set_doc_selection_collapsed(rt, doc_root, p.node, p.offset);
 }
 
 fn set_selection_directed(rt: &mut JsRuntime, host: NodeId, anchor: Point, focus: Point) {
     let a = normalize_point(rt, host, anchor);
     let f = normalize_point(rt, host, focus);
-    let doc_root = rt.doc.composed_root(host);
+    let doc_root = selection_doc_root(rt, host);
     selection::set_doc_selection_directed(rt, doc_root, (a.node, a.offset), (f.node, f.offset));
 }
 
@@ -472,7 +514,7 @@ pub fn place_caret(
         Some((node, offset)) => normalize_point(rt, host, Point { node, offset }),
         None => start_of_host(rt, host),
     };
-    let doc_root = rt.doc.composed_root(host);
+    let doc_root = selection_doc_root(rt, host);
     if extend
         && let Some(((an, ao), _)) = selection::doc_selection_anchor_focus(rt, doc_root)
     {
@@ -486,7 +528,7 @@ pub fn place_caret(
 fn select_all(rt: &mut JsRuntime, host: NodeId) {
     rt.contenteditable_goal_x = None;
     let len = rt.doc.children(host).len();
-    let doc_root = rt.doc.composed_root(host);
+    let doc_root = selection_doc_root(rt, host);
     selection::set_doc_selection_directed(rt, doc_root, (host, 0), (host, len));
 }
 
@@ -1825,7 +1867,7 @@ fn move_point(rt: &JsRuntime, host: NodeId, point: Point, right: bool, word: boo
 
 fn move_caret_key(rt: &mut JsRuntime, host: NodeId, key: Key, mods: Modifiers) {
     rt.contenteditable_goal_x = None;
-    let doc_root = rt.doc.composed_root(host);
+    let doc_root = selection_doc_root(rt, host);
     let (start, end) = selection_points_or_start(rt, host);
     let (anchor, focus) = if mods.shift {
         match selection::doc_selection_anchor_focus(rt, doc_root) {
@@ -1957,7 +1999,7 @@ fn move_caret_vertical(
     zoom: f32,
 ) {
     let down = key == Key::Down;
-    let doc_root = rt.doc.composed_root(host);
+    let doc_root = selection_doc_root(rt, host);
     let (start, end) = selection_points_or_start(rt, host);
     let (anchor, focus) = if mods.shift {
         match selection::doc_selection_anchor_focus(rt, doc_root) {
@@ -2255,7 +2297,7 @@ pub fn focused_caret_rect(
     } else {
         editing_host(rt, focused)?
     };
-    let doc_root = rt.doc.composed_root(host);
+    let doc_root = selection_doc_root(rt, host);
     let (range, _) = selection::doc_selection_state(rt, doc_root)?;
     if range.start_container != range.end_container || range.start_offset != range.end_offset {
         return None;
@@ -2288,8 +2330,10 @@ mod tests {
 
     #[test]
     fn editing_host_climbs_through_slot_into_shadow_wrapper() {
-        // Light-DOM editor distributed into a shadow wrapper that is the
-        // editing host: the wrapper must be found through the flat tree.
+        // A light-DOM editor distributed into an editable shadow wrapper is
+        // editable through the flat tree, but its mutations stay in its own
+        // DOM chain: the slotted editor is its own editing host instead of
+        // resolving to the wrapper across the slot.
         let mut rt = runtime(
             "<!doctype html><body><div id='host'><p id='ed'></p></div></body>",
         );
@@ -2322,13 +2366,25 @@ mod tests {
             Some(slot),
             "the light-DOM editor must be distributed into the shadow slot"
         );
-        assert!(editing_host(&rt, text).is_some());
         assert_eq!(
             editing_host(&rt, text),
-            Some(wrapper),
-            "editing_host must cross the slot and resolve to the shadow wrapper"
+            Some(ed),
+            "the slotted light editor must stay its own editing host"
         );
-        assert!(!is_editing_host(&rt, ed), "the slotted editor is not its own host");
+        assert_eq!(editing_host(&rt, ed), Some(ed));
+        assert!(is_editing_host(&rt, ed));
+        assert!(is_editing_host(&rt, wrapper));
+        assert!(!is_editing_host(&rt, slot));
+
+        // Shadow-tree content inside the wrapper itself resolves to the
+        // wrapper, since it lives in the wrapper's own tree.
+        let section_text = rt.doc.create_text("own");
+        rt.doc.append_child(wrapper, section_text);
+        assert_eq!(
+            editing_host(&rt, section_text),
+            Some(wrapper),
+            "shadow-tree content climbs within the wrapper's own tree"
+        );
 
         // An explicit contenteditable="false" island inside the slotted
         // editor stops the climb.
@@ -2409,5 +2465,221 @@ mod tests {
             "shadow-tree ancestor chain keeps the editing host"
         );
         assert!(!is_editing_host(&rt, inner));
+    }
+
+    /// Builds the PR #171 review fixture: a shadow host with a light-DOM
+    /// editor distributed into a `<slot>` inside an editable shadow wrapper.
+    fn slotted_editor_fixture(
+        light_editable: bool,
+    ) -> (JsRuntime, NodeId, NodeId, NodeId, NodeId, NodeId, NodeId) {
+        let mut rt = runtime(
+            "<!doctype html><body><div id='host'><span id='light'>hello</span></div></body>",
+        );
+        let host = rt.doc.get_element_by_id("host").unwrap();
+        let light = rt.doc.get_element_by_id("light").unwrap();
+        if light_editable {
+            rt.doc.set_attribute(light, "contenteditable", "true");
+        }
+        let shadow = rt
+            .doc
+            .attach_shadow(ShadowRoot {
+                host,
+                closed: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+                declarative: false,
+            })
+            .expect("shadow root");
+        let wrapper = rt.doc.create_element(
+            "div",
+            Namespace::Html,
+            vec![("contenteditable".into(), "true".into())],
+        );
+        let slot = rt.doc.create_element("slot", Namespace::Html, Vec::new());
+        rt.doc.append_child(wrapper, slot);
+        rt.doc.append_child(shadow, wrapper);
+        let text = rt.doc.children(light)[0];
+        (rt, host, light, shadow, wrapper, slot, text)
+    }
+
+    fn set_doc_selection(
+        rt: &mut JsRuntime,
+        start: (NodeId, usize),
+        end: (NodeId, usize),
+    ) {
+        let doc_root = rt.doc.root();
+        let _ = selection::set_document_range(
+            rt,
+            doc_root,
+            start.0,
+            start.1,
+            end.0,
+            end.1,
+            false,
+        );
+    }
+
+    fn selection_bounds(rt: &JsRuntime) -> Option<(NodeId, usize, NodeId, usize)> {
+        let doc_root = rt.doc.root();
+        let (range, _) = selection::doc_selection_state(rt, doc_root)?;
+        Some((
+            range.start_container,
+            range.start_offset,
+            range.end_container,
+            range.end_offset,
+        ))
+    }
+
+    #[test]
+    fn slotted_light_editor_select_all_deletes_text_not_shadow_structure() {
+        let (mut rt, host, light, shadow, wrapper, slot, text) = slotted_editor_fixture(true);
+        assert!(is_content_editable(&rt, light), "light editor is editable");
+        assert_eq!(
+            editing_host(&rt, text),
+            Some(light),
+            "a slotted light-DOM editor must own its editing host"
+        );
+        assert!(is_editing_host(&rt, light));
+        let shadow_before = rt.doc.inner_html(shadow);
+        assert_eq!(shadow_before, "<div contenteditable=\"true\"><slot></slot></div>");
+        rt.focused_node = Some(light);
+
+        // Ctrl+A then Backspace through the native key pipeline.
+        assert!(handle_key(
+            &mut rt,
+            light,
+            Key::Char('a'),
+            Modifiers { ctrl: true, ..Default::default() },
+            false,
+        ));
+        let (sn, so, en, eo) = selection_bounds(&rt).expect("selection after select-all");
+        assert_eq!(
+            (sn, so, en, eo),
+            (light, 0, light, 1),
+            "select-all must cover the light editor's own DOM children, not the slot"
+        );
+        assert!(handle_key(
+            &mut rt,
+            light,
+            Key::Backspace,
+            Modifiers::default(),
+            false,
+        ));
+        assert!(
+            rt.doc.children(light).is_empty()
+                || (rt.doc.children(light).len() == 1 && is_br(&rt, rt.doc.children(light)[0])),
+            "the slotted editor's text must be gone (empty or placeholder <br>)"
+        );
+        assert_eq!(rt.doc.children(wrapper), vec![slot], "wrapper keeps its slot");
+        assert!(rt.doc.children(slot).is_empty(), "slot is untouched");
+        assert_eq!(rt.doc.inner_html(shadow), shadow_before, "shadow tree stays intact");
+        assert_eq!(rt.doc.children(host), vec![light], "light editor stays in place");
+        assert!(
+            rt.doc.children(light).iter().all(|&c| is_br(&rt, c)),
+            "no text remains inside the slotted editor"
+        );
+    }
+
+    #[test]
+    fn slotted_light_inherited_editor_inserts_text_in_light_scope() {
+        let (mut rt, _host, light, shadow, wrapper, slot, text) = slotted_editor_fixture(false);
+        assert!(
+            is_content_editable(&rt, light),
+            "light editor inherits editability through the slot"
+        );
+        assert_eq!(
+            editing_host(&rt, text),
+            Some(light),
+            "inherited light editor is the mutation boundary in its own tree"
+        );
+        assert!(is_editing_host(&rt, light));
+        let shadow_before = rt.doc.inner_html(shadow);
+        rt.focused_node = Some(light);
+
+        set_doc_selection(&mut rt, (text, 0), (text, 0));
+        assert!(apply_input(&mut rt, light, "insertText", "X", false));
+        assert_eq!(rt.doc.children(light), vec![text]);
+        assert_eq!(text_owned(&rt, text).as_deref(), Some("Xhello"));
+        assert_eq!(rt.doc.children(wrapper), vec![slot]);
+        assert!(rt.doc.children(slot).is_empty());
+        assert_eq!(rt.doc.inner_html(shadow), shadow_before);
+
+        // The native typing path goes through `place_caret` and ends at the
+        // light text node as well.
+        assert!(place_caret(&mut rt, light, Some((text, 6)), false));
+        assert!(apply_input(&mut rt, light, "insertText", "!", false));
+        assert_eq!(text_owned(&rt, text).as_deref(), Some("Xhello!"));
+    }
+
+    #[test]
+    fn slotted_light_editor_exec_command_keeps_component_structure() {
+        let (mut rt, _host, light, shadow, wrapper, slot, text) = slotted_editor_fixture(false);
+        let shadow_before = rt.doc.inner_html(shadow);
+        rt.focused_node = Some(light);
+        set_doc_selection(&mut rt, (text, 2), (text, 2));
+        let value = rt
+            .eval_script(
+                "document.execCommand('insertText', false, 'Z') + '|' + document.execCommand('selectAll');",
+            )
+            .expect("execCommand");
+        assert_eq!(
+            rt.val_to_string(&value),
+            "true|true",
+            "insertText and selectAll must succeed"
+        );
+        // `selectAll` selected the light editor element's children only.
+        let (sn, so, en, eo) = selection_bounds(&rt).expect("selection after exec selectAll");
+        assert_eq!(
+            (sn, so, en, eo),
+            (light, 0, light, 1),
+            "execCommand selectAll must not select the shadow slot"
+        );
+        assert!(
+            text_owned(&rt, text).as_deref().is_some_and(|t| t.contains('Z')),
+            "inserted text must land in the light-DOM text node"
+        );
+        assert_eq!(rt.doc.children(wrapper), vec![slot]);
+        assert_eq!(rt.doc.inner_html(shadow), shadow_before);
+        let value = rt
+            .eval_script("document.execCommand('delete')")
+            .expect("execCommand delete");
+        assert!(rt.val_to_string(&value) == "true", "delete must succeed");
+        assert!(rt.doc.children(light).is_empty(), "light content removed");
+        assert_eq!(rt.doc.children(wrapper), vec![slot], "slot survives delete");
+        assert_eq!(rt.doc.inner_html(shadow), shadow_before);
+    }
+
+    #[test]
+    fn slotted_light_editor_backspace_and_delete_do_not_cross_tree_scope() {
+        let (mut rt, _host, light, shadow, wrapper, slot, text) = slotted_editor_fixture(true);
+        let shadow_before = rt.doc.inner_html(shadow);
+        rt.focused_node = Some(light);
+
+        // Backspace at the very start of the slotted editor must not remove
+        // the slot or merge light content with shadow siblings.
+        set_doc_selection(&mut rt, (text, 0), (text, 0));
+        let _ = apply_input(&mut rt, light, "deleteContentBackward", "", false);
+        assert_eq!(rt.doc.children(light), vec![text]);
+        assert_eq!(text_owned(&rt, text).as_deref(), Some("hello"));
+        assert_eq!(rt.doc.children(wrapper), vec![slot]);
+        assert_eq!(rt.doc.inner_html(shadow), shadow_before);
+
+        // Delete at the very end behaves the same.
+        set_doc_selection(&mut rt, (text, 5), (text, 5));
+        let _ = apply_input(&mut rt, light, "deleteContentForward", "", false);
+        assert_eq!(rt.doc.children(light), vec![text]);
+        assert_eq!(text_owned(&rt, text).as_deref(), Some("hello"));
+        assert_eq!(rt.doc.children(wrapper), vec![slot]);
+        assert!(rt.doc.children(slot).is_empty());
+        assert_eq!(rt.doc.inner_html(shadow), shadow_before);
+
+        // Regular in-text deletion still works.
+        set_doc_selection(&mut rt, (text, 2), (text, 2));
+        assert!(apply_input(&mut rt, light, "deleteContentBackward", "", false));
+        assert_eq!(text_owned(&rt, text).as_deref(), Some("hllo"));
+        assert_eq!(rt.doc.children(wrapper), vec![slot]);
+        assert_eq!(rt.doc.inner_html(shadow), shadow_before);
     }
 }
