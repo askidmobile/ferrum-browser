@@ -66,6 +66,10 @@ pub(crate) struct State {
     handlers: HashMap<ObjId, HashMap<String, u64>>,
     dispatching: HashSet<ObjId>,
     pub(crate) clipboard: Option<crate::web_apis::clipboard::Shortcut>,
+    /// Re-entrancy guard for synchronous `execCommand` clipboard commands:
+    /// a `copy`/`cut`/`paste` handler must not start another operation on the
+    /// same one-shot grant.
+    pub(crate) clipboard_command: bool,
     failed: HashSet<ObjId>,
     paths: HashMap<ObjId, Vec<ObjId>>,
     passive: HashSet<ObjId>,

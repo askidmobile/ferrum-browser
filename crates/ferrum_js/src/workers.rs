@@ -806,6 +806,9 @@ fn run(init: loader::Init, scope: Scope) {
         loaded.http,
         state,
     );
+    // A dedicated worker inherits the creating tab's AST budget; its own
+    // script source, importScripts() and module graph share that limit.
+    rt.set_ast_budget(loaded.ast_budget);
     rt.set_languages(loaded.languages);
     let worker_wake = input.clone();
     rt.set_net_waker(Arc::new(move || worker_wake.wake_up()));
