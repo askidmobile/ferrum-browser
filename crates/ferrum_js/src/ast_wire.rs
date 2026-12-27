@@ -54,6 +54,10 @@ pub const MAX_WIRE_NODES: usize = 8 * 1024 * 1024;
 pub const MAX_WIRE_DEPTH: usize = MAX_NESTING_DEPTH;
 /// Maximum number of distinct `ScriptOrigin`s in one encoded script.
 pub const MAX_WIRE_ORIGINS: usize = 262_144;
+/// Maximum depth of a `ScriptOrigin` parent chain, aligned with the parser's
+/// nesting limit. Bound on both encode and decode so a damaged blob cannot
+/// make recursive `Arc` drop or `ScriptOrigin::line_col` overflow the stack.
+pub const MAX_WIRE_ORIGIN_DEPTH: usize = MAX_WIRE_DEPTH;
 
 const HEADER_SIZE: usize = 36;
 
@@ -78,7 +82,8 @@ pub enum AstWireError {
     TooManyNodes,
     /// Origin table exceeds [`MAX_WIRE_ORIGINS`].
     TooManyOrigins,
-    /// Nesting depth exceeds [`MAX_WIRE_DEPTH`] or the stack headroom is low.
+    /// Nesting depth exceeds [`MAX_WIRE_DEPTH`], the origin parent chain
+    /// exceeds [`MAX_WIRE_ORIGIN_DEPTH`], or the stack headroom is low.
     TooDeep,
     /// Varint is malformed or overflows its integer type.
     InvalidVarint,
@@ -144,7 +149,9 @@ pub fn decode_script(bytes: &[u8]) -> Result<PreParsedScript, AstWireError> {
         pos: header.origins_offset,
         nodes: 0,
         origins: Vec::new(),
+        origin_depths: Vec::new(),
         origin_limit: MAX_WIRE_ORIGINS,
+        origin_depth_limit: MAX_WIRE_ORIGIN_DEPTH,
         node_limit: MAX_WIRE_NODES,
         depth_limit: MAX_WIRE_DEPTH,
     };
@@ -439,7 +446,9 @@ mod tests {
             pos: header.origins_offset,
             nodes: 0,
             origins: Vec::new(),
+            origin_depths: Vec::new(),
             origin_limit: MAX_WIRE_ORIGINS,
+            origin_depth_limit: MAX_WIRE_ORIGIN_DEPTH,
             node_limit: MAX_WIRE_NODES,
             depth_limit: 4,
         };
@@ -458,7 +467,9 @@ mod tests {
             pos: header.origins_offset,
             nodes: 0,
             origins: Vec::new(),
+            origin_depths: Vec::new(),
             origin_limit: MAX_WIRE_ORIGINS,
+            origin_depth_limit: MAX_WIRE_ORIGIN_DEPTH,
             node_limit: MAX_WIRE_NODES,
             depth_limit: MAX_WIRE_DEPTH,
         };
@@ -468,6 +479,64 @@ mod tests {
         assert_eq!(
             decoder.decode_stmts_list(0).unwrap_err(),
             AstWireError::TooManyNodes
+        );
+    }
+
+    #[test]
+    fn rejects_origin_chain_deeper_than_limit() {
+        use crate::parser::MAX_AST_BYTES;
+        let nested = |depth: usize| {
+            let mut origin = ScriptOrigin::new(Arc::from("root"), None);
+            for level in 1..=depth {
+                origin = ScriptOrigin::new_subslice(
+                    Arc::from(format!("s{level}").as_str()),
+                    origin,
+                    level as u32,
+                );
+            }
+            PreParsedScript {
+                stmts: Vec::new(),
+                origin,
+                ast_bytes: 0,
+            }
+        };
+        // A chain of exactly MAX_WIRE_ORIGIN_DEPTH nested subslice origins is
+        // accepted on encode and decode.
+        let at_limit = nested(MAX_WIRE_ORIGIN_DEPTH);
+        let at_limit_bytes =
+            encode_script(&at_limit).expect("origin chain at limit must encode");
+        let decoded =
+            decode_script(&at_limit_bytes).expect("origin chain at limit must decode");
+        assert_eq!(
+            decoded.origin.text.as_ref(),
+            format!("s{MAX_WIRE_ORIGIN_DEPTH}").as_str()
+        );
+        assert_eq!(decoded.origin.ast_budget(), MAX_AST_BYTES);
+        // One level deeper is rejected on encode, so no deeper blob is produced.
+        let over_limit = nested(MAX_WIRE_ORIGIN_DEPTH + 1);
+        assert_eq!(
+            encode_script(&over_limit).unwrap_err(),
+            AstWireError::TooDeep
+        );
+        // The decoder enforces the same depth limit independently: a blob with
+        // a chain deeper than the configured limit is rejected while parsing
+        // the origin table, before any origin entry is created.
+        let chain5 = encode_script(&nested(5)).expect("depth-5 chain encodes");
+        let header = Header::parse(&chain5).unwrap();
+        let mut shallow = Decoder {
+            bytes: &chain5,
+            pos: header.origins_offset,
+            nodes: 0,
+            origins: Vec::new(),
+            origin_depths: Vec::new(),
+            origin_limit: MAX_WIRE_ORIGINS,
+            origin_depth_limit: 4,
+            node_limit: MAX_WIRE_NODES,
+            depth_limit: MAX_WIRE_DEPTH,
+        };
+        assert_eq!(
+            shallow.decode_origins(header.origin_count).unwrap_err(),
+            AstWireError::TooDeep
         );
     }
 
@@ -652,10 +721,12 @@ struct Encoder {
     nodes: usize,
     origins: Vec<Arc<ScriptOrigin>>,
     origin_parents: Vec<Option<u32>>,
+    origin_depths: Vec<usize>,
     origin_ids: HashMap<usize, u32>,
     byte_limit: usize,
     node_limit: usize,
     depth_limit: usize,
+    origin_depth_limit: usize,
 }
 
 impl Encoder {
@@ -665,10 +736,12 @@ impl Encoder {
             nodes: 0,
             origins: Vec::new(),
             origin_parents: Vec::new(),
+            origin_depths: Vec::new(),
             origin_ids: HashMap::new(),
             byte_limit,
             node_limit,
             depth_limit,
+            origin_depth_limit: MAX_WIRE_ORIGIN_DEPTH,
         }
     }
 
@@ -825,7 +898,9 @@ struct Decoder<'a> {
     pos: usize,
     nodes: usize,
     origins: Vec<Arc<ScriptOrigin>>,
+    origin_depths: Vec<usize>,
     origin_limit: usize,
+    origin_depth_limit: usize,
     node_limit: usize,
     depth_limit: usize,
 }
@@ -977,6 +1052,9 @@ impl Encoder {
             if self.origin_ids.contains_key(&key) {
                 break;
             }
+            if chain.len() > self.origin_depth_limit {
+                return Err(AstWireError::TooDeep);
+            }
             let parent = current.wire_url_parent();
             chain.push(current);
             cursor = parent;
@@ -1001,9 +1079,24 @@ impl Encoder {
             if self.origins.len() >= MAX_WIRE_ORIGINS {
                 return Err(AstWireError::TooManyOrigins);
             }
+            let depth = match parent_id {
+                Some(id) => {
+                    let parent_depth = self
+                        .origin_depths
+                        .get(id as usize)
+                        .copied()
+                        .ok_or(AstWireError::InvalidHeader("origin parent depth"))?;
+                    parent_depth.checked_add(1).ok_or(AstWireError::TooDeep)?
+                }
+                None => 0,
+            };
+            if depth > self.origin_depth_limit {
+                return Err(AstWireError::TooDeep);
+            }
             let id = self.origins.len() as u32;
             self.origins.push(Arc::clone(&current));
             self.origin_parents.push(parent_id);
+            self.origin_depths.push(depth);
             self.origin_ids.insert(key, id);
         }
         self.origin_ids
@@ -1045,9 +1138,11 @@ impl Decoder<'_> {
         }
         let hint = self.reserve_hint(count);
         self.origins.reserve(hint);
+        self.origin_depths.reserve(hint);
         for _ in 0..count {
-            let origin = self.decode_origin_entry()?;
+            let (origin, depth) = self.decode_origin_entry()?;
             self.origins.push(origin);
+            self.origin_depths.push(depth);
         }
         Ok(())
     }
@@ -1061,15 +1156,29 @@ impl Decoder<'_> {
 
     /// Reads one origin-table entry from the end of the blob (origin ids are
     /// resolved against entries already parsed in parent-before-child order).
-    fn decode_origin_entry(&mut self) -> Result<Arc<ScriptOrigin>, AstWireError> {
-        let parent = if self.read_bool()? {
+    /// Returns the entry and its parent-chain depth, rejecting chains deeper
+    /// than [`Decoder::origin_depth_limit`] so recursive drop and
+    /// `ScriptOrigin::line_col` stay bounded for damaged input.
+    fn decode_origin_entry(&mut self) -> Result<(Arc<ScriptOrigin>, usize), AstWireError> {
+        let (parent, depth) = if self.read_bool()? {
             let index = self.read_var_u32()? as usize;
             if index >= self.origins.len() {
                 return Err(AstWireError::InvalidHeader("origin parent"));
             }
-            Some(Arc::clone(&self.origins[index]))
+            let parent_depth = self
+                .origin_depths
+                .get(index)
+                .copied()
+                .ok_or(AstWireError::InvalidHeader("origin parent depth"))?;
+            let depth = parent_depth
+                .checked_add(1)
+                .ok_or(AstWireError::TooDeep)?;
+            if depth > self.origin_depth_limit {
+                return Err(AstWireError::TooDeep);
+            }
+            (Some(Arc::clone(&self.origins[index])), depth)
         } else {
-            None
+            (None, 0)
         };
         let text: Arc<str> = Arc::from(self.read_str()?);
         let url = self.read_opt_str()?.map(Arc::<str>::from);
@@ -1077,13 +1186,16 @@ impl Decoder<'_> {
         let parent_byte_offset = self.read_u32_le()?;
         let budget = self.read_var_u64()?;
         let budget = usize::try_from(budget).map_err(|_| AstWireError::InvalidLength)?;
-        Ok(ScriptOrigin::from_wire(
-            text,
-            url,
-            pragma,
-            parent,
-            parent_byte_offset,
-            budget,
+        Ok((
+            ScriptOrigin::from_wire(
+                text,
+                url,
+                pragma,
+                parent,
+                parent_byte_offset,
+                budget,
+            ),
+            depth,
         ))
     }
 }
