@@ -35,6 +35,14 @@ fn event(js: &mut JsRuntime, id: NodeId, kind: &str, bubbles: bool) {
         },
     );
 }
+/// [`Tab::editing_focus`] for an already borrowed runtime.
+pub(super) fn editing_focus_in(js: &JsRuntime, focused: Option<NodeId>) -> Option<NodeId> {
+    match js.focused_node {
+        Some(real) if js.doc.retarget(real, Some(js.doc.root())) == focused => Some(real),
+        _ => focused,
+    }
+}
+
 pub(super) fn move_focus(js: &mut JsRuntime, next: Option<NodeId>, edited: &mut Option<NodeId>) {
     if js.focused_node == next {
         return;
@@ -412,13 +420,8 @@ impl Tab {
     /// appears there as its host; the real focus owns the editing in that
     /// case, so typing and key handling reach the shadow-tree editor instead
     /// of the host or the design-mode body (as in Chrome).
-    fn editing_focus(&self) -> Option<NodeId> {
-        let js = self.js.as_ref()?;
-        let focused = self.interaction.focused?;
-        match js.focused_node {
-            Some(real) if js.doc.retarget(real, Some(js.doc.root())) == Some(focused) => Some(real),
-            _ => Some(focused),
-        }
+    pub(super) fn editing_focus(&self) -> Option<NodeId> {
+        editing_focus_in(self.js.as_ref()?, self.interaction.focused)
     }
 
     pub fn handle_char_input(&mut self, ch: char) -> bool {

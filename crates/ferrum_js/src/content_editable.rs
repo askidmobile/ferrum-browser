@@ -3813,7 +3813,9 @@ fn move_caret_vertical_mirror(
 ) -> bool {
     reset_composition(rt);
     let down = key == Key::Down;
-    let doc_root = rt.doc.tree_root(host);
+    // Selections live per composed document, so a host inside a shadow tree
+    // resolves to the document that owns the selection, not to the shadow root.
+    let doc_root = selection_doc_root(rt, host);
     let (start, end) = selection_points_or_start(rt, host);
     let (anchor, focus) = if mods.shift {
         match selection::doc_selection_anchor_focus(rt, doc_root) {

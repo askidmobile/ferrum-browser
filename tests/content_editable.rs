@@ -474,6 +474,56 @@ fn design_mode_click_in_shadow_editor_edits_the_shadow_tree() {
 }
 
 #[test]
+fn shadow_tree_editor_caret_uses_the_editor_color() {
+    // The tab focus is retargeted to the light-tree host, so the caret colour
+    // must be resolved from the real focused editor inside the shadow root,
+    // not from its non-editable host.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff;color:#000">
+        <div id="host"><span>light</span></div>
+        <script>
+            const root = document.getElementById('host').attachShadow({mode:'open'});
+            root.innerHTML = '<div id="ed" contenteditable="true" style="color:#ff0000;font-size:20px;width:200px">shadow text</div>';
+        </script></body>"#,
+    );
+    let editor = "document.getElementById('host').shadowRoot.getElementById('ed')";
+    let rect = |p: &mut Page, name: &str| -> f32 {
+        p.eval(&format!("{editor}.getBoundingClientRect().{name}"))
+            .parse()
+            .unwrap()
+    };
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (left, top) = (rect(&mut p, "left"), rect(&mut p, "top"));
+    let (width, height) = (rect(&mut p, "width"), rect(&mut p, "height"));
+    p.click(vp.x + left + width * 0.5, vp.y + top + height / 2.0);
+    assert_eq!(p.eval("document.activeElement.id"), "host");
+
+    // Only the caret differs between the two frames; every changed pixel
+    // must carry the editor's text colour.
+    let w = p.app.painter.width.max(1);
+    let h = p.app.painter.height.max(1);
+    let mut without = ferrum_render::Painter::new(w, h);
+    let mut with = ferrum_render::Painter::new(w, h);
+    let active = p.app.active_tab;
+    let app = &mut p.app;
+    let (tabs, fonts) = (&mut app.tabs, &mut app.fonts);
+    let tab = &mut tabs[active];
+    tab.paint(&mut without, &mut *fonts, vp, false);
+    tab.paint(&mut with, &mut *fonts, vp, true);
+    let changed: Vec<usize> = (0..without.pixels.len())
+        .filter(|&i| without.pixels[i] != with.pixels[i])
+        .collect();
+    assert!(!changed.is_empty(), "the caret must be painted");
+    for i in changed {
+        assert_eq!(
+            with.pixels[i] & 0xffffff,
+            0xff0000,
+            "the caret must take the editor's colour, not the host's"
+        );
+    }
+}
+
+#[test]
 fn form_controls_still_edit_and_contenteditable_tab_order_interleaves() {
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0">
@@ -551,6 +601,111 @@ fn contenteditable_live_range_and_mutation_observer_follow_native_edits() {
     p.eval("window.getSelection().setBaseAndExtent(ed.firstChild, 0, ed.firstChild, 2)");
     p.type_text("Z");
     assert_eq!(p.eval("ed.textContent"), "Z");
+}
+
+#[test]
+fn shadow_tree_editor_in_mirrored_iframe_extends_selection_with_shift() {
+    use common::{response, server};
+    // Selections live per composed document: a shadow-tree editor inside an
+    // in-heap mirrored iframe resolves its selection root to the iframe
+    // document, so repeated Shift+Up/Down keep extending from the real anchor.
+    let (base, _root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:320px;height:140px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = '<!doctype html><body style="margin:0"><div id="host"></div>' +
+                '<script>' +
+                'const r = document.getElementById("host").attachShadow({mode:"open"});' +
+                'const ed = document.createElement("div"); ed.id = "ed"; ed.setAttribute("contenteditable", "true");' +
+                'ed.style.cssText = "width:300px;font-size:20px;line-height:24px;margin:0;padding:0";' +
+                'ed.innerHTML = "aa<br>aaaaaaaaaa<br>aa"; r.appendChild(ed);' +
+                '<\/script></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut p = Page::new_url(&base);
+    let ready = "(() => { const d = document.getElementById('f').contentDocument; const h = d && d.getElementById('host'); return !!(h && h.shadowRoot && h.shadowRoot.getElementById('ed')); })()";
+    let start = Instant::now();
+    while p.eval(ready) != "true" {
+        assert!(start.elapsed() < Duration::from_secs(8), "iframe srcdoc did not load");
+        p.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    p.tick();
+    // "line-of-anchor@offset -> line-of-focus@offset": a text node is identified
+    // by its index among the editor's children (0 = line 1, 2 = line 2, 4 = line 3).
+    let selection = "(() => { const w = document.getElementById('f').contentWindow, s = w.getSelection(); const ed = document.getElementById('f').contentDocument.getElementById('host').shadowRoot.getElementById('ed'); const line = (n) => n ? (n.nodeType === 3 ? 'text#' + Array.from(ed.childNodes).indexOf(n) : n.nodeName) : 'null'; return [line(s.anchorNode) + '@' + s.anchorOffset, line(s.focusNode) + '@' + s.focusOffset].join(' -> '); })()";
+    let editor_line_point = |p: &mut Page, line: usize| -> (f32, f32) {
+        let (fx, fy) = p.frame_point("f", 0.0, 0.0);
+        let rect = |p: &mut Page, name: &str| -> f32 {
+            p.eval(&format!(
+                "document.getElementById('f').contentDocument.getElementById('host').shadowRoot.getElementById('ed').getBoundingClientRect().{name}"
+            ))
+            .parse()
+            .unwrap()
+        };
+        let left = rect(p, "left");
+        let top = rect(p, "top");
+        let height = rect(p, "height");
+        let line_height = height / 3.0;
+        (fx + left + 2.0, fy + top + line_height * (line as f32 + 0.5))
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+
+    // From the start of line 1, Shift+Down extends to line 2, then to line 3
+    // while the anchor stays on line 1.
+    let (x, y) = editor_line_point(&mut p, 0);
+    p.click(x, y);
+    p.tick();
+    assert_eq!(p.eval(selection), "text#0@0 -> text#0@0", "caret at the start of line 1");
+    p.key(Key::Down, 40, shift, None);
+    p.tick();
+    assert_eq!(
+        p.eval(selection),
+        "text#0@0 -> text#2@0",
+        "first Shift+Down must extend to line 2"
+    );
+    p.key(Key::Down, 40, shift, None);
+    p.tick();
+    assert_eq!(
+        p.eval(selection),
+        "text#0@0 -> text#4@0",
+        "second Shift+Down must keep the line 1 anchor and reach line 3"
+    );
+
+    // From inside line 3, Shift+Up extends to line 2, then to line 1 while the
+    // anchor stays on line 3.
+    let (x, y) = editor_line_point(&mut p, 2);
+    p.click(x + 18.0, y);
+    p.tick();
+    let caret = p.eval(selection);
+    let mut parts = caret.split(" -> ");
+    assert!(
+        parts.next() == Some("text#4@2") && parts.next() == Some("text#4@2"),
+        "caret at the end of line 3, got {caret}"
+    );
+    p.key(Key::Up, 38, shift, None);
+    p.tick();
+    assert_eq!(
+        p.eval(selection),
+        "text#4@2 -> text#2@2",
+        "first Shift+Up must extend to line 2"
+    );
+    p.key(Key::Up, 38, shift, None);
+    p.tick();
+    assert_eq!(
+        p.eval(selection),
+        "text#4@2 -> text#0@2",
+        "second Shift+Up must keep the line 3 anchor and reach line 1"
+    );
 }
 
 #[test]

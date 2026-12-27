@@ -14,7 +14,7 @@ use crate::dom_traversal_range::{
 };
 use crate::value::{JsString, JsVal, ObjId};
 use crate::vm::JsRuntime;
-use crate::web_apis::{DomEventInit, dispatch_dom_event, is_content_editable, unwrap_dom_node};
+use crate::web_apis::{DomEventInit, dispatch_dom_event, is_editable_content, unwrap_dom_node};
 use ferrum_html::{Namespace, NodeId, NodeKind};
 use ferrum_platform::ipc::Service;
 use std::ops::Range as ByteRange;
@@ -106,7 +106,7 @@ fn focused_node(rt: &JsRuntime) -> Option<NodeId> {
 /// `<slot>` or from a shadow root to its host, so a node distributed into a
 /// component, or an editor inside a shadow tree, keeps its mutations inside
 /// its own tree. Editability is still resolved through the flat tree by
-/// `is_content_editable`.
+/// `is_editable_content`.
 fn mutation_parent(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
     rt.doc.nodes.get(node.0).and_then(|n| n.parent)
 }
@@ -188,7 +188,10 @@ fn editing_host(rt: &JsRuntime, node: NodeId) -> Option<(NodeId, bool)> {
                         return None;
                     }
                 }
-                if is_content_editable(rt, id) {
+                // The editing predicate, not `isContentEditable`: design mode
+                // is reported for shadow trees but never makes their plain
+                // content a command host.
+                if is_editable_content(rt, id) {
                     inherited = Some(id);
                 }
             }
