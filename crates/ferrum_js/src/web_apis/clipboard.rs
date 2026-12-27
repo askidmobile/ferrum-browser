@@ -1,5 +1,19 @@
 //! Text clipboard operations are delegated to the browser. Only a trusted
 //! copy, cut or paste shortcut may substitute the native editing action.
+//!
+//! Scope: the page-visible clipboard API (`navigator.clipboard`,
+//! `execCommand('copy'|'cut'|'paste')`) is granted only to the top-level
+//! document of a renderer. Iframes — both host-managed child `Tab`s and
+//! in-heap child realms — never receive a trusted shortcut grant here
+//! (`allow_clipboard` is false outside the top document, host-managed child
+//! runtimes carry `frames.parent_frame_node` and `begin`/`authorizes`/`request`
+//! refuse embedded runtimes and `realms.current != 0`), so their calls fail
+//! closed with `NotAllowedError`.
+//! Permissions-Policy `clipboard-read` / `clipboard-write` therefore only
+//! narrow what the top document may do; inheritance through `<iframe allow>`
+//! exists as defense in depth (a denial propagates, it is never a promise of
+//! delegation to the child). Native browser Ctrl+C/X/V editing is a
+//! browser-level action and is deliberately not gated by this policy.
 use super::{idl, throw_dom_exception};
 use crate::value::{JsVal, ObjId, ObjectKind, PromiseState};
 use crate::vm::JsRuntime;
@@ -11,6 +25,9 @@ pub(crate) struct Shortcut {
     event: ObjId,
     write: bool,
     request: Option<(ObjId, Option<String>)>,
+    /// Set after a synchronous `execCommand` clipboard command used this
+    /// grant: one trusted keydown authorizes one clipboard operation.
+    used: bool,
 }
 
 impl Shortcut {
@@ -24,17 +41,61 @@ impl Shortcut {
         rt.realms.current == 0
             && rt.realms.caller == 0
             && !rt.frames.opaque
+            && rt.frames.parent_frame_node.is_none()
             && rt.http_client.renderer.is_some()
             && crate::webcrypto::is_secure_context(rt)
+            && rt.clipboard_allowed(write)
             && rt.events.clipboard.as_ref().is_some_and(|s| {
-                s.write == write && s.request.is_none() && rt.events.sole_dispatch(s.event)
+                !s.used
+                    && s.write == write
+                    && rt.events.sole_dispatch(s.event)
             })
+    }
+
+    /// Marks the grant as spent after a synchronous `execCommand` operation.
+    /// Only a shortcut for the same direction is spent: a `copy` command must
+    /// not steal the grant of an in-flight Ctrl+V (and vice versa). A pending
+    /// `navigator.clipboard` promise shares this one-shot grant and is rejected
+    /// instead of performing a second IPC operation at `finish`.
+    pub(crate) fn consume(rt: &mut JsRuntime, write: bool) {
+        let pending = {
+            let Some(shortcut) = rt.events.clipboard.as_mut() else {
+                return;
+            };
+            if shortcut.write != write {
+                return;
+            }
+            shortcut.used = true;
+            shortcut.request.take()
+        };
+        if let Some((promise, _)) = pending {
+            let err = throw_dom_exception(rt, 0, "NotAllowedError");
+            rt.settle_promise(promise, err, true);
+        }
+    }
+}
+
+impl JsRuntime {
+    /// Intersects the embedder's Permissions-Policy decisions
+    /// (`clipboard-read` / `clipboard-write`) with this runtime's gates.
+    pub fn restrict_clipboard(&mut self, read_allowed: bool, write_allowed: bool) {
+        self.clipboard_read_allowed &= read_allowed;
+        self.clipboard_write_allowed &= write_allowed;
+    }
+
+    pub(crate) fn clipboard_allowed(&self, write: bool) -> bool {
+        if write {
+            self.clipboard_write_allowed
+        } else {
+            self.clipboard_read_allowed
+        }
     }
 }
 
 pub(super) fn begin(rt: &mut JsRuntime, event: ObjId, key: &str) {
     if rt.realms.current != 0
         || rt.frames.opaque
+        || rt.frames.parent_frame_node.is_some()
         || rt.events.clipboard.is_some()
         || rt.http_client.renderer.is_none()
         || !crate::webcrypto::is_secure_context(rt)
@@ -46,10 +107,14 @@ pub(super) fn begin(rt: &mut JsRuntime, event: ObjId, key: &str) {
         "v" | "V" => false,
         _ => return,
     };
+    if !rt.clipboard_allowed(write) {
+        return;
+    }
     rt.events.clipboard = Some(Shortcut {
         event,
         write,
         request: None,
+        used: false,
     });
 }
 
@@ -60,6 +125,12 @@ pub(crate) fn finish(rt: &mut JsRuntime, event: ObjId, prevented: bool) {
     let Some(shortcut) = rt.events.clipboard.take_if(|s| s.event == event) else {
         return;
     };
+    // Defensive: `Shortcut::consume` already settles and clears any pending
+    // request before marking the grant `used`, so a used shortcut normally has
+    // no request left. Refuse instead of issuing a second IPC write/read.
+    if shortcut.used {
+        return;
+    }
     let Some((promise, text)) = shortcut.request else {
         return;
     };
@@ -95,11 +166,16 @@ fn request(rt: &mut JsRuntime, this: JsVal, data: Option<&JsVal>) -> Result<ObjI
     let text = data.map(|v| rt.checked_text(v)).transpose()?;
     if rt.realms.current != 0
         || rt.realms.caller != 0
+        || rt.frames.parent_frame_node.is_some()
         || text
             .as_ref()
             .is_some_and(|s| s.len() > MAX_TEXT || s.contains('\0'))
+        || !rt.clipboard_allowed(text.is_some())
         || !rt.events.clipboard.as_ref().is_some_and(|s| {
-            s.write == text.is_some() && s.request.is_none() && rt.events.sole_dispatch(s.event)
+            !s.used
+                && s.write == text.is_some()
+                && s.request.is_none()
+                && rt.events.sole_dispatch(s.event)
         })
     {
         return Err(throw_dom_exception(rt, 0, "NotAllowedError"));

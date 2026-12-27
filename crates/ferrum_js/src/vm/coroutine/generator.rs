@@ -192,12 +192,14 @@ pub(in crate::vm) fn dynamic_with_target(
         )?;
     }
     let caller_origin = rt.current_eval_origin_url();
+    let ast_budget = rt.current_ast_budget();
     let ast = crate::parser::dynamic_function(
         &source,
         close,
         asynchronous,
         generator,
         Some(caller_origin.as_str()),
+        ast_budget,
     )
     .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
     let fallback = function_proto(rt, &ast);

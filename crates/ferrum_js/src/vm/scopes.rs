@@ -789,11 +789,13 @@ impl JsRuntime {
             let inherited = caller.is_some() && self.envs[parent.0].strict;
             let context = self.eval_context(parent);
             let caller_origin = self.current_eval_origin_url();
-            let (stmts, eval_origin) = crate::parser::parse_eval_with_origin(
+            let eval_budget = self.current_ast_budget();
+            let (stmts, eval_origin) = crate::parser::parse_eval_with_origin_budget(
                 code,
                 inherited,
                 context,
                 Some(caller_origin.as_str()),
+                eval_budget,
             )
             .map_err(|e| {
                 self.throw_str(crate::parser::format_compile_error(&e).into_owned())

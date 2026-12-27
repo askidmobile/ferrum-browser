@@ -1173,6 +1173,7 @@ pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
     if rt.focused_node == Some(nid) {
         return;
     }
+    crate::content_editable::reset_composition(rt);
     let prev = rt.focused_node;
     let old_chain = prev
         .map(|p| crate::realms::focused_child_realm_chain(rt, p))
@@ -1263,6 +1264,7 @@ pub(crate) fn blur_dom_node(rt: &mut JsRuntime, nid: NodeId) {
         cur == nid || crate::realms::focused_node_for_root(rt, owner_doc) == Some(nid)
     });
     if let Some(cur) = matching_focused {
+        crate::content_editable::reset_composition(rt);
         let old_chain = crate::realms::focused_child_realm_chain(rt, cur);
         rt.focused_node = None;
         rt.focus_changed = true;
