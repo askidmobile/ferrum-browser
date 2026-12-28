@@ -2280,7 +2280,7 @@ fn constraint_state(doc: &Document, node: NodeId, el: &ElementData) -> Constrain
                 if multiple {
                     !text.split(',').all(css_email_ok)
                 } else {
-                    !css_email_ok(&text)
+                    !css_email_ok(text.as_str())
                 }
             }
             "url" => ferrum_net::Url::parse(text.trim()).is_err(),
@@ -2288,7 +2288,7 @@ fn constraint_state(doc: &Document, node: NodeId, el: &ElementData) -> Constrain
         };
         if textual
             && let Some(pattern) = el.get_attr("pattern")
-            && let Some(ok) = pattern_full_match(pattern, &text, multiple)
+            && let Some(ok) = pattern_full_match(pattern, text.as_str(), multiple)
         {
             flags.pattern_mismatch = !ok;
         }
