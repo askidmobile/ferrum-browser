@@ -12591,7 +12591,7 @@ impl Tab {
                     };
                     let next = if let Some(cap) = captured {
                         std::iter::once(cap)
-                            .chain(js.doc.composed_ancestors(cap))
+                            .chain(ferrum_js::forms::composed_ancestors(&js.doc, cap))
                             .find(|&n| {
                                 js.doc.as_element(n).is_some_and(|e| {
                                     matches!(e.tag_name.as_str(), "input" | "button" | "select" | "textarea")
@@ -12607,7 +12607,7 @@ impl Tab {
                                     // host may win, but an ancestor wrapper's
                                     // tabindex must not steal focus from it.
                                     return std::iter::once(h.node)
-                                        .chain(js.doc.composed_ancestors(h.node))
+                                        .chain(ferrum_js::forms::composed_ancestors(&js.doc, h.node))
                                         .take_while(|&n| n != host)
                                         .find(|&n| {
                                             js.doc.as_element(n).is_some_and(|e| {
@@ -12619,7 +12619,7 @@ impl Tab {
                                         .or(Some(host));
                                 }
                                 std::iter::once(h.node)
-                                    .chain(js.doc.composed_ancestors(h.node))
+                                    .chain(ferrum_js::forms::composed_ancestors(&js.doc, h.node))
                                     .find(|&n| {
                                         js.doc.as_element(n).is_some_and(|e| {
                                             e.get_attr("tabindex").is_some()
@@ -12630,7 +12630,11 @@ impl Tab {
                             })
                         })
                     }
-                    .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                    .filter(|&n| {
+                        js.doc.as_element(n).is_some_and(|_| {
+                            !ferrum_js::forms::disabled(&js.doc, n)
+                        })
+                    });
                     if editable_host.is_some() {
                         ferrum_js::content_editable::reset_composition(js);
                     }
@@ -13343,15 +13347,18 @@ impl Tab {
             start_node
                 .and_then(|cid| {
                     let doc = self.doc()?;
-                    std::iter::once(cid).chain(doc.ancestors(cid)).find_map(|nid| {
-                        let el = doc.as_element(nid)?;
-                        if el.tag_name == "a" {
-                            let href = el.get_attr("href").or_else(|| el.get_attr("xlink:href"))?;
-                            Some((nid, href.to_owned()))
-                        } else {
-                            None
-                        }
-                    })
+                    std::iter::once(cid)
+                        .chain(ferrum_js::forms::composed_ancestors(doc, cid))
+                        .find_map(|nid| {
+                            let el = doc.as_element(nid)?;
+                            if el.tag_name == "a" {
+                                let href =
+                                    el.get_attr("href").or_else(|| el.get_attr("xlink:href"))?;
+                                Some((nid, href.to_owned()))
+                            } else {
+                                None
+                            }
+                        })
                 })
                 .map_or((None, None), |(n, h)| (Some(n), Some(h)))
         };

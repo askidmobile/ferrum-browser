@@ -23,6 +23,20 @@ fn find_element_by_id_in_tree(doc: &Document, tree_root: NodeId, target_id: &str
     })
 }
 
+/// Flat-tree (composed) ancestors of `node`, nearest first: assigned slot,
+/// shadow-tree elements, the shadow root's host, and so on. Exposed for the
+/// layout hit-test path, which cannot depend on this crate.
+pub fn composed_ancestors(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    doc.event_path(node, true)
+}
+
+/// Chrome-observed form association: a form-associated element belongs to the
+/// form that owns it; this is the nearest `form` ancestor in its own tree
+/// (raw parents) and the form attribute resolves only inside that tree.
+/// Shadow trees do not inherit a form owner from their host (measured in
+/// Chrome 159), so `owner`, `controls` and `disabled` deliberately walk raw
+/// parent chains rather than the flat tree.
+
 /// WHATWG HTML §4.10.18.3: only form-associated HTML elements have a form owner
 /// for inline event handler lexical scope (§8.1.7.1).
 pub(crate) fn is_form_associated(doc: &Document, id: NodeId) -> bool {
@@ -49,7 +63,21 @@ pub fn owner(doc: &Document, id: NodeId) -> Option<NodeId> {
         .find(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"))
 }
 pub fn disabled(doc: &Document, id: NodeId) -> bool {
-    if doc.as_element(id).is_some_and(|e| e.disabled) {
+    let Some(el) = doc.as_element(id) else {
+        return false;
+    };
+    // HTML "actually disabled" applies only to form controls; `disabled` on
+    // an anchor/label or a fieldset ancestor around them has no effect. Every
+    // input type is enableable, including `hidden` (Chrome 159 drops a
+    // disabled hidden field from `FormData`).
+    let enableable = match el.tag_name.as_str() {
+        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" | "input" => true,
+        _ => false,
+    };
+    if !enableable {
+        return false;
+    }
+    if el.disabled {
         return true;
     }
     let ancestors = doc.ancestors(id);
@@ -58,6 +86,11 @@ pub fn disabled(doc: &Document, id: NodeId) -> bool {
             && e.disabled
         {
             if e.tag_name == "optgroup" {
+                return true;
+            }
+            if e.tag_name == "select"
+                && matches!(el.tag_name.as_str(), "option" | "optgroup")
+            {
                 return true;
             }
             if e.tag_name == "fieldset" {
@@ -69,6 +102,32 @@ pub fn disabled(doc: &Document, id: NodeId) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    false
+}
+
+/// Whether `option` is skipped by the default selection of its select: its
+/// own `disabled` attribute or a disabled ancestor `optgroup` (at any depth
+/// below the select — DOM built by script may put other elements between
+/// them). The select's own disabled state does not count (Chrome 159 keeps
+/// the first option selected in a disabled select, though the option matches
+/// `:disabled`).
+pub(crate) fn option_skipped_by_default_selection(doc: &Document, id: NodeId) -> bool {
+    let Some(el) = doc.as_element(id) else {
+        return true;
+    };
+    if el.disabled {
+        return true;
+    }
+    for parent in doc.ancestors(id) {
+        let Some(e) = doc.as_element(parent) else {
+            continue;
+        };
+        match e.tag_name.as_str() {
+            "select" | "datalist" => break,
+            "optgroup" if e.disabled => return true,
+            _ => {}
         }
     }
     false
@@ -126,7 +185,8 @@ pub fn selected(doc: &Document, id: NodeId) -> Vec<NodeId> {
             if el.dirty_value {
                 return None;
             }
-            opts.into_iter().find(|&n| !disabled(doc, n))
+            opts.into_iter()
+                .find(|&n| !option_skipped_by_default_selection(doc, n))
         })
         .into_iter()
         .collect()
@@ -566,15 +626,24 @@ fn labelled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
 
 /// Native activation, including label forwarding and undoing the pre-click
 /// checked state when a listener cancels the event.
+///
+/// The activation target follows the composed event path (DOM Standard
+/// "dispatch", activation target): a slotted light-DOM node activates the
+/// label/anchor/button/summary that receives it through a slot in a shadow
+/// tree. Chrome 159 measurement: clicking slotted text in a shadow `<a>`
+/// navigates, in a shadow `<label>` toggles its checkbox, and in a shadow
+/// `<summary>` toggles `<details>`.
 pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
-    let control = std::iter::once(id).chain(rt.doc.ancestors(id)).find(|&n| {
-        rt.doc.as_element(n).is_some_and(|e| {
-            matches!(
-                e.tag_name.as_str(),
-                "label" | "button" | "select" | "input" | "textarea" | "summary" | "a"
-            )
-        })
-    });
+    let control = std::iter::once(id)
+        .chain(composed_ancestors(&rt.doc, id))
+        .find(|&n| {
+            rt.doc.as_element(n).is_some_and(|e| {
+                matches!(
+                    e.tag_name.as_str(),
+                    "label" | "button" | "select" | "input" | "textarea" | "summary" | "a"
+                )
+            })
+        });
     let node = control.unwrap_or(id);
     if control.is_some() && disabled(&rt.doc, node) {
         return true;
@@ -725,5 +794,247 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, true)),
             ))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DomEventInit;
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+
+    fn runtime(markup: &str) -> JsRuntime {
+        JsRuntime::new(
+            parse_html(markup),
+            Url::parse("https://example.org/page").unwrap(),
+            HttpClient::new(),
+        )
+    }
+    fn eval(rt: &mut JsRuntime, code: &str) -> String {
+        match rt.eval_script(code) {
+            Ok(v) => rt.val_to_string(&v),
+            Err(e) => panic!("Unexpected JS error: {e:?} in {code}"),
+        }
+    }
+    fn shadow_ids(rt: &JsRuntime, host_id: &str, tag: &str, id: &str) -> (NodeId, NodeId) {
+        let host = rt.doc.get_element_by_id(host_id).expect("host");
+        let root = rt.doc.shadow_root(host).expect("shadow root");
+        let node = rt
+            .doc
+            .descendants(root)
+            .into_iter()
+            .find(|&n| {
+                rt.doc.as_element(n).is_some_and(|e| {
+                    e.tag_name == tag && e.id.as_deref() == Some(id)
+                })
+            })
+            .unwrap_or_else(|| panic!("missing {tag}#{id} in shadow of {host_id}"));
+        (host, node)
+    }
+
+    const SETUP: &str = r#"
+        var f1 = document.getElementById('f1'), sr1 = f1.attachShadow({ mode: 'open' });
+        sr1.innerHTML = '<input id="shadowInput" name="a" value="1" type="checkbox">';
+        var fsh = document.getElementById('fsh'), sr2 = fsh.attachShadow({ mode: 'open' });
+        sr2.innerHTML = '<input id="fsInput" name="c">';
+        var sh = document.getElementById('slotHost'), sr3 = sh.attachShadow({ mode: 'open' });
+        sr3.innerHTML = '<form id="slotForm"><slot></slot></form>';
+        var mf = document.getElementById('mform'), sr = mf.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<form id="sf" action="/shadow" method="get">' +
+          '<input id="req" name="req" required>' +
+          '<input id="v" name="v" value="1">' +
+          '<input id="ext" name="ext" value="2" form="sf">' +
+          '<fieldset id="fs" disabled><legend><input id="inLeg" name="leg" value="l"></legend>' +
+          '<input id="dis" name="dis" value="d">' +
+          '<select id="sel" name="sel" disabled><option id="opt" value="o">o</option></select></fieldset>' +
+          '<label id="sl" for="cb">V</label>' +
+          '<input id="cb" name="cb" type="checkbox">' +
+          '<button id="go" name="go" value="on">Go</button></form>' +
+          '<input id="other" name="other" value="3">' +
+          '<input id="otherForm" name="otherForm" value="4" form="otherF">' +
+          '<form id="otherF"></form>';
+        var mr = document.getElementById('mradio'), rsr = mr.attachShadow({ mode: 'open' });
+        rsr.innerHTML = '<form id="rf"><input type="radio" name="r" id="r1" value="1" checked>' +
+          '<input type="radio" name="r" id="r2" value="2"></form>';
+    "#;
+
+    #[test]
+    fn same_tree_form_association_in_shadow_and_chrome_isolation() {
+        // Chrome 159: form owner, form.elements, form=, label[for] and
+        // fieldset/select :disabled resolve inside the element's own tree only.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <form id="lightForm" action="/x"><my-field id="f1"></my-field></form>
+            <fieldset id="lightFs" disabled><div id="fsh"></div></fieldset>
+            <div id="slotHost"><input id="slottedInput" name="slotted" value="9"></div>
+            <label id="lightLabel" for="shadowInput">Light label</label>
+            <my-form id="mform"></my-form>
+            <my-radio id="mradio"></my-radio></body>"#,
+        );
+        eval(&mut rt, SETUP);
+        assert_eq!(
+            eval(
+                &mut rt,
+                "[document.getElementById('f1').shadowRoot.getElementById('shadowInput').form === null, new FormData(document.getElementById('lightForm')).getAll('a').length, document.getElementById('lightForm').elements.length].join('|')"
+            ),
+            "true|0|0"
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                "[document.getElementById('fsh').shadowRoot.getElementById('fsInput').matches(':disabled'), document.getElementById('fsh').shadowRoot.getElementById('fsInput').willValidate].join('|')"
+            ),
+            "false|true"
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                "[document.getElementById('slottedInput').form === null, new FormData(document.getElementById('slotHost').shadowRoot.getElementById('slotForm')).getAll('slotted').length].join('|')"
+            ),
+            "true|0"
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var sr = document.getElementById('mform').shadowRoot;
+                  var sf = sr.getElementById('sf'), v = sr.getElementById('v');
+                  var req = sr.getElementById('req'), ext = sr.getElementById('ext');
+                  var other = sr.getElementById('other'), otherForm = sr.getElementById('otherForm');
+                  var dis = sr.getElementById('dis'), inLeg = sr.getElementById('inLeg');
+                  var sel = sr.getElementById('sel'), opt = sr.getElementById('opt');
+                  var out = [v.form === sf, ext.form === sf, other.form === null, otherForm.form === sr.getElementById('otherF')];
+                  out.push(sf.elements.length, sf.elements[0] === req, Array.from(sf.elements).indexOf(v) >= 0);
+                  out.push(String(new URLSearchParams(new FormData(sf))));
+                  out.push(dis.matches(':disabled'), inLeg.matches(':disabled'), sel.matches(':disabled'), opt.matches(':disabled'));
+                  out.push(req.willValidate, sf.checkValidity());
+                  req.value = 'r';
+                  var seen = 0;
+                  sf.addEventListener('submit', function(e){ e.preventDefault(); seen++; });
+                  sf.requestSubmit();
+                  out.push(seen);
+                  sf.reset();
+                  out.push(v.value, req.value);
+                  sr.getElementById('sl').click();
+                  out.push(sr.getElementById('cb').checked);
+                  return out.join('|');
+                })()"#
+            ),
+            "true|true|true|true|9|true|true|req=&v=1&ext=2&leg=l|true|false|true|true|true|false|1|1||true"
+        );
+        // The light label never reaches into the shadow tree.
+        let label = rt.doc.get_element_by_id("lightLabel").unwrap();
+        assert_eq!(labelled_control(&rt.doc, label), None);
+        // Same-tree label[for] reaches the shadow checkbox.
+        let (_, shadow_label) = shadow_ids(&rt, "mform", "label", "sl");
+        let (_, shadow_cb) = shadow_ids(&rt, "mform", "input", "cb");
+        assert_eq!(labelled_control(&rt.doc, shadow_label), Some(shadow_cb));
+    }
+
+    #[test]
+    fn click_activates_shadow_wrappers_through_the_composed_path() {
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <my-check id="mc"><span id="accept">Accept</span></my-check>
+            <my-link id="lk"><span id="go">Go</span></my-link>
+            <label id="lightLabel"><my-check id="mc2"></my-check> Accept</label></body>"#,
+        );
+        eval(
+            &mut rt,
+            r##"
+            var mc = document.getElementById('mc'), sr = mc.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<label><input type="checkbox" id="cb"><slot></slot></label>';
+            var lk = document.getElementById('lk'), lsr = lk.attachShadow({ mode: 'open' });
+            lsr.innerHTML = '<a id="la" href="#done">x<slot></slot></a>';
+            var mc2 = document.getElementById('mc2'), sr2 = mc2.attachShadow({ mode: 'open' });
+            sr2.innerHTML = '<label><input type="checkbox" id="cb2"><slot></slot></label>';
+            "##,
+        );
+        let accept = rt.doc.get_element_by_id("accept").unwrap();
+        assert!(!click(&mut rt, accept, DomEventInit::default()));
+        assert_eq!(
+            eval(&mut rt, "document.getElementById('mc').shadowRoot.getElementById('cb').checked"),
+            "true",
+            "slotted text activates the shadow label's checkbox"
+        );
+
+        let go = rt.doc.get_element_by_id("go").unwrap();
+        let link = std::iter::once(go)
+            .chain(composed_ancestors(&rt.doc, go))
+            .find_map(|n| {
+                rt.doc
+                    .as_element(n)
+                    .filter(|e| e.tag_name == "a")
+                    .map(|_| n)
+            })
+            .expect("shadow anchor in the composed chain");
+        assert!(rt.doc.tree_root(link) != rt.doc.root());
+        assert!(!click(&mut rt, go, DomEventInit::default()));
+
+        // Chrome 159: `<label><my-check> Accept</label>` has no labelable
+        // descendant, so clicking the wrapping light label does nothing.
+        let light_label = rt.doc.get_element_by_id("lightLabel").unwrap();
+        assert!(!click(&mut rt, light_label, DomEventInit::default()));
+        assert_eq!(
+            eval(&mut rt, "document.getElementById('mc2').shadowRoot.getElementById('cb2').checked"),
+            "false"
+        );
+    }
+
+    #[test]
+    fn disabled_state_respects_enableable_tags_and_shadow_boundaries() {
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <a id="link" href="#x">link</a>
+            <fieldset id="fs" disabled><a id="fslink" href="#x">in fieldset</a>
+              <legend><input id="inLeg" name="leg"></legend>
+              <input id="dis" name="d"><select id="sel" disabled><option id="opt" value="o">o</option><option id="optg" value="g" disabled>g</option></select>
+              <fieldset id="inner"><input id="nested" name="n"></fieldset>
+            </fieldset>
+            <fieldset id="fs2" disabled><my-input id="host"></my-input></fieldset></body>"##,
+        );
+        eval(
+            &mut rt,
+            r#"
+            var host = document.getElementById('host');
+            var sr = host.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<fieldset id="sfs" disabled><input id="sdis" name="sd"><legend><input id="sleg" name="sl"></legend></fieldset>';
+            "#,
+        );
+        let id = |rt: &JsRuntime, id: &str| {
+            rt.doc
+                .get_element_by_id(id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+        let link = id(&rt, "link");
+        let fslink = id(&rt, "fslink");
+        let dis = id(&rt, "dis");
+        let in_leg = id(&rt, "inLeg");
+        let sel = id(&rt, "sel");
+        let opt = id(&rt, "opt");
+        let optg = id(&rt, "optg");
+        let inner = id(&rt, "inner");
+        let nested = id(&rt, "nested");
+        assert!(!disabled(&rt.doc, link), "disabled attribute on <a> has no effect");
+        assert!(!disabled(&rt.doc, fslink), "a link inside a disabled fieldset is not disabled");
+        assert!(disabled(&rt.doc, dis));
+        assert!(!disabled(&rt.doc, in_leg), "the first legend child is exempt");
+        assert!(disabled(&rt.doc, sel));
+        assert!(disabled(&rt.doc, opt));
+        assert!(disabled(&rt.doc, optg));
+        assert!(disabled(&rt.doc, inner), "nested fieldset is disabled too");
+        assert!(disabled(&rt.doc, nested));
+        let (_, sdis) = shadow_ids(&rt, "host", "input", "sdis");
+        let (_, sleg) = shadow_ids(&rt, "host", "input", "sleg");
+        assert!(disabled(&rt.doc, sdis), "fieldset inside the same shadow tree disables shadow input");
+        assert!(!disabled(&rt.doc, sleg));
+        assert_eq!(
+            eval(
+                &mut rt,
+                "[document.getElementById('host').shadowRoot.getElementById('sdis').matches(':disabled'), document.getElementById('host').shadowRoot.getElementById('sleg').matches(':disabled')].join('|')"
+            ),
+            "true|false"
+        );
     }
 }
