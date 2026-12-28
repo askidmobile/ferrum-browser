@@ -143,8 +143,9 @@ pub fn is_natively_focusable(doc: &Document, id: NodeId) -> bool {
     }
 }
 
-/// Elements the HTML "actually disabled" state applies to: form controls
-/// that can carry `disabled`, plus `optgroup` and `option`.
+/// Controls whose disabled state prevents focus. Chrome 159 still accepts
+/// `.focus()` and Tab on a disabled `fieldset` with a valid `tabindex`,
+/// even though the fieldset itself matches `:disabled`.
 fn is_disableable_control(el: &ferrum_html::ElementData) -> bool {
     el.namespace == Namespace::Html
         && matches!(
@@ -385,6 +386,10 @@ pub fn is_focusable_area(rt: &JsRuntime, id: NodeId) -> bool {
 /// Returns `None` when `host` does not delegate or has no focusable
 /// descendant: a delegating host is never focusable itself.
 pub fn focus_delegate(rt: &JsRuntime, host: NodeId, trigger: FocusTrigger) -> Option<NodeId> {
+    let root = is_delegating_host(&rt.doc, host)?;
+    if let Some(current) = rt.focused_node.filter(|&id| rt.doc.inside_tree(id, root)) {
+        return Some(current);
+    }
     FocusCtx {
         doc: &rt.doc,
         rt,

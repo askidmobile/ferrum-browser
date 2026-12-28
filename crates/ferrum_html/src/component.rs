@@ -612,32 +612,18 @@ impl Document {
     /// replaced by its distributed (or fallback) children instead of being
     /// skipped, so slotted light nodes appear at the slot position rather
     /// than after the shadow subtree. The root itself is the first item.
-    /// Bounded by the arena size and nesting depth so malformed links cannot
-    /// loop forever.
+    /// Visit each live slot at most once; ordinary DOM depth is not a limit.
     pub fn flat_tree_order(&self, root: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
-        let mut stack = vec![(root, 0usize)];
-        let budget = self.nodes.slot_len().saturating_add(1);
-        while let Some((id, depth)) = stack.pop() {
-            if out.len() >= budget || depth > 64 || !self.contains(id) {
+        let mut stack = vec![root];
+        let mut seen = vec![false; self.nodes.slot_len()];
+        while let Some(id) = stack.pop() {
+            if !self.contains(id) || seen[id.slot()] {
                 continue;
             }
+            seen[id.slot()] = true;
             out.push(id);
-            if let Some(shadow) = self.shadow_root(id) {
-                // Flat tree children of a host are its shadow root's
-                // children; light children only appear through slots.
-                let kids = self.children(shadow);
-                stack.extend(kids.into_iter().rev().map(|c| (c, depth + 1)));
-                continue;
-            }
-            if self.is_slot(id) {
-                let assigned = self.assigned_nodes(id);
-                let kids = if assigned.is_empty() { self.children(id) } else { assigned };
-                stack.extend(kids.into_iter().rev().map(|c| (c, depth + 1)));
-                continue;
-            }
-            let kids = self.children(id);
-            stack.extend(kids.into_iter().rev().map(|c| (c, depth + 1)));
+            stack.extend(self.flat_children(id).into_iter().rev());
         }
         out
     }

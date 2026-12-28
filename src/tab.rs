@@ -12606,7 +12606,12 @@ impl Tab {
                             })
                     } else {
                         hit.as_ref().and_then(|h| {
-                            h.form_input.or_else(|| {
+                            // A hit on an inherited-disabled control may still
+                            // focus its nearest focusable ancestor.
+                            let control = h.form_input.filter(|&n| {
+                                !ferrum_js::focus::is_actually_disabled(&js.doc, n)
+                            });
+                            control.or_else(|| {
                                 if let Some(host) = editable_host {
                                     // A focusable descendant below the editing
                                     // host may win, but an ancestor wrapper's
@@ -12638,23 +12643,8 @@ impl Tab {
                                     if let Some(el) = js.doc.as_element(n)
                                         && !ferrum_js::focus::is_actually_disabled(&js.doc, n)
                                     {
-                                        if ferrum_js::focus::is_delegating_host(&js.doc, n)
-                                            .is_some()
-                                        {
-                                            if let Some(delegate) =
-                                                ferrum_js::focus::focus_delegate(
-                                                    js,
-                                                    n,
-                                                    ferrum_js::focus::FocusTrigger::Click,
-                                                )
-                                            {
-                                                return Some(delegate);
-                                            }
-                                            // A delegating host without a focus
-                                            // delegate is not focusable at all:
-                                            // do not climb past it to outer hosts.
-                                            return None;
-                                        } else if el.get_attr("tabindex").is_some()
+                                        if ferrum_js::focus::is_delegating_host(&js.doc, n).is_some()
+                                            || el.get_attr("tabindex").is_some()
                                             || matches!(
                                                 el.tag_name.as_str(),
                                                 "input"
@@ -12678,7 +12668,10 @@ impl Tab {
                             })
                         })
                     }
-                    .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                    .filter(|&n| {
+                        js.doc.as_element(n).is_some()
+                            && !ferrum_js::focus::is_actually_disabled(&js.doc, n)
+                    });
                     let next = next.and_then(|n| {
                         if ferrum_js::focus::is_delegating_host(&js.doc, n).is_some() {
                             // A delegating host is never focused itself:

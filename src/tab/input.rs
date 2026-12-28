@@ -101,6 +101,15 @@ pub(super) fn move_focus(js: &mut JsRuntime, next: Option<NodeId>, edited: &mut 
     }
 }
 
+const MAX_NAV_SCOPE_DEPTH: usize = 32;
+const MAX_NAV_FRAME_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct NavDepth {
+    scopes: usize,
+    frames: usize,
+}
+
 #[derive(Clone, Copy)]
 enum NavOwnerKind {
     Host,
@@ -188,7 +197,7 @@ impl FocusNav {
     /// `depth` counts scope nesting only (the same limit as
     /// [`Self::build_nav_scope`]): entries belong to their scope's level.
     fn first_stop_in_scope(&self, scope: usize, depth: usize) -> Option<NodeId> {
-        if depth > 32 {
+        if depth > MAX_NAV_SCOPE_DEPTH {
             return None;
         }
         let entries = self.scopes.get(scope)?.entries.as_slice();
@@ -201,7 +210,7 @@ impl FocusNav {
     }
 
     fn first_stop_in_entry(&self, entry: &NavEntry, depth: usize) -> Option<NodeId> {
-        if depth > 32 {
+        if depth > MAX_NAV_SCOPE_DEPTH {
             return None;
         }
         match entry.kind {
@@ -224,7 +233,7 @@ impl FocusNav {
     }
 
     fn last_stop_in_scope(&self, scope: usize, depth: usize) -> Option<NodeId> {
-        if depth > 32 {
+        if depth > MAX_NAV_SCOPE_DEPTH {
             return None;
         }
         let entries = self.scopes.get(scope)?.entries.as_slice();
@@ -237,7 +246,7 @@ impl FocusNav {
     }
 
     fn last_stop_in_entry(&self, entry: &NavEntry, depth: usize) -> Option<NodeId> {
-        if depth > 32 {
+        if depth > MAX_NAV_SCOPE_DEPTH {
             return None;
         }
         match entry.kind {
@@ -966,9 +975,9 @@ impl Tab {
         nav: &mut FocusNav,
         realm: u16,
         parent: Option<(usize, usize)>,
-        depth: usize,
+        depth: NavDepth,
     ) -> usize {
-        if depth > 16 {
+        if depth.frames > MAX_NAV_FRAME_DEPTH || depth.scopes > MAX_NAV_SCOPE_DEPTH {
             return push_empty_nav_scope(nav, parent);
         }
         if realm != 0
@@ -1005,12 +1014,14 @@ impl Tab {
         owner_order: usize,
         realm: u16,
         has_child_bounds: bool,
-        depth: usize,
+        mut depth: NavDepth,
     ) -> usize {
         let parent = Some((parent_scope, owner_order));
+        depth.scopes += 1;
         match kind {
             NavOwnerKind::Frame(child_realm) => {
-                self.build_nav_document_scope(nav, child_realm, parent, depth + 1)
+                depth.frames += 1;
+                self.build_nav_document_scope(nav, child_realm, parent, depth)
             }
             NavOwnerKind::Host | NavOwnerKind::Slot => {
                 let roots = {
@@ -1034,7 +1045,7 @@ impl Tab {
                         NavOwnerKind::Frame(_) => Vec::new(),
                     }
                 };
-                self.build_nav_scope(nav, realm, has_child_bounds, roots, parent, depth + 1)
+                self.build_nav_scope(nav, realm, has_child_bounds, roots, parent, depth)
             }
         }
     }
@@ -1046,10 +1057,10 @@ impl Tab {
         has_child_bounds: bool,
         roots: Vec<NodeId>,
         parent: Option<(usize, usize)>,
-        depth: usize,
+        depth: NavDepth,
     ) -> usize {
         let scope_idx = push_empty_nav_scope(nav, parent);
-        if depth > 32 {
+        if depth.scopes > MAX_NAV_SCOPE_DEPTH {
             return scope_idx;
         }
         let mut pending: Vec<PendingNav> = Vec::new();
@@ -1267,7 +1278,7 @@ impl Tab {
     fn build_focus_nav(&mut self) -> Option<FocusNav> {
         self.js.as_ref()?;
         let mut nav = FocusNav::default();
-        let root = self.build_nav_document_scope(&mut nav, 0, None, 0);
+        let root = self.build_nav_document_scope(&mut nav, 0, None, NavDepth::default());
         nav.root = root;
         Some(nav)
     }

@@ -3452,13 +3452,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         // shadow tree stays focused, otherwise the focus delegate is used.
         // With no focusable descendant the host is not focusable itself and
         // the call does nothing, even when it has a tabindex attribute.
-        if let Some(shadow_root) = crate::focus::is_delegating_host(&rt.doc, nid) {
-            if rt
-                .focused_node
-                .is_some_and(|cur| rt.doc.inside_tree(cur, shadow_root))
-            {
-                return Ok(JsVal::Undefined);
-            }
+        if crate::focus::is_delegating_host(&rt.doc, nid).is_some() {
             let Some(delegate) = crate::focus::focus_delegate(
                 rt,
                 nid,
@@ -3466,6 +3460,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             ) else {
                 return Ok(JsVal::Undefined);
             };
+            if rt.focused_node == Some(delegate) {
+                return Ok(JsVal::Undefined);
+            }
             nid = delegate;
         }
         // The HTML focusing steps ignore elements that are not focusable

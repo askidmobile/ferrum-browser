@@ -911,6 +911,94 @@ fn links_and_editing_hosts_inside_disabled_fieldset_stay_focusable() {
     }
 }
 
+const DISABLED_FIELDSET: &str = r##"<!doctype html><body>
+    <button id=before>before</button>
+    <fieldset disabled id=fs tabindex=0>
+        <legend><input id=good></legend>
+        <input id=bad><a id=link href="#l">link</a>
+    </fieldset><button id=after>after</button>"##;
+
+#[test]
+fn disabled_fieldset_itself_accepts_focus_with_tabindex() {
+    let mut p = Page::new(DISABLED_FIELDSET);
+    p.eval("document.getElementById('before').focus(); document.getElementById('fs').focus()");
+    assert_eq!(active_info(&mut p), "fs/-");
+    assert_eq!(p.eval("document.getElementById('fs').matches(':disabled')"), "true");
+    p.eval("document.getElementById('before').focus()");
+    for expected in ["fs/-", "good/-", "link/-", "after/-"] {
+        p.tab(false);
+        assert_eq!(active_info(&mut p), expected);
+    }
+}
+
+#[test]
+fn disabled_fieldset_filters_click_focus_except_in_first_legend() {
+    for (attr, expected) in [("tabindex=0", "fs/-"), ("", "BODY/-")] {
+        let mut p = Page::new(&DISABLED_FIELDSET.replace("tabindex=0", attr));
+        p.eval("window.hits=0; document.getElementById('bad').addEventListener('focus',()=>window.hits++); document.getElementById('before').focus()");
+        p.click_node("bad", 0.5, 0.5);
+        assert_eq!(active_info(&mut p), expected, "{attr}");
+        assert_eq!(p.eval("window.hits"), "0");
+        p.click_node("good", 0.5, 0.5);
+        assert_eq!(active_info(&mut p), "good/-");
+    }
+}
+
+#[test]
+fn clicking_delegating_host_padding_preserves_focused_descendant() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <div id=h style="display:block;width:500px;height:80px;padding:10px;background:#eee"></div>
+        <script>
+            const sr = document.getElementById('h').attachShadow({mode:'open',delegatesFocus:true});
+            sr.innerHTML = '<input id=one style="width:90px"><input id=two style="width:90px">';
+            window.events = [];
+            for (const i of sr.querySelectorAll('input')) {
+                for (const k of ['focus','blur']) i.addEventListener(k,()=>window.events.push(i.id+':'+k));
+            }
+        </script>"#,
+    );
+    p.eval("document.getElementById('h').shadowRoot.getElementById('two').focus(); window.events.length = 0; document.getElementById('h').focus()");
+    assert_eq!(active_info(&mut p), "h/two");
+    p.click_node("h", 0.95, 0.5);
+    assert_eq!(active_info(&mut p), "h/two");
+    assert_eq!(p.eval("window.events.join(',')"), "");
+}
+
+#[test]
+fn autofocus_under_deep_light_dom_precedes_shallow_fallback() {
+    let mut p = Page::new(&format!(
+        "<!doctype html><body>{}<input id=deep autofocus>{}<input id=other autofocus>",
+        "<div>".repeat(70),
+        "</div>".repeat(70)
+    ));
+    assert_eq!(active_info(&mut p), "deep/-");
+}
+
+#[test]
+fn shadow_scopes_do_not_consume_the_iframe_depth_budget() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><button id=before>prev</button><div id=host></div><button id=after>next</button>
+        <script>
+            let h = document.getElementById('host');
+            for (let i=0; i<16; ++i) {
+                const sr = h.attachShadow({mode:'open'});
+                h = sr.appendChild(document.createElement('div'));
+            }
+            window.fr = h.appendChild(document.createElement('iframe'));
+            window.fr.srcdoc = '<input id=leaf>';
+        </script>"#,
+    );
+    assert_eq!(p.eval("!!window.fr.contentDocument.getElementById('leaf')"), "true");
+    for (shift, start, exit) in [(false, "before", "after/-"), (true, "after", "before/-")] {
+        p.eval(&format!("document.getElementById('{start}').focus()"));
+        p.tab(shift);
+        assert_eq!(p.eval("document.activeElement.id + '/' + window.fr.contentDocument.activeElement.id"), "host/leaf", "shift={shift}");
+        p.tab(shift);
+        assert_eq!(active_info(&mut p), exit);
+    }
+}
+
 #[test]
 fn svg_hyperlink_with_href_is_focusable_like_html_anchor() {
     // Chrome 159 (codex_round2_probe.py, C): an SVG `<a href>` is a focusable
