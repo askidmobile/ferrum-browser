@@ -405,7 +405,7 @@ fn pop_foreign_boundary(doc: &Document, stack: &mut Vec<NodeId>, min_depth: usiz
         let Some(el) = doc.as_element(stack[stack.len() - 1]) else {
             break;
         };
-        if el.namespace == Namespace::Html || element_integration(el) != IntegrationPoint::None {
+        if el.namespace == Namespace::Html || element_integration(el).stops_breakout() {
             break;
         }
         stack.pop();
@@ -454,10 +454,20 @@ fn close_matching_tag(
     None
 }
 
+// HTML children at an integration point have their own scope: an implied
+// end tag must not remove an ancestor outside the foreign subtree.
+fn auto_close_boundary(doc: &Document, id: NodeId) -> bool {
+    doc.as_element(id).is_none_or(|el| {
+        el.namespace != Namespace::Html || el.tag_name == "template"
+    })
+}
+
 fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: &str) {
     if P_CLOSERS.contains(&new_tag) {
         for idx in (1..stack.len()).rev() {
-            if doc.template_contents(stack[idx]).is_some() {break;}
+            if auto_close_boundary(doc, stack[idx]) {
+                break;
+            }
             if let Some(el) = doc.as_element(stack[idx]) {
                 if el.tag_name == "p" {
                     stack.truncate(idx);
@@ -476,7 +486,9 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
     match new_tag {
         "li" => {
             for idx in (1..stack.len()).rev() {
-            if doc.template_contents(stack[idx]).is_some() {break;}
+                if auto_close_boundary(doc, stack[idx]) {
+                    break;
+                }
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if el.tag_name == "li" {
                         stack.truncate(idx);
@@ -490,7 +502,9 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
         }
         "dt" | "dd" => {
             for idx in (1..stack.len()).rev() {
-            if doc.template_contents(stack[idx]).is_some() {break;}
+                if auto_close_boundary(doc, stack[idx]) {
+                    break;
+                }
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if el.tag_name == "dt" || el.tag_name == "dd" {
                         stack.truncate(idx);
@@ -511,7 +525,9 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
         }
         "tr" => {
             for idx in (1..stack.len()).rev() {
-            if doc.template_contents(stack[idx]).is_some() {break;}
+                if auto_close_boundary(doc, stack[idx]) {
+                    break;
+                }
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if matches!(el.tag_name.as_str(), "tr" | "td" | "th") {
                         stack.truncate(idx);
@@ -531,7 +547,9 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
         }
         "td" | "th" => {
             for idx in (1..stack.len()).rev() {
-            if doc.template_contents(stack[idx]).is_some() {break;}
+                if auto_close_boundary(doc, stack[idx]) {
+                    break;
+                }
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if el.tag_name == "td" || el.tag_name == "th" {
                         stack.truncate(idx);
@@ -559,7 +577,9 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
         }
         "thead" | "tbody" | "tfoot" => {
             for idx in (1..stack.len()).rev() {
-            if doc.template_contents(stack[idx]).is_some() {break;}
+                if auto_close_boundary(doc, stack[idx]) {
+                    break;
+                }
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if matches!(
                         el.tag_name.as_str(),

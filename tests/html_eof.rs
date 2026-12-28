@@ -186,6 +186,23 @@ fn integration_points_switch_children_to_html() {
 }
 
 #[test]
+fn annotation_xml_svg_child_keeps_svg_script_semantics() {
+    for (prefix, suffix, expected) in [
+        ("", "", "1|http://www.w3.org/2000/svg"),
+        ("<x>", "</x>", "undefined|http://www.w3.org/1998/Math/MathML"),
+    ] {
+        let mut p = Page::new(&format!(
+            "<!doctype html><body><math><annotation-xml>{prefix}<svg><script>window.__ran=1</script></svg>{suffix}</annotation-xml></math>"
+        ));
+        assert_eq!(
+            p.eval("String(window.__ran) + '|' + document.querySelector('script').namespaceURI"),
+            expected,
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
 fn foreign_fragment_context_is_not_just_a_namespace() {
     for tag in ["foreignObject", "title", "desc"] {
         let mut p = Page::new(&format!("<!doctype html><svg><{tag} id=a></{tag}></svg>"));

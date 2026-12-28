@@ -322,7 +322,8 @@ pub(crate) struct RealmMeta {
     pub mirror_styles_settled: bool,
     pub style_barrier_gen: u64,
     pub settled_mirror_styles: HashSet<NodeId>,
-    pub autofocus_applied: bool,
+    /// Registered on connection, drained once after synchronous scripts.
+    pub autofocus_candidates: Option<HashSet<NodeId>>,
     pub fired_mirror_links: HashMap<NodeId, String>,
     pub defer_finish_frame: Option<(NodeId, RealmId)>,
 }
@@ -520,7 +521,7 @@ impl RealmTable {
                 mirror_styles_settled: false,
                 style_barrier_gen: 0,
                 settled_mirror_styles: HashSet::new(),
-                autofocus_applied: true,
+                autofocus_candidates: None,
                 fired_mirror_links: HashMap::new(),
                 defer_finish_frame: None,
             },
@@ -1245,7 +1246,7 @@ impl RealmTable {
             slot.meta.mirror_styles_settled = false;
             slot.meta.style_barrier_gen = 0;
             slot.meta.settled_mirror_styles.clear();
-            slot.meta.autofocus_applied = false;
+            slot.meta.autofocus_candidates = Some(HashSet::new());
             slot.meta.fired_mirror_links.clear();
             slot.meta.external_stylesheets.clear();
             slot.meta.layout_version = None;
@@ -1675,6 +1676,38 @@ pub(crate) fn document_allows_fullscreen(rt: &JsRuntime, doc_nid: NodeId) -> boo
 }
 
 impl JsRuntime {
+    /// The parser has connected its initial tree. Attribute changes on nodes
+    /// already connected do not register or withdraw autofocus candidates.
+    pub fn begin_autofocus(&mut self, realm: u16) {
+        if let Some(Some(slot)) = self.realms.slots.get_mut(realm as usize) {
+            let root = slot.meta.document_root;
+            slot.meta.autofocus_candidates = Some(HashSet::new());
+            self.register_autofocus(realm, &[root]);
+        }
+    }
+
+    pub(crate) fn register_autofocus(&mut self, realm: u16, roots: &[NodeId]) {
+        if let Some(Some(slot)) = self.realms.slots.get_mut(realm as usize)
+            && let Some(candidates) = slot.meta.autofocus_candidates.as_mut()
+        {
+            for &root in roots {
+                candidates.extend(self.doc.including_shadow(root).into_iter().filter(|&node| {
+                    self.doc.as_element(node).is_some_and(|el| el.get_attr("autofocus").is_some())
+                }));
+            }
+        }
+    }
+
+    pub fn finish_main_autofocus(&mut self, skip_noscript: bool) -> Option<NodeId> {
+        let meta = &mut self.realms.slots.first_mut()?.as_mut()?.meta;
+        let candidates = meta.autofocus_candidates.take()?;
+        if self.focus_changed || self.focused_node.is_some() {
+            return None;
+        }
+        let root = self.doc.root();
+        crate::focus::find_autofocus_target(self, root, &candidates, skip_noscript)
+    }
+
     /// Returns whether an active realm (including its ancestor in-heap iframe
     /// chain) permits `feature` via container `allow` attributes.
     pub fn realm_allows_feature(&self, realm: u16, feature: &str) -> bool {
@@ -2877,7 +2910,7 @@ fn create_child_realm_named(
             mirror_styles_settled: false,
             style_barrier_gen: 0,
             settled_mirror_styles: HashSet::new(),
-            autofocus_applied: false,
+            autofocus_candidates: Some(HashSet::new()),
             fired_mirror_links: HashMap::new(),
             defer_finish_frame,
         },
@@ -3035,7 +3068,7 @@ fn create_unframed_realm(
             mirror_styles_settled: false,
             style_barrier_gen: 0,
             settled_mirror_styles: HashSet::new(),
-            autofocus_applied: false,
+            autofocus_candidates: Some(HashSet::new()),
             fired_mirror_links: HashMap::new(),
             defer_finish_frame: None,
         },
@@ -3252,38 +3285,6 @@ pub(crate) fn reconcile_pending_remote_frames(rt: &mut JsRuntime, active_pending
             let _ = finish_child_document_lifecycle(rt, realm);
         }
     }
-}
-
-fn find_autofocus_node(doc: &Document, sub_doc: NodeId, skip_noscript: bool) -> Option<NodeId> {
-    for nid in doc.descendant_ids(sub_doc) {
-        let Some(el) = doc.as_element(nid) else {
-            continue;
-        };
-        if !matches!(
-            el.tag_name.as_str(),
-            "input" | "textarea" | "select" | "button"
-        ) || el.get_attr("autofocus").is_none()
-            || (el.tag_name == "input"
-                && el
-                    .get_attr("type")
-                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
-            || crate::forms::disabled(doc, nid)
-        {
-            continue;
-        }
-        if doc.ancestors(nid).iter().any(|&a| {
-            doc.as_element(a).is_some_and(|ae| {
-                ae.tag_name == "template"
-                    || (skip_noscript && ae.tag_name == "noscript")
-                    || ae.get_attr("hidden").is_some()
-                    || ae.get_attr("inert").is_some()
-            })
-        }) {
-            continue;
-        }
-        return Some(nid);
-    }
-    None
 }
 
 fn subdoc_has_load_blocking_resources(
@@ -3546,24 +3547,24 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         }
         if !slot.meta.dcl_completed {
             slot.meta.dcl_completed = true;
-            let apply_af = !slot.meta.autofocus_applied;
-            slot.meta.autofocus_applied = true;
+            let candidates = slot.meta.autofocus_candidates.take();
             Some((
                 slot.meta.document_root,
                 slot.meta.document_obj,
                 slot.meta.frame_node,
                 slot.meta.scripts_allowed,
-                apply_af,
+                candidates,
             ))
         } else {
             None
         }
     };
-    if let Some((doc_root, doc_obj, frame_node, scripts_allowed, apply_af)) = dcl_target {
-        if apply_af
+    if let Some((doc_root, doc_obj, frame_node, scripts_allowed, candidates)) = dcl_target {
+        if let Some(candidates) = candidates
             && (rt.focused_node.is_none() || rt.focused_node == frame_node)
-            && let Some(af) =
-                find_autofocus_node(&rt.doc, doc_root, rt.scripting_enabled && scripts_allowed)
+            && let Some(af) = crate::focus::find_autofocus_target(
+                rt, doc_root, &candidates, rt.scripting_enabled && scripts_allowed,
+            )
         {
             rt.focused_node = Some(af);
             rt.focus_changed = true;
@@ -4562,6 +4563,7 @@ pub(crate) fn run_parsed_subdoc_scripts(
     realm: RealmId,
     defer_finish_frame: Option<(NodeId, RealmId)>,
 ) -> bool {
+    rt.begin_autofocus(realm);
     if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
         slot.meta.defer_finish_frame = defer_finish_frame;
     }

@@ -16,6 +16,14 @@ pub(crate) enum IntegrationPoint {
     Html,
     /// MathML `mi`/`mo`/`mn`/`ms`/`mtext`.
     MathText,
+    /// A non-HTML `annotation-xml` only switches a direct `svg` child.
+    SvgOnly,
+}
+
+impl IntegrationPoint {
+    pub(crate) fn stops_breakout(self) -> bool {
+        matches!(self, Self::Html | Self::MathText)
+    }
 }
 
 /// How a start tag is dispatched relative to the adjusted current node.
@@ -56,14 +64,16 @@ pub(crate) fn integration_point(
                 || tag.eq_ignore_ascii_case("mtext")
             {
                 IntegrationPoint::MathText
-            } else if tag.eq_ignore_ascii_case("annotation-xml")
-                && attrs.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("encoding")
-                        && (value.eq_ignore_ascii_case("text/html")
-                            || value.eq_ignore_ascii_case("application/xhtml+xml"))
-                })
-            {
-                IntegrationPoint::Html
+            } else if tag.eq_ignore_ascii_case("annotation-xml") {
+                let encoding = attrs.iter().find(|(key, _)| key.eq_ignore_ascii_case("encoding"));
+                if encoding.is_some_and(|(_, value)| {
+                    value.eq_ignore_ascii_case("text/html")
+                        || value.eq_ignore_ascii_case("application/xhtml+xml")
+                }) {
+                    IntegrationPoint::Html
+                } else {
+                    IntegrationPoint::SvgOnly
+                }
             } else {
                 IntegrationPoint::None
             }
@@ -117,6 +127,7 @@ pub(crate) fn start_tag_rule(
     }
     match current_integration {
         IntegrationPoint::Html => return StartTagRule::Html,
+        IntegrationPoint::SvgOnly if name == "svg" => return StartTagRule::Html,
         IntegrationPoint::MathText if !is_mathml_text_exception(name) => {
             return StartTagRule::Html;
         }

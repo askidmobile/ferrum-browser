@@ -3772,8 +3772,15 @@ impl Document {
                 }
             }
             NodeKind::Element(el) => {
+                // The lookup key is lowercase, but SVG names such as
+                // `foreignObject` retain their canonical spelling in HTML.
+                let name = if el.namespace == Namespace::Svg {
+                    el.local_name()
+                } else {
+                    &el.tag_name
+                };
                 out.push('<');
-                out.push_str(&el.tag_name);
+                out.push_str(name);
                 for (k, v) in &el.attributes {
                     out.push(' ');
                     out.push_str(k);
@@ -3798,7 +3805,7 @@ impl Document {
                     self.serialize_children(node,out,depth,serializable,roots);
                 }
                 out.push_str("</");
-                out.push_str(&el.tag_name);
+                out.push_str(name);
                 out.push('>');
             }
         }
