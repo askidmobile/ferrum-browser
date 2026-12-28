@@ -5485,7 +5485,7 @@ mod tests {
         let sheet = Rc::new(parse_stylesheet("i:nth-last-child(2) { color: rgb(200, 5, 5); }"));
         let sheets = [Rc::clone(&sheet)];
         let mut doc = parse_html("<ul id=list><i id=a></i><i id=b></i><i id=c></i></ul>");
-        let list = doc.get_element_by_id("list").unwrap();
+        let _ = doc.get_element_by_id("list").unwrap();
         let mut cache = StyleCache::default();
         let state = InteractionState::default();
         let vp = MediaViewport::default();
@@ -5519,7 +5519,7 @@ mod tests {
         check_exact(&mut cache, &doc, &sheets, &state, vp);
         // Truncate a later <i>: the earlier <i> gains the honour.
         let mut doc = parse_html("<ul id=list><i id=x></i><span></span><i id=y></i></ul>");
-        let list = doc.get_element_by_id("list").unwrap();
+        let _ = doc.get_element_by_id("list").unwrap();
         let mut cache = StyleCache::default();
         check_exact(&mut cache, &doc, &sheets, &state, vp);
         let y = doc.get_element_by_id("y").unwrap();
@@ -5654,7 +5654,7 @@ mod tests {
                  <div class=meta>author{k}</div></div></article>"
             ));
         }
-        fn append_card(doc: &mut Document, list: NodeId, k: usize) {
+        fn append_card(doc: &mut Document, list: NodeId, _k: usize) {
             let card = doc.create_element("article", Namespace::Html, vec![]);
             doc.set_attribute(card, "class", "card");
             let body = doc.create_element("div", Namespace::Html, vec![]);
@@ -5727,7 +5727,7 @@ mod tests {
             html.push_str(&feed_card_html(k));
         }
         html.push_str("</div></main></body>");
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
         let mut cache = StyleCache::default();
         let state = InteractionState::default();
         let vp = MediaViewport::default();
@@ -5846,7 +5846,7 @@ mod tests {
             html.push_str(&format!("<option>o{i}</option>"));
         }
         html.push_str("</datalist><div id=vis class=card>visible</div></body>");
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
         let vis = doc.get_element_by_id("vis").unwrap();
         let mut cache = StyleCache::default();
         let state = InteractionState::default();
@@ -5917,7 +5917,7 @@ mod tests {
         );
         // Diverge the clone: the span moves under #b, then rewind the mutation
         // generation so only the arena epoch can tell the documents apart.
-        let a2 = doc2.get_element_by_id("a").unwrap();
+        let _ = doc2.get_element_by_id("a").unwrap();
         let b2 = doc2.get_element_by_id("b").unwrap();
         doc2.detach(span);
         doc2.append_child(b2, span);
@@ -7728,7 +7728,7 @@ mod tests {
             html.push_str("<!--c-->");
         }
         html.push_str("<span id='t' class='target'>t</span></div></body></html>");
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
         let sheet = Rc::new(parse_stylesheet(".x + .target { color: rgb(1, 2, 3); }"));
         let sheets = [sheet];
         let vp = MediaViewport::default();
@@ -7751,7 +7751,7 @@ mod tests {
             html.push_str("</div>");
         }
         html.push_str("</body></html>");
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
         let sheet = Rc::new(parse_stylesheet(":has(+ .tail) { color: rgb(1, 2, 3); }"));
         let sheets = [sheet];
         let mut cache = StyleCache::default();

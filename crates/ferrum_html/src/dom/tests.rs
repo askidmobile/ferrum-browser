@@ -393,7 +393,7 @@ fn image_queue_marks_ancestor_chains_deeper_than_1024() {
     let _ = doc.take_pending_images();
 
     // Build a detached chain top-down well past the old 1024-ancestor cutoff.
-    let mut root = doc.create_element("div", Namespace::Html, vec![]);
+    let root = doc.create_element("div", Namespace::Html, vec![]);
     let mut cur = root;
     for _ in 0..1200 {
         let child = doc.create_element("div", Namespace::Html, vec![]);
@@ -423,7 +423,7 @@ fn image_queue_marks_ancestor_chains_deeper_than_1024() {
     assert_eq!(pending, vec![img]);
 
     // Attaching a deep chain that has no image stays O(1) rejected.
-    let mut plain = doc.create_element("div", Namespace::Html, vec![]);
+    let plain = doc.create_element("div", Namespace::Html, vec![]);
     let mut cur = plain;
     for _ in 0..1200 {
         let child = doc.create_element("div", Namespace::Html, vec![]);
@@ -440,7 +440,7 @@ fn image_queue_marks_ancestor_chains_deeper_than_1024() {
 #[test]
 fn stale_ids_are_rejected_by_structural_mutations_without_corruption() {
     let mut doc = parse_html("<body><div id=live><b></b></div></body>");
-    let body = doc.body().unwrap();
+    let _ = doc.body().unwrap();
     let live = doc.get_element_by_id("live").unwrap();
     let child = doc.children(live)[0];
     let stale = doc.create_text("gone");
