@@ -518,4 +518,29 @@ fn disabled_hidden_inputs_and_options_of_a_disabled_select_match_chrome() {
         "(() => { const s = document.getElementById('s6'); return [document.getElementById('o6').matches(':disabled'), s.value, s.selectedIndex].join(' '); })()"
     );
     assert_eq!(s6, "true  -1", "a disabled option is never selected by default");
+    // An option separated from its disabled optgroup by other elements (DOM
+    // built by script; `innerHTML` keeps the <div> there too) is skipped the
+    // same way and still matches `:disabled` (codex_round2_probe.py, A).
+    let nested = p.eval(
+        r#"(() => {
+            const make = (s, viaInner) => {
+                if (viaInner) {
+                    s.innerHTML = '<optgroup disabled><div><option value="bad">Bad</option></div></optgroup><option value="good">Good</option>';
+                } else {
+                    const g = document.createElement('optgroup'); g.disabled = true;
+                    const d = document.createElement('div');
+                    const bad = document.createElement('option'); bad.value = 'bad'; bad.text = 'Bad';
+                    const good = document.createElement('option'); good.value = 'good'; good.text = 'Good';
+                    d.appendChild(bad); g.appendChild(d); s.appendChild(g); s.appendChild(good);
+                }
+                document.body.appendChild(s);
+                return [s.value, s.selectedIndex, s.querySelector('option[value=bad]').matches(':disabled'), s.querySelector('div') !== null].join(' ');
+            };
+            return [make(document.createElement('select'), false), make(document.createElement('select'), true)].join('|');
+        })()"#,
+    );
+    assert_eq!(
+        nested, "good 1 true true|good 1 true true",
+        "option under a div inside a disabled optgroup"
+    );
 }
