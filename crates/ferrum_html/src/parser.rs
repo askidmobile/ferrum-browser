@@ -170,6 +170,8 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         open_stack.push(body_id);
                         in_head = false;
                     }
+                    // A `<body>` before any head content leaves "before head".
+                    before_head = false;
                     continue;
                 }
                 before_head = false;

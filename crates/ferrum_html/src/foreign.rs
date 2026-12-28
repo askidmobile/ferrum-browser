@@ -163,6 +163,20 @@ pub(crate) struct ImpliedTable {
     pub(crate) columns: Option<usize>,
 }
 
+/// Index of the innermost open HTML element named `tag`, or None when a
+/// boundary (a foreign element, `template`, the stack sentinel) comes first.
+fn innermost<'h>(
+    min_depth: usize,
+    len: usize,
+    html: impl Fn(usize) -> Option<&'h str>,
+    tag: &str,
+) -> Option<usize> {
+    (min_depth..len)
+        .rev()
+        .take_while(|&index| html(index).is_some())
+        .find(|&index| html(index) == Some(tag))
+}
+
 /// Close the elements an HTML start tag implies and report the table parts it
 /// implies. `entry` yields the namespace and tag name of the open element at
 /// an index, innermost last. Foreign elements and `template` end every
@@ -187,17 +201,30 @@ pub(crate) fn auto_close_html<'a>(
         })
     };
     if new_tag == "col" {
-        // "in table": a `col` implies its `colgroup` unless one is open.
-        if matches!(context, TableContext::Table | TableContext::ContextTable) {
-            let open = (min_depth..len)
-                .rev()
-                .find(|&index| matches!(html(index), Some("table") | Some("colgroup")));
-            implied.columns = match open {
-                Some(index) => (html(index) == Some("table")).then_some(index),
-                None => min_depth.checked_sub(1),
+        // "in table": a `col` implies its `colgroup` unless the current node
+        // is one.
+        let in_colgroup = len > min_depth && html(len - 1) == Some("colgroup");
+        if matches!(context, TableContext::Table | TableContext::ContextTable) && !in_colgroup {
+            implied.columns = match context {
+                TableContext::Table => innermost(min_depth, len, &html, "table"),
+                _ => min_depth.checked_sub(1),
             };
         }
         return (len, implied);
+    }
+    if TABLE_PARTS.contains(&new_tag) {
+        // "in column group": any other table part closes the column group.
+        if let Some(index) = innermost(min_depth, len, &html, "colgroup") {
+            len = index;
+        }
+        // "in cell", "in row" and "in table body": a caption, a column group
+        // and a table section clear the stack back to the table and go under
+        // it (Chrome 159: `<table><tr><td>a<caption>c` closes the whole row).
+        if matches!(new_tag, "caption" | "colgroup" | "tbody" | "thead" | "tfoot")
+            && let Some(index) = innermost(min_depth, len, &html, "table")
+        {
+            return (index + 1, implied);
+        }
     }
     // No boundary on the stack: the fragment context decides what is implied.
     let bottom = (min_depth..len).all(|index| html(index).is_some());

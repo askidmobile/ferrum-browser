@@ -322,6 +322,34 @@ mod tests {
                 "<table><colgroup></colgroup><col><tr><td>a</td></tr></table>",
                 "<table><colgroup></colgroup><colgroup><col></colgroup><tbody><tr><td>a</td></tr></tbody></table>",
             ),
+            // Chrome 159 (colclose_body_159.py): the next table part closes
+            // the column group; captions and sections clear back to the table.
+            (
+                "<table><col><tbody><tr><td>x</td></tr></tbody></table>",
+                "<table><colgroup><col></colgroup><tbody><tr><td>x</td></tr></tbody></table>",
+            ),
+            ("<table><col><caption>c", "<table><colgroup><col></colgroup><caption>c</caption></table>"),
+            ("<table><col><thead><tr><td>x", "<table><colgroup><col></colgroup><thead><tr><td>x</td></tr></thead></table>"),
+            ("<table><col><tfoot><tr><td>f", "<table><colgroup><col></colgroup><tfoot><tr><td>f</td></tr></tfoot></table>"),
+            (
+                "<table><colgroup><col><tbody><tr><td>x</td></tr></tbody></table>",
+                "<table><colgroup><col></colgroup><tbody><tr><td>x</td></tr></tbody></table>",
+            ),
+            ("<table><colgroup><td>x", "<table><colgroup></colgroup><tbody><tr><td>x</td></tr></tbody></table>"),
+            ("<table><colgroup><tr><td>x", "<table><colgroup></colgroup><tbody><tr><td>x</td></tr></tbody></table>"),
+            (
+                "<table><col><colgroup><col></colgroup><tr><td>x",
+                "<table><colgroup><col></colgroup><colgroup><col></colgroup><tbody><tr><td>x</td></tr></tbody></table>",
+            ),
+            ("<table><caption>a<caption>b", "<table><caption>a</caption><caption>b</caption></table>"),
+            (
+                "<table><tr><td>a<caption>c</caption><td>b",
+                "<table><tbody><tr><td>a</td></tr></tbody><caption>c</caption><tbody><tr><td>b</td></tr></tbody></table>",
+            ),
+            (
+                "<table><tbody><tr><td>a</td></tr><tbody><tr><td>b",
+                "<table><tbody><tr><td>a</td></tr></tbody><tbody><tr><td>b</td></tr></tbody></table>",
+            ),
         ] {
             let doc = parse_html(&format!("<!doctype html><body>{markup}"));
             let fragment = parse_fragment(markup, Namespace::Html);
@@ -341,6 +369,10 @@ mod tests {
             ("table", "<caption>c", "<caption>c</caption>"),
             ("table", "<col>", "<colgroup><col></colgroup>"),
             ("table", "<colgroup><col></colgroup>", "<colgroup><col></colgroup>"),
+            ("table", "<col><tbody><tr><td>x</td></tr></tbody>", "<colgroup><col></colgroup><tbody><tr><td>x</td></tr></tbody>"),
+            ("table", "<col><caption>c", "<colgroup><col></colgroup><caption>c</caption>"),
+            ("table", "<colgroup><col><tbody><tr><td>x</td></tr></tbody>", "<colgroup><col></colgroup><tbody><tr><td>x</td></tr></tbody>"),
+            ("table", "<col><tr><td>x", "<colgroup><col></colgroup><tbody><tr><td>x</td></tr></tbody>"),
             ("table", "<div>d</div>", "<div>d</div>"),
             ("tbody", "<tr><td>a</td></tr>", "<tr><td>a</td></tr>"),
             ("tbody", "<td>x", "<tr><td>x</td></tr>"),
@@ -381,6 +413,12 @@ mod tests {
         let doc = parse_html("<!doctype html><body><div>d</div><head x=1><title>t</title>");
         assert_eq!(doc.get_attribute(doc.head().unwrap(), "x"), None);
         assert_eq!(doc.inner_html(body(&doc)), "<div>d</div><title>t</title>");
+        // A `<body>` before any head content leaves "before head" as well.
+        let doc = parse_html("<!doctype html><body class=b><head id=h><title>t</title></head><p>x");
+        assert_eq!(doc.get_attribute(doc.head().unwrap(), "id"), None);
+        assert_eq!(doc.inner_html(doc.head().unwrap()), "");
+        assert_eq!(doc.get_attribute(body(&doc), "class").as_deref(), Some("b"));
+        assert_eq!(doc.inner_html(body(&doc)), "<title>t</title><p>x</p>");
 
         let html = |doc: &Document| doc.document_element().unwrap();
         let doc = parse_html("<!doctype html><html lang=en><body class=orig><p>x<html x=1>y");
