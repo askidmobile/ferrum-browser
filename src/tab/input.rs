@@ -326,6 +326,11 @@ impl FocusNav {
         }
     }
 
+    /// Previous stop before a node that is in a scope but is not a stop
+    /// itself. A focusable non-delegating host is a stop that precedes its
+    /// whole shadow tree, so leaving its scope backwards lands on the host
+    /// (like `backward_from_stop` from the first regular shadow stop); at the
+    /// document edge the search wraps to the last stop.
     fn backward_from_order(&self, scope: usize, order: usize) -> Option<NodeId> {
         let mut scope = scope;
         let mut anchor = order;
@@ -337,8 +342,30 @@ impl FocusNav {
             let Some(parent) = current.parent else {
                 return self.last_stop_in_scope(self.root, 0);
             };
+            if let Some(node) = Self::focusable_host_owner(current, &self.scopes, parent) {
+                return Some(node);
+            }
             anchor = current.owner_order;
             scope = parent;
+        }
+    }
+
+    /// The host owning `current` when that host is itself a sequential stop.
+    fn focusable_host_owner(
+        current: &NavScope,
+        scopes: &[NavScope],
+        parent: usize,
+    ) -> Option<NodeId> {
+        let entry = current
+            .owner_entry
+            .and_then(|idx| scopes.get(parent).and_then(|s| s.entries.get(idx)))?;
+        match entry.kind {
+            NavEntryKind::Host {
+                node,
+                emit_self: true,
+                ..
+            } => Some(node),
+            _ => None,
         }
     }
 
@@ -1032,10 +1059,20 @@ impl Tab {
                     let raw_ti = ferrum_js::focus::tabindex_value(doc, id);
                     let excluded = raw_ti.is_some_and(|i| i < 0);
                     let delegating = ferrum_js::focus::is_delegating_host(doc, id).is_some();
+                    // A host is a stop itself only when it is rendered: e.g. a
+                    // `tabindex="0"` host with `display: contents` generates
+                    // no box and is skipped, while its shadow tree is still
+                    // traversed in place (Chrome 159).
                     let emit_self = !delegating
                         && !excluded
                         && !vis_hidden
                         && !ferrum_js::forms::disabled(doc, id)
+                        && !self.focus_hidden_by_style_or_layout(
+                            js,
+                            id,
+                            realm,
+                            has_child_bounds,
+                        )
                         && (ferrum_js::focus::is_natively_focusable(doc, id)
                             || ferrum_js::content_editable::is_editing_host(js, id)
                             || raw_ti.is_some());

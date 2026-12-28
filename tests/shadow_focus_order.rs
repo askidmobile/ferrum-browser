@@ -760,3 +760,119 @@ fn tabindex_idl_setter_converts_like_webidl_long() {
         )
     );
 }
+
+#[test]
+fn focus_right_after_revealing_a_hidden_panel_matches_chrome() {
+    // f1 (Chrome 159): focusability follows a style change made in the same
+    // task — an input inside a panel revealed by an inline style takes focus
+    // immediately, and hiding the panel blocks focus again.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="panel" style="display:none"><input id="i" value="v"></div>
+        <div id="panel2" style="visibility:hidden"><input id="i2" value="v"></div>
+        <input id="other" value="o">
+        </body>"#,
+    );
+    // A style snapshot is taken while both panels are still hidden.
+    p.eval(
+        "getComputedStyle(document.getElementById('panel')).display + getComputedStyle(document.getElementById('panel2')).visibility"
+    );
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+                document.getElementById('i').focus();
+                const before = document.activeElement.id;
+                document.getElementById('panel').style.display = 'block';
+                document.getElementById('i').focus();
+                return before + '|' + document.activeElement.id;
+            })()"#
+        ),
+        "|i"
+    );
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+                document.getElementById('panel2').style.visibility = 'visible';
+                document.getElementById('i2').focus();
+                return document.activeElement.id;
+            })()"#
+        ),
+        "i2"
+    );
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+                document.getElementById('panel').style.display = 'none';
+                document.getElementById('other').focus();
+                document.getElementById('i').focus();
+                return document.activeElement.id;
+            })()"#
+        ),
+        "other"
+    );
+}
+
+#[test]
+fn non_sequential_shadow_child_steps_back_to_its_focusable_host() {
+    // f2 (Chrome 159): a host with `tabindex="0"` and no delegatesFocus is a
+    // stop placed before its shadow tree; from a `tabindex="-1"` shadow child
+    // Tab goes on to the next shadow stop and Shift+Tab lands on the host.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="a0" style="display:block">a</button>
+        <div id="h" tabindex="0" style="display:block;border:2px solid red">host</div>
+        <button id="z0" style="display:block">z</button>
+        <script>
+            const root = document.getElementById('h').attachShadow({mode: 'open'});
+            root.innerHTML = '<input id="c" tabindex="-1" value="c"><button id="b" style="display:block">b</button>';
+        </script></body>"#,
+    );
+    for expected in ["a0/-", "h/-", "h/b", "z0/-"] {
+        p.tab(false);
+        assert_eq!(active_info(&mut p), expected);
+    }
+    p.eval("document.getElementById('h').shadowRoot.getElementById('c').focus()");
+    assert_eq!(active_info(&mut p), "h/c");
+    p.tab(true);
+    assert_eq!(
+        active_info(&mut p),
+        "h/-",
+        "Shift+Tab from the -1 child lands on the host"
+    );
+    p.eval("document.getElementById('h').shadowRoot.getElementById('c').focus()");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h/b");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "z0/-");
+}
+
+#[test]
+fn display_contents_host_is_neither_a_tab_stop_nor_focusable() {
+    // f3 (Chrome 159): a `tabindex="0"` host with `display: contents` has no
+    // box — Tab skips it and goes straight to its shadow controls, Shift+Tab
+    // from the first shadow stop leaves for the previous outer stop, and
+    // `.focus()` does nothing.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="a0" style="display:block">a</button>
+        <div id="h" tabindex="0" style="display:contents">host</div>
+        <button id="z0" style="display:block">z</button>
+        <script>
+            const root = document.getElementById('h').attachShadow({mode: 'open'});
+            root.innerHTML = '<button id="sb" style="display:block">sb</button>';
+        </script></body>"#,
+    );
+    for expected in ["a0/-", "h/sb", "z0/-"] {
+        p.tab(false);
+        assert_eq!(active_info(&mut p), expected);
+    }
+    p.eval("document.getElementById('h').focus()");
+    assert_eq!(
+        active_info(&mut p),
+        "z0/-",
+        "focus() on the boxless host is ignored"
+    );
+    p.eval("document.getElementById('h').shadowRoot.getElementById('sb').focus()");
+    p.tab(true);
+    assert_eq!(active_info(&mut p), "a0/-");
+}

@@ -3441,6 +3441,10 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(result) = crate::frames::live::method(rt, nid, "focus", &[]) {
             return result;
         }
+        // Focusability depends on the computed style, so a panel revealed by
+        // an inline style in the same task can be focused right away, like in
+        // Chrome 159 (`panel.style.display = 'block'; input.focus()`).
+        rt.flush_element_style(nid);
         // Focusing a shadow host whose root delegates focus runs the
         // focusing steps for the host: an already-focused area inside its
         // shadow tree stays focused, otherwise the focus delegate is used.

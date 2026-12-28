@@ -176,11 +176,12 @@ impl<'a> FocusCtx<'a> {
     }
 
     /// True when the element takes part in the flat tree and is rendered:
-    /// neither it nor any flat-tree ancestor is `display: none`, and its own
-    /// computed `visibility` is not `hidden`. `visibility` is inherited, so a
-    /// hidden ancestor is overridable by the target (`visibility: visible`),
-    /// unlike `display: none`. Missing style entries are treated as rendered
-    /// so programmatic focus before the first layout still works.
+    /// neither it nor any flat-tree ancestor is `display: none`, the element
+    /// itself generates a box (not `display: contents`), and its own computed
+    /// `visibility` is not `hidden`. `visibility` is inherited, so a hidden
+    /// ancestor is overridable by the target (`visibility: visible`), unlike
+    /// `display: none`. Missing style entries are treated as rendered so
+    /// programmatic focus before the first layout still works.
     fn is_rendered(&self, id: NodeId) -> bool {
         if !self.doc.is_in_flat_tree(id) {
             return false;
@@ -202,13 +203,11 @@ impl<'a> FocusCtx<'a> {
                 {
                     return false;
                 }
-                if node == id
-                    && self.doc.is_slot(node)
-                    && style.display == ferrum_css::Display::Contents
-                {
-                    // The UA renders `slot` as `display: contents`; such a
-                    // slot generates no box (Chrome rejects slot.focus() and
-                    // does not treat it as a focusable area).
+                if node == id && style.display == ferrum_css::Display::Contents {
+                    // `display: contents` generates no box, so the element is
+                    // not rendered and not a focusable area: a `tabindex="0"`
+                    // host with it is neither a Tab stop nor `.focus()`-able
+                    // (Chrome 159), same as the UA `display: contents` slot.
                     return false;
                 }
             } else if node == id && self.doc.is_slot(node) {
