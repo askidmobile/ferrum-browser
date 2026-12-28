@@ -30,9 +30,11 @@ pub(crate) struct WriteStream {
     pub(crate) merging: bool,
     /// Incremented by `document.write()` calls happening during a merge pass.
     pub(crate) reentry: u64,
-    /// Insertion offset for a reentrant write during script activation, or
-    /// `None` to append to the end of the stream.
-    pub(crate) splice_at: Option<usize>,
+    /// Active parser-insertion offsets for scripts executed by the stream;
+    /// the top entry is the source position where `document.write()` from the
+    /// currently executing script is spliced. Entries are byte offsets in
+    /// `html` and are shifted whenever nested text is inserted before them.
+    pub(crate) splice_stack: Vec<usize>,
     /// Compatibility mode has been determined from the stream's leading token.
     pub(crate) compat_committed: bool,
 }
@@ -47,7 +49,7 @@ impl WriteStream {
             generation,
             merging: false,
             reentry: 0,
-            splice_at: None,
+            splice_stack: Vec::new(),
             compat_committed: false,
         }
     }
@@ -969,16 +971,20 @@ fn attempt_merge_inner(
      -> Option<MergeOutcome> {
         let (_temp_idx, live_script, ordinal) = pending;
         let span = script_span_for(&script_ends, ordinal);
-        if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+        let mut pushed = false;
+        if let Some(span) = span
+            && let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
             && stream.generation == generation
         {
-            stream.splice_at = span;
+            stream.splice_stack.push(span);
+            pushed = true;
         }
         activate_new_script(rt, doc_nid, live_script);
-        if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+        if pushed
+            && let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
             && stream.generation == generation
         {
-            stream.splice_at = None;
+            stream.splice_stack.pop();
         }
         stream_changed(rt, doc_nid, generation, baseline)
     };
@@ -1042,6 +1048,22 @@ fn attempt_merge_inner(
     MergeOutcome::Done
 }
 
+fn record_merge_done(
+    rt: &mut JsRuntime,
+    doc_nid: NodeId,
+    generation: u64,
+    p: usize,
+    outcome: MergeOutcome,
+) -> MergeOutcome {
+    if outcome == MergeOutcome::Done
+        && let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+        && stream.generation == generation
+    {
+        stream.consumed = p;
+    }
+    outcome
+}
+
 fn attempt_merge(
     rt: &mut JsRuntime,
     doc_nid: NodeId,
@@ -1057,19 +1079,27 @@ fn attempt_merge(
             return MergeOutcome::Gone;
         }
         stream.merging = true;
-        stream.splice_at = None;
     }
     let outcome = attempt_merge_inner(rt, doc_nid, generation, prefix, p);
     if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
         && stream.generation == generation
     {
-        stream.splice_at = None;
         stream.merging = false;
-        if outcome == MergeOutcome::Done {
-            stream.consumed = p;
-        }
     }
-    outcome
+    record_merge_done(rt, doc_nid, generation, p, outcome)
+}
+
+/// Runs a merge pass for a nested synchronous `document.write()` while the
+/// outer pass keeps `merging` set. The caller already advanced `reentry`.
+fn attempt_merge_nested(
+    rt: &mut JsRuntime,
+    doc_nid: NodeId,
+    generation: u64,
+    prefix: &str,
+    p: usize,
+) -> MergeOutcome {
+    let outcome = attempt_merge_inner(rt, doc_nid, generation, prefix, p);
+    record_merge_done(rt, doc_nid, generation, p, outcome)
 }
 
 fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
@@ -1177,7 +1207,7 @@ pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) -> bool {
 }
 
 fn append_to_stream(rt: &mut JsRuntime, doc_nid: NodeId, html: &str) {
-    let merging = {
+    let (merging, nested_generation) = {
         let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid) else {
             return;
         };
@@ -1185,25 +1215,72 @@ fn append_to_stream(rt: &mut JsRuntime, doc_nid: NodeId, html: &str) {
             return;
         }
         if stream.merging {
-            if let Some(pos) = stream.splice_at {
+            if let Some(&pos) = stream.splice_stack.last() {
                 let pos = pos.min(stream.html.len());
                 if stream.html.is_char_boundary(pos) {
                     stream.html.insert_str(pos, html);
-                    stream.splice_at = Some(pos + html.len());
+                    let added = html.len();
+                    for entry in &mut stream.splice_stack {
+                        if *entry >= pos {
+                            *entry += added;
+                        }
+                    }
+                    stream.reentry = stream.reentry.wrapping_add(1);
+                    (true, Some(stream.generation))
                 } else {
                     stream.html.push_str(html);
+                    stream.reentry = stream.reentry.wrapping_add(1);
+                    (true, None)
                 }
             } else {
                 stream.html.push_str(html);
+                stream.reentry = stream.reentry.wrapping_add(1);
+                (true, None)
             }
-            stream.reentry = stream.reentry.wrapping_add(1);
         } else {
             stream.html.push_str(html);
+            (false, None)
         }
-        stream.merging
     };
-    if !merging {
+    if let Some(generation) = nested_generation {
+        pump_nested(rt, doc_nid, generation);
+    } else if !merging {
         pump_stream(rt, doc_nid, false);
+    }
+}
+
+/// Parses and merges the complete part of a nested synchronous write up to the
+/// active script's insertion boundary. The outer merge pass resumes from the
+/// updated `consumed` offset after the script returns.
+fn pump_nested(rt: &mut JsRuntime, doc_nid: NodeId, generation: u64) {
+    loop {
+        let Some((html, consumed, limit)) = rt.open_doc_buffers.get(&doc_nid).and_then(|stream| {
+            if stream.generation != generation || !stream.merging || stream.broken {
+                return None;
+            }
+            let limit = *stream.splice_stack.last()?;
+            Some((stream.html.clone(), stream.consumed, limit))
+        }) else {
+            return;
+        };
+        let limit = limit.min(html.len());
+        let q = safe_prefix_len(&html[..limit]);
+        if q == 0 || q <= consumed {
+            return;
+        }
+        let prefix = html[..q].to_owned();
+        match attempt_merge_nested(rt, doc_nid, generation, &prefix, q) {
+            MergeOutcome::Done | MergeOutcome::Restart => continue,
+            MergeOutcome::Broken => {
+                if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+                    && stream.generation == generation
+                {
+                    stream.broken = true;
+                }
+                return;
+            }
+            MergeOutcome::Gone => return,
+        }
     }
 }
 
@@ -1539,6 +1616,51 @@ mod tests {
         assert_eq!(order.join(","), "before,script,n,after");
         let log = rt.eval_script("window.__log.join(',')").unwrap();
         assert_eq!(rt.val_to_string(&log), "s");
+    }
+
+    #[test]
+    fn nested_write_activates_contained_script_before_returning() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(
+            &mut rt,
+            root,
+            r#"<script>document.write('<span id="w">w</span><script>window.__inner = (window.__inner || 0) + 1;<\/script>'); window.__afterInner = window.__inner;</script>"#,
+        );
+        let after = rt.eval_script("window.__afterInner + '|' + window.__inner").unwrap();
+        assert_eq!(rt.val_to_string(&after), "1|1");
+        assert!(rt.doc.get_element_by_id("w").is_some());
+        close_document(&mut rt, root);
+        let count = rt.eval_script("document.querySelectorAll('#w').length").unwrap();
+        assert_eq!(rt.val_to_string(&count), "1");
+    }
+
+    #[test]
+    fn nested_incomplete_tail_waits_for_the_next_nested_write() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(
+            &mut rt,
+            root,
+            r#"<script>document.write('<div id="part'); window.__first = document.getElementById('part') !== null; document.write('>x</div>'); window.__second = document.getElementById('part') ? document.getElementById('part').textContent : 'missing';</script>"#,
+        );
+        let after = rt
+            .eval_script("String(window.__first) + '|' + window.__second")
+            .unwrap();
+        assert_eq!(rt.val_to_string(&after), "false|x");
+        assert_eq!(
+            rt.doc
+                .get_element_by_id("part")
+                .map(|id| rt.doc.text_content(id)),
+            Some(String::from("x"))
+        );
+        close_document(&mut rt, root);
+        let count = rt
+            .eval_script("document.querySelectorAll('#part').length")
+            .unwrap();
+        assert_eq!(rt.val_to_string(&count), "1");
     }
 
     #[test]

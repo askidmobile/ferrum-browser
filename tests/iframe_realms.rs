@@ -9092,10 +9092,12 @@ fn document_open_inside_stream_script_is_noop() {
             const out = [];
             document.open();
             window.__openLog = [];
-            document.write('<p id=c1>one</p><script>window.__openLog.push("before:" + !!document.getElementById("c1") + "," + document.readyState); const ret = document.open(); window.__openLog.push("openRet:" + (ret === document) + ",c1=" + !!document.getElementById("c1") + ",rs=" + document.readyState + ",cm=" + document.compatMode); document.open();<\/script><p id=c3>three</p>');
+            document.write('<p id=c1>one</p><script>window.__openLog.push("before:" + !!document.getElementById("c1") + "," + document.readyState); const ret = document.open(); window.__openLog.push("openRet:" + (ret === document) + ",c1=" + !!document.getElementById("c1") + ",rs=" + document.readyState + ",cm=" + document.compatMode); document.write("<p id=c2>two</p>"); window.__openLog.push("afterWrite:c1=" + !!document.getElementById("c1") + ",c2=" + !!document.getElementById("c2")); document.open();<\/script><p id=c3>three</p>');
             out.push(window.__openLog.join('|'));
             out.push(Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(','));
             out.push(document.readyState + ':' + document.compatMode);
+            document.close();
+            out.push(Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(',') + '@' + document.readyState);
 
             document.open();
             window.__doubleOpen = 0;
@@ -9108,8 +9110,40 @@ fn document_open_inside_stream_script_is_noop() {
     );
     assert_eq!(
         res,
-        "before:true,loading|openRet:true,c1=true,rs=loading,cm=BackCompat|c1,script,c3|loading:BackCompat|1|script"
+        "before:true,loading|openRet:true,c1=true,rs=loading,cm=BackCompat|afterWrite:c1=true,c2=true|c1,script,c2,c3|loading:BackCompat|c1,script,c2,c3@complete|1|script"
     );
+}
+
+#[test]
+fn nested_stream_write_is_visible_immediately() {
+    let mut rt = runtime("");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const out = [];
+
+            // D2: nested write from a script in an otherwise empty stream
+            // inserts into the implicit body before the nested write returns.
+            document.open();
+            document.write('<script>document.write("<i id=ni>i</i>"); window.__d2 = [!!document.getElementById("ni"), document.body.childNodes.length].join(":");<\/script>');
+            out.push(window.__d2 + '|' + !!document.getElementById('ni'));
+            document.close();
+            out.push(document.body.children.length + ':' + document.querySelectorAll('i').length);
+
+            // F1: second write with a script appending inline after itself.
+            document.open();
+            document.write('<p id=x>x</p>');
+            window.__f = -1;
+            document.write('<script>document.write("<i id=y>y</i>"); window.__f = document.getElementById("y") ? 1 : 0;<\/script>');
+            out.push(window.__f + '|' + Array.from(document.body.children).map(e => e.tagName.toLowerCase() + (e.id ? '#' + e.id : '')).join(','));
+            document.close();
+            out.push(document.body.children.length + ':' + document.querySelectorAll('#y').length);
+            return out.join(';');
+        })()
+        "#,
+    );
+    assert_eq!(res, "true:1|true;1:1;1|p#x,script,i#y;3:1");
 }
 
 #[test]
@@ -9153,13 +9187,15 @@ fn streamed_document_write_exposes_split_markup_and_nested_scripts() {
             document.write('<div id="before">B</div><script>window.__nested = []; document.write("<b id=n>n</b>"); window.__nested.push("s");<\/script><div id="after">A</div>');
             out.push(Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(','));
             out.push(window.__nested.join(','));
+            document.close();
+            out.push(document.body.children.length + '@' + document.readyState);
             return out.join('|');
         })()
         "#,
     );
     assert_eq!(
         res,
-        "true|true|loading|1:ab|0|1|1|before,script,n,after|s"
+        "true|true|loading|1:ab|0|1|1|before,script,n,after|s|4@complete"
     );
 }
 
