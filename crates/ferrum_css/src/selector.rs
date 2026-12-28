@@ -1321,11 +1321,10 @@ fn matches_pseudo(
 }
 
 fn is_form_enableable(el: &ElementData) -> bool {
+    // Every input type is enableable, including `hidden` (Chrome 159:
+    // `<input type=hidden disabled>` matches `:disabled`).
     match el.tag_name.as_str() {
-        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" => true,
-        "input" => !el
-            .get_attr("type")
-            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" | "input" => true,
         _ => false,
     }
 }

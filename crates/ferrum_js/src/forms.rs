@@ -67,12 +67,11 @@ pub fn disabled(doc: &Document, id: NodeId) -> bool {
         return false;
     };
     // HTML "actually disabled" applies only to form controls; `disabled` on
-    // an anchor/label or a fieldset ancestor around them has no effect.
+    // an anchor/label or a fieldset ancestor around them has no effect. Every
+    // input type is enableable, including `hidden` (Chrome 159 drops a
+    // disabled hidden field from `FormData`).
     let enableable = match el.tag_name.as_str() {
-        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" => true,
-        "input" => !el
-            .get_attr("type")
-            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" | "input" => true,
         _ => false,
     };
     if !enableable {
@@ -106,6 +105,24 @@ pub fn disabled(doc: &Document, id: NodeId) -> bool {
         }
     }
     false
+}
+
+/// Whether `option` is skipped by the default selection of its select: its
+/// own `disabled` attribute or a disabled parent `optgroup`. The select's
+/// own disabled state does not count (Chrome 159 keeps the first option
+/// selected in a disabled select, though the option matches `:disabled`).
+pub(crate) fn option_skipped_by_default_selection(doc: &Document, id: NodeId) -> bool {
+    let Some(el) = doc.as_element(id) else {
+        return true;
+    };
+    if el.disabled {
+        return true;
+    }
+    let parent = doc.nodes.get(id.0).and_then(|n| n.parent);
+    parent.is_some_and(|parent| {
+        doc.as_element(parent)
+            .is_some_and(|e| e.tag_name == "optgroup" && e.disabled)
+    })
 }
 pub(crate) fn controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
     let tree_root = doc.tree_root(form);
@@ -160,7 +177,8 @@ pub fn selected(doc: &Document, id: NodeId) -> Vec<NodeId> {
             if el.dirty_value {
                 return None;
             }
-            opts.into_iter().find(|&n| !disabled(doc, n))
+            opts.into_iter()
+                .find(|&n| !option_skipped_by_default_selection(doc, n))
         })
         .into_iter()
         .collect()

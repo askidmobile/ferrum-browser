@@ -472,3 +472,50 @@ fn slotted_content_navigates_shadow_fragment_link() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn disabled_hidden_inputs_and_options_of_a_disabled_select_match_chrome() {
+    // Chrome 159 (s2_codex_probe.py, d1/o1/o2): a hidden input respects
+    // `disabled` on itself and on an enclosing disabled fieldset (it drops
+    // out of `FormData`), while one in the fieldset's first legend stays
+    // enabled. Options of a disabled select match `:disabled` but keep the
+    // default selection; an option with its own `disabled` or inside a
+    // disabled optgroup is skipped by the default selection.
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <form id="f1" onsubmit="return false">
+          <input id="h" type="hidden" name="h" value="v">
+          <input id="hd" type="hidden" name="hd" value="vd" disabled>
+          <fieldset disabled>
+            <legend><input id="hl" type="hidden" name="hl" value="vl"></legend>
+            <input id="hf" type="hidden" name="hf" value="vf">
+          </fieldset>
+        </form>
+        <select id="s1" disabled><option value="first">First</option><option value="second">Second</option></select>
+        <select id="s3"><optgroup label="g" disabled><option id="o3" value="o3">o3</option></optgroup><option id="o3b" value="o3b">o3b</option></select>
+        <select id="s6" disabled><option id="o6" value="o6" disabled>o6</option></select>
+        </body>"#,
+    );
+    assert_eq!(
+        p.eval("String(new URLSearchParams(new FormData(document.getElementById('f1'))))"),
+        "h=v&hl=vl"
+    );
+    assert_eq!(
+        p.eval(
+            "['h','hd','hl','hf'].map(id => { const e = document.getElementById(id); return e.disabled + ':' + e.matches(':disabled'); }).join(' ')"
+        ),
+        "false:false true:true false:false false:true"
+    );
+    let s1 = p.eval(
+        "(() => { const s = document.getElementById('s1'); return [s.value, s.selectedIndex, s.options[0].selected, s.options[0].matches(':disabled'), s.matches(':disabled')].join(' '); })()"
+    );
+    assert_eq!(s1, "first 0 true true true", "disabled select keeps its selection");
+    let s3 = p.eval(
+        "(() => { const s = document.getElementById('s3'); return [document.getElementById('o3').matches(':disabled'), document.getElementById('o3b').matches(':disabled'), s.value].join(' '); })()"
+    );
+    assert_eq!(s3, "true false o3b", "option in a disabled optgroup is skipped");
+    let s6 = p.eval(
+        "(() => { const s = document.getElementById('s6'); return [document.getElementById('o6').matches(':disabled'), s.value, s.selectedIndex].join(' '); })()"
+    );
+    assert_eq!(s6, "true  -1", "a disabled option is never selected by default");
+}
