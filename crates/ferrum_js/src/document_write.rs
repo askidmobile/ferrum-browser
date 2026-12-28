@@ -903,6 +903,23 @@ fn script_span_for(script_ends: &[usize], ordinal: Option<usize>) -> Option<usiz
     script_ends.get(ordinal).copied()
 }
 
+fn prefix_has_meaningful_content(prefix: &str) -> bool {
+    if leading_doctype_from_html(prefix).is_some() {
+        return true;
+    }
+    ferrum_html::tokenizer::tokenize_html(prefix)
+        .iter()
+        .any(|token| match token {
+            ferrum_html::tokenizer::HtmlToken::Comment(_)
+            | ferrum_html::tokenizer::HtmlToken::Doctype(_) => false,
+            ferrum_html::tokenizer::HtmlToken::Text(text) => {
+                !text.trim().is_empty()
+            }
+            ferrum_html::tokenizer::HtmlToken::StartTag { .. }
+            | ferrum_html::tokenizer::HtmlToken::EndTag(_) => true,
+        })
+}
+
 fn attempt_merge_inner(
     rt: &mut JsRuntime,
     doc_nid: NodeId,
@@ -1086,6 +1103,11 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
             return;
         }
         let prefix = html[..p].to_owned();
+        if !final_close && !prefix_has_meaningful_content(&prefix) {
+            // Keep the parser in its initial state for comment/whitespace-only
+            // prefixes: no html/head/body skeleton is materialized yet.
+            return;
+        }
         match attempt_merge(rt, doc_nid, generation, &prefix, p) {
             MergeOutcome::Done | MergeOutcome::Restart => continue,
             MergeOutcome::Broken => {
