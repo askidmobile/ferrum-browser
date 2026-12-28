@@ -187,12 +187,16 @@ pub(crate) fn auto_close_html<'a>(
         })
     };
     if new_tag == "col" {
-        // "in table": a `col` implies its `colgroup`.
-        implied.columns = match context {
-            TableContext::Table => (min_depth..len).rev().find(|&index| html(index) == Some("table")),
-            TableContext::ContextTable => min_depth.checked_sub(1),
-            _ => None,
-        };
+        // "in table": a `col` implies its `colgroup` unless one is open.
+        if matches!(context, TableContext::Table | TableContext::ContextTable) {
+            let open = (min_depth..len)
+                .rev()
+                .find(|&index| matches!(html(index), Some("table") | Some("colgroup")));
+            implied.columns = match open {
+                Some(index) => (html(index) == Some("table")).then_some(index),
+                None => min_depth.checked_sub(1),
+            };
+        }
         return (len, implied);
     }
     // No boundary on the stack: the fragment context decides what is implied.

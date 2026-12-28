@@ -314,6 +314,14 @@ mod tests {
                 "a<table><tbody><tr><td>b</td></tr></tbody></table>c",
             ),
             ("<table><col><tr><td>a</td></tr></table>", "<table><colgroup><col></colgroup><tbody><tr><td>a</td></tr></tbody></table>"),
+            (
+                "<table><colgroup><col></colgroup><tr><td>a</td></tr></table>",
+                "<table><colgroup><col></colgroup><tbody><tr><td>a</td></tr></tbody></table>",
+            ),
+            (
+                "<table><colgroup></colgroup><col><tr><td>a</td></tr></table>",
+                "<table><colgroup></colgroup><colgroup><col></colgroup><tbody><tr><td>a</td></tr></tbody></table>",
+            ),
         ] {
             let doc = parse_html(&format!("<!doctype html><body>{markup}"));
             let fragment = parse_fragment(markup, Namespace::Html);
@@ -332,6 +340,7 @@ mod tests {
             ("table", "<tbody><tr><td>a</td></tr></tbody>", "<tbody><tr><td>a</td></tr></tbody>"),
             ("table", "<caption>c", "<caption>c</caption>"),
             ("table", "<col>", "<colgroup><col></colgroup>"),
+            ("table", "<colgroup><col></colgroup>", "<colgroup><col></colgroup>"),
             ("table", "<div>d</div>", "<div>d</div>"),
             ("tbody", "<tr><td>a</td></tr>", "<tr><td>a</td></tr>"),
             ("tbody", "<td>x", "<tr><td>x</td></tr>"),
