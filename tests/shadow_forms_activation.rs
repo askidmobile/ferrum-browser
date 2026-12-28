@@ -220,7 +220,7 @@ fn slotted_content_activates_shadow_label_button_and_summary() {
 
     p.click_node("more");
     assert_eq!(
-        p.eval("document.getElementById('det').shadowRoot.getElementById('sd').open"),
+        p.eval("document.getElementById('det').shadowRoot.getElementById('sd').hasAttribute('open')"),
         "true",
         "clicking slotted content inside a shadow summary toggles the shadow details"
     );
