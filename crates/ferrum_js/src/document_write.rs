@@ -121,86 +121,18 @@ fn is_raw_text_tag(name: &str) -> bool {
     )
 }
 
-fn skip_tag(input: &str, bytes: &[u8], start: usize) -> Option<(usize, String, bool)> {
-    let len = bytes.len();
-    let mut j = start + 1;
-    let name_start = j;
-    while j < len
-        && !bytes[j].is_ascii_whitespace()
-        && bytes[j] != b'>'
-        && bytes[j] != b'/'
-    {
-        j += 1;
-    }
-    let name = input
-        .get(name_start..j)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mut self_closing = false;
-    while j < len {
-        while j < len && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= len {
-            return None;
-        }
-        if bytes[j] == b'>' {
-            return Some((j + 1, name, self_closing));
-        }
-        if bytes[j] == b'/' {
-            self_closing = true;
-            j += 1;
-            if j < len && bytes[j] == b'>' {
-                return Some((j + 1, name, self_closing));
-            }
-            continue;
-        }
-        let attr_start = j;
-        while j < len
-            && !bytes[j].is_ascii_whitespace()
-            && bytes[j] != b'='
-            && bytes[j] != b'>'
-            && (bytes[j] != b'/' || j == attr_start)
-        {
-            j += 1;
-        }
-        if j == attr_start {
-            j += 1;
-            continue;
-        }
-        while j < len && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < len && bytes[j] == b'=' {
-            j += 1;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                let quote = bytes[j];
-                j += 1;
-                while j < len && bytes[j] != quote {
-                    j += 1;
-                }
-                if j < len {
-                    j += 1;
-                }
-            } else {
-                while j < len
-                    && !bytes[j].is_ascii_whitespace()
-                    && bytes[j] != b'>'
-                {
-                    j += 1;
-                }
-            }
-        }
-    }
-    None
+fn skip_tag(input: &str, name_start: usize) -> Option<(usize, String)> {
+    let name_len = input[name_start..]
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))?;
+    let end = name_start + name_len;
+    let len = ferrum_html::tokenizer::tag_tail_len(&input[end..])?;
+    Some((end + len, input[name_start..end].to_ascii_lowercase()))
 }
 
-/// Returns the safe complete prefix length and the source end offsets of
-/// complete `<script>` elements in source order.
-fn scan_html(input: &str) -> (usize, Vec<usize>) {
+/// Returns the prefix visible after a write and offsets of completed scripts.
+/// `consumed` is the part of this stream already reflected in the live DOM.
+fn scan_html(input: &str, consumed: usize) -> (usize, Vec<usize>) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -254,10 +186,9 @@ fn scan_html(input: &str) -> (usize, Vec<usize>) {
             }
             if bytes.get(i + 1) == Some(&b'/') {
                 if bytes.get(i + 2).is_some_and(|b| b.is_ascii_alphabetic()) {
-                    let Some(off) = input[i + 2..].find('>') else {
+                    let Some((end, _)) = skip_tag(input, i + 2) else {
                         return (i, script_ends);
                     };
-                    let end = i + 2 + off + 1;
                     safe = end;
                     i = end;
                     continue;
@@ -270,49 +201,26 @@ fn scan_html(input: &str) -> (usize, Vec<usize>) {
                 continue;
             }
             if bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic()) {
-                let Some((tag_end, name, self_closing)) = skip_tag(input, bytes, i) else {
+                let Some((tag_end, name)) = skip_tag(input, i + 1) else {
                     return (i, script_ends);
                 };
-                if is_raw_text_tag(&name) && !self_closing {
-                    let raw_start = i;
-                    let mut cursor = tag_end;
-                    let mut close_end = None;
-                    loop {
-                        let Some(rel) = input[cursor..].find('<') else {
-                            break;
-                        };
-                        let close_pos = cursor + rel;
-                        let name_end = close_pos + 2 + name.len();
-                        if let Some(candidate) = input.get(close_pos + 2..name_end)
-                            && bytes.get(close_pos + 1) == Some(&b'/')
-                            && candidate.eq_ignore_ascii_case(&name)
-                        {
-                            let after = bytes.get(name_end).copied().unwrap_or(b'>');
-                            if after == b'>' || after == b'/' || after.is_ascii_whitespace() {
-                                let Some(rest) = input.get(name_end..) else {
-                                    break;
-                                };
-                                let Some(off) = rest.find('>') else {
-                                    break;
-                                };
-                                close_end = Some(name_end + off + 1);
-                                break;
-                            }
-                        }
-                        cursor = close_pos + 1;
-                    }
-                    let Some(end) = close_end else {
-                        return (raw_start, script_ends);
+                if is_raw_text_tag(&name) {
+                    let (visible, close) = ferrum_html::tokenizer::raw_text_boundary(
+                        &input[tag_end..], &name, false,
+                    );
+                    let Some(len) = close else {
+                        // Expose the element and initial text now. Further
+                        // character tokens stay buffered until its end tag.
+                        let end = if consumed > i { consumed } else { tag_end + visible };
+                        return (end, script_ends);
                     };
+                    let end = tag_end + len;
                     if name == "script" {
                         script_ends.push(end);
                     }
                     safe = end;
                     i = end;
                     continue;
-                }
-                if name == "script" {
-                    script_ends.push(tag_end);
                 }
                 safe = tag_end;
                 i = tag_end;
@@ -370,10 +278,6 @@ fn scan_html(input: &str) -> (usize, Vec<usize>) {
         i = j;
     }
     (safe, script_ends)
-}
-
-fn safe_prefix_len(input: &str) -> usize {
-    scan_html(input).0
 }
 
 // ============================================================================
@@ -474,7 +378,7 @@ fn temp_is_descendant(nodes: &[TempNode], index: usize, ancestor: usize) -> bool
     false
 }
 
-fn normalize_temp_document(doc: &mut Document) {
+fn normalize_temp_document(doc: &mut Document, final_close: bool) {
     // The Ferrum parser keeps leading text tokens as direct children of
     // `<html>` until a body-opening tag arrives; browsers place that text in
     // the implicit body before any later body content.
@@ -501,6 +405,15 @@ fn normalize_temp_document(doc: &mut Document) {
         .filter(|&id| matches!(doc.nodes[id.0].kind, NodeKind::Text(_)))
         .collect();
     if texts.is_empty() {
+        // A whole-document parse synthesizes a body at EOF. While a head
+        // script is still open, its text must precede that future body.
+        if !final_close && doc.nodes[body.0].first_child.is_none()
+            && let Some(head) = doc.head()
+            && let Some(last) = doc.nodes[head.0].last_child
+            && doc.as_element(last).is_some_and(|el| el.raw_text_unterminated)
+        {
+            doc.detach(body);
+        }
         return;
     }
     let anchor = doc.children(body).first().copied();
@@ -725,6 +638,9 @@ fn activate_new_script(
     doc_nid: NodeId,
     nid: NodeId,
 ) {
+    if rt.doc.as_element(nid).is_some_and(|el| el.raw_text_unterminated) {
+        return;
+    }
     if crate::web_apis::is_blocking_written_classic_script(rt, nid) {
         if doc_nid == rt.doc.root() {
             activate_root_blocking_script(rt, nid);
@@ -853,6 +769,13 @@ fn insert_new_node(
     cursors.insert(container, Some(new_id));
 }
 
+// At the streaming boundary the element can only be followed by its text.
+fn pending_raw_index(doc: &Document, written: &[NodeId]) -> Option<usize> {
+    (written.len().saturating_sub(2)..written.len()).rev().find(|&index| {
+        doc.as_element(written[index]).is_some_and(|el| el.raw_text_unterminated)
+    })
+}
+
 fn script_span_for(script_ends: &[usize], ordinal: Option<usize>) -> Option<usize> {
     let ordinal = ordinal?;
     script_ends.get(ordinal).copied()
@@ -874,7 +797,7 @@ fn attempt_merge_inner(
     doc_nid: NodeId,
     generation: u64,
     prefix: &str,
-    p: usize,
+    final_close: bool,
 ) -> MergeOutcome {
     let old_written = match rt.open_doc_buffers.get(&doc_nid) {
         Some(stream) if stream.generation == generation => stream.written.clone(),
@@ -887,7 +810,7 @@ fn attempt_merge_inner(
         .map_or(0, |stream| stream.reentry);
 
     let mut temp = ferrum_html::parser::parse_inert_html(prefix);
-    normalize_temp_document(&mut temp);
+    normalize_temp_document(&mut temp, final_close);
     update_stream_compat(rt, doc_nid, generation, &temp);
 
     let temp_nodes = flatten_temp_nodes(&temp);
@@ -905,11 +828,26 @@ fn attempt_merge_inner(
         rt.doc.set_character_data(id, text);
     }
 
-    let (_, script_ends) = scan_html(prefix);
+    let (_, script_ends) = scan_html(prefix, 0);
     let mut new_written = old_written.clone();
     let mut written_set: HashSet<NodeId> = old_written.iter().copied().collect();
     let mut cursors: HashMap<NodeId, Option<NodeId>> = HashMap::new();
     let mut pending_script: Option<(usize, NodeId, Option<usize>)> = None;
+    // The start tag may have been exposed by an earlier write. Reuse its
+    // node and wait for any newly appended text before running the script.
+    if let Some(index) = pending_raw_index(&rt.doc, &old_written) {
+        let tn = &temp_nodes[index];
+        let live_id = old_written[index];
+        if let (Some(parsed), Some(live)) = (temp.as_element(tn.id), rt.doc.as_element_mut(live_id)) {
+            live.raw_text_unterminated = parsed.raw_text_unterminated;
+            if live.tag_name == "textarea" && !live.dirty_value {
+                live.input_value.clone_from(&parsed.input_value);
+            }
+            if !live.raw_text_unterminated && !tn.inside_template && tn.script_ordinal.is_some() {
+                pending_script = Some((index, live_id, tn.script_ordinal));
+            }
+        }
+    }
 
     let finalize_script = |rt: &mut JsRuntime,
                            pending: (usize, NodeId, Option<usize>),
@@ -990,7 +928,6 @@ fn attempt_merge_inner(
     {
         return outcome;
     }
-    let _ = p;
     MergeOutcome::Done
 }
 
@@ -1015,7 +952,7 @@ fn attempt_merge(
     doc_nid: NodeId,
     generation: u64,
     prefix: &str,
-    p: usize,
+    final_close: bool,
 ) -> MergeOutcome {
     {
         let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid) else {
@@ -1026,13 +963,13 @@ fn attempt_merge(
         }
         stream.merging = true;
     }
-    let outcome = attempt_merge_inner(rt, doc_nid, generation, prefix, p);
+    let outcome = attempt_merge_inner(rt, doc_nid, generation, prefix, final_close);
     if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
         && stream.generation == generation
     {
         stream.merging = false;
     }
-    record_merge_done(rt, doc_nid, generation, p, outcome)
+    record_merge_done(rt, doc_nid, generation, prefix.len(), outcome)
 }
 
 /// Runs a merge pass for a nested synchronous `document.write()` while the
@@ -1044,7 +981,7 @@ fn attempt_merge_nested(
     prefix: &str,
     p: usize,
 ) -> MergeOutcome {
-    let outcome = attempt_merge_inner(rt, doc_nid, generation, prefix, p);
+    let outcome = attempt_merge_inner(rt, doc_nid, generation, prefix, false);
     record_merge_done(rt, doc_nid, generation, p, outcome)
 }
 
@@ -1070,21 +1007,22 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
         let p = if final_close {
             html.len()
         } else {
-            safe_prefix_len(&html)
+            scan_html(&html, consumed).0
         };
-        // `document.open(); document.close()` still materializes the parser's
-        // empty html/head/body skeleton on close.
-        let empty_unparsed = final_close && p == 0 && written_empty;
-        if !empty_unparsed && (p == 0 || p <= consumed) {
+        // EOF can complete the implicit body even without additional bytes.
+        let flush = final_close && (written_empty || rt.open_doc_buffers.get(&doc_nid)
+            .is_some_and(|s| pending_raw_index(&rt.doc, &s.written).is_some()));
+        if !flush && p <= consumed {
             return;
         }
-        let prefix = html[..p].to_owned();
-        if !final_close && written_empty && !prefix_has_meaningful_content(&prefix) {
+        let prefix = &html[..p];
+        if !final_close && written_empty && !prefix_has_meaningful_content(prefix) {
             // Keep the parser in its initial state for comment/whitespace-only
             // prefixes: no html/head/body skeleton is materialized yet.
             return;
         }
-        match attempt_merge(rt, doc_nid, generation, &prefix, p) {
+        match attempt_merge(rt, doc_nid, generation, prefix, final_close) {
+            MergeOutcome::Done if final_close => return,
             MergeOutcome::Done | MergeOutcome::Restart => continue,
             MergeOutcome::Broken => {
                 if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
@@ -1210,7 +1148,7 @@ fn pump_nested(rt: &mut JsRuntime, doc_nid: NodeId, generation: u64) {
             return;
         };
         let limit = limit.min(html.len());
-        let q = safe_prefix_len(&html[..limit]);
+        let q = scan_html(&html[..limit], consumed).0;
         if q == 0 || q <= consumed {
             return;
         }
@@ -1481,6 +1419,7 @@ mod tests {
 
     #[test]
     fn safe_prefix_cuts_incomplete_constructs() {
+        let safe_prefix_len = |input: &str| scan_html(input, 0).0;
         assert_eq!(safe_prefix_len("<div"), 0);
         assert_eq!(safe_prefix_len("<div class=\"a"), 0);
         assert_eq!(safe_prefix_len("<div>"), 5);
@@ -1489,14 +1428,17 @@ mod tests {
         assert_eq!(safe_prefix_len("a &amp"), 2);
         assert_eq!(safe_prefix_len("a &amp;"), 7);
         assert_eq!(safe_prefix_len("a & b"), 5);
-        assert_eq!(safe_prefix_len("<script>x"), 0);
-        assert_eq!(safe_prefix_len("<style>x"), 0);
-        assert_eq!(safe_prefix_len("<textarea>x"), 0);
+        for text in ["<script>x", "<style>x", "<textarea>x"] {
+            assert_eq!(safe_prefix_len(text), text.len());
+        }
+        assert_eq!(safe_prefix_len("<script>x</sc"), "<script>x".len());
+        assert_eq!(safe_prefix_len("<textarea>x&am"), "<textarea>x".len());
+        assert_eq!(safe_prefix_len("x</div a = '>'"), 1);
         assert_eq!(safe_prefix_len("<script>x</script>"), 18);
         assert_eq!(safe_prefix_len("x</div"), 1);
         assert_eq!(safe_prefix_len("a < b"), 5);
 
-        let (_, ends) = scan_html("x<script>a</script>y<script>b</script>");
+        let (_, ends) = scan_html("x<script>a</script>y<script>b</script>", 0);
         assert_eq!(ends.len(), 2);
         assert_eq!(ends[0], "x<script>a</script>".len());
         assert_eq!(ends[1], "x<script>a</script>y<script>b</script>".len());
@@ -1569,6 +1511,27 @@ mod tests {
         assert_eq!(rt.doc.get_element_by_id("t"), Some(area));
         assert_eq!(rt.doc.text_content(area), "a & b");
         close_document(&mut rt, root);
+    }
+
+    #[test]
+    fn initially_empty_script_runs_once_after_the_last_chunk() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(&mut rt, root, "<script id=s>");
+        let id = rt.doc.get_element_by_id("s").expect("script is visible");
+        write_markup(&mut rt, root, "window.n=(window.n||0)+1");
+        write_markup(&mut rt, root, "</sCr");
+        assert_eq!(rt.doc.text_content(id), "");
+        let before = rt.eval_script("String(window.n)").unwrap();
+        assert_eq!(rt.val_to_string(&before), "undefined");
+        write_markup(&mut rt, root, "ipt>");
+        assert_eq!(rt.doc.text_content(id), "window.n=(window.n||0)+1");
+        write_markup(&mut rt, root, "<p>tail");
+        close_document(&mut rt, root);
+        assert_eq!(rt.doc.get_element_by_id("s"), Some(id));
+        let result = rt.eval_script("String(window.n)").unwrap();
+        assert_eq!(rt.val_to_string(&result), "1");
     }
 
     #[test]
