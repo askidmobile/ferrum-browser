@@ -3389,12 +3389,45 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     crate::events::methods(rt, dp);
     rt.set_native_method(dp, "focus", |rt, this, _| {
-        let Some(nid) = unwrap_dom_node(rt, &this) else {
+        let Some(mut nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Undefined);
         };
-        if crate::forms::disabled(&rt.doc, nid) { return Ok(JsVal::Undefined); }
+        if crate::focus::is_actually_disabled(&rt.doc, nid) {
+            return Ok(JsVal::Undefined);
+        }
         if let Some(result) = crate::frames::live::method(rt, nid, "focus", &[]) {
             return result;
+        }
+        if !crate::realms::is_connected_in_active_doc(rt, nid) {
+            return Ok(JsVal::Undefined);
+        }
+        // Focusability depends on the computed style, so a panel revealed by
+        // an inline style in the same task can be focused right away, like in
+        // Chrome 159 (`panel.style.display = 'block'; input.focus()`).
+        rt.flush_element_style(nid);
+        // Focusing a shadow host whose root delegates focus runs the
+        // focusing steps for the host: an already-focused area inside its
+        // shadow tree stays focused, otherwise the focus delegate is used.
+        // With no focusable descendant the host is not focusable itself and
+        // the call does nothing, even when it has a tabindex attribute.
+        if crate::focus::is_delegating_host(&rt.doc, nid).is_some() {
+            let Some(delegate) = crate::focus::focus_delegate(
+                rt,
+                nid,
+                crate::focus::FocusTrigger::Other,
+            ) else {
+                return Ok(JsVal::Undefined);
+            };
+            if rt.focused_node == Some(delegate) {
+                return Ok(JsVal::Undefined);
+            }
+            nid = delegate;
+        }
+        // The HTML focusing steps ignore elements that are not focusable
+        // areas; in particular a `tabindex` attribute that failed integer
+        // parsing suppresses default focusability.
+        if !crate::focus::is_focusable_area(rt, nid) {
+            return Ok(JsVal::Undefined);
         }
         focus_dom_node(rt, nid);
         Ok(JsVal::Undefined)
@@ -6029,9 +6062,24 @@ pub(crate) fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
 }
 
 pub(crate) fn process_connected_nodes(rt: &mut JsRuntime, root_inserted: NodeId) {
-    let Some(target_realm) = crate::realms::connected_active_realm(rt, root_inserted) else {
-        return;
-    };
+    process_connected_batch(rt, &[root_inserted]);
+}
+
+/// The insertion step precedes every post-connection script in the batch.
+pub(crate) fn process_connected_batch(rt: &mut JsRuntime, roots: &[NodeId]) {
+    let Some((&first, remaining)) = roots.split_first() else { return };
+    let Some(realm) = crate::realms::connected_active_realm(rt, first) else { return };
+    rt.register_autofocus(realm, roots);
+    process_connected_root(rt, first, realm);
+    for &root in remaining {
+        // A preceding script may already have moved a later sibling.
+        if let Some(target) = crate::realms::connected_active_realm(rt, root) {
+            process_connected_root(rt, root, target);
+        }
+    }
+}
+
+fn process_connected_root(rt: &mut JsRuntime, root_inserted: NodeId, target_realm: u16) {
     let object_url = |doc: &ferrum_html::Document, id| {
         let el = doc.as_element(id).filter(|e| e.tag_name == "object")?;
         let url = el.get_attr("data").filter(|s| !s.trim().is_empty())?;
@@ -6914,6 +6962,9 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                 | "documentURI"
         ),
         NodeKind::Element(el) => {
+            if key == "tabIndex" {
+                return true;
+            }
             if reflected_attribute(rt, nid, key).is_some() {
                 return true;
             }
@@ -7144,6 +7195,11 @@ pub fn get_dom_node_prop(
     nid: NodeId,
     key: &str,
 ) -> Option<Result<JsVal, JsVal>> {
+    if key == "tabIndex" && rt.doc.as_element(nid).is_some() {
+        return Some(Ok(JsVal::Number(
+            crate::focus::tab_index_property(&rt.doc, nid) as f64,
+        )));
+    }
     if key == "contentEditable"
         && rt
             .doc
@@ -8061,6 +8117,15 @@ pub fn set_dom_node_prop(
 ) -> Result<bool, JsVal> {
     if let Some(result) = crate::frames::live::write(rt, nid, key, &val) {
         return result;
+    }
+    if key == "tabIndex" && rt.doc.as_element(nid).is_some() {
+        // Web IDL `long`: ToNumber (errors propagate), then the ECMAScript
+        // modulo-2^32 conversion, so `el.tabIndex = 4294967295` stores `-1`.
+        let number = rt.number_checked(&val)?;
+        let long = JsVal::Number(number).to_i32();
+        rt.doc.set_attribute(nid, "tabindex", &long.to_string());
+        rt.dom_mutated = true;
+        return Ok(true);
     }
     if key == "designMode" && matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) {
         let raw = rt.val_to_string(&val);
