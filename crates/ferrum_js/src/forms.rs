@@ -1232,7 +1232,7 @@ mod tests {
 0,0,0|1,2,1|0.3,0.3,0.3|1,null,0.3,0.3|0.5,0.5,0.3,0.6|0.25,0.5|0,0,-0,false|\
 TypeError:Failed to set the 'value' property on 'HTMLProgressElement': The provided double value is non-finite.|\
 TypeError:Failed to set the 'max' property on 'HTMLProgressElement': The provided double value is non-finite.|\
-0,0|0.5,10,0.5,0,false,false,false"
+0,0|0.5,10,0.05,0,false,false,false"
         );
 
         assert_eq!(
@@ -1269,7 +1269,7 @@ TypeError:Failed to set the 'max' property on 'HTMLProgressElement': The provide
             ),
             "0,0,1,0,1,0.5,false,false,false,false|0,0,0,0,0,0|2,2,2,2,2,2|0.5,0,1,0,1,0.5|0.5,0,1,1,1,0.5|\
 0.5,0,1,0,0,0.5|0.5,0,1,0.8,0.8,0.5|0.5,0,1,0,1,0|0.5,0,1,0,1,1|0,-1,1,-1,1,0|1,1,1,1,1,1|0,0,1,0,1,0.5|\
-0.7,0.7|0,-1|1,2|0.6,0.2,0.6,0.3,0.5,0.4,0.8,0.2,0.6,0.3,0.5,0.4|0,0|\
+0.7,0.7|0,-1|1,2|0.6,0.2,0.6,0.3,0.5,0.4,0.8,0.2,0.6,0.3,0.5,0.4|0.2,0|\
 TypeError:Failed to set the 'min' property on 'HTMLMeterElement': The provided double value is non-finite.|\
 TypeError:Failed to set the 'value' property on 'HTMLMeterElement': The provided double value is non-finite."
         );
