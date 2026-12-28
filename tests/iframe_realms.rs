@@ -9083,6 +9083,36 @@ fn parser_script_cannot_change_compat_mode_with_a_written_doctype() {
 }
 
 #[test]
+fn document_open_inside_stream_script_is_noop() {
+    let mut rt = runtime("");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const out = [];
+            document.open();
+            window.__openLog = [];
+            document.write('<p id=c1>one</p><script>window.__openLog.push("before:" + !!document.getElementById("c1") + "," + document.readyState); const ret = document.open(); window.__openLog.push("openRet:" + (ret === document) + ",c1=" + !!document.getElementById("c1") + ",rs=" + document.readyState + ",cm=" + document.compatMode); document.open();<\/script><p id=c3>three</p>');
+            out.push(window.__openLog.join('|'));
+            out.push(Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(','));
+            out.push(document.readyState + ':' + document.compatMode);
+
+            document.open();
+            window.__doubleOpen = 0;
+            document.write('<script>document.open(); document.open(); window.__doubleOpen = 1;<\/script>');
+            out.push(String(window.__doubleOpen));
+            out.push(Array.from(document.head.children).map(e => e.tagName.toLowerCase()).join(','));
+            return out.join(';');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "before:true,loading|openRet:true,c1=true,rs=loading,cm=BackCompat|c1,script,c3|loading:BackCompat|1|script"
+    );
+}
+
+#[test]
 fn streamed_document_write_exposes_split_markup_and_nested_scripts() {
     let mut rt = runtime("");
     let res = eval(

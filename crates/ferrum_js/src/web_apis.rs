@@ -4870,8 +4870,9 @@ pub(crate) fn install_document_prototype_methods(
         if !rt.doc.is_html_doc(doc_nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
-        crate::document_write::open_document(rt, doc_nid);
-        rt.dom_mutated = true;
+        if crate::document_write::open_document(rt, doc_nid) {
+            rt.dom_mutated = true;
+        }
         Ok(this)
     });
     rt.set_native_method(doc_proto, "close", |rt, this, _| {

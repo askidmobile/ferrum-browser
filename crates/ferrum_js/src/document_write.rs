@@ -1128,7 +1128,17 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
 // ============================================================================
 
 /// Starts a new write stream on `doc_nid`, emulating `document.open()`.
-pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) {
+/// Returns `false` when called while a stream merge is executing a script:
+/// Chrome 159 treats `document.open()` from a parser-blocking script as a
+/// no-op while that parser is active.
+pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) -> bool {
+    if rt
+        .open_doc_buffers
+        .get(&doc_nid)
+        .is_some_and(|stream| stream.merging)
+    {
+        return false;
+    }
     let realm = rt.realms.active_realm_for_doc(doc_nid);
     crate::events::clear_reopened_document_listeners(rt, doc_nid, realm);
     for child in rt.doc.children(doc_nid) {
@@ -1146,7 +1156,7 @@ pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) {
             .insert(doc_nid, WriteStream::new(generation));
         rt.design_mode_docs.remove(&doc_nid);
         rt.doc.clear_children(doc_nid);
-        return;
+        return true;
     }
     if let Some(realm) = realm {
         rt.realms.mark_lifecycle_open(realm);
@@ -1163,6 +1173,7 @@ pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) {
     if let Some(realm) = realm {
         crate::realms::update_child_csp_and_base_url(rt, realm);
     }
+    true
 }
 
 fn append_to_stream(rt: &mut JsRuntime, doc_nid: NodeId, html: &str) {
