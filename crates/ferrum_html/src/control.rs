@@ -842,7 +842,11 @@ mod tests {
         assert_eq!(mk("0.25", "0.75", "0.1", "0.75").quality(), SubOptimum);
         assert_eq!(mk("0.25", "0.75", "0.1", "0.9").quality(), EvenLessGood);
         assert_eq!(mk("0.25", "0.75", "0.5", "0.5").fraction(), 0.5);
-        assert_eq!(mk("1", "1", "1", "1").fraction(), 0.0);
+        // Equal low and high do not change the default 0..1 value range.
+        let mut full = mk("1", "1", "1", "1");
+        assert_eq!((full.min, full.max, full.fraction()), (0.0, 1.0, 1.0));
+        full.min = full.max;
+        assert_eq!(full.fraction(), 0.0);
     }
 
     #[test]

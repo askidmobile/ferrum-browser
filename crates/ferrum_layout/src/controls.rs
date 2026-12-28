@@ -1824,7 +1824,7 @@ pub fn paint_select_popup(
 
 #[cfg(test)]
 mod tests {
-    use super::select_display_label;
+    use super::{progress_indeterminate_offset, select_display_label};
     use ferrum_css::{InteractionState, MediaViewport, compute_styles};
     use ferrum_html::parse_html;
 
