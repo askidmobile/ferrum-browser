@@ -624,6 +624,10 @@ pub struct StyleCache {
     /// Document-level style state snapshots from the last pass.
     last_fullscreen: Option<Vec<NodeId>>,
     last_modal_dialogs: Option<Vec<NodeId>>,
+    /// Compatibility mode the cached cascade results were computed under.
+    /// Quirks UA rules (such as the table `text-align: start` reset) make the
+    /// result depend on it even when no element was mutated.
+    last_compat_mode: Option<ferrum_html::CompatMode>,
     /// `Document::subtree_mutation` stamp of the document node at the last pass.
     /// Any mutation inside the document tree bumps it.
     root_stamp: u64,
@@ -735,6 +739,8 @@ impl StyleCache {
         if self.doc_epoch != doc.epoch.get()
             || !self.summary_valid
             || self.nodes.entries.is_empty()
+            || self.last_compat_mode
+                != Some(doc.compat_mode(doc.root(), doc.doc_content_type(doc.root())))
         {
             return true;
         }
@@ -996,6 +1002,7 @@ impl StyleCache {
         self.last_interaction = Some(interaction.clone());
         self.last_fullscreen = Some(doc.fullscreen.clone());
         self.last_modal_dialogs = Some(doc.modal_dialogs.clone());
+        self.last_compat_mode = Some(doc.compat_mode(doc.root(), doc.doc_content_type(doc.root())));
         self.root_stamp = doc.subtree_mutation(doc.root());
     }
 
@@ -1128,6 +1135,18 @@ impl StyleCache {
         viewport: MediaViewport,
         interaction: &InteractionState,
     ) -> HashMap<NodeId, ComputedStyle> {
+        let compat_mode = doc.compat_mode(doc.root(), doc.doc_content_type(doc.root()));
+        if self.last_compat_mode != Some(compat_mode) {
+            // Changing the compatibility mode (for example `document.write`
+            // inserting a leading DOCTYPE) alters quirks UA rules like the
+            // table `text-align: start` reset without mutating any element.
+            // Every previously cached cascade result is stale.
+            if !self.nodes.entries.is_empty() {
+                self.nodes.invalidate_all(&self.siblings);
+            }
+            self.summary_valid = false;
+            self.last_compat_mode = Some(compat_mode);
+        }
         let styles = self.compute_inner(doc, author, viewport, interaction);
         if self.last_interaction.as_ref() != Some(interaction) {
             self.last_interaction = Some(interaction.clone());
@@ -1799,6 +1818,8 @@ impl StyleCache {
             || self.last_interaction.as_ref() != Some(interaction)
             || self.last_fullscreen.as_deref() != Some(doc.fullscreen.as_slice())
             || self.last_modal_dialogs.as_deref() != Some(doc.modal_dialogs.as_slice())
+            || self.last_compat_mode
+                != Some(doc.compat_mode(doc.root(), doc.doc_content_type(doc.root())))
         {
             return None;
         }
@@ -1961,6 +1982,8 @@ impl StyleCache {
         if !self.covers(author, viewport)
             || self.has_sizes()
             || self.hover.has_hover
+            || self.last_compat_mode
+                != Some(doc.compat_mode(doc.root(), doc.doc_content_type(doc.root())))
         {
             return None;
         }
@@ -4302,7 +4325,7 @@ fn subtree_entry_count(entries: &Elements, root: NodeId) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse_stylesheet, style::compute_styles_from_root};
+    use crate::{parse_stylesheet, style::compute_styles_from_root, TextAlign};
     use ferrum_html::parse_html;
 
     fn check(
@@ -4338,6 +4361,41 @@ mod tests {
             assert_eq!(pair(style), pair(&expected[id]), "stale node {id:?}");
         }
     }
+
+    #[test]
+    fn compat_mode_change_invalidates_cached_styles() {
+        let mut doc = parse_html(
+            r#"<body style="text-align:center"><table id="t"><tr><td id="c">x</td></tr></table></body>"#,
+        );
+        let sheet = Rc::new(parse_stylesheet("body { text-align: center; }"));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let interaction = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let table = doc.get_element_by_id("t").unwrap();
+        let cell = doc.get_element_by_id("c").unwrap();
+
+        let quirks = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(quirks[&table].text_align, TextAlign::Start);
+        assert_eq!(quirks[&cell].text_align, TextAlign::Start);
+
+        // `document.write('<!doctype html>')` can insert a leading DOCTYPE
+        // after the cache already computed quirks-mode styles. Even without
+        // changing any element attribute, the table quirks reset disappears.
+        let doctype = doc.alloc_node(NodeKind::Doctype(Box::new(ferrum_html::DoctypeData {
+            name: "html".into(),
+            public_id: String::new(),
+            system_id: String::new(),
+        })));
+        let first = doc.nodes[doc.root().0].first_child;
+        doc.insert_before(doc.root(), doctype, first);
+
+        let standards = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(standards[&table].text_align, TextAlign::Center);
+        assert_eq!(standards[&cell].text_align, TextAlign::Center);
+        assert!(!cache.node_style_stale(&doc, table, &interaction));
+    }
+
     #[test]
     fn cache_invalidates_selectors_in_both_directions_and_preserves_siblings() {
         let mut doc = parse_html(
