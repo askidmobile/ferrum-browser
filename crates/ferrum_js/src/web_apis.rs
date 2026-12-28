@@ -2891,68 +2891,6 @@ pub fn wrap_dom_node(rt: &mut JsRuntime, node_id: NodeId) -> JsVal {
     })
 }
 
-fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
-    let realm = rt.realms.active_realm_for_doc(doc_nid);
-    crate::events::clear_reopened_document_listeners(rt, doc_nid, realm);
-    for c in rt.doc.children(doc_nid) {
-        crate::realms::detach_subtree(rt, c);
-    }
-    if doc_nid == rt.doc.root() {
-        // Top-level `document.open()` resets the document to no-quirks until
-        // the written markup's DOCTYPE decides on `document.close()`.
-        rt.doc.set_compat_override(
-            doc_nid,
-            Some(ferrum_html::CompatMode::Standards),
-        );
-        rt.doc.set_write_stream_open(doc_nid, false);
-        if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
-            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
-        }
-        rt.open_doc_buffers.insert(doc_nid, String::new());
-        rt.design_mode_docs.remove(&doc_nid);
-        rt.doc.clear_children(doc_nid);
-        return;
-    }
-    if let Some(realm) = realm {
-        rt.realms.mark_lifecycle_open(realm);
-        if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
-            // HTML `document.open()` resets the document to no-quirks mode;
-            // `document.write()`/`document.close()` then let the DOCTYPE of
-            // the parsed markup decide. An `about:srcdoc` fixed no-quirks
-            // flag outranks this override.
-            rt.doc.set_compat_override(
-                doc_nid,
-                Some(ferrum_html::CompatMode::Standards),
-            );
-            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
-        }
-    }
-    rt.open_doc_buffers.insert(doc_nid, String::new());
-    rt.design_mode_docs.remove(&doc_nid);
-    rt.doc.clear_children(doc_nid);
-    if let Some(realm) = realm {
-        crate::realms::update_child_csp_and_base_url(rt, realm);
-    }
-}
-
-/// While `document.open()` buffers markup, the parser's compatibility mode
-/// follows the doctype already present in the written prefix. An empty open
-/// document stays in the no-quirks state set by `document.open()` itself.
-fn update_open_doc_compat(rt: &mut JsRuntime, doc_nid: NodeId) {
-    if rt.doc.is_fixed_no_quirks(doc_nid) {
-        return;
-    }
-    let Some(buf) = rt.open_doc_buffers.get(&doc_nid) else {
-        return;
-    };
-    if buf.is_empty() {
-        return;
-    }
-    let parsed = ferrum_html::parse_html(buf);
-    let mode = parsed.compat_mode(parsed.root(), "text/html");
-    rt.doc.set_compat_override(doc_nid, Some(mode));
-}
-
 pub(crate) fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
     if let JsVal::Object(oid) = val
         && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
@@ -4349,7 +4287,7 @@ fn advance_write_cursor(rt: &mut JsRuntime, sid: NodeId, last: NodeId) {
     }
 }
 
-fn is_blocking_written_classic_script(rt: &JsRuntime, nid: NodeId) -> bool {
+pub(crate) fn is_blocking_written_classic_script(rt: &JsRuntime, nid: NodeId) -> bool {
     if !rt.scripting_enabled || !is_html_script(rt, nid) {
         return false;
     }
@@ -4372,7 +4310,7 @@ fn is_blocking_written_classic_script(rt: &JsRuntime, nid: NodeId) -> bool {
     classify_script_element(el) == ScriptBlockKind::Classic
 }
 
-fn run_inline_written_script(rt: &mut JsRuntime, target_realm: u16, nid: NodeId) {
+pub(crate) fn run_inline_written_script(rt: &mut JsRuntime, target_realm: u16, nid: NodeId) {
     let code = rt.doc.child_text_content(nid);
     if code.is_empty() {
         rt.created_scripts.insert(nid);
@@ -4407,7 +4345,7 @@ fn run_inline_written_script(rt: &mut JsRuntime, target_realm: u16, nid: NodeId)
     });
 }
 
-fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
+pub(crate) fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
     if html.is_empty() {
         return;
     }
@@ -4501,33 +4439,6 @@ fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &s
     rt.dom_mutated = true;
 }
 
-/// Detects a leading HTML DOCTYPE in markup written through `document.write()`
-/// on the root document (`parse_fragment` drops DOCTYPE tokens). Returns the
-/// parsed doctype data only when the DOCTYPE is the first token besides
-/// whitespace and complete comments, matching the parser's "initial" mode.
-fn leading_doctype_from_html(html: &str) -> Option<ferrum_html::DoctypeData> {
-    let mut rest = html;
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let Some(after) = rest.strip_prefix("<!--") else {
-            break;
-        };
-        let end = after.find("-->")?;
-        rest = &after[end + 3..];
-    }
-    let lower = rest.get(..9)?.to_ascii_lowercase();
-    if lower != "<!doctype" {
-        return None;
-    }
-    let end = rest.find('>')?;
-    let (name, public_id, system_id) = ferrum_html::dom::parse_doctype_raw(&rest[9..end]);
-    Some(ferrum_html::DoctypeData {
-        name,
-        public_id,
-        system_id,
-    })
-}
-
 /// True while the root document still holds nothing but comments, whitespace
 /// and an empty `html`/`head`/`body` skeleton: the parser's "initial" state.
 /// Ferrum materializes that skeleton for `about:blank` (Chrome has no
@@ -4549,14 +4460,14 @@ fn root_document_is_initial(rt: &JsRuntime, root: NodeId) -> bool {
     rt.doc.children(root).iter().all(|&c| bare(rt, c, 0))
 }
 
-fn insert_main_write(rt: &mut JsRuntime, html: &str) {
+pub(crate) fn insert_main_write(rt: &mut JsRuntime, html: &str) {
     if html.is_empty() {
         return;
     }
     // `parse_fragment` ignores DOCTYPE tokens, but `document.write()` on a
     // root blank document must let a leading DOCTYPE switch compat mode to
     // standards (Chrome model). Parse the full document once to detect it.
-    let leading_doctype = leading_doctype_from_html(html);
+    let leading_doctype = crate::document_write::leading_doctype_from_html(html);
     // A written DOCTYPE is honoured only while the parser is still in its
     // "initial" state, or as the first write of a new stream on a document
     // that is not being parsed (Chrome then reopens the document
@@ -4616,7 +4527,7 @@ fn insert_main_write(rt: &mut JsRuntime, html: &str) {
 /// inline scripts are queued as parser-inserted; an inline script runs at
 /// once when nothing is queued ahead of it. Used by `document.write()` and by
 /// `document.close()` on a reopened root document.
-fn activate_written_root_nodes(rt: &mut JsRuntime, inserted: Vec<NodeId>) {
+pub(crate) fn activate_written_root_nodes(rt: &mut JsRuntime, inserted: Vec<NodeId>) {
     for imp in inserted {
         let mut blocking_scripts = Vec::new();
         for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
@@ -4941,26 +4852,7 @@ pub(crate) fn install_document_prototype_methods(
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
         let html = crate::trusted::document_write(rt, args, "Document write")?;
-        if rt.open_doc_buffers.contains_key(&doc_nid) {
-            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
-            update_open_doc_compat(rt, doc_nid);
-            rt.dom_mutated = true;
-            return Ok(JsVal::Undefined);
-        }
-        if doc_nid != rt.doc.root() {
-            if let Some(sid) = rt.current_script
-                && rt.doc.nodes[sid.0].owner_doc == doc_nid
-            {
-                insert_child_write(rt, doc_nid, sid, &html);
-                return Ok(JsVal::Undefined);
-            }
-            reopen_child_document(rt, doc_nid);
-            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
-            update_open_doc_compat(rt, doc_nid);
-            rt.dom_mutated = true;
-            return Ok(JsVal::Undefined);
-        }
-        insert_main_write(rt, &html);
+        crate::document_write::write_markup(rt, doc_nid, &html);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(doc_proto, "writeln", |rt, this, args| {
@@ -4970,26 +4862,7 @@ pub(crate) fn install_document_prototype_methods(
         }
         let mut html = crate::trusted::document_write(rt, args, "Document writeln")?;
         html.push('\n');
-        if rt.open_doc_buffers.contains_key(&doc_nid) {
-            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
-            update_open_doc_compat(rt, doc_nid);
-            rt.dom_mutated = true;
-            return Ok(JsVal::Undefined);
-        }
-        if doc_nid != rt.doc.root() {
-            if let Some(sid) = rt.current_script
-                && rt.doc.nodes[sid.0].owner_doc == doc_nid
-            {
-                insert_child_write(rt, doc_nid, sid, &html);
-                return Ok(JsVal::Undefined);
-            }
-            reopen_child_document(rt, doc_nid);
-            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
-            update_open_doc_compat(rt, doc_nid);
-            rt.dom_mutated = true;
-            return Ok(JsVal::Undefined);
-        }
-        insert_main_write(rt, &html);
+        crate::document_write::write_markup(rt, doc_nid, &html);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(doc_proto, "open", |rt, this, _| {
@@ -4997,7 +4870,7 @@ pub(crate) fn install_document_prototype_methods(
         if !rt.doc.is_html_doc(doc_nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
-        reopen_child_document(rt, doc_nid);
+        crate::document_write::open_document(rt, doc_nid);
         rt.dom_mutated = true;
         Ok(this)
     });
@@ -5006,57 +4879,7 @@ pub(crate) fn install_document_prototype_methods(
         if !rt.doc.is_html_doc(doc_nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
-        // `close()` ends an implicit write stream of the root document too.
-        rt.doc.set_write_stream_open(doc_nid, false);
-        if let Some(buf) = rt.open_doc_buffers.remove(&doc_nid) {
-            for c in rt.doc.children(doc_nid) {
-                crate::realms::detach_subtree(rt, c);
-            }
-            // The document.open() no-quirks override ends here; the parsed
-            // markup (DOCTYPE presence/value) decides the final mode, while
-            // an `about:srcdoc` fixed no-quirks flag remains in effect.
-            rt.doc.set_compat_override(doc_nid, None);
-            let parsed = ferrum_html::parse_html(&buf);
-            rt.doc.clear_children(doc_nid);
-            let mut imported = Vec::new();
-            for child in parsed.children(parsed.root()) {
-                let imp = rt.doc.import_subtree(&parsed, child);
-                rt.doc.set_subtree_owner_doc(imp, doc_nid);
-                rt.doc.append_child(doc_nid, imp);
-                imported.push(imp);
-            }
-            if doc_nid != rt.doc.root() {
-                if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-                    crate::realms::update_child_csp_and_base_url(rt, realm);
-                    crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
-                    if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
-                        crate::realms::finish_child_document_lifecycle(rt, realm);
-                    }
-                }
-                if let Some(iframe_nid) = rt
-                    .iframe_docs
-                    .iter()
-                    .find_map(|(&fid, &did)| (did == doc_nid).then_some(fid))
-                {
-                    if !rt.realms.owns_frame(iframe_nid) {
-                        rt.frames.write_seq = rt.frames.write_seq.wrapping_add(1).max(1);
-                        let seq = rt.frames.write_seq;
-                        rt.frames.written_docs.insert(iframe_nid, (seq, buf));
-                    }
-                    rt.doc.mark_dirty();
-                }
-            } else {
-                // Scripts of a reopened root document are connected here, when
-                // the buffered markup is parsed: inline scripts run and external
-                // ones are queued for the host, as for `document.write()`.
-                activate_written_root_nodes(rt, imported);
-                if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
-                    rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
-                }
-                rt.doc.mark_dirty();
-            }
-            rt.dom_mutated = true;
-        }
+        crate::document_write::close_document(rt, doc_nid);
         Ok(JsVal::Undefined)
     });
 }

@@ -9081,3 +9081,136 @@ fn parser_script_cannot_change_compat_mode_with_a_written_doctype() {
         "CSS1Compat"
     );
 }
+
+#[test]
+fn streamed_document_write_exposes_split_markup_and_nested_scripts() {
+    let mut rt = runtime("");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const out = [];
+
+            // Chrome 159: content written after document.open() is visible
+            // immediately, even before close().
+            document.open();
+            document.write('<div');
+            out.push(document.getElementById('target') === null);
+            document.write(' id="target"></div>');
+            out.push(!!document.getElementById('target'));
+            out.push(document.readyState);
+
+            // Split text across writes shares one text node.
+            document.open();
+            document.write('a');
+            document.write('b');
+            const body = document.body;
+            out.push(body.childNodes.length + ':' + body.firstChild.data);
+
+            // A script split across writes executes once when its end tag arrives.
+            document.open();
+            window.__splitRuns = 0;
+            document.write('<script>window.__splitRuns++;');
+            out.push(String(window.__splitRuns));
+            document.write('<\/script>');
+            out.push(String(window.__splitRuns));
+            document.close();
+            out.push(String(window.__splitRuns));
+
+            // A write() issued by a just-written script stays at the parser
+            // insertion point (after the script, before the following sibling).
+            document.open();
+            document.write('<div id="before">B</div><script>window.__nested = []; document.write("<b id=n>n</b>"); window.__nested.push("s");<\/script><div id="after">A</div>');
+            out.push(Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(','));
+            out.push(window.__nested.join(','));
+            return out.join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "true|true|loading|1:ab|0|1|1|before,script,n,after|s"
+    );
+}
+
+#[test]
+fn streamed_document_write_close_fires_lifecycle_events() {
+    let mut rt = runtime("");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const log = [];
+            document.open();
+            document.addEventListener('readystatechange', () => log.push('rs:' + document.readyState));
+            document.addEventListener('DOMContentLoaded', () => log.push('dcl:' + document.readyState));
+            document.addEventListener('load', () => log.push('doc-load'));
+            window.addEventListener('load', () => log.push('win-load:' + document.readyState));
+            const before = document.readyState;
+            document.write('<p id="f">f</p>');
+            const afterWrite = document.readyState + ':' + !!document.getElementById('f');
+            document.close();
+            const afterClose = document.readyState;
+            return [before, afterWrite, afterClose, log.join(',')].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "loading|loading:true|complete|rs:interactive,dcl:interactive,rs:complete,win-load:complete"
+    );
+}
+
+#[test]
+fn write_without_open_reopens_loaded_document() {
+    let (base, srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="old">old</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&format!("{base}/"));
+    srv.join().unwrap();
+    let res = page.eval(
+        r#"
+        (() => {
+            document.write('<!doctype html><p id="w">w</p>');
+            const state = [
+                document.readyState,
+                document.getElementById('old') === null,
+                document.getElementById('w') ? document.getElementById('w').textContent : 'missing',
+                document.compatMode
+            ].join('|');
+            document.close();
+            return state + '|' + document.readyState;
+        })()
+        "#,
+    );
+    assert_eq!(res, "loading|true|w|CSS1Compat|complete");
+}
+
+#[test]
+fn child_document_open_write_streams_into_live_document() {
+    let mut rt = runtime("<!doctype html><body><iframe id='f'></iframe></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const cd = document.getElementById('f').contentDocument;
+            cd.open();
+            cd.write('<div id="c1">1</div>');
+            const first = cd.getElementById('c1') !== null && cd.getElementById('c1').textContent === '1';
+            cd.write('<div id="c2">2</div>');
+            const second = cd.getElementById('c2') !== null;
+            const beforeClose = cd.readyState;
+            cd.close();
+            return [first, second, beforeClose, cd.readyState].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(res, "true|true|loading|complete");
+}

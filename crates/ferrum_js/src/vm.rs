@@ -335,7 +335,8 @@ pub struct JsRuntime {
     pub current_script: Option<NodeId>,
     pub(crate) write_cursors: HashMap<NodeId, NodeId>,
     reporting_error: bool,
-    pub open_doc_buffers: HashMap<NodeId, String>,
+    pub open_doc_buffers: HashMap<NodeId, crate::document_write::WriteStream>,
+    pub(crate) next_write_stream_generation: u64,
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
@@ -877,6 +878,7 @@ impl JsRuntime {
             write_cursors: HashMap::new(),
             reporting_error: false,
             open_doc_buffers: HashMap::new(),
+            next_write_stream_generation: 1,
             node_iterators: Vec::new(),
             tree_walkers: Vec::new(),
             ranges: Vec::new(),
@@ -3609,6 +3611,9 @@ impl JsRuntime {
             live.insert(cursor);
         }
         live.extend(self.open_doc_buffers.keys().copied());
+        for stream in self.open_doc_buffers.values() {
+            live.extend(stream.written.iter().copied());
+        }
         live.extend(self.pending_scripts.iter().map(|script| script.node));
         for script in &self.written_scripts {
             match script {
