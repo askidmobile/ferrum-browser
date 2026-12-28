@@ -608,6 +608,73 @@ impl Document {
             .filter(|&n| self.as_element(n).is_some())
             .collect()
     }
+    /// Pre-order traversal of the flat tree rooted at `root`: a slot is
+    /// replaced by its distributed (or fallback) children instead of being
+    /// skipped, so slotted light nodes appear at the slot position rather
+    /// than after the shadow subtree. The root itself is the first item.
+    /// Visit each live slot at most once; ordinary DOM depth is not a limit.
+    pub fn flat_tree_order(&self, root: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        let mut seen = vec![false; self.nodes.slot_len()];
+        while let Some(id) = stack.pop() {
+            if !self.contains(id) || seen[id.slot()] {
+                continue;
+            }
+            seen[id.slot()] = true;
+            out.push(id);
+            stack.extend(self.flat_children(id).into_iter().rev());
+        }
+        out
+    }
+    /// True when `node` takes part in the flat tree: every light child of a
+    /// shadow host is assigned to a slot, and fallback content of a slot is
+    /// ignored while that slot receives assigned nodes.
+    pub fn is_in_flat_tree(&self, node: NodeId) -> bool {
+        let mut cur = node;
+        let mut hops = 0usize;
+        let limit = self.nodes.slot_len().saturating_add(1);
+        loop {
+            hops += 1;
+            if hops > limit || !self.contains(cur) {
+                return false;
+            }
+            let Some(parent) = self.nodes.get(cur.0).and_then(|n| n.parent) else {
+                if let Some(shadow) = self.shadow(cur) {
+                    cur = shadow.host;
+                    continue;
+                }
+                return true;
+            };
+            if self.shadow_root(parent).is_some() {
+                let Some(slot) = self.assigned_slot(cur) else {
+                    return false;
+                };
+                cur = slot;
+                continue;
+            }
+            if self.is_slot(parent) && !self.assigned_nodes(parent).is_empty() {
+                // Fallback children of a filled slot are not rendered.
+                return false;
+            }
+            cur = parent;
+        }
+    }
+    pub fn flat_parent_chain(&self, node: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut cur = Some(node);
+        let mut hops = 0usize;
+        let limit = self.nodes.slot_len().saturating_add(1);
+        while let Some(id) = cur {
+            hops += 1;
+            if hops > limit {
+                break;
+            }
+            out.push(id);
+            cur = self.flat_parent(id);
+        }
+        out
+    }
 }
 
 impl Document {
