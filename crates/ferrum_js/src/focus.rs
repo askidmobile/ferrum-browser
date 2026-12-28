@@ -384,8 +384,12 @@ pub fn is_focusable_area(rt: &JsRuntime, id: NodeId) -> bool {
 /// Returns `None` when `host` does not delegate or has no focusable
 /// descendant: a delegating host is never focusable itself.
 pub fn focus_delegate(rt: &JsRuntime, host: NodeId, trigger: FocusTrigger) -> Option<NodeId> {
-    let root = is_delegating_host(&rt.doc, host)?;
-    if let Some(current) = rt.focused_node.filter(|&id| rt.doc.inside_tree(id, root)) {
+    is_delegating_host(&rt.doc, host)?;
+    // Preserve a focused light descendant projected through a slot as well as
+    // shadow descendants. A new delegate still comes from the shadow tree.
+    if let Some(current) = rt.focused_node
+        && rt.doc.composed_ancestors(current).contains(&host)
+    {
         return Some(current);
     }
     FocusCtx {

@@ -969,6 +969,37 @@ fn clicking_delegating_host_padding_preserves_focused_descendant() {
 }
 
 #[test]
+fn delegating_host_preserves_slotted_focus_but_does_not_choose_it_as_a_delegate() {
+    for shadow in ["<slot></slot><input id=inner>", "<input id=inner><slot></slot>"] {
+        let mut p = Page::new(&format!(
+            r#"<!doctype html><body><button id=outside>o</button>
+            <div id=h style="display:block;width:700px;height:80px;padding:10px;background:#eee"><input id=light></div>
+            <script>
+                const h = document.getElementById('h');
+                const light = document.getElementById('light');
+                const sr = h.attachShadow({{mode:'open', delegatesFocus:true}});
+                sr.innerHTML = '{shadow}';
+                window.ev = [];
+                for (const i of [light, sr.getElementById('inner')]) {{
+                    for (const t of ['focus','blur']) i.addEventListener(t, () => window.ev.push(i.id+':'+t));
+                }}
+            </script>"#
+        ));
+        let state = "document.activeElement.id + '/' + (document.getElementById('h').shadowRoot.activeElement?.id || '-') + '|' + window.ev.join(',')";
+        let reset = "document.getElementById('light').focus(); window.ev.length=0";
+        p.eval(reset);
+        p.eval("document.getElementById('h').focus()");
+        let focus = p.eval(state);
+        p.eval(reset);
+        p.click_node("h", 0.95, 0.5);
+        let click = p.eval(state);
+        p.eval("document.getElementById('outside').focus(); window.ev.length=0; document.getElementById('h').focus()");
+        let outside = p.eval(state);
+        assert_eq!([focus, click, outside], ["light/-|", "light/-|", "h/inner|inner:focus"], "{shadow}");
+    }
+}
+
+#[test]
 fn autofocus_under_deep_light_dom_precedes_shallow_fallback() {
     let mut p = Page::new(&format!(
         "<!doctype html><body>{}<input id=deep autofocus>{}<input id=other autofocus>",
