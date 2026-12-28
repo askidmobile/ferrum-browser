@@ -169,19 +169,26 @@ impl Scene {
             doc: Document::new(),
             ..Default::default()
         };
+        let layout_scroll = (tab.scroll_x / z, tab.scroll_y / z);
         for id in motion.targets() {
-            // Reserve the swept corners of a rotating box without also
-            // picking up unrelated thumbnails beside a small indicator.
-            let pad = tree.node_bounds.get(&id).map_or(0., |r| {
-                ((r.width.hypot(r.height) - r.width.min(r.height)) * 0.5).ceil()
-            });
-            let Some(r) = tree.node_viewport_rect_with_outset(
-                id,
-                tab.scroll_x / z,
-                tab.scroll_y / z,
-                None,
-                [pad; 4],
-            ) else {
+            // A rotation about the transform origin sweeps a stable disk in
+            // placement space. Uncovered transforms keep the conservative
+            // outset path and are skipped safely if it yields no rect.
+            let rect = tree
+                .node_rotation_viewport_rect(id, layout_scroll.0, layout_scroll.1, None)
+                .or_else(|| {
+                    let pad = tree.node_bounds.get(&id).map_or(0., |r| {
+                        ((r.width.hypot(r.height) - r.width.min(r.height)) * 0.5).ceil()
+                    });
+                    tree.node_viewport_rect_with_outset(
+                        id,
+                        layout_scroll.0,
+                        layout_scroll.1,
+                        None,
+                        [pad; 4],
+                    )
+                });
+            let Some(r) = rect else {
                 continue;
             };
             if r.width <= 0. || r.height <= 0. {
