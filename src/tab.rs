@@ -4204,6 +4204,11 @@ impl Tab {
                     el.namespace_uri.as_deref(),
                     Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
                 ) => {
+                    if el.raw_text_unterminated {
+                        // EOF in the text insertion mode marks the script as
+                        // already started: reinsertion must not execute it.
+                        continue;
+                    }
                     let src_opt = ferrum_js::script_source_attr(el);
                     if src_opt.is_none() && doc.child_text_content(nid).is_empty() {
                         // HTML §4.12.1.1 Step 5: empty inline `<script></script>` returns

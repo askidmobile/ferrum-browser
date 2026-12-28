@@ -5858,7 +5858,7 @@ pub fn parsed_template_scripts(doc: &ferrum_html::Document, template: NodeId) ->
         if let Some(content) = doc.template_contents(host) {
             for id in doc.descendant_ids(content) {
                 let Some(el) = doc.as_element(id) else { continue };
-                if is_script_tag(el) {
+                if is_script_tag(el) && !el.raw_text_unterminated {
                     scripts.push(id);
                 } else if el.tag_name == "template" {
                     templates.push(id);

@@ -2,7 +2,7 @@
 //! optional auto-closing tags, void elements, `<svg>` foreign content, and fragment parsing.
 
 use crate::dom::{is_void_element, Document, Namespace, NodeId, NodeKind};
-use crate::tokenizer::{tokenize_html, HtmlToken};
+use crate::tokenizer::{tokenize_with_script_offsets, HtmlToken};
 
 const P_CLOSERS: &[&str] = &[
     "address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset",
@@ -41,7 +41,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     // with repeated scripts, comments and escaped markup. Scan each byte once.
     let mut positions = std::collections::HashMap::new();
     let (mut offset, mut line, mut column) = (0, 1u32, 1u32);
-    let tokens = crate::tokenizer::tokenize_with_script_offsets(source, |index, end| {
+    let (tokens, unterminated) = tokenize_with_script_offsets(source, Namespace::Html, |index, end| {
         let mut cr = false;
         for ch in source[offset..end].chars() {
             match ch {
@@ -134,6 +134,18 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
 
                 let current_ns = current_namespace(doc, &open_stack, Namespace::Html);
 
+                // "in body": a `frame` start tag outside a frameset is an
+                // ignored parse error (Chrome 159: `<body><frame>x</frame>y`
+                // gives `xy`).
+                if name == "frame"
+                    && current_ns == Namespace::Html
+                    && !open_stack.iter().rev().any(|&id| {
+                        doc.as_element(id).is_some_and(|e| e.tag_name == "frameset")
+                    })
+                {
+                    continue;
+                }
+
                 if current_ns == Namespace::Html {
                     if !in_template && in_head {
                         let allowed_in_head = HEAD_ONLY_TAGS.contains(&name.as_str())
@@ -154,6 +166,11 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         if HEAD_ONLY_TAGS.contains(&name.as_str()) {
                             let el = doc.create_element(&name, Namespace::Html, attrs);
                             doc.append_child(head_id, el);
+                            if unterminated == Some(index)
+                                && let Some(fields) = doc.as_element_mut(el)
+                            {
+                                fields.raw_text_unterminated = true;
+                            }
                             if !is_void_element(&name) && !self_closing {
                                 open_stack.push(el);
                             }
@@ -174,6 +191,11 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
 
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let el_id = doc.parsed_element(&name, elem_ns, attrs);
+                if unterminated == Some(index)
+                    && let Some(fields) = doc.as_element_mut(el_id)
+                {
+                    fields.raw_text_unterminated = true;
+                }
                 if name == "script" && let Some(&pos) = positions.get(&index) {
                     doc.script_positions.insert(el_id, pos);
                 }
@@ -245,7 +267,7 @@ pub(crate) fn fragment_roots(
     source: &str,
     context_ns: Namespace,
 ) -> Vec<NodeId> {
-    let tokens = tokenize_html(source);
+    let (tokens, _) = tokenize_with_script_offsets(source, context_ns, |_, _| {});
     let mut roots = Vec::new();
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
     let mut append = |doc: &mut Document, parent, child| {

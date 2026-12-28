@@ -97,4 +97,124 @@ mod tests {
         assert!(doc.is_equal_node(dt, dt_clone));
         assert_eq!(doc.outer_html(dt), "<!DOCTYPE html>");
     }
+
+    #[test]
+    fn documents_truncated_in_a_tag_or_comment_match_chrome_159() {
+        // Chrome 159 (truncated_probe.py): a document that ends inside a tag
+        // has no trace of that tag; text, comments and raw text are flushed.
+        const HEAD: &str = "<!doctype html><html><head><meta charset=utf-8></head><body>";
+        let body = |html: &str| {
+            let doc = parse_html(html);
+            let body = doc.body().expect("implicit body");
+            doc.inner_html(body)
+        };
+        for tail in [
+            "<div class=\"x",
+            "<div class=\"x\"",
+            "<div class=x",
+            "<div class",
+            "<div ",
+            "<div",
+            "<div class=",
+            "<div class=\"x\"/",
+            "<div class=\"x\" x",
+            "<div a=b=c",
+            "<div a=\"b\"c=\"d\"",
+            "<img src=\"x",
+            "<input value=\"a",
+            "<a href=\"x",
+            "<div a=\"&#x",
+            "<div a=\"x\" b=",
+            "<div a=\"",
+        ] {
+            assert_eq!(body(&format!("{HEAD}{tail}")), "", "{tail:?}");
+        }
+        // The elements opened before the cut stay, without the cut tag.
+        assert_eq!(body(&format!("{HEAD}<svg><a href=\"x")), "<svg></svg>");
+        assert_eq!(body(&format!("{HEAD}<select><option")), "<select></select>");
+        assert_eq!(body(&format!("{HEAD}a<div class=\"x")), "a");
+        assert_eq!(body(&format!("{HEAD}<")), "&lt;");
+        assert_eq!(body(&format!("{HEAD}</")), "&lt;/");
+        assert_eq!(body(&format!("{HEAD}<!-- c")), "<!-- c-->");
+        assert_eq!(body(&format!("{HEAD}<!-")), "<!----->");
+        assert_eq!(body(&format!("{HEAD}<!")), "<!---->");
+        assert_eq!(body(&format!("{HEAD}<![CDATA[x")), "<!--[CDATA[x-->");
+        assert_eq!(body(&format!("{HEAD}<style>a")), "<style>a</style>");
+        assert_eq!(
+            body(&format!("{HEAD}<div class=\"x\">text")),
+            "<div class=\"x\">text</div>"
+        );
+        assert_eq!(body(&format!("{HEAD}<p>a</p")), "<p>a</p>");
+    }
+
+    #[test]
+    fn raw_text_without_end_tag_is_marked() {
+        // The content stays in the DOM and the element is marked, so such a
+        // script is never executed; in `<head>` the rule is the same.
+        let doc = parse_html(
+            "<!doctype html><body><p>1<script>window.__s=2</script><p>2<script>window.__t=3",
+        );
+        let flags: Vec<(String, bool)> = doc
+            .get_elements_by_tag_name(doc.root(), "script")
+            .into_iter()
+            .map(|id| {
+                (
+                    doc.text_content(id),
+                    doc.as_element(id)
+                        .is_some_and(|el| el.raw_text_unterminated),
+                )
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("window.__s=2".to_owned(), false),
+                ("window.__t=3".to_owned(), true),
+            ]
+        );
+        let doc = parse_html(
+            "<!doctype html><head><title>a</title><style>a</style></head><body><textarea>a",
+        );
+        for (tag, expected) in [("title", false), ("style", false), ("textarea", true)] {
+            let id = doc.get_elements_by_tag_name(doc.root(), tag)[0];
+            assert_eq!(
+                doc.as_element(id)
+                    .is_some_and(|el| el.raw_text_unterminated),
+                expected,
+                "{tag}"
+            );
+        }
+        let doc = parse_html("<!doctype html><head><title>a");
+        let id = doc.get_elements_by_tag_name(doc.root(), "title")[0];
+        assert!(
+            doc.as_element(id)
+                .is_some_and(|el| el.raw_text_unterminated)
+        );
+    }
+
+    #[test]
+    fn obsolete_void_elements_match_chrome_159() {
+        // Chrome 159 (void_probe.py): keygen, basefont, bgsound and param
+        // hold no content, and a `frame` outside a frameset is ignored.
+        let body = |html: &str| {
+            let doc = parse_html(html);
+            let body = doc.body().expect("implicit body");
+            doc.inner_html(body)
+        };
+        for tag in ["keygen", "basefont", "bgsound", "param"] {
+            assert_eq!(
+                body(&format!("<!doctype html><body><{tag}>x</{tag}>y")),
+                format!("<{tag}>xy"),
+                "{tag}"
+            );
+        }
+        assert_eq!(body("<!doctype html><body><frame>x</frame>y"), "xy");
+        let doc = parse_html("<!doctype html><frameset><frame src=a><frame src=b></frameset>");
+        let frames = doc.get_elements_by_tag_name(doc.root(), "frame");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            doc.as_element(frames[0]).and_then(|e| e.get_attr("src")),
+            Some("a")
+        );
+    }
 }
