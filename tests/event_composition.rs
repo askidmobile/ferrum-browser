@@ -90,7 +90,12 @@ fn shadow_crossing_events_are_composed_and_retarget_to_host() {
         log.join(' | ')
         "#
         ),
+        // Chrome 159 on a focused page (ev_verify_probe.py, a2): `sq.focus()`
+        // itself dispatches a composed `focusin` that reaches the window with
+        // the host as target; an unfocused page fires no focus event for it
+        // (a1). The headless app here is a focused page.
         concat!(
+            "win:focusin:true:true:true:1 | sr:focusin:true:1 | ",
             "win:input:true:true:true:1 | sr:input:true:1 | ",
             "win:keydown:true:true:true:1 | sr:keydown:true:1 | ",
             "win:click:true:true:true:1 | sr:click:true:1 | ",
@@ -198,7 +203,7 @@ fn details_toggle_is_async_and_coalesces_like_chrome_159() {
         "#
     );
     p.settle();
-    assert_eq!(p.eval("log.join(' | ')"), "sync | d:open>closed");
+    assert_eq!(p.eval("log.join(' | ')"), "sync | d:open>closed:true:false:false");
     // setAttribute/removeAttribute/toggleAttribute also schedule toggle.
     p.eval(
         r#"
@@ -207,7 +212,7 @@ fn details_toggle_is_async_and_coalesces_like_chrome_159() {
         "#
     );
     p.settle();
-    assert_eq!(p.eval("log.join(' | ')"), "set | d:closed>open");
+    assert_eq!(p.eval("log.join(' | ')"), "set | d:closed>open:true:false:false");
     p.eval(
         r#"
         log.length = 0;
@@ -215,7 +220,7 @@ fn details_toggle_is_async_and_coalesces_like_chrome_159() {
         "#
     );
     p.settle();
-    assert_eq!(p.eval("log.join(' | ')"), "toggleAttr | d:open>closed");
+    assert_eq!(p.eval("log.join(' | ')"), "toggleAttr | d:open>closed:true:false:false");
     p.eval(
         r#"
         log.length = 0;
@@ -223,7 +228,7 @@ fn details_toggle_is_async_and_coalesces_like_chrome_159() {
         "#
     );
     p.settle();
-    assert_eq!(p.eval("log.join(' | ')"), "d:closed>open");
+    assert_eq!(p.eval("log.join(' | ')"), "d:closed>open:true:false:false");
     // Summary click changes state synchronously and delivers toggle later.
     assert_eq!(
         p.eval(
@@ -284,11 +289,14 @@ fn dialog_lifecycle_events_match_chrome_159_order() {
         </script></body>"#,
     );
     // show(): beforetoggle(cancelable) synchronously, toggle as a task.
-    assert_eq!(p.eval("show1(); log.join(' | ')"), "after-show");
+    assert_eq!(
+        p.eval("show1(); log.join(' | ')"),
+        "d:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | after-show"
+    );
     p.settle();
     assert_eq!(
         p.eval("log.join(' | ')"),
-        "after-show | d:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | d:toggle(k=false,old=closed,new=open,b=false,c=false,t=true)"
+        "d:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | after-show | d:toggle(k=false,old=closed,new=open,b=false,c=false,t=true)"
     );
     // close(): beforetoggle(not cancelable) sync, then close and toggle queued.
     p.eval("log.length = 0; close1(); log.push('sync')");
@@ -392,8 +400,12 @@ fn slotchange_runs_after_mutation_observer_callbacks_before_their_promises() {
     );
     p.eval("run()");
     p.settle();
+    // Chrome 159 (ev_verify_probe.py, b1): the promise queued by the inline
+    // script runs when that script ends, before `run()` is evaluated in a
+    // later task; MutationObserver callbacks and `slotchange` run in the
+    // checkpoint after `run()`, before the promises they queue.
     assert_eq!(
         p.eval("log.join(' | ')"),
-        "after-append | outer-promise | mo | slotchange:true:false:true | mo-promise | sc-promise"
+        "outer-promise | after-append | mo | slotchange:true:false:true | mo-promise | sc-promise"
     );
 }
