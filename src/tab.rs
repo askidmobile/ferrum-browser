@@ -1130,6 +1130,9 @@ pub struct Tab {
 
     pub needs_style_and_layout: bool,
     pub needs_repaint: bool,
+    /// A visible `<progress>` without a `value` attribute is animating its
+    /// indeterminate sweep; drives 60 Hz repaint scheduling.
+    progress_animation_active: bool,
     pub(super) video_only_nodes: Vec<NodeId>,
     pub(super) deferred_tick_work: bool,
     /// Ready `async` scripts deferred because the previous script's
@@ -1839,6 +1842,7 @@ impl Tab {
             pending_fragment: None,
             needs_style_and_layout: true,
             needs_repaint: true,
+            progress_animation_active: false,
             video_only_nodes: Vec::new(),
             deferred_tick_work: false,
             gpu_video_overlay_enabled: false,
@@ -2575,6 +2579,36 @@ impl Tab {
             .fold(own, |acc, d| Some(acc.map_or(d, |a| a.min(d))))
     }
 
+    pub(crate) fn has_progress_animation(&self) -> bool {
+        self.progress_animation_active
+    }
+
+    fn visible_indeterminate_progress(&self) -> bool {
+        let Some(js) = &self.js else {
+            return false;
+        };
+        js.doc.nodes.iter().any(|node| {
+            let is_indeterminate = match &node.kind {
+                ferrum_html::NodeKind::Element(el) => {
+                    el.tag_name == "progress" && el.get_attr("value").is_none()
+                }
+                _ => false,
+            };
+            is_indeterminate
+                && self.styles.get(&node.id).is_some_and(|st| {
+                    st.display != ferrum_css::Display::None && !st.visibility_hidden
+                })
+        })
+    }
+
+    fn refresh_progress_animation(&mut self) {
+        let active = self.page_visible && self.visible_indeterminate_progress();
+        self.progress_animation_active = active;
+        if active {
+            self.needs_repaint = true;
+        }
+    }
+
     pub(super) fn has_fast_active_work(&self) -> bool {
         const IMMINENT_TIMER_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
         self.is_loading()
@@ -2583,6 +2617,7 @@ impl Tab {
             || self.font_set.has_coalesced_ready()
             || !self.pending_passive_wheel.is_empty()
             || (self.page_visible && self.smooth_scroll.is_active())
+            || (self.page_visible && self.progress_animation_active)
             || !self.pending_link_events.is_empty()
             || self.deferred_tick_work
             || (self.page_visible
@@ -5051,6 +5086,7 @@ impl Tab {
     /// Polls network workers and ticks JS timers / 60 FPS `requestAnimationFrame` + GC + Storage sync.
     pub fn tick(&mut self, storage: &mut BrowserStorage) -> TabAction {
         if self.worker.is_some() {return self.poll_worker();}
+        self.refresh_progress_animation();
         let mut action = TabAction::None;
         let tick_start = std::time::Instant::now();
         self.deferred_tick_work = false;
@@ -6361,6 +6397,7 @@ impl Tab {
         if self.worker.is_some() {
             return TabAction::None;
         }
+        self.refresh_progress_animation();
         self.deferred_tick_work = presentation_only;
         self.start_painted_media();
         let mut action = TabAction::None;
@@ -10603,6 +10640,7 @@ impl Tab {
                             .sum();
                         if dirty_area * 4 <= vp_area * 3 {
                             let dirty_spans = rects_to_viewport_row_spans(&merged, vp_y, vp_h);
+                            let animation_time_ms = js.now_ms();
                             paint_webpage_rects_fast(
                                 Some(&self.svg_sprites),
                                 painter,
@@ -10618,6 +10656,7 @@ impl Tab {
                                     scroll_x: self.scroll_x,
                                     scroll_y: self.scroll_y,
                                     zoom: self.zoom,
+                                    animation_time_ms,
                                     focused_node: self.interaction.focused,
                                     caret_visible: eff_caret,
                                     caret_rect: content_editable_caret,
@@ -10943,6 +10982,7 @@ impl Tab {
                                             sh as usize,
                                             inner_dy as isize,
                                         );
+                                        let animation_time_ms = js.now_ms();
                                         paint_webpage_rects_fast(
                                             Some(&self.svg_sprites),
                                             painter,
@@ -10958,6 +10998,7 @@ impl Tab {
                                                 scroll_x: self.scroll_x,
                                                 scroll_y: self.scroll_y,
                                                 zoom: self.zoom,
+                                                animation_time_ms,
                                                 focused_node: self.interaction.focused,
                                                 caret_visible: eff_caret,
                                                 caret_rect: content_editable_caret,
@@ -11071,6 +11112,7 @@ impl Tab {
                             .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
                             .sum();
                         let dirty_spans = rects_to_viewport_row_spans(&merged, vp_y, vp_h);
+                        let animation_time_ms = js.now_ms();
                         paint_webpage_rects_fast(
                             Some(&self.svg_sprites),
                             painter,
@@ -11086,6 +11128,7 @@ impl Tab {
                                 scroll_x: self.scroll_x,
                                 scroll_y: self.scroll_y,
                                 zoom: self.zoom,
+                                animation_time_ms,
                                 focused_node: self.interaction.focused,
                                 caret_visible: eff_caret,
                                 caret_rect: content_editable_caret,
@@ -11363,6 +11406,7 @@ impl Tab {
                                     sub_h as usize,
                                     dy as isize,
                                 );
+                                let animation_time_ms = js.now_ms();
                                 paint_webpage_rects_fast(
                                     Some(&self.svg_sprites),
                                     painter,
@@ -11378,6 +11422,7 @@ impl Tab {
                                         scroll_x: self.scroll_x,
                                         scroll_y: self.scroll_y,
                                         zoom: self.zoom,
+                                        animation_time_ms,
                                         focused_node: self.interaction.focused,
                                         caret_visible: eff_caret,
                                         caret_rect: content_editable_caret,
@@ -11424,6 +11469,7 @@ impl Tab {
             }
 
             let paint_rect = effective_dirty.unwrap_or(vp_rect);
+            let animation_time_ms = js.now_ms();
             paint_webpage_rects_fast(
                 Some(&self.svg_sprites),
                 painter,
@@ -11439,6 +11485,7 @@ impl Tab {
                     scroll_x: self.scroll_x,
                     scroll_y: self.scroll_y,
                     zoom: self.zoom,
+                    animation_time_ms,
                     focused_node: self.interaction.focused,
                     caret_visible,
                     caret_rect: content_editable_caret,

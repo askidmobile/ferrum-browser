@@ -13,6 +13,25 @@ use ferrum_render::{FontSystem, Painter};
 use std::collections::HashMap;
 mod background;
 
+/// Paints a computed style's background (color, gradients, images) into an
+/// arbitrary box; used by native form-control pseudo-element painting.
+pub(crate) fn paint_box_background(
+    painter: &mut Painter,
+    params: &PaintWebpageParams<'_>,
+    bounds: Rect,
+    radii: [f32; 4],
+    opacity: f32,
+    style: &ComputedStyle,
+) {
+    let zero = crate::box_model::EdgeSizes {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+    background::paint(painter, params, bounds, radii, [zero, zero], opacity, style, true);
+}
+
 /// Cache key for rasterized inline `<svg>` elements:
 /// `(node, pixel_w, pixel_h, current_color, css_viewport_w_bits, css_viewport_h_bits)`.
 pub type SvgCacheKey = (NodeId, u32, u32, [u8; 4], u32, u32);
@@ -28,6 +47,9 @@ pub struct PaintWebpageParams<'a> {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub zoom: f32,
+    /// Monotonic page/JS timeline in milliseconds used by native animations
+    /// such as indeterminate `<progress>`.
+    pub animation_time_ms: f64,
     pub focused_node: Option<NodeId>,
     pub caret_visible: bool,
     /// Page-space caret rectangle for a focused contenteditable editing host.

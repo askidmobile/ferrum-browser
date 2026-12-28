@@ -1588,6 +1588,8 @@ impl LayoutTree {
                     // text shadow is present; keep the band index consistent.
                     || node.style.mask_gradients.is_none() != st.mask_gradients.is_none()
                     || node.style.text_shadow.is_none() != st.text_shadow.is_none()
+                    || node.style.progress_webkit != st.progress_webkit
+                    || node.style.meter_webkit != st.meter_webkit
                     || node.style.stacking_context_flags() != st.stacking_context_flags()
                 {
                     *stacking_changed = true;

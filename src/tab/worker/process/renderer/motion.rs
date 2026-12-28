@@ -24,6 +24,7 @@ struct Scene {
     targets: HashSet<NodeId>,
     scroll: (f32, f32),
     zoom: f32,
+    animation_time_ms: f64,
     regions: Vec<Rect>,
     painter: Painter,
     foreground: bool,
@@ -235,6 +236,7 @@ impl Scene {
         let targets = part.remap.values().copied().collect();
         let mut painter = Painter::new(frame.w, frame.h);
         painter.pixels.copy_from_slice(frame.pixels_slice());
+        let animation_time_ms = js.now_ms();
         Some(Self {
             motion: tracks.take()??,
             tree: tree.paint_fragment(root),
@@ -244,6 +246,7 @@ impl Scene {
             targets,
             scroll,
             zoom: z,
+            animation_time_ms,
             regions,
             painter,
             foreground,
@@ -272,6 +275,7 @@ impl Scene {
                 scroll_x: self.scroll.0,
                 scroll_y: self.scroll.1,
                 zoom: self.zoom,
+                animation_time_ms: self.animation_time_ms,
                 focused_node: None,
                 caret_visible: false,
                 caret_rect: None,

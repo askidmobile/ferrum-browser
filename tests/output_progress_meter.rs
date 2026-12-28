@@ -97,6 +97,8 @@ fn output_progress_meter_idl_forms_labels_and_computed_styles() {
         <meter id="mfs20"></meter>
         <progress id="size" value="0.5" style="width:200px;height:20px"></progress>
         <meter id="msize" value="0.5" style="width:200px;height:20px"></meter>
+        <progress id="hp" style="display:none"></progress>
+        <meter id="hm" style="display:none"></meter>
         <div id="host"></div>
         </body></html>"#,
     );
@@ -182,6 +184,12 @@ results.csFs10 = cs('fs10');
 results.csMfs20 = cs('mfs20');
 results.csSize = cs('size');
 results.csMsize = cs('msize');
+const csHidden = id => {
+  const s = getComputedStyle(document.getElementById(id));
+  return [s.width, s.height, s.display].join(',');
+};
+results.csHiddenP = csHidden('hp');
+results.csHiddenM = csHidden('hm');
     })(); 0"#);
 
     assert_eq!(
@@ -232,16 +240,30 @@ TypeError:Failed to set the 'min' property on 'HTMLMeterElement': The provided d
         p.eval("results.csMsize"),
         "inline-block,200px,20px,auto,border-box,rgba(0, 0, 0, 0),200.00,20.00"
     );
+    // Chrome 159 (probe_misc2.out.txt): display:none keeps the em-based
+    // intrinsic sizes (10em×1em and 5em×1em).
+    assert_eq!(p.eval("results.csHiddenP"), "160px,16px,none");
+    assert_eq!(p.eval("results.csHiddenM"), "80px,16px,none");
 }
 
 #[test]
 fn progress_and_meter_paint_light_dark_rtl_and_meter_regions() {
     let mut p = Page::new(
-        r#"<!doctype html><body style="margin:0;background:#ffffff">
+        r#"<!doctype html><html><head><style>
+        #ppseudo::-webkit-progress-bar { background: rgb(11, 12, 13); }
+        #ppseudo::-webkit-progress-value { background: rgb(14, 15, 16); }
+        #pauto::-webkit-progress-bar { background: rgb(1, 2, 3); }
+        #pauto::-webkit-progress-value { background: rgb(4, 5, 6); }
+        #mps::-webkit-meter-bar { background: rgb(7, 8, 9); }
+        #mps::-webkit-meter-optimum-value { background: rgb(10, 11, 12); }
+        </style></head><body style="margin:0;background:#ffffff">
         <progress id="p50" value="0.5" style="position:absolute;left:20px;top:20px;width:200px;height:20px"></progress>
         <progress id="prtl" value="0.25" style="position:absolute;left:20px;top:60px;width:200px;height:16px;direction:rtl"></progress>
         <progress id="pind" style="position:absolute;left:20px;top:100px;width:200px;height:20px"></progress>
         <progress id="pacc" value="0.5" style="position:absolute;left:20px;top:140px;width:200px;height:20px;accent-color:rgb(255,0,0)"></progress>
+        <progress id="pnone" value="0.5" style="position:absolute;left:300px;top:120px;width:200px;height:20px;appearance:none"></progress>
+        <progress id="ppseudo" value="0.5" style="position:absolute;left:300px;top:160px;width:200px;height:20px;appearance:none"></progress>
+        <progress id="pauto" value="0.5" style="position:absolute;left:300px;top:200px;width:200px;height:20px"></progress>
         <meter id="m50" min="0" max="1" low="0.25" high="0.75" optimum="0.5" value="0.5"
                style="position:absolute;left:20px;top:180px;width:200px;height:20px"></meter>
         <meter id="myel" min="0" max="1" low="0.25" high="0.75" optimum="0.5" value="0.2"
@@ -252,12 +274,16 @@ fn progress_and_meter_paint_light_dark_rtl_and_meter_regions() {
                style="position:absolute;left:20px;top:300px;width:200px;height:20px"></meter>
         <meter id="mrtl" value="0.25" style="position:absolute;left:20px;top:340px;width:200px;height:16px;direction:rtl"></meter>
         <meter id="macc" value="0.5" style="position:absolute;left:20px;top:380px;width:200px;height:20px;accent-color:rgb(255,0,0)"></meter>
+        <meter id="mnone" min="0" max="1" low="0.25" high="0.75" optimum="0.5" value="0.5"
+               style="position:absolute;left:20px;top:420px;width:200px;height:20px;appearance:none"></meter>
+        <meter id="mps" min="0" max="1" low="0.25" high="0.75" optimum="0.5" value="0.5"
+               style="position:absolute;left:20px;top:460px;width:200px;height:20px"></meter>
         <div style="color-scheme:dark">
-          <progress id="dp50" value="0.5" style="position:absolute;left:300px;top:20px;width:200px;height:20px;background:#202124"></progress>
+          <progress id="dp50" value="0.5" style="position:absolute;left:300px;top:20px;width:200px;height:20px"></progress>
           <meter id="dm50" min="0" max="1" low="0.25" high="0.75" optimum="0.5" value="0.5"
-                 style="position:absolute;left:300px;top:60px;width:200px;height:20px;background:#202124"></meter>
+                 style="position:absolute;left:300px;top:60px;width:200px;height:20px"></meter>
         </div>
-        </body>"#,
+        </body></html>"#,
     );
 
     let at = |p: &Page, id: &str, dx: f32, dy: f32| -> (u8, u8, u8) {
@@ -277,14 +303,46 @@ fn progress_and_meter_paint_light_dark_rtl_and_meter_regions() {
     assert_eq!(at(&p, "prtl", 175.0, 8.0), (0, 117, 255));
     assert_eq!(at(&p, "prtl", 100.0, 8.0), (239, 239, 239));
 
-    // Indeterminate uses Chrome's 20%-wide blue segment (static frame).
-    assert_eq!(at(&p, "pind", 125.0, 10.0), (0, 117, 255));
-    assert_eq!(at(&p, "pind", 20.0, 10.0), (239, 239, 239));
-    assert_eq!(at(&p, "pind", 185.0, 10.0), (239, 239, 239));
+    // Indeterminate: Chrome 159 sweeps a 20%-wide capsule between the pill
+    // edges (probe_extra.out.txt frames: 32px inside a 160px track). The
+    // wall-clock phase varies, so measure the segment width/track around it.
+    {
+        let vp = p.vp();
+        let r = p.elem_rect("pind");
+        let cy = vp.y + r.y + r.height * 0.5;
+        let mut blue = 0usize;
+        let mut track = 0usize;
+        for dx in 0..r.width.round() as i32 {
+            match p.pixel_rgb(vp.x + r.x + dx as f32, cy) {
+                (0, 117, 255) => blue += 1,
+                (239, 239, 239) => track += 1,
+                _ => {}
+            }
+        }
+        assert!(
+            (34..=46).contains(&blue),
+            "expected ~20% indeterminate capsule, got {blue} blue pixels"
+        );
+        assert!(
+            track >= 140,
+            "track must surround the moving segment, got {track} track pixels"
+        );
+    }
 
     // accent-color overrides only the progress fill.
     assert_eq!(at(&p, "pacc", 50.0, 10.0), (255, 0, 0));
     assert_eq!(at(&p, "pacc", 150.0, 10.0), (239, 239, 239));
+
+    // Chrome 159 fallback and ::-webkit-progress-* (probe_render.out.txt):
+    // appearance:none paints square green/gray full-height bars and applies
+    // pseudo backgrounds; appearance:auto ignores progress pseudo rules.
+    assert_eq!(at(&p, "pnone", 50.0, 2.0), (0, 128, 0));
+    assert_eq!(at(&p, "pnone", 150.0, 10.0), (128, 128, 128));
+    assert_eq!(at(&p, "pnone", 50.0, 17.0), (0, 128, 0));
+    assert_eq!(at(&p, "ppseudo", 50.0, 10.0), (14, 15, 16));
+    assert_eq!(at(&p, "ppseudo", 150.0, 10.0), (11, 12, 13));
+    assert_eq!(at(&p, "pauto", 50.0, 10.0), (0, 117, 255));
+    assert_eq!(at(&p, "pauto", 150.0, 10.0), (239, 239, 239));
 
     // Meter palette and regions (probe_render.out.txt / probe_misc.py).
     assert_eq!(at(&p, "m50", 50.0, 10.0), (16, 124, 16));
@@ -297,6 +355,16 @@ fn progress_and_meter_paint_light_dark_rtl_and_meter_regions() {
     assert_eq!(at(&p, "mrtl", 100.0, 8.0), (239, 239, 239));
     // accent-color does not affect meter.
     assert_eq!(at(&p, "macc", 50.0, 10.0), (16, 124, 16));
+    // Meter appearance:none fallback: square half-height gradients sampled
+    // from probe_render.out.txt (top/middle/bottom rows; track rows).
+    assert_eq!(at(&p, "mnone", 10.0, 5.0), (179, 225, 132));
+    assert_eq!(at(&p, "mnone", 10.0, 10.0), (119, 170, 51));
+    assert_eq!(at(&p, "mnone", 10.0, 14.0), (164, 215, 111));
+    assert_eq!(at(&p, "mnone", 150.0, 5.0), (225, 225, 225));
+    assert_eq!(at(&p, "mnone", 150.0, 10.0), (204, 204, 204));
+    // Meter ::-webkit-meter-* backgrounds apply even with appearance:auto.
+    assert_eq!(at(&p, "mps", 50.0, 10.0), (10, 11, 12));
+    assert_eq!(at(&p, "mps", 150.0, 10.0), (7, 8, 9));
 
     // Dark color-scheme palette: progress #99c8ff/#3b3b3b, meter #74b374/#3b3b3b.
     assert_eq!(at(&p, "dp50", 50.0, 10.0), (153, 200, 255));

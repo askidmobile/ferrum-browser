@@ -491,8 +491,182 @@ fn bar_geometry(rect: Rect) -> (f32, f32, [f32; 4]) {
     (bar_y, bar_h, [bar_h * 0.5; 4])
 }
 
+fn control_author_styled(style: &ferrum_css::ComputedStyle) -> bool {
+    use ferrum_css::LengthVal;
+    style.appearance_none
+        || style.background_color.a > 0
+        || style.background_gradient.is_some()
+        || style.background_image_url.is_some()
+        || !style.background_layers.is_empty()
+        || !style.box_shadows.is_empty()
+        || style.border_top_width > 0.0
+        || style.border_right_width > 0.0
+        || style.border_bottom_width > 0.0
+        || style.border_left_width > 0.0
+        || style.has_border_radius()
+        || [
+            &style.padding_top,
+            &style.padding_right,
+            &style.padding_bottom,
+            &style.padding_left,
+        ]
+        .into_iter()
+        .any(|l| match l {
+            LengthVal::Px(v) => *v > 0.05,
+            LengthVal::Percent(p) => *p > 0.0,
+            LengthVal::Calc { px, percent } => *px > 0.0 || *percent > 0.0,
+            LengthVal::Ch { count, .. } => *count > 0.0,
+            LengthVal::Math(_) => true,
+            _ => false,
+        })
+}
+
+fn style_has_background(style: &ferrum_css::ComputedStyle) -> bool {
+    style.background_color.a > 0
+        || style.background_gradient.is_some()
+        || style.background_image_url.is_some()
+        || !style.background_layers.is_empty()
+}
+
+fn pseudo_radii(style: &ferrum_css::ComputedStyle, rect: Rect, z: f32) -> [f32; 4] {
+    let r = style.resolved_border_radius(
+        (rect.width / z).max(0.0),
+        (rect.height / z).max(0.0),
+    );
+    [r[0] * z, r[1] * z, r[2] * z, r[3] * z]
+}
+
+fn paint_pseudo_border(
+    painter: &mut Painter,
+    style: &ferrum_css::ComputedStyle,
+    rect: Rect,
+    radii: [f32; 4],
+    opacity: f32,
+    z: f32,
+) {
+    let widths = [
+        style.border_top_width * z,
+        style.border_right_width * z,
+        style.border_bottom_width * z,
+        style.border_left_width * z,
+    ];
+    if widths.iter().all(|&w| w <= 0.05) {
+        return;
+    }
+    let colors = [
+        style.border_top_color,
+        style.border_right_color,
+        style.border_bottom_color,
+        style.border_left_color,
+    ]
+    .map(|c| c.with_opacity(opacity).to_rgba_array());
+    painter.stroke_rounded_border(
+        rect.x, rect.y, rect.width, rect.height, radii, widths, colors,
+    );
+}
+
+/// Chrome 159 indeterminate progress sweep: a 20%-wide segment glides between
+/// the pill edges in a 2 s ping-pong cycle. Returns the segment's left offset.
+pub(crate) fn progress_indeterminate_offset(width: f32, time_ms: f64) -> f32 {
+    let period = 2000.0_f64;
+    let t = (time_ms.rem_euclid(period) / period) as f32;
+    let tri = if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 };
+    width * 0.8 * tri.clamp(0.0, 1.0)
+}
+
+const FALLBACK_METER_TRACK: [[u8; 3]; 10] = [
+    [225, 225, 225],
+    [233, 233, 233],
+    [231, 231, 231],
+    [217, 217, 217],
+    [204, 204, 204],
+    [204, 204, 204],
+    [208, 208, 208],
+    [211, 211, 211],
+    [215, 215, 215],
+    [219, 219, 219],
+];
+const FALLBACK_METER_GREEN: [[u8; 3]; 10] = [
+    [179, 225, 132],
+    [195, 233, 157],
+    [187, 224, 146],
+    [153, 197, 98],
+    [119, 170, 51],
+    [119, 170, 51],
+    [130, 181, 66],
+    [141, 192, 81],
+    [153, 204, 96],
+    [164, 215, 111],
+];
+
+fn sample_stops(stops: &[[u8; 3]; 10], t: f32) -> [u8; 3] {
+    let u = (t.clamp(0.0, 1.0) * 10.0 - 0.5).clamp(0.0, 9.0);
+    let i = u.floor() as usize;
+    let j = (i + 1).min(9);
+    let f = u - i as f32;
+    let a = stops[i];
+    let b = stops[j];
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * f).round() as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * f).round() as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * f).round() as u8,
+    ]
+}
+
+fn meter_fallback_fill(quality: ferrum_html::MeterQuality, t: f32) -> [u8; 3] {
+    use ferrum_html::MeterQuality::{EvenLessGood, Optimum};
+    let green = sample_stops(&FALLBACK_METER_GREEN, t);
+    match quality {
+        Optimum => green,
+        EvenLessGood => {
+            let delta = [216i32 - 119, 59 - 170, 1 - 51];
+            [
+                (green[0] as i32 + delta[0]).clamp(0, 255) as u8,
+                (green[1] as i32 + delta[1]).clamp(0, 255) as u8,
+                (green[2] as i32 + delta[2]).clamp(0, 255) as u8,
+            ]
+        }
+        _ => {
+            let delta = [255i32 - 119, 185 - 170, 0 - 51];
+            [
+                (green[0] as i32 + delta[0]).clamp(0, 255) as u8,
+                (green[1] as i32 + delta[1]).clamp(0, 255) as u8,
+                (green[2] as i32 + delta[2]).clamp(0, 255) as u8,
+            ]
+        }
+    }
+}
+
+fn fill_fallback_gradient(
+    painter: &mut Painter,
+    rect: Rect,
+    radii: [f32; 4],
+    alpha: u8,
+    sample: impl Fn(f32) -> [u8; 3],
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let h = rect.height.max(1.0);
+    painter.fill_shaded_rounded(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        radii,
+        false,
+        true,
+        |_dx, dy| {
+            let c = sample((dy / h).clamp(0.0, 1.0));
+            [c[0], c[1], c[2], alpha]
+        },
+    );
+}
+
 /// Paints the native `<progress>` pill measured in Chrome 159 (light/dark
-/// color-scheme, LTR/RTL, 20% indeterminate segment).
+/// color-scheme, LTR/RTL, 20% indeterminate segment), the `appearance: none`/
+/// author-styled fallback (green/gray), and author `::-webkit-progress-*`
+/// styling that Chrome applies only in fallback mode.
 pub(crate) fn paint_progress(
     painter: &mut Painter,
     params: &PaintWebpageParams<'_>,
@@ -502,23 +676,127 @@ pub(crate) fn paint_progress(
     rect: Rect,
     opacity: f32,
 ) {
-    if node.style.appearance_none {
-        return;
-    }
     let z = params.zoom.max(0.1);
     if rect.width <= 0.5 || rect.height <= 0.5 {
         return;
     }
-    let dark = node.style.dark_color_scheme;
+    let style = &node.style;
+    let fallback = control_author_styled(style);
     let a = (255.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let rtl = style.direction_rtl;
+    let indeterminate = el.is_indeterminate_progress();
+    if fallback {
+        let pseudo = style.progress_webkit.as_deref();
+        let bar_style = pseudo
+            .and_then(|p| p.bar.as_deref())
+            .filter(|s| s.display != ferrum_css::Display::None && s.opacity > 0.0);
+        let value_style = pseudo
+            .and_then(|p| p.value.as_deref())
+            .filter(|s| s.display != ferrum_css::Display::None && s.opacity > 0.0);
+        let bar_rect = rect;
+        let bar_radii = bar_style
+            .filter(|s| style_has_background(s))
+            .map(|s| pseudo_radii(s, bar_rect, z))
+            .unwrap_or([0.0; 4]);
+        if let Some(bs) = bar_style.filter(|s| style_has_background(s)) {
+            crate::paint_and_hit::paint_box_background(
+                painter,
+                params,
+                bar_rect,
+                bar_radii,
+                opacity * bs.opacity,
+                bs,
+            );
+        } else {
+            painter.fill_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                [0.0; 4],
+                [128, 128, 128, a],
+            );
+        }
+        let (fill_x, fill_w) = if indeterminate {
+            let seg_w = rect.width * 0.2;
+            let offset = progress_indeterminate_offset(rect.width, params.animation_time_ms);
+            let x = if rtl {
+                rect.x + rect.width - offset - seg_w
+            } else {
+                rect.x + offset
+            };
+            (x, seg_w)
+        } else {
+            let fw =
+                rect.width * (el.progress_value() / el.progress_max()).clamp(0.0, 1.0) as f32;
+            let x = if rtl { rect.right() - fw } else { rect.x };
+            (x, fw)
+        };
+        if fill_w > 0.0 {
+            let fill_rect = Rect {
+                x: fill_x,
+                y: rect.y,
+                width: fill_w,
+                height: rect.height,
+            };
+            let value_radii = value_style
+                .filter(|s| style_has_background(s))
+                .map(|s| pseudo_radii(s, fill_rect, z))
+                .unwrap_or([0.0; 4]);
+            painter.push_rounded_clip(rect.x, rect.y, rect.width, rect.height, bar_radii);
+            if let Some(vs) = value_style.filter(|s| style_has_background(s)) {
+                crate::paint_and_hit::paint_box_background(
+                    painter,
+                    params,
+                    fill_rect,
+                    value_radii,
+                    opacity * vs.opacity,
+                    vs,
+                );
+            } else {
+                painter.fill_rounded_rect(
+                    fill_rect.x,
+                    fill_rect.y,
+                    fill_rect.width,
+                    fill_rect.height,
+                    [0.0; 4],
+                    [0, 128, 0, a],
+                );
+            }
+            painter.pop_clip();
+            if let Some(vs) = value_style {
+                paint_pseudo_border(
+                    painter,
+                    vs,
+                    fill_rect,
+                    value_radii,
+                    opacity * vs.opacity,
+                    z,
+                );
+            }
+        }
+        if let Some(bs) = bar_style {
+            let radii = pseudo_radii(bs, bar_rect, z);
+            paint_pseudo_border(
+                painter,
+                bs,
+                bar_rect,
+                radii,
+                opacity * bs.opacity,
+                z,
+            );
+        }
+        return;
+    }
+
+    let dark = style.dark_color_scheme;
     let (bar_y, bar_h, radii) = bar_geometry(rect);
     let track = if dark {
         [59, 59, 59, a]
     } else {
         [239, 239, 239, a]
     };
-    let fill = node
-        .style
+    let fill = style
         .accent_color
         .map(|c| c.with_opacity(opacity).to_rgba_array())
         .unwrap_or_else(|| {
@@ -529,41 +807,42 @@ pub(crate) fn paint_progress(
             }
         });
     painter.fill_rounded_rect(rect.x, bar_y, rect.width, bar_h, radii, track);
-    let rtl = node.style.direction_rtl;
-    if el.is_indeterminate_progress() {
-        // Static frame of the indeterminate sweep: Chrome 159 uses a 20%
-        // segment that slides across the pill.
-        let seg_w = rect.width * 0.2;
+    let bw = z.min(bar_h * 0.5);
+    let inner_x = rect.x + bw;
+    let inner_w = (rect.width - 2.0 * bw).max(0.0);
+    let inner_y = bar_y + bw;
+    let inner_h = (bar_h - 2.0 * bw).max(0.0);
+    if indeterminate && inner_w > 0.0 && inner_h > 0.0 {
+        let seg_w = inner_w * 0.2;
+        let offset = progress_indeterminate_offset(inner_w, params.animation_time_ms);
         let seg_x = if rtl {
-            rect.x + rect.width * (1.0 - 0.525 - 0.2)
+            inner_x + inner_w - offset - seg_w
         } else {
-            rect.x + rect.width * 0.525
+            inner_x + offset
         };
-        let seg_w = seg_w.min(rect.x + rect.width - seg_x).max(0.0);
         if seg_w > 0.0 {
-            painter.push_rounded_clip(rect.x, bar_y, rect.width, bar_h, radii);
-            painter.fill_rect(seg_x, bar_y, seg_w, bar_h, fill);
-            painter.pop_clip();
+            let r = [inner_h * 0.5; 4];
+            painter.fill_rounded_rect(seg_x, inner_y, seg_w, inner_h, r, fill);
         }
-    } else {
+    } else if !indeterminate {
         let frac = (el.progress_value() / el.progress_max()).clamp(0.0, 1.0) as f32;
         let fill_w = rect.width * frac;
         if fill_w > 0.0 {
-            let fill_x = if rtl {
-                rect.x + rect.width - fill_w
-            } else {
-                rect.x
-            };
+            let fill_x = if rtl { rect.right() - fill_w } else { rect.x };
             painter.push_rounded_clip(rect.x, bar_y, rect.width, bar_h, radii);
             painter.fill_rect(fill_x, bar_y, fill_w, bar_h, fill);
             painter.pop_clip();
         }
     }
-    let bw = z.min(bar_h * 0.5);
     let border = if dark {
         [133, 133, 133, a]
     } else {
-        [118, 118, 118, (128.0 * opacity).round().clamp(0.0, 255.0) as u8]
+        [
+            118,
+            118,
+            118,
+            (128.0 * opacity).round().clamp(0.0, 255.0) as u8,
+        ]
     };
     painter.stroke_rounded_border(
         rect.x,
@@ -576,9 +855,9 @@ pub(crate) fn paint_progress(
     );
 }
 
-/// Paints the native `<meter>` pill measured in Chrome 159: a 1px border,
-/// inner fill clipped to the pill, and optimum/suboptimum/even-less-good
-/// palette. `accent-color` does not affect `<meter>` in Chrome.
+/// Paints the native `<meter>` pill measured in Chrome 159: the `appearance:
+/// none`/author-styled fallback (half-height square gradient bars) and author
+/// `::-webkit-meter-*` styling that Chrome applies even with `appearance: auto`.
 pub(crate) fn paint_meter(
     painter: &mut Painter,
     params: &PaintWebpageParams<'_>,
@@ -588,72 +867,206 @@ pub(crate) fn paint_meter(
     rect: Rect,
     opacity: f32,
 ) {
-    if node.style.appearance_none {
-        return;
-    }
     let z = params.zoom.max(0.1);
     if rect.width <= 0.5 || rect.height <= 0.5 {
         return;
     }
-    let dark = node.style.dark_color_scheme;
+    let style = &node.style;
+    let fallback = control_author_styled(style);
+    let dark = style.dark_color_scheme;
+    let rtl = style.direction_rtl;
     let a = (255.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let spec = el.meter_spec();
+    let quality = spec.quality();
+    let pseudo = style.meter_webkit.as_deref();
+    let bar_style = pseudo
+        .and_then(|p| p.bar.as_deref())
+        .filter(|s| s.display != ferrum_css::Display::None && s.opacity > 0.0);
+    let value_style = pseudo
+        .and_then(|p| {
+            use ferrum_html::MeterQuality::{EvenLessGood, Optimum};
+            match quality {
+                Optimum => p.optimum_value.as_deref(),
+                EvenLessGood => p.even_less_good_value.as_deref(),
+                _ => p.suboptimum_value.as_deref(),
+            }
+        })
+        .filter(|s| s.display != ferrum_css::Display::None && s.opacity > 0.0);
     let (bar_y, bar_h, radii) = bar_geometry(rect);
-    let track = if dark {
+    let bar_rect = Rect {
+        x: rect.x,
+        y: bar_y,
+        width: rect.width,
+        height: bar_h,
+    };
+    let fill_w = rect.width * spec.fraction();
+    let fill_x = if rtl { rect.right() - fill_w } else { rect.x };
+    let fill_rect = Rect {
+        x: fill_x,
+        y: bar_y,
+        width: fill_w,
+        height: bar_h,
+    };
+
+    if fallback {
+        let square = [0.0; 4];
+        let bar_radii = bar_style
+            .filter(|s| style_has_background(s))
+            .map(|s| pseudo_radii(s, bar_rect, z))
+            .unwrap_or(square);
+        if let Some(bs) = bar_style.filter(|s| style_has_background(s)) {
+            crate::paint_and_hit::paint_box_background(
+                painter,
+                params,
+                bar_rect,
+                bar_radii,
+                opacity * bs.opacity,
+                bs,
+            );
+        } else {
+            fill_fallback_gradient(painter, bar_rect, square, a, |t| {
+                sample_stops(&FALLBACK_METER_TRACK, t)
+            });
+        }
+        if fill_w > 0.0 {
+            let value_radii = value_style
+                .filter(|s| style_has_background(s))
+                .map(|s| pseudo_radii(s, fill_rect, z))
+                .unwrap_or(square);
+            painter.push_rounded_clip(rect.x, bar_y, rect.width, bar_h, bar_radii);
+            if let Some(vs) = value_style.filter(|s| style_has_background(s)) {
+                crate::paint_and_hit::paint_box_background(
+                    painter,
+                    params,
+                    fill_rect,
+                    value_radii,
+                    opacity * vs.opacity,
+                    vs,
+                );
+            } else {
+                fill_fallback_gradient(painter, fill_rect, square, a, |t| {
+                    meter_fallback_fill(quality, t)
+                });
+            }
+            painter.pop_clip();
+            if let Some(vs) = value_style {
+                paint_pseudo_border(
+                    painter,
+                    vs,
+                    fill_rect,
+                    value_radii,
+                    opacity * vs.opacity,
+                    z,
+                );
+            }
+        }
+        if let Some(bs) = bar_style {
+            let radii = pseudo_radii(bs, bar_rect, z);
+            paint_pseudo_border(
+                painter,
+                bs,
+                bar_rect,
+                radii,
+                opacity * bs.opacity,
+                z,
+            );
+        }
+        return;
+    }
+
+    let native_track = if dark {
         [59, 59, 59, a]
     } else {
         [239, 239, 239, a]
     };
-    painter.fill_rounded_rect(rect.x, bar_y, rect.width, bar_h, radii, track);
-    let bw = z.min(bar_h * 0.5);
-    let inner_x = rect.x + bw;
-    let inner_w = (rect.width - 2.0 * bw).max(0.0);
-    let inner_y = bar_y + bw;
-    let inner_h = (bar_h - 2.0 * bw).max(0.0);
-    let inner_r = (bar_h * 0.5 - bw).max(0.0);
-    let spec = el.meter_spec();
-    let fill_w = inner_w * spec.fraction();
-    if fill_w > 0.0 && inner_w > 0.0 && inner_h > 0.0 {
-        use ferrum_html::MeterQuality::{EvenLessGood, Optimum};
-        let color = match spec.quality() {
-            Optimum => {
-                if dark { [116, 179, 116, a] } else { [16, 124, 16, a] }
-            }
-            EvenLessGood => {
-                if dark { [233, 143, 109, a] } else { [216, 59, 1, a] }
-            }
-            _ => {
-                if dark { [242, 200, 18, a] } else { [255, 185, 0, a] }
-            }
-        };
-        let fill_x = if node.style.direction_rtl {
-            inner_x + inner_w - fill_w
-        } else {
-            inner_x
-        };
-        painter.push_rounded_clip(
-            inner_x,
-            inner_y,
-            inner_w,
-            inner_h,
-            [inner_r; 4],
-        );
-        painter.fill_rect(fill_x, inner_y, fill_w, inner_h, color);
-        painter.pop_clip();
-    }
-    let border = if dark {
-        [133, 133, 133, a]
-    } else {
-        [203, 203, 203, a]
+    let native_fill = match quality {
+        ferrum_html::MeterQuality::Optimum => {
+            if dark { [116, 179, 116, a] } else { [16, 124, 16, a] }
+        }
+        ferrum_html::MeterQuality::EvenLessGood => {
+            if dark { [233, 143, 109, a] } else { [216, 59, 1, a] }
+        }
+        _ => {
+            if dark { [242, 200, 18, a] } else { [255, 185, 0, a] }
+        }
     };
-    painter.stroke_rounded_border(
-        rect.x,
-        bar_y,
-        rect.width,
-        bar_h,
-        radii,
-        [bw; 4],
-        [border; 4],
-    );
+    let bar_bg_authored = bar_style.is_some_and(style_has_background);
+    if let Some(bs) = bar_style.filter(|s| style_has_background(s)) {
+        let r = if bs.has_border_radius() {
+            pseudo_radii(bs, bar_rect, z)
+        } else {
+            radii
+        };
+        crate::paint_and_hit::paint_box_background(
+            painter,
+            params,
+            bar_rect,
+            r,
+            opacity * bs.opacity,
+            bs,
+        );
+    } else {
+        painter.fill_rounded_rect(rect.x, bar_y, rect.width, bar_h, radii, native_track);
+    }
+    if fill_w > 0.0 {
+        painter.push_rounded_clip(rect.x, bar_y, rect.width, bar_h, radii);
+        if let Some(vs) = value_style.filter(|s| style_has_background(s)) {
+            crate::paint_and_hit::paint_box_background(
+                painter,
+                params,
+                fill_rect,
+                [0.0; 4],
+                opacity * vs.opacity,
+                vs,
+            );
+        } else {
+            painter.fill_rect(fill_rect.x, bar_y, fill_w, bar_h, native_fill);
+        }
+        painter.pop_clip();
+        if let Some(vs) = value_style {
+            paint_pseudo_border(
+                painter,
+                vs,
+                fill_rect,
+                [0.0; 4],
+                opacity * vs.opacity,
+                z,
+            );
+        }
+    }
+    let mut author_border = false;
+    if let Some(bs) = bar_style {
+        let r = if bs.has_border_radius() {
+            pseudo_radii(bs, bar_rect, z)
+        } else {
+            radii
+        };
+        if bs.border_top_width > 0.0
+            || bs.border_right_width > 0.0
+            || bs.border_bottom_width > 0.0
+            || bs.border_left_width > 0.0
+        {
+            paint_pseudo_border(painter, bs, bar_rect, r, opacity * bs.opacity, z);
+            author_border = true;
+        }
+    }
+    if !bar_bg_authored && !author_border {
+        let border = if dark {
+            [133, 133, 133, a]
+        } else {
+            [203, 203, 203, a]
+        };
+        let bw = z.min(bar_h * 0.5);
+        painter.stroke_rounded_border(
+            rect.x,
+            bar_y,
+            rect.width,
+            bar_h,
+            radii,
+            [bw; 4],
+            [border; 4],
+        );
+    }
 }
 
 /// Maps a screen coordinate `(screen_x, screen_y)` onto the slider's unclamped
@@ -1443,5 +1856,16 @@ mod tests {
             select_display_label(&doc, &styles, s2, doc.as_element(s2).unwrap()),
             "Visible"
         );
+    }
+
+    #[test]
+    fn indeterminate_progress_offset_ping_pongs_inside_the_track() {
+        // Chrome 159 frames (probe_extra.out.txt) show a 20%-wide segment
+        // gliding between the pill edges instead of wrapping past them.
+        assert_eq!(progress_indeterminate_offset(200.0, 0.0), 0.0);
+        assert!((progress_indeterminate_offset(200.0, 500.0) - 80.0).abs() < 0.01);
+        assert!((progress_indeterminate_offset(200.0, 1000.0) - 160.0).abs() < 0.01);
+        assert!((progress_indeterminate_offset(200.0, 1500.0) - 80.0).abs() < 0.01);
+        assert!(progress_indeterminate_offset(200.0, 2000.0).abs() < 0.01);
     }
 }
