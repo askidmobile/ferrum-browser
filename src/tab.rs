@@ -4140,29 +4140,15 @@ impl Tab {
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
         let mut favicon_url: Option<Url> = None;
-        let mut autofocus_node: Option<NodeId> = None;
-        // Autofocus candidates are considered in flat tree order: shadow
-        // trees participate, and a delegating shadow host resolves to its
-        // focus delegate (which may be inside its shadow root).
-        for nid in doc.flat_tree_order(doc.root()) {
-            let Some(el) = doc.as_element(nid) else {
-                continue;
-            };
-            if el.get_attr("autofocus").is_none() {
-                continue;
-            }
-            if self.js_enabled
-                && doc.flat_parent_chain(nid).iter().skip(1).any(|&a| {
-                    doc.as_element(a).is_some_and(|ae| ae.tag_name == "noscript")
-                })
-            {
-                continue;
-            }
-            if let Some(target) = ferrum_js::focus::autofocus_target_light(&doc, nid) {
-                autofocus_node = Some(target);
-                break;
-            }
-        }
+        // `autofocus` candidates are resolved later, after the synchronous
+        // scripts: the first candidate that is focusable at that moment gets
+        // the focus, and a delegating shadow root attached by a script moves
+        // it to the focus delegate (Chrome 159). Here only the presence of a
+        // candidate is noted, shadow trees included.
+        let has_autofocus = doc.flat_tree_order(doc.root()).iter().any(|&nid| {
+            doc.as_element(nid)
+                .is_some_and(|el| el.get_attr("autofocus").is_some())
+        });
 
         for (nid,scope) in doc.active_elements(self.js_enabled) {
             let Some(el) = doc.as_element(nid) else {
@@ -4952,11 +4938,17 @@ impl Tab {
 
         }
 
+        let autofocus_root = rt.doc.root();
         let initial_focus_changed = if rt.focus_changed {
             rt.focus_changed = false;
             self.interaction.focused = rt.focused_node_in_main_realm();
             true
-        } else if let Some(af) = autofocus_node {
+        } else if has_autofocus
+            && let Some(af) =
+                ferrum_js::focus::find_autofocus_target(&mut rt, autofocus_root, self.js_enabled)
+        {
+            // Resolved against the current tree: a candidate that is not
+            // focusable any more is skipped in favour of the next one.
             rt.focused_node = Some(af);
             self.interaction.focused = rt.focused_node_in_main_doc().or(Some(af));
             false
@@ -12644,7 +12636,7 @@ impl Tab {
                                         break;
                                     }
                                     if let Some(el) = js.doc.as_element(n)
-                                        && !ferrum_js::forms::disabled(&js.doc, n)
+                                        && !ferrum_js::focus::is_actually_disabled(&js.doc, n)
                                     {
                                         if ferrum_js::focus::is_delegating_host(&js.doc, n)
                                             .is_some()

@@ -876,3 +876,166 @@ fn display_contents_host_is_neither_a_tab_stop_nor_focusable() {
     p.tab(true);
     assert_eq!(active_info(&mut p), "a0/-");
 }
+
+#[test]
+fn links_and_editing_hosts_inside_disabled_fieldset_stay_focusable() {
+    // Chrome 159 (codex_round2_probe.py, B/F): a disabled fieldset disables
+    // only its form controls. Links, editing hosts and `tabindex` elements
+    // inside it stay focusable and remain Tab stops, and a bare `disabled`
+    // attribute on such elements has no effect either.
+    let mut p = Page::new(
+        r##"<!doctype html><body style="margin:0">
+        <a id="first" href="#f">f</a>
+        <fieldset id="fs" disabled><a id="help" href="#help">Help</a><div id="ce" contenteditable>ed</div><div id="tb" tabindex="0">tb</div><button id="b">b</button><input id="i"></fieldset>
+        <a id="ad" href="#" disabled>ad</a><div id="dd" tabindex="0" disabled>dd</div>
+        <button id="z0" style="display:block">z</button>
+        </body>"##,
+    );
+    assert_eq!(
+        p.eval(
+            r##"(() => {
+                const out = [];
+                for (const id of ['help', 'ce', 'tb', 'b', 'i', 'ad', 'dd']) {
+                    document.getElementById(id).focus();
+                    out.push(id + '>' + document.activeElement.id);
+                }
+                return out.join(',');
+            })()"##
+        ),
+        "help>help,ce>ce,tb>tb,b>tb,i>tb,ad>ad,dd>dd"
+    );
+    p.eval("document.getElementById('first').focus()");
+    for expected in ["help/-", "ce/-", "tb/-", "ad/-", "dd/-", "z0/-"] {
+        p.tab(false);
+        assert_eq!(active_info(&mut p), expected);
+    }
+}
+
+#[test]
+fn svg_hyperlink_with_href_is_focusable_like_html_anchor() {
+    // Chrome 159 (codex_round2_probe.py, C): an SVG `<a href>` is a focusable
+    // area and a Tab stop; both SVG anchors report `tabIndex === 0`, but the
+    // one without `href` is not focusable.
+    let mut p = Page::new(
+        r##"<!doctype html><body style="margin:0">
+        <a id="first" href="#f">f</a>
+        <svg width="100" height="50"><a id="sa" href="#x"><text x="5" y="20">t</text></a></svg>
+        <svg width="100" height="50"><a id="na"><text x="5" y="20">u</text></a></svg>
+        <input id="in">
+        </body>"##,
+    );
+    assert_eq!(
+        p.eval("document.getElementById('sa').tabIndex + ',' + document.getElementById('na').tabIndex"),
+        "0,0",
+        "SVG anchors default to tabIndex 0"
+    );
+    assert_eq!(
+        p.eval(
+            r##"(() => {
+                const out = [];
+                document.getElementById('sa').focus(); out.push(document.activeElement.id);
+                document.getElementById('first').focus();
+                document.getElementById('na').focus(); out.push(document.activeElement.id);
+                return out.join(',');
+            })()"##
+        ),
+        "sa,first"
+    );
+    p.eval("document.getElementById('first').focus()");
+    for expected in ["sa/-", "in/-"] {
+        p.tab(false);
+        assert_eq!(active_info(&mut p), expected);
+    }
+}
+
+#[test]
+fn deeply_nested_shadow_hosts_keep_their_controls_reachable() {
+    // Chrome 159 (codex_round2_probe.py, E): a button under 21 nested shadow
+    // hosts is an ordinary Tab stop in both directions. The navigation limit
+    // counts scope nesting once, like the scope builder, not per helper call.
+    let mut p = Page::new(
+        r##"<!doctype html><body style="margin:0">
+        <a id="first" href="#f">f</a><div id="h0"></div><button id="z0" style="display:block">z</button>
+        <script>
+            let host = document.getElementById('h0');
+            for (let k = 0; k < 20; k++) {
+                const next = document.createElement('div');
+                host.attachShadow({mode: 'open'}).appendChild(next);
+                host = next;
+            }
+            const root = host.attachShadow({mode: 'open'});
+            root.innerHTML = '<button id="btn" style="display:block">b</button>';
+            window.__btn = root.getElementById('btn');
+        </script></body>"##,
+    );
+    let on_button = "String(window.__btn.getRootNode().activeElement === window.__btn)";
+    p.eval("document.getElementById('first').focus()");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "h0/DIV");
+    assert_eq!(p.eval(on_button), "true", "Tab reaches the nested button");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "z0/-");
+    p.tab(true);
+    assert_eq!(
+        p.eval(on_button),
+        "true",
+        "Shift+Tab from the last stop returns to the nested button"
+    );
+    p.tab(true);
+    assert_eq!(active_info(&mut p), "first/-");
+}
+
+#[test]
+fn autofocus_resolves_against_the_tree_after_synchronous_scripts() {
+    // Chrome 159 (autofocus_flush_probe.py, codex_round2_probe.py D): the
+    // autofocus candidate is chosen when the focus is flushed, after the
+    // synchronous scripts — the first candidate in tree order that is
+    // focusable at that moment, a delegating host through its focus delegate.
+    let focus_after_load = |html: &str| {
+        let mut page = Page::new(html);
+        active_info(&mut page)
+    };
+    // A script hides the first candidate: the second one is focused.
+    assert_eq!(
+        focus_after_load(
+            r##"<!doctype html><body><div id="a" tabindex="0" autofocus></div><input id="b" autofocus><script>document.getElementById('a').style.display='none'</script></body>"##
+        ),
+        "b/-"
+    );
+    // Nothing else is focusable: nothing is focused.
+    assert_eq!(
+        focus_after_load(
+            r##"<!doctype html><body><div id="a" tabindex="0" autofocus></div><script>document.getElementById('a').style.display='none'</script></body>"##
+        ),
+        "BODY/-"
+    );
+    // A script makes the first candidate focusable: it is focused.
+    assert_eq!(
+        focus_after_load(
+            r##"<!doctype html><body><div id="a" autofocus></div><input id="b" autofocus><script>document.getElementById('a').tabIndex=0</script></body>"##
+        ),
+        "a/-"
+    );
+    // Both focusable: the first one wins.
+    assert_eq!(
+        focus_after_load(
+            r##"<!doctype html><body><div id="a" tabindex="0" autofocus></div><input id="b" autofocus></body>"##
+        ),
+        "a/-"
+    );
+    // A delegating shadow root attached by a script moves the focus to its
+    // focus delegate.
+    assert_eq!(
+        focus_after_load(
+            r##"<!doctype html><body><div id="h" tabindex="0" autofocus></div><script>document.getElementById('h').attachShadow({mode:'open', delegatesFocus:true}).innerHTML='<input id="i2">'</script></body>"##
+        ),
+        "h/i2"
+    );
+    // A delegating host without a focus delegate is not focused at all.
+    assert_eq!(
+        focus_after_load(
+            r##"<!doctype html><body><div id="h" tabindex="0" autofocus></div><script>document.getElementById('h').attachShadow({mode:'open', delegatesFocus:true}).innerHTML='<input disabled>'</script></body>"##
+        ),
+        "BODY/-"
+    );
+}

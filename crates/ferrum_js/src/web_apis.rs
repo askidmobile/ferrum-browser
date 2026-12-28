@@ -3437,7 +3437,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(mut nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Undefined);
         };
-        if rt.doc.as_element(nid).is_some_and(|el| el.disabled) { return Ok(JsVal::Undefined); }
+        if crate::focus::is_actually_disabled(&rt.doc, nid) {
+            return Ok(JsVal::Undefined);
+        }
         if let Some(result) = crate::frames::live::method(rt, nid, "focus", &[]) {
             return result;
         }

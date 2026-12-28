@@ -80,6 +80,12 @@ pub fn default_tab_index(doc: &Document, id: NodeId) -> i32 {
     let Some(el) = doc.as_element(id) else {
         return -1;
     };
+    if el.namespace == Namespace::Svg {
+        // An SVG hyperlink reports 0 with or without `href` (Chrome 159);
+        // only one with `href` is a focusable area, see
+        // [`is_natively_focusable`].
+        return if el.tag_name == "a" { 0 } else { -1 };
+    }
     if el.namespace != Namespace::Html {
         return -1;
     }
@@ -119,6 +125,11 @@ pub fn is_natively_focusable(doc: &Document, id: NodeId) -> bool {
     let Some(el) = doc.as_element(id) else {
         return false;
     };
+    if el.namespace == Namespace::Svg {
+        // An SVG hyperlink with `href` is a focusable area by nature; the
+        // sequential navigation collector recognizes it too.
+        return el.tag_name == "a" && el.get_attr("href").is_some();
+    }
     if el.namespace != Namespace::Html {
         return false;
     }
@@ -130,6 +141,26 @@ pub fn is_natively_focusable(doc: &Document, id: NodeId) -> bool {
         "video" | "audio" => el.get_attr("controls").is_some(),
         _ => false,
     }
+}
+
+/// Elements the HTML "actually disabled" state applies to: form controls
+/// that can carry `disabled`, plus `optgroup` and `option`.
+fn is_disableable_control(el: &ferrum_html::ElementData) -> bool {
+    el.namespace == Namespace::Html
+        && matches!(
+            el.tag_name.as_str(),
+            "button" | "input" | "select" | "textarea" | "optgroup" | "option"
+        )
+}
+
+/// HTML "actually disabled" for focus purposes. Only form controls are
+/// affected by their own `disabled` attribute, by a disabled ancestor
+/// `optgroup` and by a disabled ancestor `fieldset` (outside its first
+/// `legend`). Links, editing hosts and `tabindex` elements inside a disabled
+/// `fieldset`, and a bare `disabled` attribute on any other element, leave
+/// the element focusable (Chrome 159).
+pub fn is_actually_disabled(doc: &Document, id: NodeId) -> bool {
+    doc.as_element(id).is_some_and(is_disableable_control) && crate::forms::disabled(doc, id)
 }
 
 /// True when `id` or any flat-tree ancestor carries `hidden` or `inert`.
@@ -157,22 +188,12 @@ pub fn is_hidden_or_inert_flat(doc: &Document, id: NodeId) -> bool {
 
 struct FocusCtx<'a> {
     doc: &'a Document,
-    rt: Option<&'a JsRuntime>,
+    rt: &'a JsRuntime,
 }
 
 impl<'a> FocusCtx<'a> {
     fn is_editing_host(&self, id: NodeId) -> bool {
-        if let Some(rt) = self.rt {
-            return crate::content_editable::is_editing_host(rt, id);
-        }
-        // Parse-time approximation before the runtime exists: an element
-        // carrying a contenteditable attribute in the true state.
-        self.doc.as_element(id).is_some_and(|el| {
-            el.namespace == Namespace::Html
-                && el
-                    .get_attr("contenteditable")
-                    .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
-        })
+        crate::content_editable::is_editing_host(self.rt, id)
     }
 
     /// True when the element takes part in the flat tree and is rendered:
@@ -186,9 +207,6 @@ impl<'a> FocusCtx<'a> {
         if !self.doc.is_in_flat_tree(id) {
             return false;
         }
-        let Some(rt) = self.rt else {
-            return true;
-        };
         let mut cur = Some(id);
         let mut hops = 0usize;
         let limit = self.doc.nodes.slot_len().saturating_add(1);
@@ -197,7 +215,7 @@ impl<'a> FocusCtx<'a> {
             if hops > limit {
                 break;
             }
-            if let Some(style) = rt.view.styles.get(&node) {
+            if let Some(style) = self.rt.view.styles.get(&node) {
                 if style.display == ferrum_css::Display::None
                     || (node == id && style.visibility_hidden)
                 {
@@ -237,7 +255,7 @@ impl<'a> FocusCtx<'a> {
         if !has_tabindex && !is_natively_focusable(self.doc, id) && !self.is_editing_host(id) {
             return false;
         }
-        if crate::forms::disabled(self.doc, id) {
+        if is_actually_disabled(self.doc, id) {
             return false;
         }
         if is_hidden_or_inert_flat(self.doc, id) {
@@ -358,7 +376,7 @@ impl<'a> FocusCtx<'a> {
 pub fn is_focusable_area(rt: &JsRuntime, id: NodeId) -> bool {
     FocusCtx {
         doc: &rt.doc,
-        rt: Some(rt),
+        rt,
     }
     .is_focusable_area(id)
 }
@@ -369,24 +387,49 @@ pub fn is_focusable_area(rt: &JsRuntime, id: NodeId) -> bool {
 pub fn focus_delegate(rt: &JsRuntime, host: NodeId, trigger: FocusTrigger) -> Option<NodeId> {
     FocusCtx {
         doc: &rt.doc,
-        rt: Some(rt),
+        rt,
     }
     .focus_delegate(host, trigger)
 }
 
-/// Resolves the element that an `autofocus` attribute focuses. A delegating
-/// shadow host delegates to its focus delegate; other elements must be
-/// focusable areas themselves.
-pub fn autofocus_target(rt: &JsRuntime, id: NodeId) -> Option<NodeId> {
-    FocusCtx {
-        doc: &rt.doc,
-        rt: Some(rt),
+/// The element focused by the `autofocus` attributes under `root` when the
+/// focus is flushed: the first candidate in flat tree order that is a
+/// focusable area at that moment (or a delegating shadow host with a focus
+/// delegate). A candidate that lost focusability is skipped and one that
+/// gained it counts (Chrome 159, `autofocus_flush_probe.py`).
+pub fn find_autofocus_target(
+    rt: &mut JsRuntime,
+    root: NodeId,
+    skip_noscript: bool,
+) -> Option<NodeId> {
+    for nid in rt.doc.flat_tree_order(root) {
+        let doc = &rt.doc;
+        let Some(el) = doc.as_element(nid) else {
+            continue;
+        };
+        if el.get_attr("autofocus").is_none() {
+            continue;
+        }
+        if doc.flat_parent_chain(nid).iter().skip(1).any(|&a| {
+            doc.as_element(a).is_some_and(|ae| {
+                ae.tag_name == "template" || (skip_noscript && ae.tag_name == "noscript")
+            })
+        }) {
+            continue;
+        }
+        if is_actually_disabled(doc, nid) || is_hidden_or_inert_flat(doc, nid) {
+            continue;
+        }
+        // Focusability follows the styles as they are now, including those
+        // changed by a script in the same task.
+        rt.flush_element_style(nid);
+        let ctx = FocusCtx {
+            doc: &rt.doc,
+            rt,
+        };
+        if let Some(target) = ctx.autofocus_target(nid) {
+            return Some(target);
+        }
     }
-    .autofocus_target(id)
-}
-
-/// Parse-time variant of [`autofocus_target`] that only relies on the DOM
-/// (no computed styles or editing host state).
-pub fn autofocus_target_light(doc: &Document, id: NodeId) -> Option<NodeId> {
-    FocusCtx { doc, rt: None }.autofocus_target(id)
+    None
 }

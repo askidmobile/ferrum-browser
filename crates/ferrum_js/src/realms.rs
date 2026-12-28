@@ -3240,32 +3240,8 @@ pub(crate) fn reconcile_pending_remote_frames(rt: &mut JsRuntime, active_pending
     }
 }
 
-fn find_autofocus_node(rt: &JsRuntime, sub_doc: NodeId, skip_noscript: bool) -> Option<NodeId> {
-    let doc = &rt.doc;
-    for nid in doc.flat_tree_order(sub_doc) {
-        let Some(el) = doc.as_element(nid) else {
-            continue;
-        };
-        if el.get_attr("autofocus").is_none() {
-            continue;
-        }
-        if doc.flat_parent_chain(nid).iter().skip(1).any(|&a| {
-            doc.as_element(a).is_some_and(|ae| {
-                ae.tag_name == "template" || (skip_noscript && ae.tag_name == "noscript")
-            })
-        }) {
-            continue;
-        }
-        if crate::forms::disabled(doc, nid) || crate::focus::is_hidden_or_inert_flat(doc, nid) {
-            continue;
-        }
-        // A delegating shadow host autofocus resolves to its focus delegate;
-        // non-focusable autofocus candidates are skipped.
-        if let Some(target) = crate::focus::autofocus_target(rt, nid) {
-            return Some(target);
-        }
-    }
-    None
+fn find_autofocus_node(rt: &mut JsRuntime, sub_doc: NodeId, skip_noscript: bool) -> Option<NodeId> {
+    crate::focus::find_autofocus_target(rt, sub_doc, skip_noscript)
 }
 
 fn subdoc_has_load_blocking_resources(

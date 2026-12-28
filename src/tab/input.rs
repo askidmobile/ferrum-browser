@@ -185,13 +185,15 @@ fn push_empty_nav_scope(nav: &mut FocusNav, parent: Option<(usize, usize)>) -> u
 }
 
 impl FocusNav {
+    /// `depth` counts scope nesting only (the same limit as
+    /// [`Self::build_nav_scope`]): entries belong to their scope's level.
     fn first_stop_in_scope(&self, scope: usize, depth: usize) -> Option<NodeId> {
         if depth > 32 {
             return None;
         }
         let entries = self.scopes.get(scope)?.entries.as_slice();
         for entry in entries {
-            if let Some(node) = self.first_stop_in_entry(entry, depth + 1) {
+            if let Some(node) = self.first_stop_in_entry(entry, depth) {
                 return Some(node);
             }
         }
@@ -227,7 +229,7 @@ impl FocusNav {
         }
         let entries = self.scopes.get(scope)?.entries.as_slice();
         for entry in entries.iter().rev() {
-            if let Some(node) = self.last_stop_in_entry(entry, depth + 1) {
+            if let Some(node) = self.last_stop_in_entry(entry, depth) {
                 return Some(node);
             }
         }
@@ -910,6 +912,34 @@ impl Tab {
         }
     }
 
+    /// Sequential navigation skip for an ordinary element. SVG container
+    /// elements (`<a>`, `<g>`) get no box of their own but are rendered: for
+    /// them only the style flags matter — an SVG hyperlink is a Tab stop even
+    /// when empty (Chrome 159, `svg_anchor_probe.py`).
+    fn focus_hidden_for_nav(
+        &self,
+        js: &JsRuntime,
+        id: NodeId,
+        realm: u16,
+        has_child_bounds: bool,
+    ) -> bool {
+        if js
+            .doc
+            .as_element(id)
+            .is_some_and(|el| el.namespace == ferrum_html::Namespace::Svg)
+        {
+            let style = if realm == 0 {
+                self.styles.get(&id)
+            } else {
+                js.view.styles.get(&id)
+            };
+            return style.is_some_and(|s| {
+                s.display == ferrum_css::Display::None || s.visibility_hidden
+            });
+        }
+        self.focus_hidden_by_style_or_layout(js, id, realm, has_child_bounds)
+    }
+
     fn focus_hidden_by_style_or_layout(
         &self,
         js: &JsRuntime,
@@ -1066,7 +1096,7 @@ impl Tab {
                     let emit_self = !delegating
                         && !excluded
                         && !vis_hidden
-                        && !ferrum_js::forms::disabled(doc, id)
+                        && !ferrum_js::focus::is_actually_disabled(doc, id)
                         && !self.focus_hidden_by_style_or_layout(
                             js,
                             id,
@@ -1129,8 +1159,8 @@ impl Tab {
                 }
                 // Ordinary element.
                 if !vis_hidden
-                    && !self.focus_hidden_by_style_or_layout(js, id, realm, has_child_bounds)
-                    && !ferrum_js::forms::disabled(doc, id)
+                    && !self.focus_hidden_for_nav(js, id, realm, has_child_bounds)
+                    && !ferrum_js::focus::is_actually_disabled(doc, id)
                     && !el
                         .get_attr("type")
                         .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
@@ -1452,7 +1482,7 @@ impl Tab {
         }
         if let Some(id) = self.interaction.focused
             && let Some(js) = &mut self.js
-            && !ferrum_js::forms::disabled(&js.doc, id)
+            && !ferrum_js::focus::is_actually_disabled(&js.doc, id)
         {
             if key != Key::Escape
                 && let Some(host) = ferrum_js::content_editable::editing_host(js, id)
@@ -2111,7 +2141,7 @@ impl Tab {
         let Some(js) = &mut self.js else {
             return false;
         };
-        if ferrum_js::forms::disabled(&js.doc, id) {
+        if ferrum_js::focus::is_actually_disabled(&js.doc, id) {
             return self.mirror_keyboard_scroll(realm, key, mods);
         }
         if matches!(key, Key::Up | Key::Down)
