@@ -7,7 +7,7 @@ use super::{
 };
 use crate::variables::{CustomProperties, name_hash};
 use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass};
-use crate::selector::{composed_focus_chain, node_is_focus_within, node_is_focused};
+use crate::selector::{composed_focus_chain, form_state_bits, node_is_focus_within, node_is_focused};
 use crate::{
     ComputedStyle, Display, FloatMode, InteractionState, LengthVal, MediaViewport, Stylesheet,
 };
@@ -2355,6 +2355,7 @@ struct State {
     namespace: Namespace,
     parent: Option<NodeId>,
     flags: [bool; 14],
+    form_state: u8,
 }
 
 /// How a parent's element-children list changed since the previous pass.
@@ -2628,6 +2629,7 @@ impl Elements {
                     doc.is_modal_dialog(node),
                     doc.is_defined_element(node),
                 ],
+                form_state: form_state_bits(doc, node, el),
             };
             let style = styles.get(&node).cloned();
             let is_hidden = style.as_ref().is_some_and(|s| s.display == Display::None);
@@ -2748,6 +2750,7 @@ impl Elements {
                     doc.is_modal_dialog(node),
                     doc.is_defined_element(node),
                 ],
+                form_state: form_state_bits(doc, node, el),
             };
             let existed = self.entries.contains_key(&node);
             if !existed {
@@ -3174,6 +3177,7 @@ fn element_state(
             doc.is_modal_dialog(node),
             doc.is_defined_element(node),
         ],
+        form_state: form_state_bits(doc, node, el),
     }
 }
 

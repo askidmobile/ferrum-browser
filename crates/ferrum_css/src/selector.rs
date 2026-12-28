@@ -2471,6 +2471,44 @@ fn indeterminate_matches(doc: &Document, node: NodeId, el: &ElementData) -> bool
     }
 }
 
+/// Compact state of the form validation pseudo-classes, used by the style
+/// cache to detect changes that are not visible through attributes or the
+/// generic `:checked`/`:disabled` flags (exact value, range, validity,
+/// indeterminate).
+pub(crate) fn form_state_bits(doc: &Document, node: NodeId, el: &ElementData) -> u8 {
+    if !matches!(
+        el.tag_name.as_str(),
+        "input" | "button" | "select" | "textarea" | "form" | "fieldset" | "progress"
+    ) {
+        return 0;
+    }
+    let mut bits = 0u8;
+    let required = required_matches(el);
+    match matches_choice_state(doc, node, el) {
+        Some(true) => bits |= 1,
+        Some(false) => bits |= 2,
+        None => {}
+    }
+    if required {
+        bits |= 4;
+    }
+    if matches!(el.tag_name.as_str(), "input" | "select" | "textarea" | "button") && !required {
+        bits |= 8;
+    }
+    if let Some((in_range, out_of_range)) = range_state(doc, node, el) {
+        if in_range {
+            bits |= 16;
+        }
+        if out_of_range {
+            bits |= 32;
+        }
+    }
+    if indeterminate_matches(doc, node, el) {
+        bits |= 64;
+    }
+    bits
+}
+
 fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
     if a == 0 {
         index == b
@@ -2875,5 +2913,34 @@ mod active_tests {
         ] {
             assert!(is_supported_selector(sel), "selector({sel})");
         }
+    }
+
+    #[test]
+    fn form_pseudo_styles_refresh_after_value_and_indeterminate_changes() {
+        // Chrome 159 probe: form-idl-debt/out-validity-css.txt and
+        // out-idl.txt (:invalid -> :valid after value, :indeterminate after
+        // the property flips).
+        let mut doc = parse_html(
+            r#"<!doctype html><body><input id="i" required><input id="cb" type="checkbox"></body>"#,
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "input:invalid { color: rgb(1, 2, 3); } input:valid { color: rgb(4, 5, 6); } input:indeterminate { color: rgb(7, 8, 9); }",
+        ));
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let i = doc.get_element_by_id("i").unwrap();
+        let cb = doc.get_element_by_id("cb").unwrap();
+        let s0 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
+        assert_eq!(s0[&i].color, CssColor::rgb(1, 2, 3));
+        assert_eq!(s0[&cb].color, CssColor::rgb(4, 5, 6));
+        doc.as_element_mut(i).unwrap().assign_value("x".into());
+        doc.mark_tree_mutated(i);
+        let s1 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
+        assert_eq!(s1[&i].color, CssColor::rgb(4, 5, 6));
+        doc.as_element_mut(cb).unwrap().indeterminate = true;
+        doc.mark_tree_mutated(cb);
+        let s2 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
+        assert_eq!(s2[&cb].color, CssColor::rgb(7, 8, 9));
     }
 }
