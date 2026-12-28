@@ -808,6 +808,9 @@ fn synchronize_fixed(target_inline_size: f32, columns: &[DistColumn]) -> Vec<f32
                 scale_available = false;
             }
         }
+        // Capture the space before the loop: a shrinking remainder divided by
+        // the full column count would give the last column the whole gap.
+        let percent_space = target_inline_size - assigned;
         for (i, column) in columns.iter().enumerate() {
             if !column.is_percent {
                 continue;
@@ -816,7 +819,7 @@ fn synchronize_fixed(target_inline_size: f32, columns: &[DistColumn]) -> Vec<f32
             let size = if scale_available {
                 scale * resolve_column_percent(column, target_inline_size)
             } else {
-                (target_inline_size - assigned) / percent_count as f32
+                percent_space / percent_count as f32
             };
             sizes[i] = size;
             assigned += size;
