@@ -275,6 +275,818 @@ impl RangeSpec {
     }
 }
 
+/// `<input type>` value-model categories handled by the shared control code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemporalKind {
+    Date,
+    Time,
+    DateTimeLocal,
+    Month,
+    Week,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKind {
+    Number,
+    Range,
+    Temporal(TemporalKind),
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepError {
+    NotSteppable,
+    NoStep,
+}
+
+/// Result of a keyboard segment edit. Only `ValueChanged` fires `input`/`change`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentOutcome {
+    Unchanged,
+    StateOnly,
+    ValueChanged,
+}
+
+const DAY_MS: i64 = 86_400_000;
+const MIN_DATE_MS: i64 = -62_135_596_800_000; // 0001-01-01
+const MAX_DATE_MS: i64 = 8_640_000_000_000_000; // 275760-09-13
+const MIN_TIME_MS: i64 = 0;
+const MAX_TIME_MS: i64 = 86_399_999;
+const MIN_MONTHS: i64 = (1 - 1970) * 12; // 0001-01
+const MAX_MONTHS: i64 = (275760 - 1970) * 12 + 8; // 275760-09
+const WEEK_DEFAULT_BASE_MS: i64 = -259_200_000; // 1969-12-29, start of 1970-W01
+const MAX_WEEK_MS: i64 = 8_639_999_568_000_000; // 275760-W37 start (275760-09-08)
+const MS_PER_MINUTE: i128 = 60_000;
+
+const SEGMENT_NONE: u32 = u32::MAX;
+const F_YEAR: usize = 0;
+const F_MONTH: usize = 1;
+const F_DAY: usize = 2;
+const F_HOUR: usize = 3;
+const F_MINUTE: usize = 4;
+const F_SECOND: usize = 5;
+const F_WEEK: usize = 6;
+const F_MS: usize = 7;
+
+fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Exact Howard Hinnant civil-to-days since Unix epoch (1970-01-01 = 0).
+fn days_from_civil(year: i64, month1: i64, day1: i64) -> i64 {
+    let y = year - i64::from(month1 <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month1 + if month1 > 2 { -3 } else { 9 }) + 2) / 5 + day1 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}
+
+/// Sunday-based weekday (0 = Sunday) for days since Unix epoch.
+fn weekday_sun(days: i64) -> i64 {
+    (days + 4).rem_euclid(7)
+}
+
+/// Monday-based weekday (0 = Monday) for days since Unix epoch.
+fn weekday_mon(days: i64) -> i64 {
+    (days + 3).rem_euclid(7)
+}
+
+/// Start (Monday) of ISO week `week` in ISO week-year `year`, as days since epoch.
+fn iso_week_start_days(year: i64, week: i64) -> Option<i64> {
+    let jan1 = days_from_civil(year, 1, 1);
+    let mut offset = 1 - weekday_sun(jan1);
+    if offset <= -4 {
+        offset += 7;
+    }
+    Some(jan1 + offset + (week - 1) * 7)
+}
+
+fn iso_weeks_in_year(year: i64) -> i64 {
+    let jan1 = days_from_civil(year, 1, 1);
+    let wd = weekday_mon(jan1);
+    if wd == 3 || (wd == 2 && is_leap_year(year)) {
+        53
+    } else {
+        52
+    }
+}
+
+fn parse_year_prefix(s: &str) -> Option<i64> {
+    if s.len() < 4 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year = s.parse::<i64>().ok()?;
+    (1..=275_760).contains(&year).then_some(year)
+}
+
+fn parse_two_digits(s: &str) -> Option<i64> {
+    if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// Parses a valid date string (`yyyy-MM-dd`, year 1..=275760, HTML date limits).
+pub fn parse_date_string(s: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = s.split('-');
+    let year = parse_year_prefix(parts.next()?)?;
+    let month = parse_two_digits(parts.next()?)?;
+    let day = parse_two_digits(parts.next()?)?;
+    if parts.next().is_some() || !(1..=12).contains(&month) {
+        return None;
+    }
+    if day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    if year == 275_760 && (month > 9 || (month == 9 && day > 13)) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimeParts {
+    hour: u32,
+    minute: u32,
+    second: u32,
+    has_second: bool,
+    ms: u32,
+    has_ms: bool,
+}
+
+fn parse_time_parts(s: &str) -> Option<TimeParts> {
+    let b = s.as_bytes();
+    let two = |i: usize| -> Option<u32> {
+        if i + 2 <= b.len() && b[i].is_ascii_digit() && b[i + 1].is_ascii_digit() {
+            Some(u32::from(b[i] - b'0') * 10 + u32::from(b[i + 1] - b'0'))
+        } else {
+            None
+        }
+    };
+    if b.len() < 5 {
+        return None;
+    }
+    let hour = two(0)?;
+    if hour > 23 || b[2] != b':' {
+        return None;
+    }
+    let minute = two(3)?;
+    if minute > 59 {
+        return None;
+    }
+    let mut idx = 5;
+    let mut second = 0;
+    let mut has_second = false;
+    let mut ms = 0;
+    let mut has_ms = false;
+    if idx + 2 < b.len() && b[idx] == b':' {
+        if let Some(sec) = two(idx + 1)
+            && sec <= 59
+        {
+            second = sec;
+            has_second = true;
+            idx += 3;
+            if idx < b.len() && b[idx] == b'.' {
+                let start = idx + 1;
+                let mut end = start;
+                while end < b.len() && b[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let digits = end - start;
+                if digits > 3 {
+                    return None;
+                }
+                if digits > 0 {
+                    let mut value = 0u32;
+                    for &d in &b[start..end] {
+                        value = value * 10 + u32::from(d - b'0');
+                    }
+                    ms = match digits {
+                        1 => value * 100,
+                        2 => value * 10,
+                        _ => value,
+                    };
+                    has_ms = true;
+                    idx = end;
+                }
+            }
+        }
+    }
+    if idx != b.len() {
+        return None;
+    }
+    Some(TimeParts {
+        hour,
+        minute,
+        second,
+        has_second,
+        ms,
+        has_ms,
+    })
+}
+
+fn parse_datetime_local_parts(s: &str) -> Option<(i64, i64, i64, TimeParts)> {
+    for (i, ch) in s.char_indices() {
+        if ch != 'T' && ch != ' ' {
+            continue;
+        }
+        if i == 0 || i + 1 >= s.len() {
+            continue;
+        }
+        let Some((year, month, day)) = parse_date_string(&s[..i]) else {
+            continue;
+        };
+        let Some(time) = parse_time_parts(&s[i + 1..]) else {
+            continue;
+        };
+        if year == 275_760 && (month > 9 || (month == 9 && day > 13)) {
+            continue;
+        }
+        if year == 275_760 && month == 9 && day == 13
+            && (time.hour != 0 || time.minute != 0 || time.second != 0 || time.ms != 0)
+        {
+            continue;
+        }
+        return Some((year, month, day, time));
+    }
+    None
+}
+
+/// Parses a valid month string (`yyyy-MM`, year 1..=275760, month 01..=12).
+pub fn parse_month_string(s: &str) -> Option<(i64, i64)> {
+    let (year_s, month_s) = s.split_once('-')?;
+    let year = parse_year_prefix(year_s)?;
+    let month = parse_two_digits(month_s)?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    if year == 275_760 && month > 9 {
+        return None;
+    }
+    Some((year, month))
+}
+
+/// Parses a valid ISO week string (`yyyy-Www`); validates the week number for the year.
+pub fn parse_week_string(s: &str) -> Option<(i64, i64)> {
+    let idx = s.find("-W")?;
+    let year = parse_year_prefix(&s[..idx])?;
+    let week = parse_two_digits(&s[idx + 2..])?;
+    if !(1..=53).contains(&week) || week > iso_weeks_in_year(year) {
+        return None;
+    }
+    if year == 275_760 && week > 37 {
+        return None;
+    }
+    Some((year, week))
+}
+
+fn sanitize_datetime_local_string(s: &str) -> String {
+    let Some((year, month, day, time)) = parse_datetime_local_parts(s) else {
+        return String::new();
+    };
+    if time.ms != 0 {
+        let mut frac = format!("{:03}", time.ms);
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{frac}",
+            time.hour, time.minute, time.second
+        )
+    } else if time.second != 0 {
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+            time.hour, time.minute, time.second
+        )
+    } else {
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}",
+            time.hour, time.minute
+        )
+    }
+}
+
+fn sanitize_temporal_value(kind: TemporalKind, proposed: &str) -> String {
+    match kind {
+        TemporalKind::Date => {
+            if parse_date_string(proposed).is_some() {
+                proposed.to_owned()
+            } else {
+                String::new()
+            }
+        }
+        TemporalKind::Time => {
+            if parse_time_parts(proposed).is_some() {
+                proposed.to_owned()
+            } else {
+                String::new()
+            }
+        }
+        TemporalKind::DateTimeLocal => sanitize_datetime_local_string(proposed),
+        TemporalKind::Month => {
+            if parse_month_string(proposed).is_some() {
+                proposed.to_owned()
+            } else {
+                String::new()
+            }
+        }
+        TemporalKind::Week => {
+            if parse_week_string(proposed).is_some() {
+                proposed.to_owned()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+fn parse_valid_number(s: &str) -> Option<f64> {
+    if s.is_empty() {
+        return None;
+    }
+    let b = s.as_bytes();
+    if !(b[0] == b'-' || b[0] == b'.' || b[0].is_ascii_digit()) || s.ends_with('.') {
+        return None;
+    }
+    let mut i = 0;
+    if b[i] == b'-' {
+        i += 1;
+    }
+    let int_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = i - int_start;
+    let mut frac_digits = 0;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        frac_digits = i - frac_start;
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    // Drop a dot with no following fractional digits before the exponent
+    // (Chrome accepts `5.e1`, which ECMAScript Number() also accepts).
+    let mut cleaned = String::with_capacity(s.len() + 1);
+    for (idx, ch) in s.char_indices() {
+        if ch == '.' {
+            let next = b.get(idx + 1).copied();
+            if next.is_some_and(|n| n == b'e' || n == b'E') {
+                continue;
+            }
+        }
+        cleaned.push(ch);
+    }
+    if cleaned.starts_with('.') {
+        cleaned.insert(0, '0');
+    } else if cleaned.starts_with("-.") {
+        cleaned.insert(1, '0');
+    }
+    let value = cleaned.parse::<f64>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some(if value == 0.0 { 0.0 } else { value })
+}
+
+/// Number value sanitization: keep the raw string only if it is a valid finite number.
+pub fn sanitize_number_value(proposed: &str) -> String {
+    if proposed.is_empty() {
+        return String::new();
+    }
+    if parse_valid_number(proposed).is_some() {
+        proposed.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// ECMAScript Number::toString for f64 (used by number serialization).
+pub fn format_js_number(n: f64) -> String {
+    if n.is_nan() {
+        return String::from("NaN");
+    }
+    if n == f64::INFINITY {
+        return String::from("Infinity");
+    }
+    if n == f64::NEG_INFINITY {
+        return String::from("-Infinity");
+    }
+    if n == 0.0 {
+        return String::from("0");
+    }
+    let negative = n.is_sign_negative();
+    let abs = n.abs();
+    let sci = format!("{abs:e}");
+    let (mantissa, exp_str) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let mut digits = String::new();
+    for c in mantissa.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        }
+    }
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    let count = digits.len() as i32;
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if abs >= 1e-6 && abs < 1e21 {
+        let point = exp + 1;
+        if point >= count {
+            out.push_str(&digits);
+            for _ in 0..(point - count) {
+                out.push('0');
+            }
+        } else if point <= 0 {
+            out.push_str("0.");
+            for _ in 0..(-point) {
+                out.push('0');
+            }
+            out.push_str(&digits);
+        } else {
+            out.push_str(&digits[..point as usize]);
+            out.push('.');
+            out.push_str(&digits[point as usize..]);
+        }
+    } else {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
+    }
+    out
+}
+
+fn snap_number_decimal(value: f64, step: f64, decimals: u32) -> f64 {
+    if decimals <= 12 && step >= 1e-12 && value.abs() < 1e14 {
+        let factor = 10f64.powi(decimals as i32);
+        let rounded = (value * factor).round() / factor;
+        if (rounded - value).abs() <= 1e-9 * step {
+            return if rounded == 0.0 { 0.0 } else { rounded };
+        }
+    }
+    if value == 0.0 { 0.0 } else { value }
+}
+
+fn number_step_mismatch_raw(value: f64, base: f64, step: f64) -> bool {
+    if !(step > 0.0) || !value.is_finite() || !base.is_finite() {
+        return false;
+    }
+    let diff = (value - base).abs();
+    if !diff.is_finite() || diff / 16_777_216.0 > step {
+        return false;
+    }
+    let ratio = (value - base) / step;
+    if !ratio.is_finite() {
+        return false;
+    }
+    let remainder = ((value - base) - step * ratio.round()).abs();
+    let error = step / 16_777_216.0;
+    remainder > error && remainder < step - error
+}
+
+fn number_aligned_max(base: f64, max: f64, step: f64, min: f64) -> Option<f64> {
+    if !(step > 0.0) || base - step == base || !(base / step).is_finite() {
+        return None;
+    }
+    let divided = (max - base) / step;
+    if !divided.is_finite() {
+        return None;
+    }
+    let mut aligned = if divided == divided.floor() {
+        max
+    } else {
+        base + divided.floor() * step
+    };
+    if !aligned.is_finite() {
+        return None;
+    }
+    if aligned > max {
+        aligned -= step;
+    }
+    if aligned < min {
+        return None;
+    }
+    Some(aligned)
+}
+
+fn floor_div_i128(a: i128, b: i128) -> i128 {
+    a.div_euclid(b)
+}
+
+fn ceil_div_i128(a: i128, b: i128) -> i128 {
+    -((-a).div_euclid(b))
+}
+
+fn round_div_i128(a: i128, b: i128) -> i128 {
+    let sign = if a < 0 { -1 } else { 1 };
+    (a.abs() + b / 2) / b * sign
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NumberSpec {
+    min: Option<f64>,
+    max: Option<f64>,
+    step: Option<f64>,
+    step_base: f64,
+    step_decimals: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TemporalSpec {
+    min: i128,
+    max: i128,
+    step: Option<i128>,
+    step_base: i128,
+}
+
+fn temporal_parse_numeric(kind: TemporalKind, s: &str) -> Option<i128> {
+    match kind {
+        TemporalKind::Date => {
+            let (y, m, d) = parse_date_string(s)?;
+            Some(i128::from(days_from_civil(y, m, d)) * i128::from(DAY_MS))
+        }
+        TemporalKind::Time => {
+            let t = parse_time_parts(s)?;
+            Some(
+                (i128::from(t.hour) * 3_600_000
+                    + i128::from(t.minute) * 60_000
+                    + i128::from(t.second) * 1_000
+                    + i128::from(t.ms)),
+            )
+        }
+        TemporalKind::DateTimeLocal => {
+            let (y, m, d, t) = parse_datetime_local_parts(s)?;
+            Some(
+                i128::from(days_from_civil(y, m, d)) * i128::from(DAY_MS)
+                    + i128::from(t.hour) * 3_600_000
+                    + i128::from(t.minute) * 60_000
+                    + i128::from(t.second) * 1_000
+                    + i128::from(t.ms),
+            )
+        }
+        TemporalKind::Month => {
+            let (y, m) = parse_month_string(s)?;
+            Some((i128::from(y) - 1970) * 12 + i128::from(m - 1))
+        }
+        TemporalKind::Week => {
+            let (y, w) = parse_week_string(s)?;
+            Some(i128::from(iso_week_start_days(y, w)?) * i128::from(DAY_MS))
+        }
+    }
+}
+
+fn temporal_default_bounds(kind: TemporalKind) -> (i128, i128) {
+    match kind {
+        TemporalKind::Date => (i128::from(MIN_DATE_MS), i128::from(MAX_DATE_MS)),
+        TemporalKind::Time => (i128::from(MIN_TIME_MS), i128::from(MAX_TIME_MS)),
+        TemporalKind::DateTimeLocal => (i128::from(MIN_DATE_MS), i128::from(MAX_DATE_MS)),
+        TemporalKind::Month => (i128::from(MIN_MONTHS), i128::from(MAX_MONTHS)),
+        TemporalKind::Week => (i128::from(MIN_DATE_MS), i128::from(MAX_WEEK_MS)),
+    }
+}
+
+fn temporal_default_base(kind: TemporalKind) -> i128 {
+    match kind {
+        TemporalKind::Week => i128::from(WEEK_DEFAULT_BASE_MS),
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecondFormat {
+    None,
+    Second,
+    Millisecond,
+}
+
+fn time_format_for_step(step: Option<i128>) -> SecondFormat {
+    match step {
+        None => SecondFormat::None,
+        Some(ms) if ms % i128::from(MS_PER_MINUTE) == 0 => SecondFormat::None,
+        Some(ms) if ms % 1_000 == 0 => SecondFormat::Second,
+        Some(_) => SecondFormat::Millisecond,
+    }
+}
+
+fn format_time_parts(hour: i64, minute: i64, second: i64, ms: i64, format: SecondFormat) -> String {
+    let mut effective = format;
+    if ms != 0 {
+        effective = SecondFormat::Millisecond;
+    } else if matches!(format, SecondFormat::None) && second != 0 {
+        effective = SecondFormat::Second;
+    }
+    match effective {
+        SecondFormat::None => format!("{hour:02}:{minute:02}"),
+        SecondFormat::Second => format!("{hour:02}:{minute:02}:{second:02}"),
+        SecondFormat::Millisecond => format!("{hour:02}:{minute:02}:{second:02}.{ms:03}"),
+    }
+}
+
+fn temporal_serialize(kind: TemporalKind, value: i128, step: Option<i128>) -> String {
+    match kind {
+        TemporalKind::Date => {
+            if value < i128::from(MIN_DATE_MS) || value > i128::from(MAX_DATE_MS) {
+                return String::new();
+            }
+            let days = value.div_euclid(i128::from(DAY_MS)) as i64;
+            let (year, month, day) = civil_from_days(days);
+            if year < 1 || year > 275_760 || month < 1 || month > 12 || day < 1 {
+                return String::new();
+            }
+            if year == 275_760 && (month > 9 || (month == 9 && day > 13)) {
+                return String::new();
+            }
+            format!("{year:04}-{month:02}-{day:02}")
+        }
+        TemporalKind::Time => {
+            if value < i128::from(MIN_TIME_MS) || value > i128::from(MAX_TIME_MS) {
+                return String::new();
+            }
+            let ms_total = value as i64;
+            let ms = ms_total % 1_000;
+            let secs = ms_total / 1_000;
+            let second = secs % 60;
+            let mins = secs / 60;
+            let minute = mins % 60;
+            let hour = mins / 60;
+            format_time_parts(
+                hour,
+                minute,
+                second,
+                ms,
+                time_format_for_step(step),
+            )
+        }
+        TemporalKind::DateTimeLocal => {
+            if value < i128::from(MIN_DATE_MS) || value > i128::from(MAX_DATE_MS) {
+                return String::new();
+            }
+            let days = value.div_euclid(i128::from(DAY_MS)) as i64;
+            let time_ms = value.rem_euclid(i128::from(DAY_MS)) as i64;
+            let (year, month, day) = civil_from_days(days);
+            if year < 1 || year > 275_760 || month < 1 || month > 12 || day < 1 {
+                return String::new();
+            }
+            if year == 275_760 && (month > 9 || (month == 9 && day > 13)) {
+                return String::new();
+            }
+            if year == 275_760 && month == 9 && day == 13 && time_ms != 0 {
+                return String::new();
+            }
+            let ms = time_ms % 1_000;
+            let secs = time_ms / 1_000;
+            let second = secs % 60;
+            let mins = secs / 60;
+            let minute = mins % 60;
+            let hour = mins / 60;
+            let date = format!("{year:04}-{month:02}-{day:02}");
+            if ms != 0 {
+                let mut frac = format!("{ms:03}");
+                while frac.ends_with('0') {
+                    frac.pop();
+                }
+                format!("{date}T{hour:02}:{minute:02}:{second:02}.{frac}")
+            } else if second != 0 {
+                format!("{date}T{hour:02}:{minute:02}:{second:02}")
+            } else {
+                let _ = step;
+                format!("{date}T{hour:02}:{minute:02}")
+            }
+        }
+        TemporalKind::Month => {
+            if value < i128::from(MIN_MONTHS) || value > i128::from(MAX_MONTHS) {
+                return String::new();
+            }
+            let months = value as i64;
+            let month0 = months.rem_euclid(12);
+            let year = 1970 + months.div_euclid(12);
+            if !(1..=275_760).contains(&year) {
+                return String::new();
+            }
+            if year == 275_760 && month0 > 8 {
+                return String::new();
+            }
+            format!("{year:04}-{:02}", month0 + 1)
+        }
+        TemporalKind::Week => {
+            if value < i128::from(MIN_DATE_MS) || value > i128::from(MAX_DATE_MS) + i128::from(DAY_MS) {
+                return String::new();
+            }
+            let Ok(days) = i64::try_from(value.div_euclid(i128::from(DAY_MS))) else {
+                return String::new();
+            };
+            let (cal_year, _, _) = civil_from_days(days);
+            if !(1..=275_760).contains(&cal_year) {
+                return String::new();
+            }
+            let thursday = days + 3 - weekday_mon(days);
+            let (iso_year, _, _) = civil_from_days(thursday);
+            if !(1..=275_760).contains(&iso_year) {
+                return String::new();
+            }
+            let week = 1 + (thursday - days_from_civil(iso_year, 1, 1)) / 7;
+            if !(1..=53).contains(&week) || week > iso_weeks_in_year(iso_year) {
+                return String::new();
+            }
+            if iso_year == 275_760 && week > 37 {
+                return String::new();
+            }
+            format!("{iso_year:04}-W{week:02}")
+        }
+    }
+}
+
+fn segment_field(kind: TemporalKind, index: usize, has_seconds: bool) -> Option<usize> {
+    match kind {
+        TemporalKind::Date => [F_DAY, F_MONTH, F_YEAR].get(index).copied(),
+        TemporalKind::Time => [F_HOUR, F_MINUTE, F_SECOND]
+            .get(index.min(if has_seconds { 2 } else { 1 }))
+            .copied(),
+        TemporalKind::DateTimeLocal => {
+            let base = [F_DAY, F_MONTH, F_YEAR, F_HOUR, F_MINUTE, F_SECOND];
+            base.get(index.min(if has_seconds { 5 } else { 4 })).copied()
+        }
+        TemporalKind::Month => [F_MONTH, F_YEAR].get(index).copied(),
+        TemporalKind::Week => [F_WEEK, F_YEAR].get(index).copied(),
+    }
+}
+
+fn segment_max_value(field: usize) -> u32 {
+    match field {
+        F_YEAR => 275_760,
+        F_MONTH => 12,
+        F_DAY => 31,
+        F_HOUR => 23,
+        F_MINUTE | F_SECOND => 59,
+        F_WEEK => 53,
+        F_MS => 999,
+        _ => 0,
+    }
+}
+
+fn segment_min_value(field: usize) -> u32 {
+    match field {
+        F_YEAR | F_MONTH | F_DAY | F_WEEK => 1,
+        F_HOUR | F_MINUTE | F_SECOND => 0,
+        _ => 0,
+    }
+}
+
 impl ElementData {
     pub fn is_range_control(&self) -> bool {
         self.tag_name == "input"
@@ -342,6 +1154,1054 @@ impl ElementData {
         }
     }
 
+    pub fn input_kind(&self) -> InputKind {
+        if self.tag_name != "input" {
+            return InputKind::Other;
+        }
+        match self
+            .get_attr("type")
+            .unwrap_or("text")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "number" => InputKind::Number,
+            "range" => InputKind::Range,
+            "date" => InputKind::Temporal(TemporalKind::Date),
+            "time" => InputKind::Temporal(TemporalKind::Time),
+            "datetime-local" => InputKind::Temporal(TemporalKind::DateTimeLocal),
+            "month" => InputKind::Temporal(TemporalKind::Month),
+            "week" => InputKind::Temporal(TemporalKind::Week),
+            _ => InputKind::Other,
+        }
+    }
+
+    pub fn temporal_type(&self) -> Option<TemporalKind> {
+        match self.input_kind() {
+            InputKind::Temporal(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    pub fn is_number_control(&self) -> bool {
+        matches!(self.input_kind(), InputKind::Number)
+    }
+
+    pub fn is_temporal_control(&self) -> bool {
+        matches!(self.input_kind(), InputKind::Temporal(_))
+    }
+
+    /// Sanitizes a proposed value string according to the current input type.
+    pub fn sanitize_proposed_value(&self, proposed: &str) -> String {
+        match self.input_kind() {
+            InputKind::Number => sanitize_number_value(proposed),
+            InputKind::Temporal(kind) => sanitize_temporal_value(kind, proposed),
+            _ => proposed.to_owned(),
+        }
+    }
+
+    pub fn clear_edit_state(&mut self) {
+        self.bad_input = false;
+        self.input_segment = 0;
+        self.input_buffer.clear();
+        self.segment_fields = [SEGMENT_NONE; 8];
+    }
+
+    /// Number/temporal value sanitization at parse/set/type-change time.
+    pub fn sanitize_typed_value(&mut self) {
+        if matches!(
+            self.input_kind(),
+            InputKind::Number | InputKind::Temporal(_)
+        ) {
+            let sanitized = self.sanitize_proposed_value(&self.input_value);
+            if sanitized != self.input_value {
+                self.input_value = sanitized;
+                self.selection = None;
+            }
+        }
+        self.clear_edit_state();
+    }
+
+    /// Unconditional sanitization according to the current type (used by form reset).
+    pub fn sanitize_input_value(&mut self) {
+        match self.input_kind() {
+            InputKind::Range => self.sanitize_range_value(),
+            InputKind::Number | InputKind::Temporal(_) => self.sanitize_typed_value(),
+            InputKind::Other => {}
+        }
+    }
+
+    /// Paste / non-keyboard user edit cleanup for typed inputs.
+    pub fn sanitize_after_paste(&mut self) {
+        if matches!(
+            self.input_kind(),
+            InputKind::Number | InputKind::Temporal(_)
+        ) {
+            let sanitized = self.sanitize_proposed_value(&self.input_value);
+            if sanitized != self.input_value {
+                self.input_value = sanitized;
+                self.selection = None;
+            }
+            self.clear_edit_state();
+        }
+    }
+
+    fn parse_number_attr(&self, name: &str) -> Option<f64> {
+        self.get_attr(name).and_then(|s| parse_valid_number(&s))
+    }
+
+    fn number_spec(&self) -> NumberSpec {
+        let min_attr = self.get_attr("min");
+        let max_attr = self.get_attr("max");
+        let value_attr = self.get_attr("value");
+        let step_attr = self.get_attr("step");
+        let min = min_attr.as_deref().and_then(parse_valid_number);
+        let max = max_attr.as_deref().and_then(parse_valid_number);
+        let is_any = step_attr
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("any"));
+        let valid_step_attr = step_attr
+            .as_deref()
+            .filter(|s| parse_valid_number(*s).is_some_and(|v| v > 0.0));
+        let step = if is_any {
+            None
+        } else {
+            Some(
+                valid_step_attr
+                    .and_then(parse_valid_number)
+                    .unwrap_or(1.0),
+            )
+        };
+        let step_base = min
+            .or_else(|| value_attr.as_deref().and_then(parse_valid_number))
+            .unwrap_or(0.0);
+        let base_attr = if min.is_some() {
+            min_attr.as_deref()
+        } else {
+            value_attr.as_deref()
+        };
+        NumberSpec {
+            min,
+            max,
+            step,
+            step_base,
+            step_decimals: decimal_places(base_attr).max(decimal_places(valid_step_attr)),
+        }
+    }
+
+    fn temporal_step_spec(&self, kind: TemporalKind) -> TemporalSpec {
+        let min_attr = self.get_attr("min");
+        let max_attr = self.get_attr("max");
+        let value_attr = self.get_attr("value");
+        let step_attr = self.get_attr("step");
+        let parsed_min = min_attr
+            .as_deref()
+            .and_then(|s| temporal_parse_numeric(kind, s));
+        let parsed_max = max_attr
+            .as_deref()
+            .and_then(|s| temporal_parse_numeric(kind, s));
+        let (default_min, default_max) = temporal_default_bounds(kind);
+        let min = parsed_min.unwrap_or(default_min);
+        let max = parsed_max.unwrap_or(default_max);
+        let step_base = parsed_min
+            .or_else(|| {
+                value_attr
+                    .as_deref()
+                    .and_then(|s| temporal_parse_numeric(kind, s))
+            })
+            .unwrap_or_else(|| temporal_default_base(kind));
+        let step_any = step_attr
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("any"));
+        let parsed_step = step_attr
+            .as_deref()
+            .and_then(parse_valid_number)
+            .filter(|v| *v > 0.0);
+        let step = if step_any {
+            None
+        } else {
+            Some(match kind {
+                TemporalKind::Date => {
+                    let days = parsed_step.unwrap_or(1.0).round().clamp(1.0, 1e12) as i128;
+                    days * i128::from(DAY_MS)
+                }
+                TemporalKind::Week => {
+                    let weeks = parsed_step.unwrap_or(1.0).round().clamp(1.0, 1e12) as i128;
+                    weeks * 7 * i128::from(DAY_MS)
+                }
+                TemporalKind::Month => {
+                    parsed_step.unwrap_or(1.0).round().clamp(1.0, 1e12) as i128
+                }
+                TemporalKind::Time | TemporalKind::DateTimeLocal => {
+                    let secs = parsed_step.unwrap_or(60.0);
+                    (secs * 1000.0).round().clamp(1.0, 1e12) as i128
+                }
+            })
+        };
+        TemporalSpec {
+            min,
+            max,
+            step,
+            step_base,
+        }
+    }
+
+    /// Effective (min, max) bounds in the type's numeric units for validity.
+    pub fn numeric_bounds(&self) -> Option<(f64, f64)> {
+        match self.input_kind() {
+            InputKind::Number => {
+                let spec = self.number_spec();
+                Some((spec.min.unwrap_or(-f64::MAX), spec.max.unwrap_or(f64::MAX)))
+            }
+            InputKind::Temporal(kind) => {
+                let spec = self.temporal_step_spec(kind);
+                Some((spec.min as f64, spec.max as f64))
+            }
+            _ => None,
+        }
+    }
+
+    /// Converts a value string to the type's numeric units (used by validity).
+    pub fn parse_numeric_value(&self, text: &str) -> Option<f64> {
+        match self.input_kind() {
+            InputKind::Number => parse_valid_number(text),
+            InputKind::Temporal(kind) => temporal_parse_numeric(kind, text).map(|v| v as f64),
+            _ => None,
+        }
+    }
+
+    /// `valueAsNumber` getter value (NaN when empty, invalid or not applicable).
+    pub fn value_as_number(&self) -> f64 {
+        match self.input_kind() {
+            InputKind::Range => self.range_value(),
+            InputKind::Number => {
+                if self.bad_input {
+                    return f64::NAN;
+                }
+                parse_valid_number(&self.input_value).unwrap_or(f64::NAN)
+            }
+            InputKind::Temporal(kind) => {
+                temporal_parse_numeric(kind, &self.input_value).map_or(f64::NAN, |v| v as f64)
+            }
+            InputKind::Other => f64::NAN,
+        }
+    }
+
+    /// `valueAsDate` getter value as UTC milliseconds (date/time/month/week only).
+    pub fn value_as_date_ms(&self) -> Option<f64> {
+        match self.input_kind() {
+            InputKind::Temporal(TemporalKind::Date) => parse_date_string(&self.input_value)
+                .map(|(y, m, d)| (days_from_civil(y, m, d) * DAY_MS) as f64),
+            InputKind::Temporal(TemporalKind::Time) => {
+                temporal_parse_numeric(TemporalKind::Time, &self.input_value).map(|v| v as f64)
+            }
+            InputKind::Temporal(TemporalKind::Month) => parse_month_string(&self.input_value)
+                .map(|(y, m)| (days_from_civil(y, m, 1) * DAY_MS) as f64),
+            InputKind::Temporal(TemporalKind::Week) => parse_week_string(&self.input_value)
+                .and_then(|(y, w)| iso_week_start_days(y, w))
+                .map(|days| (days * DAY_MS) as f64),
+            _ => None,
+        }
+    }
+
+    pub fn numeric_step_mismatch(&self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        match self.input_kind() {
+            InputKind::Number => {
+                let spec = self.number_spec();
+                let Some(step) = spec.step else {
+                    return false;
+                };
+                number_step_mismatch_raw(value, spec.step_base, step)
+            }
+            InputKind::Temporal(kind) => {
+                let spec = self.temporal_step_spec(kind);
+                let Some(step) = spec.step else {
+                    return false;
+                };
+                let v = value.round() as i128;
+                let diff = (v - spec.step_base).abs();
+                if diff / 16_777_216 > step {
+                    return false;
+                }
+                diff % step != 0
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set_value_as_number(&mut self, n: f64) -> bool {
+        let kind = self.input_kind();
+        let text = match kind {
+            InputKind::Number => {
+                if n.is_nan() {
+                    String::new()
+                } else {
+                    format_js_number(n)
+                }
+            }
+            InputKind::Temporal(TemporalKind::Date) => {
+                if n.is_nan() {
+                    String::new()
+                } else {
+                    let rounded = n.round();
+                    if !rounded.is_finite() || rounded < -8.64e15 || rounded > 8.64e15 {
+                        String::new()
+                    } else {
+                        temporal_serialize(TemporalKind::Date, rounded as i128, None)
+                    }
+                }
+            }
+            InputKind::Temporal(TemporalKind::Time) => {
+                if n.is_nan() {
+                    String::new()
+                } else {
+                    let spec = self.temporal_step_spec(TemporalKind::Time);
+                    let ms = n.rem_euclid(86_400_000.0).floor() as i64;
+                    temporal_serialize(TemporalKind::Time, i128::from(ms), spec.step)
+                }
+            }
+            InputKind::Temporal(TemporalKind::DateTimeLocal) => {
+                if n.is_nan() {
+                    String::new()
+                } else {
+                    let spec = self.temporal_step_spec(TemporalKind::DateTimeLocal);
+                    let rounded = n.round();
+                    if !rounded.is_finite() || rounded < -8.64e15 || rounded > 8.64e15 {
+                        String::new()
+                    } else {
+                        temporal_serialize(TemporalKind::DateTimeLocal, rounded as i128, spec.step)
+                    }
+                }
+            }
+            InputKind::Temporal(TemporalKind::Month) => {
+                if n.is_nan() {
+                    String::new()
+                } else {
+                    let rounded = n.round();
+                    if !rounded.is_finite()
+                        || rounded < MIN_MONTHS as f64
+                        || rounded > MAX_MONTHS as f64
+                    {
+                        String::new()
+                    } else {
+                        temporal_serialize(TemporalKind::Month, rounded as i128, None)
+                    }
+                }
+            }
+            InputKind::Temporal(TemporalKind::Week) => {
+                if n.is_nan() {
+                    String::new()
+                } else {
+                    let rounded = n.round();
+                    if !rounded.is_finite() || rounded.abs() > 9.0e18 {
+                        String::new()
+                    } else {
+                        temporal_serialize(TemporalKind::Week, rounded as i128, None)
+                    }
+                }
+            }
+            _ => return false,
+        };
+        self.assign_value(text);
+        true
+    }
+
+    pub fn set_value_as_date_ms(&mut self, ms: Option<f64>) -> bool {
+        let Some(kind) = self.temporal_type() else {
+            return false;
+        };
+        if kind == TemporalKind::DateTimeLocal {
+            return false;
+        }
+        let text = match (kind, ms) {
+            (_, None) => String::new(),
+            (TemporalKind::Date, Some(v)) => {
+                if !v.is_finite() {
+                    String::new()
+                } else {
+                    let rounded = v.round();
+                    if rounded < -8.64e15 || rounded > 8.64e15 {
+                        String::new()
+                    } else {
+                        temporal_serialize(TemporalKind::Date, rounded as i128, None)
+                    }
+                }
+            }
+            (TemporalKind::Time, Some(v)) => {
+                if !v.is_finite() {
+                    String::new()
+                } else {
+                    let spec = self.temporal_step_spec(TemporalKind::Time);
+                    let ms = v.rem_euclid(86_400_000.0).floor() as i64;
+                    temporal_serialize(TemporalKind::Time, i128::from(ms), spec.step)
+                }
+            }
+            (TemporalKind::Month, Some(v)) => {
+                if !v.is_finite() {
+                    String::new()
+                } else {
+                    let rounded = v.round();
+                    if rounded < -8.64e15 || rounded > 8.64e15 {
+                        String::new()
+                    } else {
+                        let days =
+                            (rounded as i128).div_euclid(i128::from(DAY_MS)) as i64;
+                        let (y, m, _) = civil_from_days(days);
+                        if !(1..=275_760).contains(&y) || (y == 275_760 && m > 9) {
+                            String::new()
+                        } else {
+                            let months = (i128::from(y) - 1970) * 12 + i128::from(m - 1);
+                            temporal_serialize(TemporalKind::Month, months, None)
+                        }
+                    }
+                }
+            }
+            (TemporalKind::Week, Some(v)) => {
+                if !v.is_finite() {
+                    String::new()
+                } else {
+                    let rounded = v.round();
+                    if rounded.abs() > 9.0e18 {
+                        String::new()
+                    } else {
+                        temporal_serialize(TemporalKind::Week, rounded as i128, None)
+                    }
+                }
+            }
+            _ => String::new(),
+        };
+        self.assign_value(text);
+        true
+    }
+
+    fn number_step_apply(&self, n: i64, from_layout: bool) -> Result<Option<String>, StepError> {
+        let spec = self.number_spec();
+        let step_any_attr = self
+            .get_attr("step")
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("any"));
+        let step = match spec.step {
+            Some(step) => step,
+            None if from_layout => 1.0,
+            None => return Err(StepError::NoStep),
+        };
+        if let (Some(min), Some(max)) = (spec.min, spec.max)
+            && min > max
+        {
+            return Ok(None);
+        }
+        let min_bound = spec.min.unwrap_or(-f64::MAX);
+        let max_bound = spec.max.unwrap_or(f64::MAX);
+        let aligned_max = match number_aligned_max(spec.step_base, max_bound, step, min_bound) {
+            Some(v) => v,
+            None if spec.max.is_none()
+                && spec.step_base - step != spec.step_base
+                && (spec.step_base / step).is_finite() =>
+            {
+                max_bound
+            }
+            None => return Ok(None),
+        };
+        let parsed = if self.bad_input {
+            None
+        } else {
+            parse_valid_number(&self.input_value)
+        };
+        let current_was_invalid = parsed.is_none();
+        let current = parsed.unwrap_or(0.0);
+        let base = spec.step_base;
+        let mut new_value = current;
+        let mut count = n as f64;
+        let use_grid = !step_any_attr;
+        let current_mismatch = use_grid && number_step_mismatch_raw(current, base, step);
+        if current_mismatch {
+            if count < 0.0 {
+                new_value = base + ((new_value - base) / step).floor() * step;
+                count += 1.0;
+            } else if count > 0.0 {
+                new_value = base + ((new_value - base) / step).ceil() * step;
+                count -= 1.0;
+            }
+        }
+        new_value += step * count;
+        if use_grid && !current_mismatch && new_value < 1e21 {
+            new_value = base + ((new_value - base) / step).round() * step;
+        }
+        if new_value < min_bound && spec.min.is_some() {
+            new_value = base + ((min_bound - base) / step).ceil() * step;
+        }
+        if new_value > max_bound {
+            new_value = aligned_max;
+        }
+        if !current_was_invalid
+            && ((count < 0.0 && current < new_value) || (count > 0.0 && current > new_value))
+        {
+            return Ok(None);
+        }
+        if !new_value.is_finite() {
+            return Ok(Some(String::new()));
+        }
+        let snapped = snap_number_decimal(new_value, step, spec.step_decimals);
+        Ok(Some(format_js_number(snapped)))
+    }
+
+    fn temporal_step_apply(&self, kind: TemporalKind, n: i64) -> Result<Option<String>, StepError> {
+        let spec = self.temporal_step_spec(kind);
+        let Some(step) = spec.step else {
+            return Err(StepError::NoStep);
+        };
+        if spec.min > spec.max {
+            return Ok(None);
+        }
+        let mut aligned_max =
+            spec.step_base + floor_div_i128(spec.max - spec.step_base, step) * step;
+        if aligned_max > spec.max {
+            aligned_max -= step;
+        }
+        if aligned_max < spec.min {
+            return Ok(None);
+        }
+        let parsed = if self.bad_input {
+            None
+        } else {
+            temporal_parse_numeric(kind, &self.input_value)
+        };
+        let current_was_invalid = parsed.is_none();
+        let current = parsed.unwrap_or(0);
+        let base = spec.step_base;
+        let diff = (current - base).abs();
+        let current_mismatch = !(diff / 16_777_216 > step) && diff % step != 0;
+        let mut new_value = current;
+        let mut count = i128::from(n);
+        if current_mismatch {
+            if count < 0 {
+                new_value = base + floor_div_i128(new_value - base, step) * step;
+                count += 1;
+            } else if count > 0 {
+                new_value = base + ceil_div_i128(new_value - base, step) * step;
+                count -= 1;
+            }
+        }
+        new_value += step * count;
+        if !current_mismatch {
+            new_value = base + round_div_i128(new_value - base, step) * step;
+        }
+        if new_value < spec.min {
+            new_value = base + ceil_div_i128(spec.min - base, step) * step;
+        }
+        if new_value > spec.max {
+            new_value = aligned_max;
+        }
+        if !current_was_invalid
+            && ((count < 0 && current < new_value) || (count > 0 && current > new_value))
+        {
+            return Ok(None);
+        }
+        Ok(Some(temporal_serialize(kind, new_value, Some(step))))
+    }
+
+    /// Applies Stepping for number/date/time types. `from_layout` is the
+    /// keyboard-arrow path where `step="any"` falls back to the default step.
+    pub fn step_input_value(&mut self, n: i64, from_layout: bool) -> Result<bool, StepError> {
+        let old_value = self.input_value.clone();
+        let old_bad = self.bad_input;
+        let result = match self.input_kind() {
+            InputKind::Number => self.number_step_apply(n, from_layout),
+            InputKind::Temporal(kind) => self.temporal_step_apply(kind, n),
+            InputKind::Range | InputKind::Other => return Err(StepError::NotSteppable),
+        };
+        if let Some(value) = result? {
+            self.assign_value(value);
+        }
+        Ok(self.input_value != old_value || (old_bad && !self.bad_input))
+    }
+
+    /// User-typed character for `<input type=number>`.
+    pub fn number_insert_char(&mut self, ch: char) -> bool {
+        let mut raw = self.input_value.clone();
+        let normalized = if ch == ',' { '.' } else { ch };
+        if normalized.is_ascii_digit() {
+            if raw == "+" {
+                raw.clear();
+            }
+            raw.push(normalized);
+        } else if normalized == '-' {
+            if raw.ends_with('e') || raw.ends_with('E') {
+                raw.push('-');
+            } else if raw.is_empty() {
+                raw.push('-');
+            } else {
+                return false;
+            }
+        } else if normalized == '+' {
+            if raw.is_empty() {
+                raw.push('+');
+            } else if raw.ends_with('e') || raw.ends_with('E') {
+                raw.push('+');
+            } else {
+                return false;
+            }
+        } else if normalized == 'e' || normalized == 'E' {
+            if raw.contains('e') || raw.contains('E') {
+                return false;
+            }
+            raw.push(normalized);
+        } else if normalized == '.' {
+            if raw.is_empty() || raw == "-" || raw.contains('.') || raw.contains('e') || raw.contains('E') {
+                return false;
+            }
+            raw.push('.');
+        } else {
+            return false;
+        }
+        self.input_value = raw;
+        self.bad_input = !self.input_value.is_empty()
+            && parse_valid_number(&self.input_value).is_none();
+        self.dirty_value = true;
+        self.user_edited = true;
+        self.selection = None;
+        true
+    }
+
+    /// Backspace in `<input type=number>`.
+    pub fn number_backspace(&mut self) -> bool {
+        if self.input_value.is_empty() {
+            return false;
+        }
+        let mut raw = self.input_value.clone();
+        raw.pop();
+        self.input_value = raw;
+        self.bad_input = !self.input_value.is_empty()
+            && parse_valid_number(&self.input_value).is_none();
+        self.dirty_value = true;
+        self.user_edited = true;
+        self.selection = None;
+        true
+    }
+
+    fn temporal_has_seconds(&self, kind: TemporalKind) -> bool {
+        match kind {
+            TemporalKind::Time | TemporalKind::DateTimeLocal => {
+                let parsed_has = match kind {
+                    TemporalKind::Time => {
+                        parse_time_parts(&self.input_value).is_some_and(|t| t.has_second)
+                    }
+                    _ => parse_datetime_local_parts(&self.input_value)
+                        .is_some_and(|(_, _, _, t)| t.has_second),
+                };
+                if parsed_has || self.segment_fields[F_SECOND] != SEGMENT_NONE {
+                    return true;
+                }
+                let step = self.temporal_step_spec(kind).step.unwrap_or(60_000);
+                step % i128::from(MS_PER_MINUTE) != 0
+            }
+            _ => false,
+        }
+    }
+
+    pub fn temporal_segment_count(&self) -> usize {
+        match self.temporal_type() {
+            Some(TemporalKind::Date) => 3,
+            Some(TemporalKind::Time) => {
+                if self.temporal_has_seconds(TemporalKind::Time) {
+                    3
+                } else {
+                    2
+                }
+            }
+            Some(TemporalKind::DateTimeLocal) => {
+                if self.temporal_has_seconds(TemporalKind::DateTimeLocal) {
+                    6
+                } else {
+                    5
+                }
+            }
+            Some(TemporalKind::Month) => 2,
+            Some(TemporalKind::Week) => 2,
+            _ => 0,
+        }
+    }
+
+    fn temporal_field_at(&self, kind: TemporalKind, index: usize) -> Option<usize> {
+        segment_field(kind, index, self.temporal_has_seconds(kind))
+    }
+
+    fn temporal_fields_from_value(&self, kind: TemporalKind) -> Option<[u32; 8]> {
+        let mut fields = [SEGMENT_NONE; 8];
+        match kind {
+            TemporalKind::Date => {
+                let (y, m, d) = parse_date_string(&self.input_value)?;
+                fields[F_YEAR] = y as u32;
+                fields[F_MONTH] = m as u32;
+                fields[F_DAY] = d as u32;
+            }
+            TemporalKind::Time => {
+                let t = parse_time_parts(&self.input_value)?;
+                fields[F_HOUR] = t.hour;
+                fields[F_MINUTE] = t.minute;
+                if t.has_second {
+                    fields[F_SECOND] = t.second;
+                }
+                if t.has_ms {
+                    fields[F_MS] = t.ms;
+                }
+            }
+            TemporalKind::DateTimeLocal => {
+                let (y, m, d, t) = parse_datetime_local_parts(&self.input_value)?;
+                fields[F_YEAR] = y as u32;
+                fields[F_MONTH] = m as u32;
+                fields[F_DAY] = d as u32;
+                fields[F_HOUR] = t.hour;
+                fields[F_MINUTE] = t.minute;
+                if t.has_second {
+                    fields[F_SECOND] = t.second;
+                }
+                if t.has_ms {
+                    fields[F_MS] = t.ms;
+                }
+            }
+            TemporalKind::Month => {
+                let (y, m) = parse_month_string(&self.input_value)?;
+                fields[F_YEAR] = y as u32;
+                fields[F_MONTH] = m as u32;
+            }
+            TemporalKind::Week => {
+                let (y, w) = parse_week_string(&self.input_value)?;
+                fields[F_YEAR] = y as u32;
+                fields[F_WEEK] = w as u32;
+            }
+        }
+        Some(fields)
+    }
+
+    fn temporal_ensure_fields(&mut self, kind: TemporalKind) -> bool {
+        if let Some(fields) = self.temporal_fields_from_value(kind) {
+            self.segment_fields = fields;
+        }
+        self.segment_fields.iter().any(|&v| v != SEGMENT_NONE)
+    }
+
+    fn temporal_string_from_fields(
+        &self,
+        kind: TemporalKind,
+        fields: [u32; 8],
+    ) -> Option<String> {
+        let get = |idx: usize| -> Option<u32> {
+            let v = fields[idx];
+            (v != SEGMENT_NONE).then_some(v)
+        };
+        match kind {
+            TemporalKind::Date => {
+                let y = get(F_YEAR)? as i64;
+                let m = get(F_MONTH)? as i64;
+                let d = get(F_DAY)? as i64;
+                if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1..=275_760).contains(&y) {
+                    return None;
+                }
+                let s = format!("{y:04}-{m:02}-{d:02}");
+                parse_date_string(&s).map(|_| s)
+            }
+            TemporalKind::Time => {
+                let h = get(F_HOUR)?;
+                let mi = get(F_MINUTE)?;
+                if h > 23 || mi > 59 {
+                    return None;
+                }
+                let sec = get(F_SECOND);
+                let frac = get(F_MS);
+                if sec.is_none() && frac.is_some() {
+                    return None;
+                }
+                let s = if let Some(ms) = frac {
+                    let sec = sec.unwrap_or(0);
+                    if sec > 59 || ms > 999 {
+                        return None;
+                    }
+                    format!("{h:02}:{mi:02}:{sec:02}.{ms:03}")
+                } else if let Some(sec) = sec {
+                    if sec > 59 {
+                        return None;
+                    }
+                    format!("{h:02}:{mi:02}:{sec:02}")
+                } else {
+                    format!("{h:02}:{mi:02}")
+                };
+                parse_time_parts(&s).map(|_| s)
+            }
+            TemporalKind::DateTimeLocal => {
+                let y = get(F_YEAR)? as i64;
+                let m = get(F_MONTH)? as i64;
+                let d = get(F_DAY)? as i64;
+                let h = get(F_HOUR)?;
+                let mi = get(F_MINUTE)?;
+                if h > 23
+                    || mi > 59
+                    || !(1..=12).contains(&m)
+                    || !(1..=31).contains(&d)
+                    || !(1..=275_760).contains(&y)
+                {
+                    return None;
+                }
+                let sec = get(F_SECOND).unwrap_or(0);
+                let ms = get(F_MS).unwrap_or(0);
+                if sec > 59 || ms > 999 {
+                    return None;
+                }
+                let raw = if get(F_MS).is_some() {
+                    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{sec:02}.{ms:03}")
+                } else if get(F_SECOND).is_some() {
+                    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{sec:02}")
+                } else {
+                    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}")
+                };
+                let normalized = sanitize_datetime_local_string(&raw);
+                if normalized.is_empty() {
+                    None
+                } else {
+                    Some(normalized)
+                }
+            }
+            TemporalKind::Month => {
+                let y = get(F_YEAR)? as i64;
+                let m = get(F_MONTH)? as i64;
+                if !(1..=12).contains(&m) || !(1..=275_760).contains(&y) {
+                    return None;
+                }
+                let s = format!("{y:04}-{m:02}");
+                parse_month_string(&s).map(|_| s)
+            }
+            TemporalKind::Week => {
+                let y = get(F_YEAR)? as i64;
+                let w = get(F_WEEK)? as i64;
+                if !(1..=53).contains(&w) || !(1..=275_760).contains(&y) {
+                    return None;
+                }
+                let s = format!("{y:04}-W{w:02}");
+                parse_week_string(&s).map(|_| s)
+            }
+        }
+    }
+
+    fn temporal_commit(&mut self, kind: TemporalKind, old_value: &str) -> SegmentOutcome {
+        let old_bad = self.bad_input;
+        let resolved = self.temporal_string_from_fields(kind, self.segment_fields);
+        match resolved {
+            Some(s) => {
+                self.input_value = s;
+                self.bad_input = false;
+            }
+            None => {
+                self.input_value.clear();
+                self.bad_input = true;
+            }
+        }
+        if self.input_value != old_value {
+            self.selection = None;
+            SegmentOutcome::ValueChanged
+        } else if self.bad_input != old_bad {
+            SegmentOutcome::StateOnly
+        } else {
+            SegmentOutcome::Unchanged
+        }
+    }
+
+    pub fn temporal_segment_step(&mut self, up: bool) -> SegmentOutcome {
+        let Some(kind) = self.temporal_type() else {
+            return SegmentOutcome::Unchanged;
+        };
+        let old_value = self.input_value.clone();
+        let any = self.temporal_ensure_fields(kind);
+        if !any {
+            self.bad_input = true;
+            return SegmentOutcome::StateOnly;
+        }
+        let count = self.temporal_segment_count().max(1);
+        let seg = (self.input_segment as usize).min(count - 1);
+        self.input_segment = seg as u8;
+        let Some(field) = self.temporal_field_at(kind, seg) else {
+            return SegmentOutcome::Unchanged;
+        };
+        let current = self.segment_fields[field];
+        let next_value = if current == SEGMENT_NONE {
+            if up {
+                segment_min_value(field)
+            } else {
+                segment_max_value(field)
+            }
+        } else {
+            let v = current;
+            match field {
+                F_YEAR => {
+                    if up {
+                        if v >= 275_760 { 1 } else { v + 1 }
+                    } else if v <= 1 {
+                        275_760
+                    } else {
+                        v - 1
+                    }
+                }
+                F_MONTH => {
+                    if up {
+                        if v >= 12 { 1 } else { v + 1 }
+                    } else if v <= 1 {
+                        12
+                    } else {
+                        v - 1
+                    }
+                }
+                F_DAY => {
+                    if up {
+                        if v >= 31 { 1 } else { v + 1 }
+                    } else if v <= 1 {
+                        31
+                    } else {
+                        v - 1
+                    }
+                }
+                F_HOUR => {
+                    if up {
+                        if v >= 23 { 0 } else { v + 1 }
+                    } else if v == 0 {
+                        23
+                    } else {
+                        v - 1
+                    }
+                }
+                F_MINUTE | F_SECOND => {
+                    if up {
+                        if v >= 59 { 0 } else { v + 1 }
+                    } else if v == 0 {
+                        59
+                    } else {
+                        v - 1
+                    }
+                }
+                F_WEEK => {
+                    if up {
+                        if v >= 53 { 1 } else { v + 1 }
+                    } else if v <= 1 {
+                        0
+                    } else {
+                        v - 1
+                    }
+                }
+                _ => v,
+            }
+        };
+        self.segment_fields[field] = next_value;
+        self.input_buffer.clear();
+        let outcome = self.temporal_commit(kind, &old_value);
+        if outcome == SegmentOutcome::ValueChanged {
+            self.dirty_value = true;
+            self.user_edited = true;
+        }
+        outcome
+    }
+
+    pub fn temporal_segment_move(&mut self, right: bool) -> bool {
+        if self.temporal_type().is_none() {
+            return false;
+        }
+        let count = self.temporal_segment_count().max(1);
+        let cur = (self.input_segment as usize).min(count - 1);
+        let next = if right {
+            (cur + 1).min(count - 1)
+        } else {
+            cur.saturating_sub(1)
+        };
+        self.input_segment = next as u8;
+        self.input_buffer.clear();
+        true
+    }
+
+    pub fn temporal_segment_clear(&mut self) -> SegmentOutcome {
+        let Some(kind) = self.temporal_type() else {
+            return SegmentOutcome::Unchanged;
+        };
+        let old_value = self.input_value.clone();
+        let old_bad = self.bad_input;
+        let any = self.temporal_ensure_fields(kind);
+        if !any {
+            self.bad_input = true;
+            return if old_bad != self.bad_input {
+                SegmentOutcome::StateOnly
+            } else {
+                SegmentOutcome::Unchanged
+            };
+        }
+        let count = self.temporal_segment_count().max(1);
+        let seg = (self.input_segment as usize).min(count - 1);
+        self.input_segment = seg as u8;
+        let Some(field) = self.temporal_field_at(kind, seg) else {
+            return SegmentOutcome::Unchanged;
+        };
+        self.segment_fields[field] = SEGMENT_NONE;
+        self.input_buffer.clear();
+        let outcome = self.temporal_commit(kind, &old_value);
+        if outcome == SegmentOutcome::ValueChanged {
+            self.dirty_value = true;
+            self.user_edited = true;
+        }
+        outcome
+    }
+
+    pub fn temporal_segment_input(&mut self, digit: char) -> SegmentOutcome {
+        let Some(kind) = self.temporal_type() else {
+            return SegmentOutcome::Unchanged;
+        };
+        let Some(d) = digit.to_digit(10) else {
+            return SegmentOutcome::Unchanged;
+        };
+        let old_value = self.input_value.clone();
+        let _ = self.temporal_ensure_fields(kind);
+        let count = self.temporal_segment_count().max(1);
+        let seg = (self.input_segment as usize).min(count - 1);
+        self.input_segment = seg as u8;
+        let Some(field) = self.temporal_field_at(kind, seg) else {
+            return SegmentOutcome::Unchanged;
+        };
+        let max = u64::from(segment_max_value(field));
+        let max_digits = if field == F_YEAR { 6 } else { 2 };
+        let mut buf = std::mem::take(&mut self.input_buffer);
+        let candidate = if buf.is_empty() {
+            u64::from(d)
+        } else {
+            buf.parse::<u64>().unwrap_or(0) * 10 + u64::from(d)
+        };
+        if candidate <= max && buf.len() < max_digits {
+            buf.push(char::from_digit(d, 10).unwrap_or('0'));
+            self.segment_fields[field] = candidate as u32;
+            let auto = if field == F_YEAR {
+                buf.len() >= max_digits
+            } else {
+                buf.len() >= 2 || candidate * 10 > max
+            };
+            if auto {
+                buf.clear();
+                let next = if seg + 1 < count { seg + 1 } else { seg };
+                self.input_segment = next as u8;
+            }
+            self.input_buffer = buf;
+        } else if !buf.is_empty() {
+            buf.clear();
+            let next = if seg + 1 < count { seg + 1 } else { seg };
+            self.input_segment = next as u8;
+            self.input_buffer = String::new();
+            return self.temporal_segment_input(digit);
+        } else {
+            self.input_buffer = buf;
+            return SegmentOutcome::Unchanged;
+        }
+        let outcome = self.temporal_commit(kind, &old_value);
+        if outcome == SegmentOutcome::ValueChanged {
+            self.dirty_value = true;
+            self.user_edited = true;
+        }
+        outcome
+    }
+
     pub fn is_text_control(&self) -> bool {
         self.tag_name == "textarea"
             || (self.tag_name == "input"
@@ -407,6 +2267,7 @@ impl ElementData {
     pub fn assign_value(&mut self, value: String) {
         self.dirty_value = true;
         self.user_edited = false;
+        self.clear_edit_state();
         if value != self.input_value {
             self.input_value = value;
             self.selection = None;
@@ -626,5 +2487,79 @@ mod tests {
         assert_eq!(sh.format(sh.sanitize(0.99)), "0.5");
         assert_eq!(sh.format(sh.sanitize(1.0)), "1.5");
         assert_eq!(sh.format(sh.sanitize(1.01)), "1.5");
+    }
+
+    #[test]
+    fn number_formatter_and_parser_match_chrome_measurements() {
+        // Chrome 159: input-number-datetime/probe_values.py, probe_edge.py.
+        assert_eq!(sanitize_number_value("5"), "5");
+        assert_eq!(sanitize_number_value(" 5"), "");
+        assert_eq!(sanitize_number_value("+5"), "");
+        assert_eq!(sanitize_number_value("5."), "");
+        assert_eq!(sanitize_number_value("5.e1"), "5.e1");
+        assert_eq!(sanitize_number_value("1e3"), "1e3");
+        assert_eq!(sanitize_number_value("-0"), "-0");
+        assert_eq!(sanitize_number_value("1e999"), "");
+        assert_eq!(sanitize_number_value("1e-999"), "1e-999");
+        assert_eq!(sanitize_number_value(".5"), ".5");
+        assert_eq!(sanitize_number_value("0x10"), "");
+        assert_eq!(sanitize_number_value("Infinity"), "");
+        assert!(parse_valid_number("-0").is_some());
+        assert!(!parse_valid_number("-0").unwrap().is_sign_negative());
+        assert_eq!(format_js_number(1e21), "1e+21");
+        assert_eq!(format_js_number(1e-7), "1e-7");
+        assert_eq!(format_js_number(0.000001), "0.000001");
+        assert_eq!(format_js_number(1e20), "100000000000000000000");
+        assert_eq!(format_js_number(0.30000000000000004), "0.30000000000000004");
+        assert_eq!(format_js_number(-0.0), "0");
+    }
+
+    #[test]
+    fn number_and_temporal_stepping_and_sanitization() {
+        let mut doc = parse_html(
+            r#"
+            <input id="n" type="number" min="0" max="10" step="3" value="10">
+            <input id="d" type="date" value="2024-01-15">
+            <input id="t" type="time" step="0.5" value="10:00:00.5">
+            <input id="dt" type="datetime-local" value="2024-01-15 10:00:00.500">
+            <input id="m" type="month" value="2024-12">
+            <input id="w" type="week" value="2024-W01">
+            <input id="bad" type="date" value="2024-1-5">
+            "#,
+        );
+        let nid = doc.get_element_by_id("n").unwrap();
+        assert_eq!(doc.as_element(nid).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element(nid).unwrap().input_value, "9");
+        doc.as_element_mut(nid).unwrap().assign_value("10".to_owned());
+        assert_eq!(doc.as_element(nid).unwrap().input_value, "10");
+        assert_eq!(doc.as_element(nid).unwrap().step_input_value(2, false), Ok(false));
+        assert_eq!(doc.as_element(nid).unwrap().input_value, "10");
+
+        let did = doc.get_element_by_id("d").unwrap();
+        assert_eq!(doc.as_element(did).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element(did).unwrap().input_value, "2024-01-16");
+        assert_eq!(doc.as_element(did).unwrap().value_as_number(), 1705363200000.0);
+
+        let tid = doc.get_element_by_id("t").unwrap();
+        assert_eq!(doc.as_element(tid).unwrap().input_value, "10:00:00.5");
+        assert_eq!(doc.as_element(tid).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element(tid).unwrap().input_value, "10:00:01.000");
+        assert_eq!(doc.as_element(tid).unwrap().value_as_number(), 36001000.0);
+
+        let dtid = doc.get_element_by_id("dt").unwrap();
+        assert_eq!(doc.as_element(dtid).unwrap().input_value, "2024-01-15T10:00:00.5");
+
+        let mid = doc.get_element_by_id("m").unwrap();
+        assert_eq!(doc.as_element(mid).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element(mid).unwrap().input_value, "2025-01");
+        assert_eq!(doc.as_element(mid).unwrap().value_as_number(), 660.0);
+
+        let wid = doc.get_element_by_id("w").unwrap();
+        assert_eq!(doc.as_element(wid).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element(wid).unwrap().input_value, "2024-W02");
+        assert_eq!(doc.as_element(wid).unwrap().value_as_number(), 1704672000000.0);
+
+        let bad = doc.get_element_by_id("bad").unwrap();
+        assert_eq!(doc.as_element(bad).unwrap().input_value, "");
     }
 }

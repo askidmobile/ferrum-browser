@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### Значения, IDL и валидация `<input type=number>` и дата/время типов
+
+- `crates/ferrum_html/src/control.rs`: санитайзеры значений `number`, `date`, `time`, `datetime-local`, `month`, `week` (включая нормализацию `datetime-local` и границы HTML-диапазонов), `value_as_number`/`value_as_date_ms` и обратные сеттеры, `numeric_bounds`, `numeric_step_mismatch`, Stepping по алгоритму HTML/Chrome (Decimal-подобное округление, привязка к `step base`, `min`/`max`, `step="any"`, обработка пустого значения и граничных случаев), сегментный ввод/стрелки для временных типов (порядок сегментов Chrome ru-RU: день, месяц, год; месяц, год; неделя, год; час, минута, секунда), `format_js_number` и `number_insert_char`/`number_backspace`.
+- `crates/ferrum_html/src/dom.rs`, `crates/ferrum_html/src/forms.rs`, `crates/ferrum_js/src/validity.rs`: санитайзер применяется при парсинге/смене `type`/установке `value` и сбросе формы; добавлены `badInput` (буфер пользовательского ввода) и флаги `rangeUnderflow`/`rangeOverflow`/`stepMismatch`/`badInput` для `number` и временных типов, `typeMismatch` для невалидных значений; `required` учитывает частичный ввод как у Chrome.
+- `crates/ferrum_js/src/web_apis.rs`: `valueAsDate` и `valueAsNumber` (get/set, ошибки `TypeError`/`InvalidStateError` с сообщениями Chrome), `stepUp`/`stepDown` перенесены с `Element.prototype` на `HTMLInputElement.prototype`; `stepUp`/`stepDown` работают для `number`/`range`/`date`/`time`/`datetime-local`/`month`/`week`, для остальных типов и `step="any"` бросают `InvalidStateError`.
+- `src/tab/input.rs`: стрелки ↑/↓ меняют значение `number` (события `input` и `change`, `step="any"` использует шаг по умолчанию), ввод символов фильтруется и выставляет `badInput`; для дата/время типов стрелки ←/→ переключают сегмент, ↑/↓ меняют сегмент с переносом/валидацией Chrome, цифры и Backspace/Delete редактируют активный сегмент.
+- Тесты: unit-тесты в `crates/ferrum_html/src/control.rs`; интеграционные `tests/input_number_datetime.rs` (санитайзеры, `valueAsDate`/`valueAsNumber`, `stepUp`/`stepDown`, `validity`, клавиатура и события) — ожидания сняты с Chrome 159 (пробники в `target/agent-tools/chrome-compare/input-number-datetime/`).
+- Не входит в изменения: spin-кнопки `number` и календарные/временные popup-пикеры; локализованное отображение дат/времени (сегменты следуют порядку Chrome ru-RU).
+- Прогон: (заполнит координатор)
+
 ### Стабильность: доставка `selectionchange` и тест кэша processed-ресурсов
 
 - `crates/ferrum_js/src/vm.rs`: `deliver_selectionchange` выходит до дренажа микрозадач, если очередь `selectionchange` пуста; тик без задач `selectionchange` больше не расходует дополнительный срез микрозадач, а при наличии задачи микрозадачи по-прежнему выполняются до события. Регрессионные unit-тесты в `crates/ferrum_js/src/vm/checkpoints.rs`: длинная цепочка микрозадач отдаёт управление по одной работе за тик без задач `selectionchange`, а с задачей событие приходит после микрозадач.

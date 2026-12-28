@@ -376,6 +376,12 @@ impl Tab {
         }
         let was_empty = el.input_value.is_empty();
         el.replace_range(range, &text);
+        if matches!(
+            el.input_kind(),
+            ferrum_html::InputKind::Number | ferrum_html::InputKind::Temporal(_)
+        ) {
+            el.sanitize_after_paste();
+        }
         let placeholder_toggled =
             was_empty != el.input_value.is_empty() && el.get_attr("placeholder").is_some();
         el.user_edited = true;
@@ -427,6 +433,86 @@ impl Tab {
         let Some(id) = self.interaction.focused else {
             return false;
         };
+        if let Some(kind) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.doc.as_element(id))
+            .map(|el| el.input_kind())
+        {
+            match kind {
+                ferrum_html::InputKind::Number => {
+                    if let Some(js) = &mut self.js {
+                        if js
+                            .doc
+                            .as_element(id)
+                            .is_some_and(|el| !el.can_edit())
+                        {
+                            return true;
+                        }
+                        let accepted = js
+                            .doc
+                            .as_element_mut(id)
+                            .is_some_and(|el| el.number_insert_char(ch));
+                        if accepted {
+                            js.doc.mark_tree_mutated(id);
+                            self.edited_field = Some(id);
+                            let text = ch.to_string();
+                            self.frames.with_children(js, |js| {
+                                dispatch_dom_event(
+                                    js,
+                                    Some(id),
+                                    DomEventInit {
+                                        event_type: "input".into(),
+                                        input_type: "insertText".into(),
+                                        data: Some(text),
+                                        bubbles: true,
+                                        cancelable: false,
+                                        ..Default::default()
+                                    },
+                                );
+                            });
+                            self.sync_input();
+                            self.needs_repaint = true;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                ferrum_html::InputKind::Temporal(_) => {
+                    if let Some(js) = &mut self.js {
+                        if js
+                            .doc
+                            .as_element(id)
+                            .is_some_and(|el| !el.can_edit())
+                        {
+                            return true;
+                        }
+                        let outcome = js.doc.as_element_mut(id).map_or(
+                            ferrum_html::SegmentOutcome::Unchanged,
+                            |el| el.temporal_segment_input(ch),
+                        );
+                        match outcome {
+                            ferrum_html::SegmentOutcome::ValueChanged => {
+                                js.doc.mark_tree_mutated(id);
+                                self.frames.with_children(js, |js| {
+                                    ferrum_js::forms::changed(js, id);
+                                });
+                                self.sync_input();
+                                self.needs_repaint = true;
+                            }
+                            ferrum_html::SegmentOutcome::StateOnly => {
+                                js.doc.mark_tree_mutated(id);
+                                self.sync_input();
+                            }
+                            ferrum_html::SegmentOutcome::Unchanged => {}
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
         if let Some(host) = self
             .js
             .as_ref()
@@ -952,6 +1038,109 @@ impl Tab {
                     move_focus(js, None, &mut self.edited_field);
                 });
                 self.sync_input();
+                return true;
+            }
+            if matches!(el.input_kind(), ferrum_html::InputKind::Number)
+                && matches!(key, Key::Up | Key::Down | Key::Backspace | Key::Delete)
+            {
+                if !el.can_edit() {
+                    return true;
+                }
+                match key {
+                    Key::Up | Key::Down => {
+                        let delta = if key == Key::Up { 1 } else { -1 };
+                        let changed = el.step_input_value(delta, true).unwrap_or(false);
+                        if changed {
+                            js.doc.mark_tree_mutated(id);
+                            self.frames.with_children(js, |js| {
+                                ferrum_js::forms::changed(js, id);
+                            });
+                            self.sync_input();
+                            self.bump_paint_epoch();
+                            self.needs_repaint = true;
+                        }
+                    }
+                    Key::Backspace => {
+                        if el.number_backspace() {
+                            js.doc.mark_tree_mutated(id);
+                            self.edited_field = Some(id);
+                            self.frames.with_children(js, |js| {
+                                dispatch_dom_event(
+                                    js,
+                                    Some(id),
+                                    DomEventInit {
+                                        event_type: "input".into(),
+                                        input_type: "deleteContentBackward".into(),
+                                        bubbles: true,
+                                        cancelable: false,
+                                        ..Default::default()
+                                    },
+                                );
+                            });
+                            self.sync_input();
+                            self.needs_repaint = true;
+                        }
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+            if matches!(
+                el.input_kind(),
+                ferrum_html::InputKind::Temporal(_)
+            ) && matches!(
+                key,
+                Key::Up | Key::Down | Key::Left | Key::Right | Key::Backspace | Key::Delete
+            ) {
+                if !el.can_edit() {
+                    return true;
+                }
+                match key {
+                    Key::Left | Key::Right => {
+                        el.temporal_segment_move(key == Key::Right);
+                    }
+                    Key::Up | Key::Down => {
+                        let outcome = el.temporal_segment_step(key == Key::Up);
+                        match outcome {
+                            ferrum_html::SegmentOutcome::ValueChanged => {
+                                js.doc.mark_tree_mutated(id);
+                                self.frames.with_children(js, |js| {
+                                    ferrum_js::forms::changed(js, id);
+                                });
+                                self.sync_input();
+                                self.bump_paint_epoch();
+                                self.needs_repaint = true;
+                            }
+                            ferrum_html::SegmentOutcome::StateOnly => {
+                                js.doc.mark_tree_mutated(id);
+                                self.sync_input();
+                                self.needs_repaint = true;
+                            }
+                            ferrum_html::SegmentOutcome::Unchanged => {}
+                        }
+                    }
+                    Key::Backspace | Key::Delete => {
+                        let outcome = el.temporal_segment_clear();
+                        match outcome {
+                            ferrum_html::SegmentOutcome::ValueChanged => {
+                                js.doc.mark_tree_mutated(id);
+                                self.frames.with_children(js, |js| {
+                                    ferrum_js::forms::changed(js, id);
+                                });
+                                self.sync_input();
+                                self.bump_paint_epoch();
+                                self.needs_repaint = true;
+                            }
+                            ferrum_html::SegmentOutcome::StateOnly => {
+                                js.doc.mark_tree_mutated(id);
+                                self.sync_input();
+                                self.needs_repaint = true;
+                            }
+                            ferrum_html::SegmentOutcome::Unchanged => {}
+                        }
+                    }
+                    _ => {}
+                }
                 return true;
             }
             if el.is_text_control() {

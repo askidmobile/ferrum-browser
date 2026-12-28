@@ -138,6 +138,13 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
         "submit" | "image" | "button" | "reset" | "hidden" | "color" | "range" => false,
         _ => required && text.is_empty(),
     };
+    if matches!(
+        kind.as_str(),
+        "number" | "date" | "time" | "datetime-local" | "month" | "week"
+    ) && e.bad_input
+    {
+        flags[8] = true;
+    }
     if !text.is_empty() {
         let multiple = has("multiple") && kind == "email";
         flags[1] = match kind.as_str() {
@@ -167,7 +174,7 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
             flags[3] = limit("maxlength").is_some_and(|n| len > n);
             flags[4] = limit("minlength").is_some_and(|n| len < n);
         }
-        if matches!(kind.as_str(), "number" | "range") {
+        if kind == "range" {
             let numeric = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite());
             let attr = |name| e.get_attr(name).and_then(numeric);
             if let Some(n) = numeric(&text) {
@@ -186,6 +193,19 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
                 }
             } else {
                 flags[8] = true;
+            }
+        } else if matches!(
+            kind.as_str(),
+            "number" | "date" | "time" | "datetime-local" | "month" | "week"
+        ) {
+            if let Some(n) = e.parse_numeric_value(&text) {
+                if let Some((min, max)) = e.numeric_bounds() {
+                    flags[5] = n < min;
+                    flags[6] = n > max;
+                }
+                flags[7] = e.numeric_step_mismatch(n);
+            } else {
+                flags[1] = true;
             }
         }
     }

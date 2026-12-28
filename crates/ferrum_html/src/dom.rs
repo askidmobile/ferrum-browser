@@ -372,6 +372,12 @@ pub struct ElementFields {
     pub input_value: String,
     pub dirty_value: bool,
     pub user_edited: bool,
+    /// True while the user's edit buffer is not a valid value for a typed input.
+    pub bad_input: bool,
+    /// Active keyboard segment and digit buffer for temporal inputs.
+    pub input_segment: u8,
+    pub input_buffer: String,
+    pub segment_fields: [u32; 8],
     pub custom_validity: String,
     /// Anchor and active end in UTF-8 bytes. DOM accessors convert UTF-16 offsets.
     pub selection: Option<(usize, usize)>,
@@ -551,6 +557,10 @@ impl ElementData {
             input_value: String::new(),
             dirty_value: false,
             user_edited: false,
+            bad_input: false,
+            input_segment: 0,
+            input_buffer: String::new(),
+            segment_fields: [u32::MAX; 8],
             custom_validity: String::new(),
             selection: None,
             checked: false,
@@ -590,6 +600,10 @@ impl ElementData {
             input_value: String::new(),
             dirty_value: false,
             user_edited: false,
+            bad_input: false,
+            input_segment: 0,
+            input_buffer: String::new(),
+            segment_fields: [u32::MAX; 8],
             custom_validity: String::new(),
             selection: None,
             checked: false,
@@ -738,6 +752,9 @@ impl ElementData {
             fields.selected = fields.default_selected;
         }
         self.sanitize_range_value();
+        if update_form_defaults {
+            self.sanitize_typed_value();
+        }
     }
 
     fn for_clone(&self) -> Self {
@@ -746,12 +763,18 @@ impl ElementData {
         // custom validity or the source document's mutation counter.
         if self.attribute_generation != 0 || self.user_edited
             || self.selection.is_some() || !self.custom_validity.is_empty()
+            || self.bad_input || self.input_segment != 0 || !self.input_buffer.is_empty()
+            || self.segment_fields != [u32::MAX; 8]
         {
             let fields = Arc::make_mut(&mut copy.0);
             fields.attribute_generation = 0;
             fields.user_edited = false;
             fields.selection = None;
             fields.custom_validity.clear();
+            fields.bad_input = false;
+            fields.input_segment = 0;
+            fields.input_buffer.clear();
+            fields.segment_fields = [u32::MAX; 8];
         }
         copy
     }
@@ -2729,8 +2752,9 @@ impl Document {
                 el.attributes.push((canonical.as_ref().to_owned(), value.to_owned()));
             }
             el.attribute_generation = change;
-            let update_val =
-                canonical.eq_ignore_ascii_case("value") || canonical.eq_ignore_ascii_case("checked");
+            let update_val = canonical.eq_ignore_ascii_case("value")
+                || canonical.eq_ignore_ascii_case("checked")
+                || canonical.eq_ignore_ascii_case("type");
             el.sync_fast_fields(update_val);
         }
         self.reset_canvas_attribute(node, &canonical);
@@ -2913,7 +2937,9 @@ impl Document {
             }
             el.attribute_generation = change;
             let update_val = ns.is_none()
-                && (local.eq_ignore_ascii_case("value") || local.eq_ignore_ascii_case("checked"));
+                && (local.eq_ignore_ascii_case("value")
+                    || local.eq_ignore_ascii_case("checked")
+                    || local.eq_ignore_ascii_case("type"));
             el.sync_fast_fields(update_val);
         }
         if ns.is_none() {

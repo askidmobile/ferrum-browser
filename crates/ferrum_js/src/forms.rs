@@ -207,6 +207,9 @@ pub fn value(doc: &Document, id: NodeId) -> String {
         }),
         "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
         "range" => e.range_value_string(),
+        "number" | "date" | "time" | "datetime-local" | "month" | "week" if e.bad_input => {
+            String::new()
+        }
         _ => e.input_value.clone(),
     }
 }
@@ -580,7 +583,8 @@ fn reset(rt: &mut JsRuntime, form: NodeId) {
             e.selection = None;
             e.checked = e.default_checked;
             e.dirty_checked = false;
-            e.sanitize_range_value();
+            e.clear_edit_state();
+            e.sanitize_input_value();
         }
         for opt in opts {
             if let Some(e) = rt.doc.as_element_mut(opt) {
