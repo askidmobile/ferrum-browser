@@ -152,13 +152,13 @@ impl Page {
 #[test]
 fn slotted_content_activates_shadow_anchor_and_shows_pointer_cursor() {
     let mut p = Page::new(
-        r#"<!doctype html><body style="margin:0">
+        r##"<!doctype html><body style="margin:0">
         <my-link><span id="go">Go</span></my-link>
         <script>
           var host = document.querySelector('my-link');
           var sr = host.attachShadow({ mode: 'open' });
           sr.innerHTML = '<a href="#done">x<slot></slot></a>';
-        </script></body>"#,
+        </script></body>"##,
     );
     let (x, y) = p.node_center("go");
     p.move_to(x, y);
@@ -452,13 +452,13 @@ fn slotted_content_navigates_shadow_fragment_link() {
         common::response(
             "200 OK",
             "Content-Type: text/html; charset=utf-8\r\n",
-            r#"<!doctype html><title>Frag</title><link rel="icon" href="data:,"><body style="margin:0">
+            r##"<!doctype html><title>Frag</title><link rel="icon" href="data:,"><body style="margin:0">
             <my-link><span id="go">Go</span></my-link>
             <div style="height:800px"></div><div id="done" style="height:80px">Done</div>
             <script>
               var sr = document.querySelector('my-link').attachShadow({ mode: 'open' });
               sr.innerHTML = '<a href="#done">x<slot></slot></a>';
-            </script></body>"#,
+            </script></body>"##,
         )
     });
     let mut p = Page::open(&format!("{base}/page"));

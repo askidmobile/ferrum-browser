@@ -916,14 +916,14 @@ mod tests {
         );
         eval(
             &mut rt,
-            r#"
+            r##"
             var mc = document.getElementById('mc'), sr = mc.attachShadow({ mode: 'open' });
             sr.innerHTML = '<label><input type="checkbox" id="cb"><slot></slot></label>';
             var lk = document.getElementById('lk'), lsr = lk.attachShadow({ mode: 'open' });
             lsr.innerHTML = '<a id="la" href="#done">x<slot></slot></a>';
             var mc2 = document.getElementById('mc2'), sr2 = mc2.attachShadow({ mode: 'open' });
             sr2.innerHTML = '<label><input type="checkbox" id="cb2"><slot></slot></label>';
-            "#,
+            "##,
         );
         let accept = rt.doc.get_element_by_id("accept").unwrap();
         assert!(!click(&mut rt, accept, DomEventInit::default()));
@@ -959,14 +959,14 @@ mod tests {
     #[test]
     fn disabled_state_respects_enableable_tags_and_shadow_boundaries() {
         let mut rt = runtime(
-            r#"<!doctype html><body>
+            r##"<!doctype html><body>
             <a id="link" href="#x">link</a>
             <fieldset id="fs" disabled><a id="fslink" href="#x">in fieldset</a>
               <legend><input id="inLeg" name="leg"></legend>
               <input id="dis" name="d"><select id="sel" disabled><option id="opt" value="o">o</option><option id="optg" value="g" disabled>g</option></select>
               <fieldset id="inner"><input id="nested" name="n"></fieldset>
             </fieldset>
-            <fieldset id="fs2" disabled><my-input id="host"></my-input></fieldset></body>"#,
+            <fieldset id="fs2" disabled><my-input id="host"></my-input></fieldset></body>"##,
         );
         eval(
             &mut rt,
