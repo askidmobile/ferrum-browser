@@ -1564,7 +1564,7 @@ impl JsRuntime {
         // Focus/hover/active can change without a DOM mutation. Refresh the
         // interaction snapshot before any generation-equality early return,
         // and note an unmarked ElementData edit that detached the cache entry.
-        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
+        self.view.sources.interaction.focused = self.focused_node_in_main_realm();
         let interaction_changed = !self
             .view
             .cascade
@@ -1716,7 +1716,7 @@ impl JsRuntime {
             self.node_bounds.remove(&id);
             return;
         }
-        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
+        self.view.sources.interaction.focused = self.focused_node_in_main_realm();
         if self.view.visual_generation == Some(self.doc.visual_generation)
             && !force_display_anim
             && !self.view.pending_style_layout
@@ -1850,7 +1850,7 @@ impl JsRuntime {
         // Focus/hover/active can change without a DOM mutation. Refresh the
         // interaction snapshot before the generation-equality early return so
         // budgeted geometry reads observe new `:focus`/`:hover` styles.
-        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
+        self.view.sources.interaction.focused = self.focused_node_in_main_realm();
         let interaction_current = self
             .view
             .cascade
