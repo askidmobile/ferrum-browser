@@ -198,7 +198,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
 
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let el_id = doc.parsed_element(&name, elem_ns, attrs);
-                if unterminated == Some(index)
+                // SVG scripts use the data state, not the HTML script-data
+                // tokenizer. Only an explicit end tag can prepare one.
+                let svg_script = elem_ns == Namespace::Svg && name == "script" && !self_closing;
+                if (unterminated == Some(index) || svg_script)
                     && let Some(fields) = doc.as_element_mut(el_id)
                 {
                     fields.raw_text_unterminated = true;
@@ -236,6 +239,14 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         doc.append_from_parser(parent, br);
                     }
                     continue;
+                }
+                if name == "script"
+                    && let Some(&current) = open_stack.last()
+                    && let Some(el) = doc.as_element_mut(current)
+                    && el.namespace == Namespace::Svg
+                    && el.tag_name == "script"
+                {
+                    el.raw_text_unterminated = false;
                 }
                 close_matching_tag(doc, &mut open_stack, &name, 1);
             }

@@ -117,6 +117,14 @@ fn moving_template_content_does_not_run_an_eof_script() {
 }
 
 #[test]
+fn only_an_explicitly_closed_inline_svg_script_runs() {
+    for (tail, expected) in [("", "undefined"), ("</script", "undefined"), ("</svg>", "undefined"), ("</script>", "1")] {
+        let mut p = Page::new(&format!("<!doctype html><body><svg><script>window.__s=1{tail}"));
+        assert_eq!(p.eval("String(window.__s)"), expected, "{tail:?}");
+    }
+}
+
+#[test]
 fn svg_fragment_recognizes_cdata_without_an_explicit_svg_start_tag() {
     let mut p = Page::new("<!doctype html><body><svg id=sv></svg>");
     assert_eq!(

@@ -309,6 +309,33 @@ mod tests {
     }
 
     #[test]
+    fn svg_cdata_round_trips_as_escaped_text_even_in_script_and_style() {
+        let mut doc = parse_html("<!doctype html><body><svg></svg>");
+        for tag in ["svg", "g", "title", "script", "style", "foreignObject", "desc"] {
+            let id = doc.create_element(tag, Namespace::Svg, vec![]);
+            doc.set_inner_html(id, "<![CDATA[a < b & c]]>");
+            assert_eq!(doc.text_content(id), "a < b & c", "{tag}");
+            assert_eq!(doc.inner_html(id), "a &lt; b &amp; c", "{tag}");
+            assert!(doc.outer_html(id).contains(">a &lt; b &amp; c</"), "{tag}");
+        }
+    }
+
+    #[test]
+    fn svg_script_needs_its_own_end_tag() {
+        for (tail, closed) in [
+            ("", false),
+            ("</script", false),
+            ("</svg>", false),
+            ("</script>", true),
+            ("</script></svg>", true),
+        ] {
+            let doc = parse_html(&format!("<!doctype html><svg><script id=s>x{tail}"));
+            let script = doc.get_element_by_id("s").unwrap();
+            assert_eq!(doc.as_element(script).unwrap().raw_text_unterminated, !closed, "{tail}");
+        }
+    }
+
+    #[test]
     fn obsolete_void_elements_match_chrome_159() {
         // Chrome 159 (void_probe.py): keygen, basefont, bgsound and param
         // hold no content, and a `frame` outside a frameset is ignored.
