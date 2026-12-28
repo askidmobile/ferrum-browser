@@ -4919,6 +4919,7 @@ fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
                 name: qname,
                 public_id,
                 system_id,
+                force_quirks: false,
             },
         )));
         rt.doc.nodes[nid.0].owner_doc = owner_doc;
@@ -5000,8 +5001,7 @@ fn create_html_implementation_doc(rt: &mut JsRuntime, title: Option<&str>) -> No
     let dt = rt.doc.alloc_node(NodeKind::Doctype(Box::new(
         ferrum_html::DoctypeData {
             name: String::from("html"),
-            public_id: String::new(),
-            system_id: String::new(),
+            ..Default::default()
         },
     )));
     let html = rt.doc.create_element("html", Namespace::Html, Vec::new());

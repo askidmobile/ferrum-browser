@@ -30,6 +30,8 @@ impl Clone for ArenaEpoch {
 }
 
 #[cfg(test)]
+mod doctype_tests;
+#[cfg(test)]
 mod tests;
 
 /// Stable DOM node handle. The low half stores a slot generation and the high
@@ -843,11 +845,13 @@ impl ParsedElements {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DoctypeData {
     pub name: String,
     pub public_id: String,
     pub system_id: String,
+    /// HTML tokenizer state, not part of the exposed DocumentType fields.
+    pub force_quirks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -860,54 +864,65 @@ pub enum NodeKind {
     Comment(String),
 }
 
+impl DoctypeData {
+    /// Parse the text between `<!DOCTYPE` and the first `>` or EOF. Keep
+    /// partially read identifiers even when the declaration forces quirks.
+    pub fn from_html(raw: &str, terminated: bool) -> Self {
+        fn identifier<'a>(input: &'a str, value: &mut String) -> Option<&'a str> {
+            let quote @ ('\'' | '"') = input.chars().next()? else {
+                return None;
+            };
+            let body = &input[1..];
+            let (id, rest) = match body.split_once(quote) {
+                Some((id, rest)) => (id, Some(rest.trim_ascii_start())),
+                None => (body, None),
+            };
+            *value = id.replace('\0', "\u{fffd}");
+            if value.contains('\r') {
+                *value = value.replace("\r\n", "\n").replace('\r', "\n");
+            }
+            rest
+        }
+
+        let raw = raw.trim_ascii_start();
+        let (name, rest) = raw
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or((raw, ""));
+        let rest = rest.trim_ascii_start();
+        let mut dt = Self {
+            name: name.replace('\0', "\u{fffd}").to_ascii_lowercase(),
+            force_quirks: true,
+            ..Self::default()
+        };
+        if rest.is_empty() {
+            dt.force_quirks = !terminated || name.is_empty();
+            return dt;
+        }
+        let Some(keyword) = rest.get(..6) else { return dt };
+        let mut next = rest[6..].trim_ascii_start();
+        if keyword.eq_ignore_ascii_case("public") {
+            let Some(tail) = identifier(next, &mut dt.public_id) else { return dt };
+            if tail.is_empty() {
+                dt.force_quirks = !terminated;
+                return dt;
+            }
+            // A second quoted identifier follows directly, not via SYSTEM.
+            next = tail;
+        } else if !keyword.eq_ignore_ascii_case("system") {
+            return dt;
+        }
+        if let Some(tail) = identifier(next, &mut dt.system_id) {
+            // Junk after a complete system identifier switches to the bogus
+            // DOCTYPE state, where EOF does not itself force quirks.
+            dt.force_quirks = tail.is_empty() && !terminated;
+        }
+        dt
+    }
+}
+
 pub fn parse_doctype_raw(raw: &str) -> (String, String, String) {
-    let s = raw.trim();
-    let mut public_id = String::new();
-    let mut system_id = String::new();
-
-    // First token is the doctype name (e.g. "HTML" or "html")
-    let (name, rest) = if let Some(idx) = s.find(|c: char| c.is_ascii_whitespace()) {
-        (s[..idx].to_owned(), s[idx..].trim_start())
-    } else {
-        (s.to_owned(), "")
-    };
-
-    // Extract quoted strings after PUBLIC / SYSTEM
-    let mut quoted: Vec<String> = Vec::new();
-    let bytes = rest.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i] != q {
-                i += 1;
-            }
-            quoted.push(rest[start..i].to_owned());
-            if i < bytes.len() {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    let upper = rest.to_ascii_uppercase();
-    if upper.starts_with("PUBLIC") {
-        if let Some(p) = quoted.first() {
-            public_id = p.clone();
-        }
-        if let Some(sy) = quoted.get(1) {
-            system_id = sy.clone();
-        }
-    } else if upper.starts_with("SYSTEM") {
-        if let Some(sy) = quoted.first() {
-            system_id = sy.clone();
-        }
-    }
-
-    (name, public_id, system_id)
+    let dt = DoctypeData::from_html(raw, true);
+    (dt.name, dt.public_id, dt.system_id)
 }
 
 #[derive(Debug, Clone)]
@@ -1281,11 +1296,11 @@ impl Document {
         }) else {
             return CompatMode::Quirks;
         };
-        if !doctype.name.eq_ignore_ascii_case("html") {
+        if doctype.force_quirks || !doctype.name.eq_ignore_ascii_case("html") {
             return CompatMode::Quirks;
         }
-        let public = doctype.public_id.trim().to_ascii_lowercase();
-        let system = doctype.system_id.trim().to_ascii_lowercase();
+        let public = doctype.public_id.to_ascii_lowercase();
+        let system = doctype.system_id.to_ascii_lowercase();
         if public == "-//w3o//dtd w3 html strict 3.0//en//"
             || public == "-/w3c/dtd html 4.0 transitional/en"
             || public == "html"
@@ -3594,7 +3609,9 @@ impl Document {
                 (NodeKind::DocumentFragment, NodeKind::DocumentFragment) => {
                     self.shadow(na).is_some() == self.shadow(nb).is_some()
                 }
-                (NodeKind::Doctype(d1), NodeKind::Doctype(d2)) => d1 == d2,
+                (NodeKind::Doctype(d1), NodeKind::Doctype(d2)) => {
+                    d1.name == d2.name && d1.public_id == d2.public_id && d1.system_id == d2.system_id
+                }
                 (NodeKind::Text(t1), NodeKind::Text(t2)) => {
                     self.is_cdata(na) == self.is_cdata(nb) && t1 == t2
                 }

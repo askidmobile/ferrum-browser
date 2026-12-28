@@ -7636,8 +7636,7 @@ mod stacking_and_bg_tests {
         let dt = doc.alloc_node(ferrum_html::NodeKind::Doctype(Box::new(
             ferrum_html::DoctypeData {
                 name: "html".into(),
-                public_id: String::new(),
-                system_id: String::new(),
+                ..Default::default()
             },
         )));
         doc.append_child(sub, dt);

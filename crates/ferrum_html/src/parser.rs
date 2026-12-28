@@ -67,20 +67,27 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut textareas = Vec::new();
     let mut in_head = true;
     let mut body_opened = false;
+    let mut initial = true;
 
     for (index, tok) in tokens.into_iter().enumerate() {
-        match tok {
-            HtmlToken::Doctype(d) => {
-                let (name, public_id, system_id) = crate::dom::parse_doctype_raw(&d);
-                let dt = doc.alloc_node(crate::dom::NodeKind::Doctype(Box::new(
-                    crate::dom::DoctypeData {
-                        name,
-                        public_id,
-                        system_id,
-                    },
-                )));
-                doc.append_child(root, dt);
+        // Only a leading declaration can set the document mode. Whitespace
+        // and comments do not end the initial insertion mode.
+        if initial {
+            match &tok {
+                HtmlToken::Comment(_) => {}
+                HtmlToken::Text(t) if t.trim_ascii().is_empty() => continue,
+                _ => {
+                    initial = false;
+                    if let HtmlToken::Doctype(data) = tok {
+                        let dt = doc.alloc_node(NodeKind::Doctype(data));
+                        doc.append_child(root, dt);
+                        continue;
+                    }
+                }
             }
+        }
+        match tok {
+            HtmlToken::Doctype(_) => continue,
             HtmlToken::Comment(c) => {
                 let cid = doc.alloc_node(NodeKind::Comment(c));
                 let parent = *open_stack.last().unwrap_or(&body_id);

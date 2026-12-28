@@ -75,17 +75,14 @@ pub(crate) fn leading_doctype_from_html(html: &str) -> Option<ferrum_html::Docty
         let end = after.find("-->")?;
         rest = &after[end + 3..];
     }
-    let lower = rest.get(..9)?.to_ascii_lowercase();
-    if lower != "<!doctype" {
+    if !rest.get(..9)?.eq_ignore_ascii_case("<!doctype") {
         return None;
     }
-    let end = rest.find('>')?;
-    let (name, public_id, system_id) = ferrum_html::dom::parse_doctype_raw(&rest[9..end]);
-    Some(ferrum_html::DoctypeData {
-        name,
-        public_id,
-        system_id,
-    })
+    let (body, terminated) = match rest[9..].split_once('>') {
+        Some((body, _)) => (body, true),
+        None => (&rest[9..], false),
+    };
+    Some(ferrum_html::DoctypeData::from_html(body, terminated))
 }
 
 fn doc_ready_state(rt: &JsRuntime, doc_nid: NodeId) -> String {
@@ -414,10 +411,7 @@ fn content_children(doc: &Document, id: NodeId) -> Vec<NodeId> {
     }
 }
 
-fn flatten_temp_nodes(
-    doc: &Document,
-    keep_leading_doctype: bool,
-) -> Vec<TempNode> {
+fn flatten_temp_nodes(doc: &Document) -> Vec<TempNode> {
     let mut out = Vec::new();
     let mut stack: Vec<(NodeId, Option<usize>, bool)> = doc
         .children(doc.root())
@@ -425,7 +419,6 @@ fn flatten_temp_nodes(
         .rev()
         .map(|id| (id, None, false))
         .collect();
-    let mut seen_doctype = false;
     let mut script_ordinal = 0usize;
     while let Some((id, parent, inside_template)) = stack.pop() {
         let Some(node) = doc.nodes.get(id.0) else {
@@ -443,12 +436,6 @@ fn flatten_temp_nodes(
             NodeKind::Doctype(_) => (TempKind::Doctype, false, false),
             _ => continue,
         };
-        if kind == TempKind::Doctype {
-            if !keep_leading_doctype || seen_doctype {
-                continue;
-            }
-            seen_doctype = true;
-        }
         let ordinal = if script_here {
             let ordinal = script_ordinal;
             script_ordinal += 1;
@@ -563,55 +550,21 @@ fn update_stream_compat(
     rt: &mut JsRuntime,
     doc_nid: NodeId,
     generation: u64,
-    prefix: &str,
     temp: &Document,
 ) {
-    let Some(committed) = rt
-        .open_doc_buffers
-        .get(&doc_nid)
-        .filter(|s| s.generation == generation)
-        .map(|s| s.compat_committed)
-    else {
+    let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid) else {
         return;
     };
-    if committed {
+    if stream.generation != generation || stream.compat_committed {
         return;
     }
-    if rt.doc.is_fixed_no_quirks(doc_nid) {
-        if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
-            && stream.generation == generation
-        {
-            stream.compat_committed = true;
-        }
-        return;
-    }
-    if leading_doctype_from_html(prefix).is_some() {
+    // The first meaningful prefix (or final EOF) has already been parsed.
+    // Use its initial insertion mode, including any force-quirks flag.
+    if !rt.doc.is_fixed_no_quirks(doc_nid) {
         let mode = temp.compat_mode(temp.root(), "text/html");
         rt.doc.set_compat_override(doc_nid, Some(mode));
-        if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
-            && stream.generation == generation
-        {
-            stream.compat_committed = true;
-        }
-        return;
     }
-    let commits = ferrum_html::tokenizer::tokenize_html(prefix)
-        .iter()
-        .any(|token| match token {
-            ferrum_html::tokenizer::HtmlToken::Doctype(_)
-            | ferrum_html::tokenizer::HtmlToken::Comment(_) => false,
-            ferrum_html::tokenizer::HtmlToken::Text(text) => !text.trim().is_empty(),
-            ferrum_html::tokenizer::HtmlToken::StartTag { .. }
-            | ferrum_html::tokenizer::HtmlToken::EndTag(_) => true,
-        });
-    if commits {
-        rt.doc.set_compat_override(doc_nid, Some(CompatMode::Quirks));
-        if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
-            && stream.generation == generation
-        {
-            stream.compat_committed = true;
-        }
-    }
+    stream.compat_committed = true;
 }
 
 // ============================================================================
@@ -906,19 +859,13 @@ fn script_span_for(script_ends: &[usize], ordinal: Option<usize>) -> Option<usiz
 }
 
 fn prefix_has_meaningful_content(prefix: &str) -> bool {
-    if leading_doctype_from_html(prefix).is_some() {
-        return true;
-    }
+    use ferrum_html::tokenizer::HtmlToken;
     ferrum_html::tokenizer::tokenize_html(prefix)
         .iter()
         .any(|token| match token {
-            ferrum_html::tokenizer::HtmlToken::Comment(_)
-            | ferrum_html::tokenizer::HtmlToken::Doctype(_) => false,
-            ferrum_html::tokenizer::HtmlToken::Text(text) => {
-                !text.trim().is_empty()
-            }
-            ferrum_html::tokenizer::HtmlToken::StartTag { .. }
-            | ferrum_html::tokenizer::HtmlToken::EndTag(_) => true,
+            HtmlToken::Comment(_) => false,
+            HtmlToken::Text(text) => !text.trim_ascii().is_empty(),
+            _ => true,
         })
 }
 
@@ -941,10 +888,9 @@ fn attempt_merge_inner(
 
     let mut temp = ferrum_html::parser::parse_inert_html(prefix);
     normalize_temp_document(&mut temp);
-    update_stream_compat(rt, doc_nid, generation, prefix, &temp);
+    update_stream_compat(rt, doc_nid, generation, &temp);
 
-    let keep_leading_doctype = leading_doctype_from_html(prefix).is_some();
-    let temp_nodes = flatten_temp_nodes(&temp, keep_leading_doctype);
+    let temp_nodes = flatten_temp_nodes(&temp);
     let Some(text_updates) =
         validate_written_prefix(rt, doc_nid, &temp, &temp_nodes, &old_written)
     else {
@@ -1505,6 +1451,32 @@ mod tests {
             Url::parse("https://example.test/page.html").unwrap(),
             HttpClient::new(),
         )
+    }
+
+    #[test]
+    fn written_doctype_matches_the_complete_document_even_at_eof() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        for (first, last, expected) in [
+            ("<!doc", "type html>", "CSS1Compat|html||"),
+            ("<!doctype html", "", "BackCompat|html||"),
+            ("<!doctype html PUB", "LIC>", "BackCompat|html||"),
+            ("<!doctype html PUBLIC 'x' ", "'y'>", "CSS1Compat|html|x|y"),
+            ("<!doctype html PUBLIC 'x' ", "SYSTEM 'y'>", "BackCompat|html|x|"),
+            ("<!doctype html SYSTEM '", "abc", "BackCompat|html||abc"),
+            ("<!---->", "<!doctypehtml>", "CSS1Compat|html||"),
+            ("<p>x", "<!doctype html>", "BackCompat|none"),
+            ("<!doctype foo>", "<!doctype html>", "BackCompat|foo||"),
+        ] {
+            open_document(&mut rt, root);
+            write_markup(&mut rt, root, first);
+            write_markup(&mut rt, root, last);
+            close_document(&mut rt, root);
+            let result = rt.eval_script(
+                "(() => {const d=document.doctype; return document.compatMode+'|'+(d?[d.name,d.publicId,d.systemId].join('|'):'none')})()",
+            ).unwrap();
+            assert_eq!(rt.val_to_string(&result), expected, "{first:?} + {last:?}");
+        }
     }
 
     #[test]

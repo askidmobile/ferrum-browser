@@ -205,8 +205,7 @@ mod tests {
         );
         let dt = doc.alloc_node(NodeKind::Doctype(Box::new(DoctypeData {
             name: "html".into(),
-            public_id: String::new(),
-            system_id: String::new(),
+            ..Default::default()
         })));
         doc.append_child(sub, dt);
         assert_eq!(

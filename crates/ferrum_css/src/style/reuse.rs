@@ -4384,8 +4384,7 @@ mod tests {
         // changing any element attribute, the table quirks reset disappears.
         let doctype = doc.alloc_node(NodeKind::Doctype(Box::new(ferrum_html::DoctypeData {
             name: "html".into(),
-            public_id: String::new(),
-            system_id: String::new(),
+            ..Default::default()
         })));
         let first = doc.nodes[doc.root().0].first_child;
         doc.insert_before(doc.root(), doctype, first);

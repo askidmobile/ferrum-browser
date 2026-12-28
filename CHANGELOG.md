@@ -69,6 +69,8 @@
 
 ### document.compatMode по содержимому документа, как в Chrome 159 (T-025)
 
+- В обычном документе и потоке `document.write()` режим задаёт только первый `DOCTYPE` перед содержимым. Разбор учитывает обрыв объявления и ошибки `PUBLIC`/`SYSTEM`, сохраняет уже прочитанные части идентификаторов и значимые пробелы в кавычках. Проверки: `doctype_states_match_chrome_159` (99 примеров с режимом и полями `DocumentType`) и `written_doctype_matches_the_complete_document_even_at_eof` (запись по частям).
+
 - `crates/ferrum_html/src/dom.rs`, `lib.rs`: `DocNodeMeta` хранит `fixed_no_quirks` для `about:srcdoc` (режим навсегда Standards, `set_fixed_no_quirks`/`is_fixed_no_quirks`); `compat_mode` проверяет XML → `fixed_no_quirks` → `compat_override` → DOCTYPE-таблицу. Режим больше не наследуется от родителя.
 - `crates/ferrum_js/src/realms.rs`: `create_child_realm_named` удалил наследование `parent_compat_mode`: начальный `about:blank` получает BackCompat (без DOCTYPE), `about:srcdoc` отмечается `fixed_no_quirks(true)`. `is_blank_iframe_spec`/`is_restricted_iframe` распознают `about:blank?query` и `about:blank#fragment` через `frames::normalize_about_blank_url`. `clone_in_heap_frame_doc_depth` переносит `fixed_no_quirks` и разрешённый режим в `MirrorDoc`.
 - `crates/ferrum_js/src/frames.rs`, `frames/live.rs`: `normalize_about_blank_url` для всех `about:blank`-форм; `Mirror::sync` и `live::install` копируют `fixed_no_quirks` и режим исходного документа (не родителя).

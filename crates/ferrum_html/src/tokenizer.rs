@@ -5,7 +5,7 @@ use crate::entities::decode_entities;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HtmlToken {
-    Doctype(String),
+    Doctype(Box<crate::dom::DoctypeData>),
     StartTag {
         name: String,
         attrs: Vec<(String, String)>,
@@ -157,11 +157,9 @@ pub(crate) fn tokenize_with_script_offsets(
                 i += 1;
             }
             if is_doctype {
-                let dt = input[start..i]
-                    .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-                    .trim()
-                    .to_owned();
-                tokens.push(HtmlToken::Doctype(dt));
+                let body = &input[start + "doctype".len()..i];
+                let dt = crate::dom::DoctypeData::from_html(body, i < bytes.len());
+                tokens.push(HtmlToken::Doctype(Box::new(dt)));
             } else {
                 tokens.push(HtmlToken::Comment(comment_data(&input[start..i])));
             }
@@ -386,7 +384,10 @@ mod tests {
         assert_eq!(
             tokenize_html("<!DOCTYPE html><!-- normal --><!--><!---><p>hi</p>"),
             vec![
-                HtmlToken::Doctype("html".into()),
+                HtmlToken::Doctype(Box::new(crate::dom::DoctypeData {
+                    name: "html".into(),
+                    ..Default::default()
+                })),
                 HtmlToken::Comment(" normal ".into()),
                 HtmlToken::Comment(String::new()),
                 HtmlToken::Comment(String::new()),
