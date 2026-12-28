@@ -1644,11 +1644,13 @@ mod tests {
         write_markup(
             &mut rt,
             root,
-            r#"<script>document.write('<div id="part'); window.__first = document.getElementById('part') !== null; document.write('>x</div>'); window.__second = document.getElementById('part') ? document.getElementById('part').textContent : 'missing';</script>"#,
+            r#"<script>document.write('<div id=part'); window.__first = document.getElementById('part') !== null; document.write('>x</div>'); window.__second = document.getElementById('part') ? document.getElementById('part').textContent : 'missing';</script>"#,
         );
         let after = rt
             .eval_script("String(window.__first) + '|' + window.__second")
             .unwrap();
+        // Chrome 159 (write_nested_probe.py, "unquoted"): an unquoted attribute
+        // value ends on the `>` of the next nested write.
         assert_eq!(rt.val_to_string(&after), "false|x");
         assert_eq!(
             rt.doc
@@ -1661,6 +1663,27 @@ mod tests {
             .eval_script("document.querySelectorAll('#part').length")
             .unwrap();
         assert_eq!(rt.val_to_string(&count), "1");
+    }
+
+    #[test]
+    fn nested_write_does_not_close_a_quoted_attribute() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(
+            &mut rt,
+            root,
+            r#"<script>var o = []; document.write('<div id="part'); o.push(!!document.getElementById('part')); document.write('>x</div>'); var e = document.getElementById('part'); o.push(e ? e.textContent : 'missing'); document.write('"'); var f = document.getElementById('part'); o.push(f ? f.textContent : 'missing'); window.__o = o;</script>"#,
+        );
+        let after = rt.eval_script("window.__o.join('|')").unwrap();
+        // Chrome 159 (write_nested_probe.py, "quoted"): `>` and the closing
+        // quote stay inside the attribute value; the tag never closes and the
+        // unterminated tag is dropped at the end of the stream.
+        assert_eq!(rt.val_to_string(&after), "false|missing|missing");
+        assert!(rt.doc.get_element_by_id("part").is_none());
+        close_document(&mut rt, root);
+        let body = rt.eval_script("document.body.innerHTML").unwrap();
+        assert_eq!(rt.val_to_string(&body), "");
     }
 
     #[test]

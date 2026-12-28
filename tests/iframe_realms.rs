@@ -9110,7 +9110,7 @@ fn document_open_inside_stream_script_is_noop() {
     );
     assert_eq!(
         res,
-        "before:true,loading|openRet:true,c1=true,rs=loading,cm=BackCompat|afterWrite:c1=true,c2=true|c1,script,c2,c3|loading:BackCompat|c1,script,c2,c3@complete|1|script"
+        "before:true,loading|openRet:true,c1=true,rs=loading,cm=BackCompat|afterWrite:c1=true,c2=true;c1,script,c2,c3;loading:BackCompat;c1,script,c2,c3@complete;1;script"
     );
 }
 
