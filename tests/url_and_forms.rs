@@ -320,3 +320,93 @@ fn required_groups_multivalue_email_and_novalidate() {
         "true,true,true,true,true,false,true,submitted"
     );
 }
+
+// TEXTAREA-RAW-VALUE-START
+
+#[test]
+fn textarea_raw_value_follows_text_children_like_chrome_159() {
+    // Chrome 159 (textarea_value_159.py: the value is the live concatenation of the text node children until the API value is set).
+    let html = r#"<!doctype html><body><textarea id="p">a</textarea></body>"#;
+    let mut failures = Vec::new();
+    for (name, code, expected) in [
+        (r#"innerHTML"#, r#"(() => {const d=document.createElement('div');d.innerHTML='<textarea>abc</textarea>';return (d.querySelector('textarea').value);})()"#, r#"abc"#),
+        (r#"innerHTML-nl"#, r#"(() => {const d=document.createElement('div');d.innerHTML='<textarea>\nabc</textarea>';return (d.querySelector('textarea').value);})()"#, r#"abc"#),
+        (r#"innerHTML-attached"#, r#"(() => {const d=document.createElement('div');d.innerHTML='<textarea>abc</textarea>';document.body.appendChild(d);return (d.querySelector('textarea').value);})()"#, r#"abc"#),
+        (r#"ta.innerHTML"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='x';return (t.value);})()"#, r#"x"#),
+        (r#"ta.innerHTML-nl"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='\nx';return (t.value);})()"#, r#"
+x"#),
+        (r#"ta.innerHTML-element"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='<b>x</b>y';return (t.value);})()"#, r#"<b>x</b>y"#),
+        (r#"ta.appendChild(text)"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('x'));return (t.value);})()"#, r#"x"#),
+        (r#"ta.appendChild(comment)"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createComment('c'));return (JSON.stringify(t.value));})()"#, r#""""#),
+        (r#"ta.appendChild(element)"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createElement('b'));return (JSON.stringify(t.value));})()"#, r#""""#),
+        (r#"ta.data"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('a'));t.firstChild.data='y';return (t.value);})()"#, r#"y"#),
+        (r#"ta.textContent"#, r#"(() => {const t=document.createElement('textarea');t.textContent='z';return (t.value);})()"#, r#"z"#),
+        (r#"ta.textContent-nl"#, r#"(() => {const t=document.createElement('textarea');t.textContent='\nz';return (t.value);})()"#, r#"
+z"#),
+        (r#"ta.textContent-element"#, r#"(() => {const t=document.createElement('textarea');t.textContent='a';t.appendChild(document.createElement('b'));t.appendChild(document.createTextNode('c'));return (t.value);})()"#, r#"ac"#),
+        (r#"ta.remove-first"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='ab';t.firstChild.remove();return (JSON.stringify(t.value));})()"#, r#""""#),
+        (r#"ta.insertBefore"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='bc';t.insertBefore(document.createTextNode('a'),t.firstChild);return (t.value);})()"#, r#"abc"#),
+        (r#"range-contextual"#, r#"(() => {;return (document.createRange().createContextualFragment('<textarea>abc</textarea>').firstChild.value);})()"#, r#"abc"#),
+        (r#"insertAdjacentHTML"#, r#"(() => {const d=document.createElement('div');d.insertAdjacentHTML('beforeend','<textarea>abc</textarea>');return (d.querySelector('textarea').value);})()"#, r#"abc"#),
+        (r#"parsed"#, r#"(() => {;return (document.querySelector('#p').value);})()"#, r#"a"#),
+        (r#"parsed-data"#, r#"(() => {const t=document.querySelector('#p');t.firstChild.data='y';return (t.value);})()"#, r#"y"#),
+        (r#"parsed-innerHTML"#, r#"(() => {const t=document.querySelector('#p');t.innerHTML='q';return (t.value);})()"#, r#"q"#),
+        (r#"dirty-then-textContent"#, r#"(() => {const t=document.createElement('textarea');t.value='u';t.textContent='v';return (t.value);})()"#, r#"u"#),
+        (r#"dirty-then-innerHTML"#, r#"(() => {const t=document.createElement('textarea');t.value='u';t.innerHTML='';return (t.value);})()"#, r#"u"#),
+        (r#"dirty-then-appendChild"#, r#"(() => {const t=document.createElement('textarea');t.value='u';t.appendChild(document.createTextNode('w'));return (t.value);})()"#, r#"u"#),
+        (r#"set-value-empty"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='a';t.value='';return (t.value.length);})()"#, r#"0"#),
+        (r#"set-value-same"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='a';t.value='a';t.firstChild.data='b';return (t.value);})()"#, r#"a"#),
+        (r#"default-value"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='a';return (t.defaultValue);})()"#, r#"a"#),
+        (r#"default-after-set"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='a';t.value='u';return (t.defaultValue);})()"#, r#"a"#),
+        (r#"svg-innerHTML-textarea"#, r#"(() => {const d=document.createElement('div');d.innerHTML='<div><svg></div><textarea>a<b>c</textarea>';const t=d.querySelector('textarea');return ([t.namespaceURI,t.value,t.textContent].join('|'));})()"#, r#"http://www.w3.org/1999/xhtml|a<b>c|a<b>c"#),
+        (r#"outerHTML"#, r#"(() => {const d=document.createElement('div');d.innerHTML='<p>x</p>';d.firstElementChild.outerHTML='<textarea>abc</textarea>';return (d.querySelector('textarea').value);})()"#, r#"abc"#),
+        (r#"parseFromString"#, r#"(() => {;return (new DOMParser().parseFromString('<textarea>abc</textarea>','text/html').body.firstChild.value);})()"#, r#"abc"#),
+        (r#"clone"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='a';return (t.cloneNode(true).value);})()"#, r#"a"#),
+        (r#"reset"#, r#"(() => {const f=document.createElement('form');const t=document.createElement('textarea');t.innerHTML='a';f.appendChild(t);document.body.appendChild(f);t.value='u';f.reset();return (t.value);})()"#, r#"a"#),
+    ] {
+        let mut rt = JsRuntime::new(
+            parse_html(html),
+            Url::parse("https://example.org/").unwrap(),
+            HttpClient::new(),
+        );
+        let actual = eval(&mut rt, code);
+        if actual != expected {
+            failures.push(format!("{name}: got {actual:?}, expected {expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn textarea_default_value_is_the_raw_value_like_chrome_159() {
+    // Chrome 159 (textarea_default_159.py: `defaultValue` of a textarea is its raw value and its setter acts as `textContent`; of an input it is the `value` attribute).
+    let html = r#"<!doctype html><body><textarea id="p">a</textarea></body>"#;
+    let mut failures = Vec::new();
+    for (name, code, expected) in [
+        (r#"default-element-child"#, r#"(() => {const t=document.createElement('textarea');const b=document.createElement('b');b.textContent='q';t.appendChild(b);t.appendChild(document.createTextNode('c'));return (JSON.stringify([t.defaultValue,t.value,t.textContent]));})()"#, r#"["c","c","qc"]"#),
+        (r#"default-set"#, r#"(() => {const t=document.createElement('textarea');t.defaultValue='z';return (JSON.stringify([t.defaultValue,t.value,t.textContent,t.childNodes.length]));})()"#, r#"["z","z","z",1]"#),
+        (r#"default-set-dirty"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='a';t.value='u';t.defaultValue='z';return (JSON.stringify([t.defaultValue,t.value,t.textContent]));})()"#, r#"["z","u","z"]"#),
+        (r#"default-set-empty"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='a';t.defaultValue='';return (JSON.stringify([t.defaultValue,t.value,t.textContent,t.childNodes.length]));})()"#, r#"["","","",0]"#),
+        (r#"default-set-null"#, r#"(() => {const t=document.createElement('textarea');t.innerHTML='a';t.defaultValue=null;return (JSON.stringify([t.defaultValue,t.value]));})()"#, r#"["null","null"]"#),
+        (r#"default-set-number"#, r#"(() => {const t=document.createElement('textarea');t.defaultValue=5;return (JSON.stringify([t.defaultValue,t.value]));})()"#, r#"["5","5"]"#),
+        (r#"default-parsed"#, r#"(() => {const t=document.querySelector('#p');return (JSON.stringify([t.defaultValue,t.value]));})()"#, r#"["a","a"]"#),
+        (r#"default-parsed-set-value"#, r#"(() => {const t=document.querySelector('#p');t.value='u';return (JSON.stringify([t.defaultValue,t.value]));})()"#, r#"["a","u"]"#),
+        (r#"default-input"#, r#"(() => {const i=document.createElement('input');i.value='v';return (JSON.stringify([i.defaultValue,i.value]));})()"#, r#"["","v"]"#),
+        (r#"default-set-then-innerHTML"#, r#"(() => {const t=document.createElement('textarea');t.defaultValue='z';t.innerHTML='y';return (JSON.stringify([t.defaultValue,t.value]));})()"#, r#"["y","y"]"#),
+        (r#"default-select"#, r#"(() => {const s=document.createElement('select');return (JSON.stringify([s.defaultValue,s.value]));})()"#, r#"[null,""]"#),
+        (r#"default-textarea-nl"#, r#"(() => {const t=document.createElement('textarea');t.textContent='\nz';return (JSON.stringify([t.defaultValue,t.value]));})()"#, r#"["\nz","\nz"]"#),
+    ] {
+        let mut rt = JsRuntime::new(
+            parse_html(html),
+            Url::parse("https://example.org/").unwrap(),
+            HttpClient::new(),
+        );
+        let actual = eval(&mut rt, code);
+        if actual != expected {
+            failures.push(format!("{name}: got {actual:?}, expected {expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// TEXTAREA-RAW-VALUE-END

@@ -1973,6 +1973,7 @@ impl Document {
             self.note_picture_images_after(parent_id, next);
         }
         self.mark_tree_dirty_for(parent_id);
+        self.sync_textarea_value(parent_id);
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
@@ -2024,6 +2025,7 @@ impl Document {
             self.mark_img_subtree(parent);
         }
         self.note_attached_images(child);
+        self.sync_textarea_value(parent);
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
@@ -2095,6 +2097,7 @@ impl Document {
         {
             self.note_picture_images_after(parent, ref_id);
         }
+        self.sync_textarea_value(parent);
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
@@ -3070,6 +3073,36 @@ impl Document {
         out
     }
 
+    /// The raw value of a `textarea`: the data of its text node children
+    /// (Chrome 159, `textarea_value_159.py`). The value is read through
+    /// `input_value`, so every change of a textarea's children or of their
+    /// data refreshes it while the API value is not dirty.
+    pub fn sync_textarea_value(&mut self, textarea: NodeId) {
+        let Some(el) = self.as_element(textarea) else { return };
+        if el.tag_name != "textarea" || el.namespace != Namespace::Html || el.dirty_value {
+            return;
+        }
+        let raw = self.textarea_raw_value(textarea);
+        if let Some(el) = self.as_element_mut(textarea) && el.input_value != raw {
+            el.input_value = raw;
+            el.selection = None;
+        }
+    }
+
+    /// The data of a `textarea`'s text node children: its raw value and its
+    /// `defaultValue` (element and comment children do not count).
+    pub fn textarea_raw_value(&self, textarea: NodeId) -> String {
+        let mut raw = String::new();
+        let mut cur = self.nodes[textarea.0].first_child;
+        while let Some(id) = cur {
+            if let Some(NodeKind::Text(data)) = self.nodes.get(id.0).map(|n| &n.kind) {
+                raw.push_str(data);
+            }
+            cur = self.nodes[id.0].next_sibling;
+        }
+        raw
+    }
+
     pub fn set_text_content(&mut self, node: NodeId, text: &str) {
         if matches!(self.nodes[node.0].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
             self.set_character_data(node, text.to_owned());
@@ -3082,12 +3115,7 @@ impl Document {
             self.append_child(node, tid);
         }
         self.end_children(node);
-        if let Some(el) = self.as_element_mut(node) {
-            if el.tag_name == "textarea" && !el.dirty_value {
-                el.input_value = text.to_owned();
-                el.selection = None;
-            }
-        }
+        self.sync_textarea_value(node);
         self.mark_tree_mutated(node);
     }
 
