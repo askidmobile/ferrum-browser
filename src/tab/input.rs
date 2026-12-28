@@ -587,6 +587,16 @@ impl Tab {
         if let Some(old_id) = blurred_remote {
             self.focus_remote_child(old_id, false);
         }
+        if in_heap_chain.is_none()
+            && let Some(id) = main_focused
+            && self.frames.focus != Some(id)
+            && self.frames.has_child(id)
+            && !self.frames.is_visual_mirror(id)
+            && self.js.as_ref().is_some_and(|js| js.focused_node == Some(id))
+        {
+            self.focus_remote_child(id, true);
+            changed = true;
+        }
         if let Some(js) = self.js.as_ref() {
             changed |= self.frames.sync_mirror_focus(js);
         }
@@ -1075,7 +1085,7 @@ impl Tab {
                 let Some(el) = doc.as_element(id) else {
                     continue;
                 };
-                if ferrum_js::focus::is_hidden_or_inert_flat(doc, id) {
+                if ferrum_js::focus::is_inert_flat(doc, id) {
                     continue;
                 }
                 let (display_none, vis_hidden) = self.focus_style_flags(js, id, realm);

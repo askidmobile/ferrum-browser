@@ -4140,15 +4140,6 @@ impl Tab {
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
         let mut favicon_url: Option<Url> = None;
-        // `autofocus` candidates are resolved later, after the synchronous
-        // scripts: the first candidate that is focusable at that moment gets
-        // the focus, and a delegating shadow root attached by a script moves
-        // it to the focus delegate (Chrome 159). Here only the presence of a
-        // candidate is noted, shadow trees included.
-        let has_autofocus = doc.flat_tree_order(doc.root()).iter().any(|&nid| {
-            doc.as_element(nid)
-                .is_some_and(|el| el.get_attr("autofocus").is_some())
-        });
 
         for (nid,scope) in doc.active_elements(self.js_enabled) {
             let Some(el) = doc.as_element(nid) else {
@@ -4447,6 +4438,7 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        rt.begin_autofocus(0);
         rt.set_ast_budget(tab_ast_budget());
         rt.view.cascade.set_cpu_pressure_probe(ferrum_platform::system::cpu_saturated);
         // Fetched ES modules pre-parse on the shared parser pool so the
@@ -4938,23 +4930,12 @@ impl Tab {
 
         }
 
-        let autofocus_root = rt.doc.root();
-        let initial_focus_changed = if rt.focus_changed {
-            rt.focus_changed = false;
-            self.interaction.focused = rt.focused_node_in_main_realm();
-            true
-        } else if has_autofocus
-            && let Some(af) =
-                ferrum_js::focus::find_autofocus_target(&mut rt, autofocus_root, self.js_enabled)
-        {
-            // Resolved against the current tree: a candidate that is not
-            // focusable any more is skipped in favour of the next one.
+        // With scripting enabled the ordered queue may still contain
+        // parser-blocking work, even after the initial paint deadline.
+        if !self.js_enabled && let Some(af) = rt.finish_main_autofocus(false) {
             rt.focused_node = Some(af);
-            self.interaction.focused = rt.focused_node_in_main_doc().or(Some(af));
-            false
-        } else {
-            false
-        };
+            rt.focus_changed = true;
+        }
 
         self.title = rt
             .doc
@@ -5024,12 +5005,7 @@ impl Tab {
         }
 
         self.discover_frames(storage);
-        if initial_focus_changed
-            && let Some(js) = &mut self.js
-        {
-            js.focus_changed = true;
-            let _ = self.sync_focus_from_js();
-        }
+        let _ = self.sync_focus_from_js();
         let mut defer_after_install = self.deferred_tick_work;
         if self.js_enabled {
             self.flush_ordered_scripts_budgeted(pre_paint_script_deadline);
@@ -9373,6 +9349,11 @@ impl Tab {
                 return;
             }
             if !self.document_interactive {
+                if let Some(af) = js.finish_main_autofocus(self.js_enabled) {
+                    js.focused_node = Some(af);
+                    js.focus_changed = true;
+                    js.view.invalidate_interaction_styles();
+                }
                 self.document_interactive = true;
                 js.set_ready_state("interactive");
                 ran_any = true;
@@ -9565,15 +9546,12 @@ impl Tab {
         }
 
         if ran_any {
-            if js.focus_changed {
-                js.focus_changed = false;
-                self.interaction.focused = js.focused_node_in_main_realm();
-            }
+            // Synchronize the actual keyboard target, including child frames,
+            // rather than the host exposed by document.activeElement.
+            let _ = self.sync_focus_from_js();
             self.video_only_nodes.clear();
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
-        }
-        if ran_any {
             self.bump_paint_epoch();
             // A freshly loaded document's `pageshow` listener may rename the
             // browsing context; capture it after the lifecycle handler so the

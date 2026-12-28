@@ -3443,6 +3443,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(result) = crate::frames::live::method(rt, nid, "focus", &[]) {
             return result;
         }
+        if !crate::realms::is_connected_in_active_doc(rt, nid) {
+            return Ok(JsVal::Undefined);
+        }
         // Focusability depends on the computed style, so a panel revealed by
         // an inline style in the same task can be focused right away, like in
         // Chrome 159 (`panel.style.display = 'block'; input.focus()`).
@@ -6104,9 +6107,24 @@ pub(crate) fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
 }
 
 pub(crate) fn process_connected_nodes(rt: &mut JsRuntime, root_inserted: NodeId) {
-    let Some(target_realm) = crate::realms::connected_active_realm(rt, root_inserted) else {
-        return;
-    };
+    process_connected_batch(rt, &[root_inserted]);
+}
+
+/// The insertion step precedes every post-connection script in the batch.
+pub(crate) fn process_connected_batch(rt: &mut JsRuntime, roots: &[NodeId]) {
+    let Some((&first, remaining)) = roots.split_first() else { return };
+    let Some(realm) = crate::realms::connected_active_realm(rt, first) else { return };
+    rt.register_autofocus(realm, roots);
+    process_connected_root(rt, first, realm);
+    for &root in remaining {
+        // A preceding script may already have moved a later sibling.
+        if let Some(target) = crate::realms::connected_active_realm(rt, root) {
+            process_connected_root(rt, root, target);
+        }
+    }
+}
+
+fn process_connected_root(rt: &mut JsRuntime, root_inserted: NodeId, target_realm: u16) {
     let object_url = |doc: &ferrum_html::Document, id| {
         let el = doc.as_element(id).filter(|e| e.tag_name == "object")?;
         let url = el.get_attr("data").filter(|s| !s.trim().is_empty())?;

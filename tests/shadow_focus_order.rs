@@ -64,6 +64,9 @@ impl Page {
             },
             &mut self.window,
         );
+        if let Key::Char(c) = key {
+            self.app.handle_event(WindowEvent::CharInput(c), &mut self.window);
+        }
         self.app.handle_event(
             WindowEvent::KeyUp {
                 key,
@@ -1071,6 +1074,142 @@ fn deeply_nested_shadow_hosts_keep_their_controls_reachable() {
     );
     p.tab(true);
     assert_eq!(active_info(&mut p), "first/-");
+}
+
+#[test]
+fn autofocus_candidates_are_registered_when_connected() {
+    for (markup, expected) in [
+        (r#"<div id=h></div><script>
+            document.getElementById('h').attachShadow({mode:'open'}).innerHTML='<input id=inner autofocus>';
+        </script>"#, "h/inner"),
+        (r#"<div id=h></div><script>
+            const child=document.createElement('input');
+            child.id='late'; child.setAttribute('autofocus','');
+            document.getElementById('h').appendChild(child);
+        </script>"#, "late/-"),
+        (r#"<input id=i><script>document.getElementById('i').setAttribute('autofocus','')</script>"#, "BODY/-"),
+        (r#"<input id=i autofocus><script>document.getElementById('i').removeAttribute('autofocus')</script>"#, "i/-"),
+    ] {
+        let mut p = Page::new(&format!("<!doctype html><body>{markup}"));
+        assert_eq!(active_info(&mut p), expected, "{markup}");
+    }
+}
+
+#[test]
+fn shadow_autofocus_routes_the_first_key_to_the_actual_input() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><div id=h autofocus tabindex=0></div>
+        <script>
+            const root = document.getElementById('h').attachShadow({mode:'open',delegatesFocus:true});
+            root.innerHTML = '<input id=inner>';
+            window.hit = [];
+            root.getElementById('inner').addEventListener('keydown', e => window.hit.push(e.target.id));
+            document.addEventListener('keydown', e => window.hit.push(e.target.id));
+        </script>"#,
+    );
+    p.key(Key::Char('a'), 65, Modifiers::default());
+    assert_eq!(active_info(&mut p), "h/inner");
+    assert_eq!(
+        p.eval("document.getElementById('h').shadowRoot.getElementById('inner').value + '|' + window.hit.join(',')"),
+        "a|inner,h"
+    );
+}
+
+#[test]
+fn autofocus_on_iframe_routes_the_first_key_into_the_frame() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <iframe id=fr autofocus hidden style="display:block" srcdoc="<body onkeydown='parent.postMessage(123,&quot;*&quot;)'>ok"></iframe>
+        <script>
+            window.which = [];
+            addEventListener('keydown', () => window.which.push('parent'));
+            addEventListener('message', e => { if (e.data === 123) window.which.push('child'); });
+        </script>"#,
+    );
+    assert_eq!(active_info(&mut p), "fr/-");
+    p.key(Key::Char('a'), 65, Modifiers::default());
+    let start = Instant::now();
+    while p.eval("window.which.length") == "0" && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.eval("window.which.join(',')"), "child");
+}
+
+#[test]
+fn autofocus_registration_survives_a_blocking_script() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><script src="data:text/javascript,window.ran%3D1"></script>
+        <script>
+            const item = document.createElement('input');
+            item.id = 'afterBlocking'; item.setAttribute('autofocus', '');
+            document.body.appendChild(item);
+        </script>"#,
+    );
+    assert_eq!(p.eval("String(window.ran)"), "1");
+    assert_eq!(active_info(&mut p), "afterBlocking/-");
+}
+
+#[test]
+fn autofocus_batch_registers_before_running_inserted_scripts() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><script>
+            const s = document.createElement('script');
+            const i = document.createElement('input');
+            i.id = 'batch'; i.setAttribute('autofocus', '');
+            s.textContent = "document.getElementById('batch').removeAttribute('autofocus')";
+            document.body.append(s, i);
+        </script>"#,
+    );
+    assert_eq!(p.eval("document.getElementById('batch').hasAttribute('autofocus')"), "false");
+    assert_eq!(active_info(&mut p), "batch/-");
+}
+
+#[test]
+fn detached_input_cannot_take_focus_with_cached_style() {
+    let mut p = Page::new("<!doctype html><body><input id=i><input id=good>");
+    p.eval("const i=document.getElementById('i'); i.getBoundingClientRect(); document.getElementById('good').focus(); i.remove(); i.hidden=true; i.focus()");
+    assert_eq!(active_info(&mut p), "good/-");
+}
+
+const DISPLAY_OVERRIDES_HIDDEN: &str = r#"<!doctype html><body>
+    <button id=start>start</button>
+    <div hidden><input autofocus id=hiddenOnly></div>
+    <div hidden style="display:block"><input id=shown autofocus></div>
+    <div inert style="display:block"><input id=inertChild></div>
+    <input id=selfShown hidden style="display:inline-block"><input id=last>"#;
+
+#[test]
+fn computed_display_overrides_hidden_for_autofocus() {
+    let mut p = Page::new(DISPLAY_OVERRIDES_HIDDEN);
+    assert_eq!(active_info(&mut p), "shown/-");
+}
+
+#[test]
+fn computed_display_overrides_hidden_but_not_inert_for_script_focus() {
+    let mut p = Page::new(DISPLAY_OVERRIDES_HIDDEN);
+    assert_eq!(
+        p.eval(r#"(() => {
+            const out = [];
+            for (const id of ['start', 'hiddenOnly', 'shown', 'inertChild', 'selfShown']) {
+                document.getElementById(id).focus();
+                out.push(document.activeElement.id);
+            }
+            return out.join(',');
+        })()"#),
+        "start,start,shown,shown,selfShown"
+    );
+    p.eval("const i=document.getElementById('hiddenOnly'); i.parentElement.style.display='block'; i.focus()");
+    assert_eq!(active_info(&mut p), "hiddenOnly/-");
+}
+
+#[test]
+fn computed_display_overrides_hidden_but_not_inert_for_tab() {
+    let mut p = Page::new(DISPLAY_OVERRIDES_HIDDEN);
+    p.eval("document.getElementById('start').focus()");
+    for expected in ["shown/-", "selfShown/-", "last/-"] {
+        p.tab(false);
+        assert_eq!(active_info(&mut p), expected);
+    }
 }
 
 #[test]

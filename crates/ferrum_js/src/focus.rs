@@ -164,10 +164,9 @@ pub fn is_actually_disabled(doc: &Document, id: NodeId) -> bool {
     doc.as_element(id).is_some_and(is_disableable_control) && crate::forms::disabled(doc, id)
 }
 
-/// True when `id` or any flat-tree ancestor carries `hidden` or `inert`.
-/// The flat-tree walk crosses assigned slots and shadow hosts, so a hidden
-/// slot wrapper hides its slotted light content as well.
-pub fn is_hidden_or_inert_flat(doc: &Document, id: NodeId) -> bool {
+/// Inertness crosses slots and shadow hosts. Unlike `inert`, the UA rule
+/// for `[hidden]` can be overridden and is checked via computed display.
+pub fn is_inert_flat(doc: &Document, id: NodeId) -> bool {
     let mut cur = Some(id);
     let mut hops = 0usize;
     let limit = doc.nodes.slot_len().saturating_add(1);
@@ -178,7 +177,7 @@ pub fn is_hidden_or_inert_flat(doc: &Document, id: NodeId) -> bool {
         }
         if doc
             .as_element(node)
-            .is_some_and(|el| el.get_attr("hidden").is_some() || el.get_attr("inert").is_some())
+            .is_some_and(|el| el.get_attr("inert").is_some())
         {
             return true;
         }
@@ -229,7 +228,10 @@ impl<'a> FocusCtx<'a> {
                     // (Chrome 159), same as the UA `display: contents` slot.
                     return false;
                 }
-            } else if node == id && self.doc.is_slot(node) {
+            } else if (node == id && self.doc.is_slot(node))
+                || self.doc.as_element(node).is_some_and(|el| el.get_attr("hidden").is_some())
+            {
+                // No style yet: fall back to the UA defaults.
                 return false;
             }
             cur = self.doc.flat_parent(node);
@@ -259,7 +261,7 @@ impl<'a> FocusCtx<'a> {
         if is_actually_disabled(self.doc, id) {
             return false;
         }
-        if is_hidden_or_inert_flat(self.doc, id) {
+        if is_inert_flat(self.doc, id) {
             return false;
         }
         self.is_rendered(id)
@@ -354,11 +356,7 @@ impl<'a> FocusCtx<'a> {
     }
 
     fn autofocus_target(&self, id: NodeId) -> Option<NodeId> {
-        let el = self.doc.as_element(id)?;
-        if el.get_attr("autofocus").is_none() {
-            return None;
-        }
-        if is_hidden_or_inert_flat(self.doc, id) {
+        if is_inert_flat(self.doc, id) {
             return None;
         }
         if is_delegating_host(self.doc, id).is_some() {
@@ -402,17 +400,18 @@ pub fn focus_delegate(rt: &JsRuntime, host: NodeId, trigger: FocusTrigger) -> Op
 /// focusable area at that moment (or a delegating shadow host with a focus
 /// delegate). A candidate that lost focusability is skipped and one that
 /// gained it counts (Chrome 159, `autofocus_flush_probe.py`).
-pub fn find_autofocus_target(
+pub(crate) fn find_autofocus_target(
     rt: &mut JsRuntime,
     root: NodeId,
+    candidates: &std::collections::HashSet<NodeId>,
     skip_noscript: bool,
 ) -> Option<NodeId> {
+    if candidates.is_empty() {
+        return None;
+    }
     for nid in rt.doc.flat_tree_order(root) {
         let doc = &rt.doc;
-        let Some(el) = doc.as_element(nid) else {
-            continue;
-        };
-        if el.get_attr("autofocus").is_none() {
+        if !candidates.contains(&nid) {
             continue;
         }
         if doc.flat_parent_chain(nid).iter().skip(1).any(|&a| {
@@ -422,7 +421,7 @@ pub fn find_autofocus_target(
         }) {
             continue;
         }
-        if is_actually_disabled(doc, nid) || is_hidden_or_inert_flat(doc, nid) {
+        if is_actually_disabled(doc, nid) || is_inert_flat(doc, nid) {
             continue;
         }
         // Focusability follows the styles as they are now, including those
