@@ -251,6 +251,38 @@ fn open_html_child_keeps_the_integration_point_in_html() {
 }
 
 #[test]
+fn html_ancestor_end_tag_returns_tokenization_to_html() {
+    // Chrome 159 (ancestor_close_159.py): `</div>` closes the unclosed SVG
+    // subtree inside it, so the following raw text elements are HTML again.
+    let mut p = Page::new("<!doctype html><body><div><svg></div><textarea>a<b>c</textarea>");
+    assert_eq!(
+        p.eval("const t=document.querySelector('textarea'); [t.namespaceURI,t.value,t.textContent].join('|')"),
+        "http://www.w3.org/1999/xhtml|a<b>c|a<b>c"
+    );
+    let mut p = Page::new("<!doctype html><body><div><svg></div><title>a<b>c</title>");
+    assert_eq!(
+        p.eval("const t=document.querySelector('title'); [t.namespaceURI,t.textContent].join('|')"),
+        "http://www.w3.org/1999/xhtml|a<b>c"
+    );
+    // The same through innerHTML (scope_frag_159.py, context `div`).
+    let mut p = Page::new("<!doctype html><body><div id=d></div>");
+    assert_eq!(
+        p.eval(
+            "document.getElementById('d').innerHTML='<div><svg></div><textarea>a<b>c</textarea>'; const t=document.querySelector('textarea'); [t.namespaceURI,t.textContent,t.parentNode.tagName].join('|')"
+        ),
+        "http://www.w3.org/1999/xhtml|a<b>c|DIV"
+    );
+    // A scope boundary keeps the ancestor and the subtree open.
+    let mut p = Page::new(
+        "<!doctype html><body><div><svg><desc></div><textarea>a<b>c</textarea>",
+    );
+    assert_eq!(
+        p.eval("const t=document.querySelector('textarea'); [t.namespaceURI,t.value,t.parentNode.tagName].join('|')"),
+        "http://www.w3.org/1999/xhtml|a<b>c|desc"
+    );
+}
+
+#[test]
 fn root_tags_and_table_parts_do_not_open_elements_in_an_integration_point() {
     // Chrome 159 (root_tags_159.py): a table part without a table, `head`
     // and `frame` are dropped, `<body>` and `<html>` only pass attributes on

@@ -151,6 +151,52 @@ pub(crate) const P_CLOSERS: &[&str] = &[
     "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul",
 ];
 
+/// WHATWG "special category": HTML elements that stop the searches for an
+/// open `li`, `dt` or `dd` and for the target of an unlisted end tag.
+pub(crate) const SPECIAL_HTML: &[&str] = &[
+    "address", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body",
+    "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl",
+    "dt", "embed", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset",
+    "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe",
+    "img", "input", "keygen", "li", "link", "listing", "main", "marquee", "menu", "meta", "nav",
+    "noembed", "noframes", "noscript", "object", "ol", "p", "param", "plaintext", "pre",
+    "script", "search", "section", "select", "source", "style", "summary", "table", "tbody",
+    "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr",
+    "xmp",
+];
+
+/// Default scope plus `body`: HTML elements an end tag cannot look past for
+/// its target (Chrome 159: `</div>` does not close a `div` through `object`).
+pub(crate) const SCOPE_HTML: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "body",
+];
+
+/// Button scope: what stops the search for a `p` to close.
+const BUTTON_SCOPE_HTML: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "body",
+    "button",
+];
+
+/// Table scope: the only HTML boundaries of `</table>`, `</caption>`,
+/// `</colgroup>`, `</tr>`, `</td>` and `</th>`.
+const TABLE_SCOPE_HTML: &[&str] = &["html", "table", "template", "body"];
+
+/// Scope elements of MathML and SVG: the text integration points and the HTML
+/// integration points, whatever their attributes.
+const SCOPE_FOREIGN: &[&str] = &[
+    "mi", "mo", "mn", "ms", "mtext", "annotation-xml", "foreignobject", "desc", "title",
+];
+
+/// End tags that look for their target through other special elements ("has
+/// an element in scope"); every other end tag stops at a special element.
+const SCOPED_END_TAGS: &[&str] = &[
+    "address", "article", "aside", "blockquote", "button", "center", "details", "dialog", "dir",
+    "div", "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "listing",
+    "main", "menu", "nav", "ol", "pre", "section", "summary", "ul", "form", "p", "li", "dd",
+    "dt", "h1", "h2", "h3", "h4", "h5", "h6", "applet", "marquee", "object", "rb", "rp", "rt",
+    "rtc", "tbody", "tfoot", "thead",
+];
+
 /// Table parts an HTML start tag implies. The tree builder creates them; the
 /// tokenizer only tracks their place among the open elements.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -245,8 +291,6 @@ pub(crate) fn auto_close_html<'a>(
             return (index + 1, implied);
         }
     }
-    // No boundary on the stack: the fragment context decides what is implied.
-    let bottom = (min_depth..len).all(|index| html(index).is_some());
     if P_CLOSERS.contains(&new_tag) {
         for index in (min_depth..len).rev() {
             match html(index) {
@@ -255,9 +299,7 @@ pub(crate) fn auto_close_html<'a>(
                     len = index;
                     break;
                 }
-                Some("div" | "section" | "article" | "td" | "th" | "li" | "blockquote" | "body") => {
-                    break;
-                }
+                Some(tag) if BUTTON_SCOPE_HTML.contains(&tag) => break,
                 Some(_) => {}
             }
         }
@@ -271,7 +313,9 @@ pub(crate) fn auto_close_html<'a>(
                         len = index;
                         break;
                     }
-                    Some("ul" | "ol" | "menu") => break,
+                    Some(tag) if SPECIAL_HTML.contains(&tag) && !matches!(tag, "address" | "div" | "p") => {
+                        break;
+                    }
                     Some(_) => {}
                 }
             }
@@ -284,7 +328,7 @@ pub(crate) fn auto_close_html<'a>(
                         len = index;
                         break;
                     }
-                    Some("dl") => break,
+                    Some(tag) if SPECIAL_HTML.contains(&tag) => break,
                     Some(_) => {}
                 }
             }
@@ -339,7 +383,10 @@ pub(crate) fn auto_close_html<'a>(
         }
         _ => {}
     }
-    if bottom {
+    // No boundary on the stack: the fragment context decides what is implied.
+    if matches!(context, TableContext::ContextTable | TableContext::ContextSection)
+        && (min_depth..len).all(|index| html(index).is_some())
+    {
         match (context, new_tag) {
             (TableContext::ContextTable, "tr") => implied.section = min_depth.checked_sub(1),
             (TableContext::ContextTable, "td" | "th") => {
@@ -422,39 +469,99 @@ pub(crate) fn table_context<'a>(
     }
 }
 
-/// Find the matching open element, innermost first. An end tag processed
-/// inside an HTML child cannot consume a foreign ancestor: Chrome ignores
-/// `</foreignObject>` while any HTML child of the integration point is still
-/// open, so the walk stops at the first foreign element below HTML content.
+/// Find the matching open element, innermost first. Each class of end tag
+/// walks the stack with its own boundaries (Chrome 159):
+///
+/// * `</template>` pops everything up to the nearest template.
+/// * `</table>`, `</caption>`, `</colgroup>`, `</tr>`, `</td>` and `</th>` use
+///   the table scope: a scope element of MathML or SVG does not stop them.
+/// * `</p>` uses the button scope, `</li>` the list item scope and the other
+///   listed block tags the default scope. `</form>` is handled by the builders:
+///   "in body" removes the form element pointer's element from the stack
+///   instead of popping up to it.
+/// * any other end tag stops at every special HTML element; `</optgroup>`
+///   walks through the `option`s.
+///
+/// The MathML and SVG scope elements stop every walk but the table one. A
+/// foreign element can only be the target while no HTML child is open above
+/// it, and an unrelated end tag leaves an open column group ("in column
+/// group": anything else).
+///
 /// The tokenizer must stop at exactly the same boundaries as the tree builder
-/// or it may parse subsequent HTML script data as CDATA. An unrelated end
-/// tag leaves an open column group ("in column group": anything else).
+/// or it may parse subsequent HTML script data as CDATA.
 pub(crate) fn matching_end_tag<'a>(
     open: impl Iterator<Item = (usize, Namespace, &'a str)>,
     tag: &str,
 ) -> Option<usize> {
+    let (html_scope, foreign_scope) = match tag {
+        "template" => (&[][..], false),
+        "table" | "caption" | "colgroup" | "col" | "tr" | "td" | "th" => {
+            (TABLE_SCOPE_HTML, false)
+        }
+        "p" => (BUTTON_SCOPE_HTML, true),
+        _ if SCOPED_END_TAGS.contains(&tag) => (SCOPE_HTML, true),
+        _ => (SPECIAL_HTML, true),
+    };
+    walk_end_tag(open, tag, html_scope, foreign_scope, tag == "optgroup")
+}
+
+fn walk_end_tag<'a>(
+    open: impl Iterator<Item = (usize, Namespace, &'a str)>,
+    tag: &str,
+    html_scope: &[&str],
+    foreign_scope: bool,
+    skip_option: bool,
+) -> Option<usize> {
+    let list_item = tag == "li";
     let mut in_html = false;
     let mut innermost = None;
     for (index, namespace, name) in open {
         if innermost.is_none() {
             innermost = Some((index, namespace, name));
         }
-        if namespace == Namespace::Html {
-            in_html = true;
-        } else if in_html {
-            break;
-        }
-        if name == tag {
+        if name == tag && (namespace == Namespace::Html || !in_html) {
             return Some(index);
         }
-        if in_html && matches!(name, "template" | "table" | "body" | "html") && tag != "template" {
+        if namespace == Namespace::Html {
+            in_html = true;
+            let boundary = !(skip_option && name == "option")
+                && (html_scope.contains(&name) || (list_item && matches!(name, "ol" | "ul")));
+            if boundary {
+                break;
+            }
+        } else if foreign_scope && (in_html || SCOPE_FOREIGN.contains(&name)) {
             break;
         }
     }
     match innermost {
-        Some((index, Namespace::Html, "colgroup")) if tag != "colgroup" => Some(index),
+        Some((index, Namespace::Html, "colgroup")) if !matches!(tag, "colgroup" | "col") => {
+            Some(index)
+        }
         _ => None,
     }
+}
+
+/// "Has an element in scope" with the default scope: true when the walk from
+/// the current node reaches `target` without a scope boundary.
+pub(crate) fn scope_contains<'a>(
+    open: impl Iterator<Item = (usize, Namespace, &'a str)>,
+    target: usize,
+) -> bool {
+    let mut in_html = false;
+    for (index, namespace, name) in open {
+        if index == target {
+            return true;
+        }
+        if namespace == Namespace::Html {
+            in_html = true;
+            if SCOPE_HTML.contains(&name) {
+                break;
+            }
+        } else if in_html || SCOPE_FOREIGN.contains(&name) {
+            break;
+        }
+    }
+    false
 }
 
 /// HTML void elements never take children; foreign elements are leaves only

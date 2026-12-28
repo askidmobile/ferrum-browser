@@ -93,6 +93,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut in_head = true;
     // Chrome leaves "before head" at the first element or non-space text.
     let mut before_head = true;
+    let mut fresh_template = false;
+    // The form element pointer of the tree builder.
+    let mut form_pointer: Option<NodeId> = None;
 
     for (index, tok) in tokens.into_iter().enumerate() {
         match tok {
@@ -137,6 +140,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 attrs,
                 self_closing,
             } => {
+                if !IN_HEAD_START_TAGS.contains(&name.as_str()) {
+                    fresh_template = false;
+                }
                 let in_template = open_stack.iter().rev().any(|&id| doc.template_contents(id).is_some());
                 if in_template && matches!(name.as_str(),"html" | "head" | "body"){continue;}
                 if matches!(name.as_str(), "head" | "body") {
@@ -240,6 +246,11 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         open_stack.push(body_id);
                     }
 
+                    // "In body": a nested `form` is ignored unless a template
+                    // is open, before any implied end tag.
+                    if name == "form" && form_pointer.is_some() && !in_template {
+                        continue;
+                    }
                     apply_auto_close_rules(
                         doc,
                         &mut open_stack,
@@ -257,6 +268,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
 
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let el_id = doc.parsed_element(&name, elem_ns, attrs);
+                // Inside a template the form element pointer does not move.
+                if name == "form" && rule == StartTagRule::Html && !in_template {
+                    form_pointer = Some(el_id);
+                }
                 // SVG scripts use the data state, not the HTML script-data
                 // tokenizer. Only an explicit end tag can prepare one.
                 let svg_script = elem_ns == Namespace::Svg && name == "script" && !self_closing;
@@ -276,6 +291,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 let is_leaf = is_leaf_element(elem_ns, &name, self_closing);
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el_id);
+                    if name == "template" {
+                        fresh_template = true;
+                    }
                 }
             }
             HtmlToken::EndTag(name) => {
@@ -287,15 +305,35 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 if name == "body" || name == "html" {
                     continue;
                 }
+                if matches!(name.as_str(), "br" | "p") {
+                    pop_foreign_for_end_tag(doc, &mut open_stack);
+                }
+                let fresh = in_fresh_template(doc, &open_stack, fresh_template, false);
                 if is_void_element(&name) {
-                    if name == "br" {
+                    // `</br>` acts as a `<br>` start tag (Chrome 159).
+                    if name == "br" && !fresh {
                         let parent = *open_stack.last().unwrap_or(&body_id);
                         let br = doc.create_element("br", Namespace::Html, Vec::new());
                         doc.append_from_parser(parent, br);
                     }
                     continue;
                 }
+                if name == "form" && !fresh {
+                    // With a template open, `</form>` is the generic walk.
+                    if template_is_open(doc, &open_stack) {
+                        let _ = close_matching_tag(doc, &mut open_stack, &name, 1);
+                    } else if let Some(form) = form_pointer.take() {
+                        remove_form_from_stack(doc, &mut open_stack, form);
+                    }
+                    continue;
+                }
                 let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
+                // "In body": without a `p` in button scope, `</p>` inserts `<p></p>`.
+                if name == "p" && closed.is_none() && !fresh {
+                    let parent = *open_stack.last().unwrap_or(&body_id);
+                    let p = doc.create_element("p", Namespace::Html, Vec::new());
+                    doc.append_from_parser(parent, p);
+                }
                 if name == "script"
                     && let Some(matched) = closed
                     && let Some(el) = doc.as_element_mut(matched)
@@ -349,6 +387,11 @@ pub(crate) fn fragment_roots(
     let (tokens, _) = tokenize_with_context(source, context, |_, _| {});
     let mut roots = Vec::new();
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
+    // A template context starts "in template".
+    let mut fresh_template =
+        context.namespace == Namespace::Html && context.tag_name == "template";
+    // The form element pointer of the tree builder.
+    let mut form_pointer: Option<NodeId> = None;
     let mut append = |doc: &mut Document, parent, child| {
         if parent == doc.root() {
             roots.push(child);
@@ -379,6 +422,9 @@ pub(crate) fn fragment_roots(
                 attrs,
                 self_closing,
             } => {
+                if !IN_HEAD_START_TAGS.contains(&name.as_str()) {
+                    fresh_template = false;
+                }
                 let (adjusted_ns, adjusted_integration) =
                     current_adjusted(doc, &open_stack, Some(context));
                 let mut rule =
@@ -403,6 +449,11 @@ pub(crate) fn fragment_roots(
                     {
                         continue;
                     }
+                    // "In body": a nested `form` is ignored unless a template
+                    // is open, before any implied end tag.
+                    if name == "form" && form_pointer.is_some() && !template_is_open(doc, &open_stack) {
+                        continue;
+                    }
                     apply_auto_close_rules(doc, &mut open_stack, &name, table, |doc, parent, el| {
                         append(doc, parent, el)
                     });
@@ -412,15 +463,54 @@ pub(crate) fn fragment_roots(
                 };
                 let parent = *open_stack.last().unwrap();
                 let el = doc.parsed_element(&name, elem_ns, attrs);
+                // Inside a template the form element pointer does not move.
+                if name == "form" && rule == StartTagRule::Html && !template_is_open(doc, &open_stack) {
+                    form_pointer = Some(el);
+                }
                 append(doc, parent, el);
 
                 let is_leaf = is_leaf_element(elem_ns, &name, self_closing);
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el);
+                    if name == "template" {
+                        fresh_template = true;
+                    }
                 }
             }
             HtmlToken::EndTag(name) => {
-                let _ = close_matching_tag(doc, &mut open_stack, &name, 1);
+                // The same end tag rules as the document builder (Chrome 159).
+                if matches!(name.as_str(), "br" | "p") {
+                    pop_foreign_for_end_tag(doc, &mut open_stack);
+                }
+                let fresh = in_fresh_template(
+                    doc,
+                    &open_stack,
+                    fresh_template,
+                    context.namespace == Namespace::Html && context.tag_name == "template",
+                );
+                if is_void_element(&name) {
+                    if name == "br" && !fresh {
+                        let parent = *open_stack.last().unwrap();
+                        let br = doc.create_element("br", Namespace::Html, Vec::new());
+                        append(doc, parent, br);
+                    }
+                    continue;
+                }
+                if name == "form" && !fresh {
+                    // With a template open, `</form>` is the generic walk.
+                    if template_is_open(doc, &open_stack) {
+                        let _ = close_matching_tag(doc, &mut open_stack, &name, 1);
+                    } else if let Some(form) = form_pointer.take() {
+                        remove_form_from_stack(doc, &mut open_stack, form);
+                    }
+                    continue;
+                }
+                let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
+                if name == "p" && closed.is_none() && !fresh {
+                    let parent = *open_stack.last().unwrap();
+                    let p = doc.create_element("p", Namespace::Html, Vec::new());
+                    append(doc, parent, p);
+                }
             }
         }
     }
@@ -463,6 +553,84 @@ fn copy_missing_attrs(doc: &mut Document, target: NodeId, attrs: Vec<(String, St
             doc.set_attribute(target, &k, &v);
         }
     }
+}
+
+/// Start tags that "in head" handles: they leave the "in template" mode.
+pub(crate) const IN_HEAD_START_TAGS: &[&str] = &[
+    "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template",
+    "title",
+];
+
+/// "In foreign content": `</br>` and `</p>` pop every MathML or SVG element
+/// up to an integration point or HTML content and are reprocessed there
+/// (Chrome 159).
+fn pop_foreign_for_end_tag(doc: &Document, stack: &mut Vec<NodeId>) {
+    while stack.last().and_then(|&id| doc.as_element(id)).is_some_and(|el| {
+        el.namespace != Namespace::Html
+            && !matches!(
+                element_integration(el),
+                IntegrationPoint::Html | IntegrationPoint::MathText
+            )
+    }) {
+        stack.pop();
+    }
+}
+
+/// "Generate implied end tags": the current node is popped while it is one of
+/// the elements that an end tag may leave implied.
+fn generate_implied_end_tags(doc: &Document, stack: &mut Vec<NodeId>) {
+    while stack.last().and_then(|&id| doc.as_element(id)).is_some_and(|el| {
+        el.namespace == Namespace::Html
+            && matches!(
+                el.tag_name.as_str(),
+                "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc"
+            )
+    }) {
+        stack.pop();
+    }
+}
+
+/// True when a template element is open.
+fn template_is_open(doc: &Document, stack: &[NodeId]) -> bool {
+    stack.iter().any(|&id| doc.template_contents(id).is_some())
+}
+
+/// `</form>` of "in body" without a template on the stack: the form element
+/// pointer's element leaves the stack; whatever is open above it stays open.
+fn remove_form_from_stack(doc: &Document, stack: &mut Vec<NodeId>, form: NodeId) {
+    let Some(index) = stack.iter().rposition(|&id| id == form) else {
+        return;
+    };
+    let open = (1..stack.len())
+        .rev()
+        .filter_map(|i| open_tag(doc, stack, i).map(|(ns, name)| (i, ns, name)));
+    if !crate::foreign::scope_contains(open, index) {
+        return;
+    }
+    generate_implied_end_tags(doc, stack);
+    if let Some(index) = stack.iter().rposition(|&id| id == form) {
+        stack.remove(index);
+    }
+}
+
+/// True while the tree builder is "in template": the mode starts with a
+/// `template` start tag and ends at the first start tag that "in head" does
+/// not handle. Every end tag but `</template>` is ignored there. A fragment
+/// whose context element is a template starts in the mode too.
+fn in_fresh_template(
+    doc: &Document,
+    stack: &[NodeId],
+    fresh: bool,
+    context_template: bool,
+) -> bool {
+    if !fresh {
+        return false;
+    }
+    if stack.len() == 1 {
+        // Only the sentinel is left: the current node is the context element.
+        return context_template;
+    }
+    stack.last().is_some_and(|&id| doc.template_contents(id).is_some())
 }
 
 fn pop_if_top(stack: &mut Vec<NodeId>, id: NodeId) {

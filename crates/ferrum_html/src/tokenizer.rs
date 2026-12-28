@@ -1,11 +1,13 @@
 //! HTML5 streaming tokenizer handling start/end tags, attributes, comments, doctypes,
 //! CDATA, and raw text elements (`<script>`, `<style>`, `<textarea>`, `<title>`).
 
-use crate::dom::Namespace;
+use std::borrow::Cow;
+
+use crate::dom::{is_void_element, Namespace};
 use crate::entities::decode_entities;
 use crate::foreign::{
-    html_start_tag_namespace, integration_point, is_leaf_element, start_tag_rule, IntegrationPoint,
-    StartTagRule, MAX_DOM_DEPTH,
+    html_start_tag_namespace, integration_point, is_leaf_element, start_tag_rule, table_context,
+    IntegrationPoint, StartTagRule, TABLE_PARTS, MAX_DOM_DEPTH,
 };
 use crate::parser::FragmentContext;
 
@@ -34,18 +36,22 @@ fn comment_data(raw: &str) -> String {
     }
 }
 
-/// Open elements of the current `<svg>`/`<math>` subtree, innermost last.
-/// HTML elements below an integration point are tracked as well; ordinary
-/// HTML content keeps the stack empty.
-struct OpenForeign {
-    /// A fragment context is not an open tag and cannot be popped by input.
-    name: Option<String>,
+/// Open elements, innermost last, mirroring the stack of the tree builders so
+/// that namespace-dependent tokenization sees the same current node: an end
+/// tag that closes an HTML ancestor (`<div><svg></div>`) leaves foreign
+/// content in both. Index 0 is a sentinel that input never pops: the
+/// document's `html`/`body` or the fragment's context element.
+struct OpenElement<'a> {
+    /// `None` for the sentinel. Lower-case names borrow the input.
+    name: Option<Cow<'a, str>>,
     ns: Namespace,
     integration: IntegrationPoint,
+    /// Identity of an HTML `form` for the form element pointer; 0 otherwise.
+    form_id: u32,
 }
 
 fn current_start_tag_rule(
-    stack: &[OpenForeign],
+    stack: &[OpenElement],
     name: &str,
     attrs: &[(String, String)],
 ) -> StartTagRule {
@@ -57,16 +63,26 @@ fn current_start_tag_rule(
 
 /// True when the adjusted current node is outside the HTML namespace: a
 /// `<![CDATA[` section is allowed only there.
-fn in_foreign_context(stack: &[OpenForeign]) -> bool {
+fn in_foreign_context(stack: &[OpenElement]) -> bool {
     stack.last().is_some_and(|top| top.ns != Namespace::Html)
 }
 
-fn open_start_tag(
-    stack: &mut Vec<OpenForeign>,
+fn open_start_tag<'a>(
+    stack: &mut Vec<OpenElement<'a>>,
     name: &str,
+    raw: &'a str,
     attrs: &[(String, String)],
     self_closing: bool,
+    context_tag: &str,
+    form_pointer: &mut Option<u32>,
+    next_form_id: &mut u32,
+    fresh_template: &mut bool,
 ) {
+    // "In template" ends at the first start tag that "in head" does not
+    // handle, as in the tree builders.
+    if !crate::parser::IN_HEAD_START_TAGS.contains(&name) {
+        *fresh_template = false;
+    }
     let mut rule = current_start_tag_rule(stack, name, attrs);
     if rule == StartTagRule::Breakout {
         while stack.last().is_some_and(|top| {
@@ -76,6 +92,20 @@ fn open_start_tag(
         }
         rule = StartTagRule::Html;
     }
+    // The document builder only merges `html`/`head`/`body` attributes and a
+    // fragment drops the tags; none of them opens an element.
+    if matches!(name, "html" | "head" | "body") {
+        return;
+    }
+    // "In body": a nested `form` is ignored unless a template is open, before
+    // any implied end tag; the form element pointer stays with the open one.
+    if rule == StartTagRule::Html
+        && name == "form"
+        && form_pointer.is_some()
+        && !stack.iter().any(|open| open.name.as_deref() == Some("template"))
+    {
+        return;
+    }
     let ns = match rule {
         StartTagRule::Html => html_start_tag_namespace(name),
         StartTagRule::Foreign => match stack.last() {
@@ -84,34 +114,26 @@ fn open_start_tag(
         },
         StartTagRule::Breakout => unreachable!(),
     };
-    let was_empty = stack.is_empty();
-    if rule == StartTagRule::Html && was_empty && ns == Namespace::Html {
-        // Ordinary HTML content is not tracked; only foreign subtrees and
-        // HTML children of integration points need a stack.
-        return;
-    }
     let entry = |index: usize| {
         stack
             .get(index)
             .and_then(|open| open.name.as_deref().map(|name| (open.ns, name)))
     };
     if rule == StartTagRule::Html {
-        // A tracked stack is always rooted in foreign content, never in a
-        // table context.
-        let table = crate::foreign::table_context(0, stack.len(), entry, None);
-        // Mirror the tree builder: Chrome ignores these in HTML content
+        // Below index 1 sits the sentinel: the context of a fragment, nothing
+        // that decides for a document.
+        let table = table_context(1, stack.len(), entry, Some(context_tag));
+        // Mirror the tree builders: Chrome ignores these in HTML content
         // (`frame` unless a frameset is open) and a table part without a
         // table, and they never open an element.
-        if matches!(name, "html" | "head" | "body")
-            || (name == "frame" && !stack.iter().any(|open| open.name.as_deref() == Some("frameset")))
-            || (crate::foreign::TABLE_PARTS.contains(&name) && !table.takes(name))
+        if (name == "frame" && !stack.iter().any(|open| open.name.as_deref() == Some("frameset")))
+            || (TABLE_PARTS.contains(&name) && !table.takes(name))
         {
             return;
         }
-        // Implied end tags and table parts of the tree builder: a stale open
-        // `<p>` would make a later `</foreignObject>` look like it came from
-        // HTML content.
-        let (len, implied) = crate::foreign::auto_close_html(name, 0, stack.len(), entry, table);
+        // Implied end tags and table parts of the tree builders: the same
+        // elements have to stay open here as there.
+        let (len, implied) = crate::foreign::auto_close_html(name, 1, stack.len(), entry, table);
         stack.truncate(len);
         for part in [
             (implied.columns.is_some(), "colgroup"),
@@ -119,10 +141,11 @@ fn open_start_tag(
             (implied.row, "tr"),
         ] {
             if part.0 {
-                stack.push(OpenForeign {
-                    name: Some(part.1.to_owned()),
+                stack.push(OpenElement {
+                    name: Some(Cow::Borrowed(part.1)),
                     ns: Namespace::Html,
                     integration: IntegrationPoint::None,
+                    form_id: 0,
                 });
             }
         }
@@ -130,18 +153,89 @@ fn open_start_tag(
     if is_leaf_element(ns, name, self_closing) || stack.len() >= MAX_DOM_DEPTH {
         return;
     }
-    stack.push(OpenForeign {
-        name: Some(name.to_owned()),
+    // The form element pointer moves to a new `form` outside a template, as
+    // in the tree builders.
+    let mut form_id = 0;
+    if name == "form" && ns == Namespace::Html {
+        form_id = *next_form_id;
+        *next_form_id += 1;
+        if !stack.iter().any(|open| open.name.as_deref() == Some("template")) {
+            *form_pointer = Some(form_id);
+        }
+    }
+    if name == "template" {
+        *fresh_template = true;
+    }
+    stack.push(OpenElement {
+        name: Some(if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_owned())
+        } else {
+            Cow::Borrowed(raw)
+        }),
         ns,
         integration: integration_point(ns, name, attrs),
+        form_id,
     });
 }
 
-fn close_end_tag(stack: &mut Vec<OpenForeign>, name: &str) {
-    let open = stack.iter().enumerate().rev().map_while(|(index, entry)| {
-        Some((index, entry.ns, entry.name.as_deref()?))
-    });
-    if let Some(pos) = crate::foreign::matching_end_tag(open, name) {
+/// The open elements of `stack`, innermost first, up to the sentinel.
+fn open_entries<'s, 'c>(
+    stack: &'s [OpenElement<'c>],
+) -> impl Iterator<Item = (usize, Namespace, &'s str)> {
+    stack
+        .iter()
+        .enumerate()
+        .rev()
+        .map_while(|(index, entry)| Some((index, entry.ns, entry.name.as_deref()?)))
+}
+
+fn close_end_tag(
+    stack: &mut Vec<OpenElement>,
+    name: &str,
+    form_pointer: &mut Option<u32>,
+    fresh_template: bool,
+    template_context: bool,
+) {
+    // "In template" ignores every end tag but `</template>`; with only the
+    // sentinel left, the current node is the fragment's context element.
+    if fresh_template
+        && name != "template"
+        && stack.last().is_some_and(|top| {
+            top.name.as_deref() == Some("template") || (top.name.is_none() && template_context)
+        })
+    {
+        return;
+    }
+    // "In foreign content": `</br>` and `</p>` pop every foreign element up to
+    // an integration point or HTML content and are reprocessed there (Chrome 159).
+    if matches!(name, "br" | "p") {
+        while stack.last().is_some_and(|top| {
+            top.name.is_some()
+                && top.ns != Namespace::Html
+                && !matches!(top.integration, IntegrationPoint::Html | IntegrationPoint::MathText)
+        }) {
+            stack.pop();
+        }
+    }
+    // The tree builders ignore end tags of void elements.
+    if is_void_element(name) {
+        return;
+    }
+    if name == "form" {
+        // With a template open `</form>` is the generic walk; otherwise "in
+        // body" removes the form element pointer's element from the stack and
+        // keeps what is open above it.
+        let pointer = form_pointer.take();
+        if !stack.iter().any(|open| open.name.as_deref() == Some("template")) {
+            if let Some(index) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id))
+                && crate::foreign::scope_contains(open_entries(stack), index)
+            {
+                stack.remove(index);
+            }
+            return;
+        }
+    }
+    if let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name) {
         stack.truncate(pos);
     }
 }
@@ -219,8 +313,8 @@ pub(crate) fn tokenize_with_script_offsets(
     tokenize_with_context(input, FragmentContext::new(context_ns), script)
 }
 
-pub(crate) fn tokenize_with_context(
-    input: &str,
+pub(crate) fn tokenize_with_context<'a>(
+    input: &'a str,
     context: FragmentContext<'_>,
     mut script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
@@ -228,15 +322,26 @@ pub(crate) fn tokenize_with_context(
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut raw_text_end_tag: Option<(usize, String)> = None;
-    let mut foreign = Vec::new();
-    if context.namespace != Namespace::Html {
-        // The fragment's context node has no matching tag in the input.
-        foreign.push(OpenForeign {
-            name: None,
-            ns: context.namespace,
-            integration: integration_point(context.namespace, context.tag_name, context.attrs),
-        });
-    }
+    let mut form_pointer: Option<u32> = None;
+    let mut next_form_id = 1u32;
+    // A template context starts "in template", as in the fragment builder.
+    let mut fresh_template = context.namespace == Namespace::Html && context.tag_name == "template";
+    let template_context = fresh_template;
+    let mut foreign: Vec<OpenElement> = Vec::new();
+    // The sentinel below every open element: the document's `html`/`body` or
+    // the fragment's context element. It has no matching tag in the input.
+    foreign.push(OpenElement {
+        name: None,
+        ns: context.namespace,
+        integration: integration_point(context.namespace, context.tag_name, context.attrs),
+        form_id: 0,
+    });
+    // Only an HTML fragment can have a table context of its own.
+    let context_tag = if context.namespace == Namespace::Html {
+        context.tag_name
+    } else {
+        ""
+    };
 
     while i < bytes.len() {
         // Handle `<script>`, `<style>`, `<textarea>`, `<title>` raw text mode
@@ -277,7 +382,13 @@ pub(crate) fn tokenize_with_context(
                 break;
             };
             i = after;
-            close_end_tag(&mut foreign, raw_tag);
+            close_end_tag(
+                &mut foreign,
+                raw_tag,
+                &mut form_pointer,
+                fresh_template,
+                template_context,
+            );
             tokens.push(HtmlToken::EndTag(raw_tag.clone()));
             raw_text_end_tag = None;
             continue;
@@ -393,7 +504,13 @@ pub(crate) fn tokenize_with_context(
                 break;
             };
             i = after;
-            close_end_tag(&mut foreign, &tag);
+            close_end_tag(
+                &mut foreign,
+                &tag,
+                &mut form_pointer,
+                fresh_template,
+                template_context,
+            );
             tokens.push(HtmlToken::EndTag(tag));
             continue;
         }
@@ -409,7 +526,8 @@ pub(crate) fn tokenize_with_context(
             {
                 i += 1;
             }
-            let name = input[name_start..i].to_ascii_lowercase();
+            let raw = &input[name_start..i];
+            let name = raw.to_ascii_lowercase();
             let mut attrs = Vec::new();
             let Some((after, self_closing)) = scan_tag_rest(input, i, |key, value| {
                 attrs.push((key.to_owned(), decode_entities(value)));
@@ -420,7 +538,17 @@ pub(crate) fn tokenize_with_context(
             // In HTML, a trailing slash does not close non-void elements.
             let enters_raw = (raw_text_element(&name) || matches!(name.as_str(), "textarea" | "title"))
                 && current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign;
-            open_start_tag(&mut foreign, &name, &attrs, self_closing);
+            open_start_tag(
+                &mut foreign,
+                &name,
+                raw,
+                &attrs,
+                self_closing,
+                context_tag,
+                &mut form_pointer,
+                &mut next_form_id,
+                &mut fresh_template,
+            );
             if enters_raw {
                 raw_text_end_tag = Some((tokens.len(), name.clone()));
             }
