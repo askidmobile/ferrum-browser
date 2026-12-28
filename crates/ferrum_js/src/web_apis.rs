@@ -5273,7 +5273,7 @@ pub(crate) fn compute_element_style_for_js(
         if rt.doc.composed_root(nid) != rt.doc.root() {
             return None;
         }
-        let focused = rt.focused_node_in_main_doc();
+        let focused = rt.focused_node_in_main_realm();
         rt.view.sources.interaction.focused = focused;
         if !rt.pending_layout() && rt.view.cascade.has_viewport() {
             let key = (rt.doc.visual_generation, focused);

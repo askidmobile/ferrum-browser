@@ -184,7 +184,7 @@ fn run(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], method: Method) -> Resul
     crate::frames::live::refresh(rt, root);
     let owner_doc = rt.doc.nodes[root.0].owner_doc;
     let focused = crate::frames::live::focused(rt, owner_doc)
-        .or_else(|| crate::realms::focused_node_for_root(rt, owner_doc));
+        .or_else(|| crate::realms::focused_node_for_root_unretargeted(rt, owner_doc));
     let mut transient;
     let entry = if text.len() > MAX_SELECTOR_BYTES {
         transient = Entry::parse(&text, 0).map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))?;

@@ -1406,8 +1406,23 @@ impl JsRuntime {
         crate::realms::focused_node_for_root(self, self.doc.root())
     }
 
+    /// Resolves `self.focused_node` into the top-level main document without
+    /// retargeting through shadow boundaries: focus inside a main-document
+    /// shadow tree stays the real node, and only in-heap iframe focus is
+    /// retargeted to its embedding `<iframe>` element.
+    pub fn focused_node_in_main_realm(&self) -> Option<NodeId> {
+        crate::realms::focused_node_in_main_realm(self)
+    }
+
     pub fn focused_node_for_root(&self, doc_root: NodeId) -> Option<NodeId> {
         crate::realms::focused_node_for_root(self, doc_root)
+    }
+
+    /// Resolves `self.focused_node` into the document `doc_root` without
+    /// retargeting through shadow trees, retargeting only across in-heap
+    /// iframe boundaries to the embedding `<iframe>` element.
+    pub fn focused_node_for_root_unretargeted(&self, doc_root: NodeId) -> Option<NodeId> {
+        crate::realms::focused_node_for_root_unretargeted(self, doc_root)
     }
 
     pub fn focused_in_heap_frame_chain(&self) -> Option<(NodeId, u16)> {

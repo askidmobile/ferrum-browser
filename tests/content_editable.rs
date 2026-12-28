@@ -475,9 +475,8 @@ fn design_mode_click_in_shadow_editor_edits_the_shadow_tree() {
 
 #[test]
 fn shadow_tree_editor_caret_uses_the_editor_color() {
-    // The tab focus is retargeted to the light-tree host, so the caret colour
-    // must be resolved from the real focused editor inside the shadow root,
-    // not from its non-editable host.
+    // The caret colour must be resolved from the focused editor inside the
+    // shadow root, not from its non-editable host.
     let mut p = Page::new(
         r#"<!doctype html><body style="margin:0;background:#fff;color:#000">
         <div id="host"><span>light</span></div>
