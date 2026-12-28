@@ -205,6 +205,13 @@ mod tests {
     }
 
     #[test]
+    fn svg_script_keeps_the_source_location_of_its_text() {
+        let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");
+        let id = doc.get_elements_by_tag_name(doc.root(), "script")[0];
+        assert_eq!(doc.script_positions.get(&id), Some(&(2, 9)));
+    }
+
+    #[test]
     fn svg_script_needs_its_own_end_tag() {
         for (tail, closed) in [
             ("", false),
