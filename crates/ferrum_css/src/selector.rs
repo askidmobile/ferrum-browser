@@ -1618,6 +1618,13 @@ fn form_value(doc: &Document, id: NodeId) -> String {
 
 fn radio_group_info(doc: &Document, node: NodeId, el: &ElementData) -> (bool, bool) {
     let name = el.get_attr("name").unwrap_or("");
+    if name.is_empty() {
+        // HTML radio group definition: without a non-empty name the group
+        // consists only of the radio button itself (Chrome 159 out-ind3.txt:
+        // checking one unnamed radio does not clear another one's
+        // :indeterminate).
+        return (el.checked, el.get_attr("required").is_some());
+    }
     let form = form_owner(doc, node);
     let root = doc.tree_root(node);
     let mut any_checked = false;
@@ -1758,427 +1765,22 @@ fn parse_range_value(kind: &str, s: &str) -> Option<f64> {
     }
 }
 
-// --- HTML pattern matcher -------------------------------------------------
-// HTML compiles `pattern` as `^(?:pattern)$` with the `v` flag. This compact
-// backtracking evaluator implements the common syntax (literals, classes and
-// ranges, escapes, groups, alternation, quantifiers, anchors). Invalid
-// patterns are ignored, matching browsers.
+// HTML `pattern` validation is delegated to the workspace ECMAScript regexp
+// engine in ferrum_js through this callback: ferrum_css cannot depend on
+// ferrum_js directly because ferrum_js already depends on ferrum_css.
+type PatternValidator = fn(&str, &str) -> Option<bool>;
+static PATTERN_VALIDATOR: std::sync::OnceLock<PatternValidator> = std::sync::OnceLock::new();
 
-#[derive(Clone, Copy)]
-enum ClassItem {
-    Char(char),
-    Range(char, char),
-    Digit(bool),
-    Word(bool),
-    Space(bool),
-}
-
-#[derive(Clone)]
-enum PatternAtom {
-    Literal(char),
-    Any,
-    Class { negated: bool, items: Vec<ClassItem> },
-    Group(Box<PatternNode>),
-    Repeat(Box<PatternNode>, usize, Option<usize>),
-    AnchorStart,
-    AnchorEnd,
-}
-
-#[derive(Clone)]
-enum PatternNode {
-    Seq(Vec<PatternAtom>),
-    Alt(Vec<Vec<PatternAtom>>),
-}
-
-struct PatternParser<'a> {
-    chars: &'a [char],
-    pos: usize,
-}
-
-impl<'a> PatternParser<'a> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn next(&mut self) -> Option<char> {
-        let c = self.peek()?;
-        self.pos += 1;
-        Some(c)
-    }
-
-    fn parse(&mut self) -> Result<PatternNode, ()> {
-        let node = self.parse_alt()?;
-        if self.pos != self.chars.len() {
-            return Err(());
-        }
-        Ok(node)
-    }
-
-    fn parse_alt(&mut self) -> Result<PatternNode, ()> {
-        let mut alts = Vec::new();
-        loop {
-            let seq = self.parse_seq()?;
-            alts.push(seq);
-            if self.peek() == Some('|') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if alts.len() == 1 {
-            Ok(PatternNode::Seq(alts.pop().unwrap()))
-        } else {
-            Ok(PatternNode::Alt(alts))
-        }
-    }
-
-    fn parse_seq(&mut self) -> Result<Vec<PatternAtom>, ()> {
-        let mut out = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == ')' || c == '|' {
-                break;
-            }
-            let atom = self.parse_atom()?;
-            let atom = self.parse_quantifier(atom)?;
-            out.push(atom);
-        }
-        Ok(out)
-    }
-
-    fn parse_atom(&mut self) -> Result<PatternAtom, ()> {
-        let c = self.next().ok_or(())?;
-        match c {
-            '(' => {
-                if self.peek() == Some('?') {
-                    self.pos += 1;
-                    if self.next() != Some(':') {
-                        return Err(());
-                    }
-                }
-                let inner = self.parse_alt()?;
-                if self.next() != Some(')') {
-                    return Err(());
-                }
-                Ok(PatternAtom::Group(Box::new(inner)))
-            }
-            '[' => self.parse_class(),
-            '.' => Ok(PatternAtom::Any),
-            '^' => Ok(PatternAtom::AnchorStart),
-            '$' => Ok(PatternAtom::AnchorEnd),
-            '\\' => self.parse_escape_atom(),
-            '*' | '+' | '?' | ')' => Err(()),
-            c => Ok(PatternAtom::Literal(c)),
-        }
-    }
-
-    fn parse_quantifier(&mut self, atom: PatternAtom) -> Result<PatternAtom, ()> {
-        let Some(c) = self.peek() else {
-            return Ok(atom);
-        };
-        let (min, max) = match c {
-            '*' => {
-                self.pos += 1;
-                (0, None)
-            }
-            '+' => {
-                self.pos += 1;
-                (1, None)
-            }
-            '?' => {
-                self.pos += 1;
-                (0, Some(1))
-            }
-            '{' => {
-                let save = self.pos;
-                self.pos += 1;
-                let mut min_s = String::new();
-                while let Some(ch) = self.peek() {
-                    if ch.is_ascii_digit() {
-                        min_s.push(ch);
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if min_s.is_empty() {
-                    self.pos = save;
-                    return Ok(atom);
-                }
-                let min: usize = min_s.parse().map_err(|_| ())?;
-                let max = if self.peek() == Some(',') {
-                    self.pos += 1;
-                    let mut max_s = String::new();
-                    while let Some(ch) = self.peek() {
-                        if ch.is_ascii_digit() {
-                            max_s.push(ch);
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if max_s.is_empty() {
-                        None
-                    } else {
-                        Some(max_s.parse::<usize>().map_err(|_| ())?)
-                    }
-                } else {
-                    Some(min)
-                };
-                if self.next() != Some('}') {
-                    self.pos = save;
-                    return Ok(atom);
-                }
-                if max.is_some_and(|m| m < min) {
-                    return Err(());
-                }
-                (min, max)
-            }
-            _ => return Ok(atom),
-        };
-        if self.peek() == Some('?') {
-            self.pos += 1;
-        }
-        Ok(PatternAtom::Repeat(Box::new(atom), min, max))
-    }
-
-    fn parse_class(&mut self) -> Result<PatternAtom, ()> {
-        let negated = if self.peek() == Some('^') {
-            self.pos += 1;
-            true
-        } else {
-            false
-        };
-        let mut items = Vec::new();
-        let mut first = true;
-        loop {
-            let c = self.next().ok_or(())?;
-            if c == ']' && !first {
-                break;
-            }
-            first = false;
-            let mut item = if c == '\\' {
-                self.parse_class_escape()?
-            } else {
-                ClassItem::Char(c)
-            };
-            if let ClassItem::Char(start) = item
-                && self.peek() == Some('-')
-                && self.chars.get(self.pos + 1).is_some_and(|&n| n != ']')
-            {
-                self.pos += 1;
-                let end = self.next().ok_or(())?;
-                if end == '\\' || start > end {
-                    return Err(());
-                }
-                item = ClassItem::Range(start, end);
-            }
-            items.push(item);
-        }
-        Ok(PatternAtom::Class { negated, items })
-    }
-
-    fn parse_class_escape(&mut self) -> Result<ClassItem, ()> {
-        let c = self.next().ok_or(())?;
-        Ok(match c {
-            'd' => ClassItem::Digit(false),
-            'D' => ClassItem::Digit(true),
-            'w' => ClassItem::Word(false),
-            'W' => ClassItem::Word(true),
-            's' => ClassItem::Space(false),
-            'S' => ClassItem::Space(true),
-            'n' => ClassItem::Char('\n'),
-            'r' => ClassItem::Char('\r'),
-            't' => ClassItem::Char('\t'),
-            'f' => ClassItem::Char('\u{0C}'),
-            'v' => ClassItem::Char('\u{0B}'),
-            '0' => ClassItem::Char('\0'),
-            'x' => {
-                let mut hex = String::new();
-                for _ in 0..2 {
-                    hex.push(self.next().ok_or(())?);
-                }
-                let v = u32::from_str_radix(&hex, 16).map_err(|_| ())?;
-                ClassItem::Char(char::from_u32(v).ok_or(())?)
-            }
-            'u' => {
-                let mut hex = String::new();
-                if self.peek() == Some('{') {
-                    self.pos += 1;
-                    loop {
-                        let ch = self.next().ok_or(())?;
-                        if ch == '}' {
-                            break;
-                        }
-                        if hex.len() >= 6 {
-                            return Err(());
-                        }
-                        hex.push(ch);
-                    }
-                } else {
-                    for _ in 0..4 {
-                        hex.push(self.next().ok_or(())?);
-                    }
-                }
-                let v = u32::from_str_radix(&hex, 16).map_err(|_| ())?;
-                ClassItem::Char(char::from_u32(v).unwrap_or('\u{FFFD}'))
-            }
-            other => ClassItem::Char(other),
-        })
-    }
-
-    fn parse_escape_atom(&mut self) -> Result<PatternAtom, ()> {
-        let item = self.parse_class_escape()?;
-        Ok(match item {
-            ClassItem::Char(c) => PatternAtom::Literal(c),
-            other => PatternAtom::Class {
-                negated: false,
-                items: vec![other],
-            },
-        })
-    }
-}
-
-fn class_item_matches(item: &ClassItem, ch: char) -> bool {
-    match item {
-        ClassItem::Char(c) => *c == ch,
-        ClassItem::Range(a, b) => ch >= *a && ch <= *b,
-        ClassItem::Digit(neg) => ch.is_ascii_digit() != *neg,
-        ClassItem::Word(neg) => (ch.is_ascii_alphanumeric() || ch == '_') != *neg,
-        ClassItem::Space(neg) => ch.is_whitespace() != *neg,
-    }
-}
-
-fn atom_ends(atom: &PatternAtom, chars: &[char], pos: usize) -> Vec<usize> {
-    match atom {
-        PatternAtom::Literal(c) => {
-            if chars.get(pos) == Some(c) {
-                vec![pos + 1]
-            } else {
-                vec![]
-            }
-        }
-        PatternAtom::Any => {
-            if chars.get(pos).is_some_and(|c| {
-                !matches!(*c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-            }) {
-                vec![pos + 1]
-            } else {
-                vec![]
-            }
-        }
-        PatternAtom::Class { negated, items } => {
-            if chars
-                .get(pos)
-                .is_some_and(|c| items.iter().any(|it| class_item_matches(it, *c)) != *negated)
-            {
-                vec![pos + 1]
-            } else {
-                vec![]
-            }
-        }
-        PatternAtom::AnchorStart => {
-            if pos == 0 {
-                vec![pos]
-            } else {
-                vec![]
-            }
-        }
-        PatternAtom::AnchorEnd => {
-            if pos == chars.len() {
-                vec![pos]
-            } else {
-                vec![]
-            }
-        }
-        PatternAtom::Group(node) => pattern_node_ends(node, chars, pos),
-        PatternAtom::Repeat(inner, min, max) => repeat_ends(inner, chars, pos, *min, *max),
-    }
-}
-
-fn pattern_seq_ends(seq: &[PatternAtom], chars: &[char], pos: usize) -> Vec<usize> {
-    let mut positions = vec![pos];
-    for atom in seq {
-        let mut next = Vec::new();
-        for &p in &positions {
-            for e in atom_ends(atom, chars, p) {
-                if !next.contains(&e) {
-                    next.push(e);
-                }
-            }
-        }
-        positions = next;
-        if positions.is_empty() {
-            break;
-        }
-    }
-    positions
-}
-
-fn pattern_node_ends(node: &PatternNode, chars: &[char], pos: usize) -> Vec<usize> {
-    match node {
-        PatternNode::Seq(seq) => pattern_seq_ends(seq, chars, pos),
-        PatternNode::Alt(alts) => {
-            let mut out = Vec::new();
-            for seq in alts {
-                for e in pattern_seq_ends(seq, chars, pos) {
-                    if !out.contains(&e) {
-                        out.push(e);
-                    }
-                }
-            }
-            out
-        }
-    }
-}
-
-fn repeat_ends(
-    inner: &PatternNode,
-    chars: &[char],
-    pos: usize,
-    min: usize,
-    max: Option<usize>,
-) -> Vec<usize> {
-    let limit = max.unwrap_or(chars.len() + 1).min(chars.len() + 1);
-    let mut frontier = vec![pos];
-    let mut result = Vec::new();
-    let mut count = 0usize;
-    loop {
-        if count >= min {
-            for &p in &frontier {
-                if !result.contains(&p) {
-                    result.push(p);
-                }
-            }
-        }
-        if count >= limit {
-            break;
-        }
-        let mut next = Vec::new();
-        for &p in &frontier {
-            for e in pattern_node_ends(inner, chars, p) {
-                if e != p && !next.contains(&e) {
-                    next.push(e);
-                }
-            }
-        }
-        if next.is_empty() {
-            break;
-        }
-        frontier = next;
-        count += 1;
-    }
-    result
+/// Installs the workspace regexp matcher used for `input[pattern]` validity.
+/// The matcher returns `None` when the pattern itself is invalid (browsers
+/// ignore an invalid pattern attribute).
+pub fn set_pattern_validator(validator: PatternValidator) {
+    let _ = PATTERN_VALIDATOR.set(validator);
 }
 
 fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
-    let pchars: Vec<char> = pattern.chars().collect();
-    let mut parser = PatternParser {
-        chars: &pchars,
-        pos: 0,
-    };
-    let node = parser.parse().ok()?;
-    let chars: Vec<char> = text.chars().collect();
-    Some(pattern_node_ends(&node, &chars, 0).contains(&chars.len()))
+    let validator = *PATTERN_VALIDATOR.get()?;
+    validator(pattern, text)
 }
 
 fn pattern_full_match(pattern: &str, text: &str, multiple: bool) -> Option<bool> {
@@ -2778,8 +2380,6 @@ mod active_tests {
             <input id="image_req" type="image" required>
             <input id="submit_req" type="submit" required>
             <input id="email_bad" type="email" value="bad">
-            <input id="pattern_bad" pattern="[a-z]+" value="123">
-            <input id="pattern_ok" pattern="[a-z]+" value="abc">
             <input id="cb_req" type="checkbox" required>
             <input id="cb_req_checked" type="checkbox" required checked>
             <input id="cb_ro_req" type="checkbox" required readonly>
@@ -2855,8 +2455,6 @@ mod active_tests {
             ("image_req", [false, false, false, true, false, false, false]),
             ("submit_req", [true, false, false, true, false, false, false]),
             ("email_bad", [false, true, false, true, false, false, false]),
-            ("pattern_bad", [false, true, false, true, false, false, false]),
-            ("pattern_ok", [true, false, false, true, false, false, false]),
             ("cb_req", [false, true, true, false, false, false, false]),
             ("cb_req_checked", [true, false, true, false, false, false, false]),
             ("cb_ro_req", [false, false, true, false, false, false, false]),

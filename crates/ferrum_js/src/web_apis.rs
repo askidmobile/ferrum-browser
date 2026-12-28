@@ -27,6 +27,7 @@ use ferrum_render::{Canvas2dContext, PaintStyle};
 use ferrum_webgl::{GlslVal, WebGlContext, ALL_WEBGL_CONSTANTS};
 
 pub fn install_web_apis(rt: &mut JsRuntime) {
+    crate::validity::install_css_pattern_validator();
     install_console_and_timers(rt);
     crate::streams::install(rt);
     crate::trusted::install(rt);
@@ -1170,6 +1171,14 @@ fn window_open(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal
 }
 
 pub(crate) fn focus_dom_node(rt: &mut JsRuntime, nid: NodeId) {
+    if rt.doc.as_element(nid).is_some_and(|el| {
+        matches!(el.tag_name.as_str(), "input" | "textarea") && !el.selection_initialized
+    }) && let Some(el) = rt.doc.as_element_mut(nid)
+    {
+        // Chrome 159: focusing a text control initializes its selection
+        // (and ends the fresh type=text setRangeText quirk).
+        el.selection_initialized = true;
+    }
     if rt.focused_node == Some(nid) {
         return;
     }
@@ -6648,6 +6657,7 @@ fn apply_selection(
 ) {
     el.set_selection_utf16(start, end, backward);
     el.selection_backward = backward;
+    el.selection_initialized = true;
 }
 
 pub(crate) fn selection_set_range(
@@ -6782,10 +6792,22 @@ pub(crate) fn selection_set_range_text(
             false,
         ));
     }
-    let (len, old_start, old_end) = {
+    let focused_here = rt.focused_node == Some(nid);
+    let (len, old_start, old_end, fresh_text) = {
         let el = rt.doc.as_element(nid).unwrap();
         let (s, e, _) = dom_selection_utf16(el);
-        (JsString::utf16_len_str(&el.input_value), s, e)
+        // Chrome 159 quirk: on a fresh `<input type=text>` whose selection
+        // was never initialized (no focus, setSelectionRange, select or value
+        // setter) setRangeText replaces the whole value even when explicit
+        // start/end are passed. start > end still throws IndexSizeError and
+        // explicit start/end are still validated before this fallback.
+        let fresh_text = !is_textarea
+            && ty == "text"
+            && el.selection.is_none()
+            && !el.dirty_value
+            && !el.selection_initialized
+            && !focused_here;
+        (JsString::utf16_len_str(&el.input_value), s, e, fresh_text)
     };
     let (start_u16, end_u16) = match explicit {
         Some((s, e)) => {
@@ -6794,8 +6816,13 @@ pub(crate) fn selection_set_range_text(
                     "IndexSizeError: Failed to execute 'setRangeText' on '{iface}': The provided start value ({s}) is larger than the provided end value ({e})."
                 )));
             }
-            (s as usize, e as usize)
+            if fresh_text {
+                (0, len)
+            } else {
+                (s as usize, e as usize)
+            }
         }
+        None if fresh_text => (0, len),
         None => (old_start, old_end),
     };
     let start = start_u16.min(len);
@@ -8517,6 +8544,7 @@ pub fn set_dom_node_prop(
                         rt.view.invalidate();
                     }
                     el.assign_value(s);
+                    el.selection_initialized = true;
                 }
                 rt.doc.mark_tree_mutated(nid);
             }

@@ -378,6 +378,10 @@ pub struct ElementFields {
     /// Direction of a collapsed selection; non-collapsed direction comes from
     /// the anchor/caret order in `selection`.
     pub selection_backward: bool,
+    /// Set once a text control's selection/editor is initialized (focus,
+    /// setSelectionRange, select, value setter or editing). Chrome 159 keeps
+    /// the fresh `input type=text` setRangeText quirk only while unset.
+    pub selection_initialized: bool,
     pub checked: bool,
     pub default_checked: bool,
     pub dirty_checked: bool,
@@ -559,6 +563,7 @@ impl ElementData {
             custom_validity: String::new(),
             selection: None,
             selection_backward: false,
+            selection_initialized: false,
             checked: false,
             default_checked: false,
             dirty_checked: false,
@@ -600,6 +605,7 @@ impl ElementData {
             custom_validity: String::new(),
             selection: None,
             selection_backward: false,
+            selection_initialized: false,
             checked: false,
             default_checked: false,
             dirty_checked: false,
@@ -754,13 +760,14 @@ impl ElementData {
         // custom validity or the source document's mutation counter.
         if self.attribute_generation != 0 || self.user_edited
             || self.selection.is_some() || self.selection_backward
-            || !self.custom_validity.is_empty()
+            || self.selection_initialized || !self.custom_validity.is_empty()
         {
             let fields = Arc::make_mut(&mut copy.0);
             fields.attribute_generation = 0;
             fields.user_edited = false;
             fields.selection = None;
             fields.selection_backward = false;
+            fields.selection_initialized = false;
             fields.custom_validity.clear();
         }
         copy

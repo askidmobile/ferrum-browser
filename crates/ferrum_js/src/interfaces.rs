@@ -623,6 +623,9 @@ fn descriptors(rt: &mut JsRuntime) {
     read!(label, "control", "form");
     let fieldset = rt.dom_interfaces["HTMLFieldSetElement"];
     read!(fieldset, "form");
+    for p in [input, textarea, select, button, fieldset, output] {
+        read!(p, "willValidate", "validity", "validationMessage");
+    }
     read!(
         doc,
         "all",

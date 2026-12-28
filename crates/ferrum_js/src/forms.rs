@@ -1381,6 +1381,8 @@ mod tests {
             </form>
             <input type="radio" id="r1" name="g"><input type="radio" id="r2" name="g">
             <input type="radio" id="rn">
+            <input type="radio" name="" id="e1"><input type="radio" name="" id="e2">
+            <input type="radio" id="n1"><input type="radio" id="n2">
             <input type="text" id="indt" value="x">
             <progress id="indp"></progress>
             <progress id="indp2" value="0.5"></progress>
@@ -1412,10 +1414,17 @@ mod tests {
                   var t = g('indt'); t.indeterminate = true;
                   out.push(t.indeterminate + ':' + t.matches(':indeterminate'));
                   out.push(g('indp').matches(':indeterminate') + ':' + g('indp2').matches(':indeterminate') + ':' + g('indp3').matches(':indeterminate'));
+                  var e1 = g('e1'), e2 = g('e2');
+                  out.push(e1.matches(':indeterminate') + ':' + e2.matches(':indeterminate'));
+                  e1.checked = true;
+                  out.push(e1.matches(':indeterminate') + ':' + e2.matches(':indeterminate'));
+                  var n1 = g('n1'), n2 = g('n2');
+                  n1.checked = true;
+                  out.push(n1.matches(':indeterminate') + ':' + n2.matches(':indeterminate'));
                   return out.join('|');
                 })()"#,
             ),
-            "false:false:false|true:true:false:false:true:false|false:false:true:true|true:false|true:false:true|true:true|false:false|true|true:false|true:false:false"
+            "false:false:false|true:true:false:false:true:false|false:false:true:true|true:false|true:false:true|true:true|false:false|true|true:false|true:false:false|true:true|false:true|false:true"
         );
     }
 
@@ -1593,6 +1602,7 @@ mod tests {
               <input id="emailBad" type="email" value="bad">
               <input id="emailBadDis" type="email" value="bad" disabled>
               <input id="patternBad" required pattern="[a-z]+" value="123">
+              <input id="patternGood" pattern="[a-z]+" value="abc">
               <select id="selReq" required><option value=""></option><option value="a">A</option></select>
               <select id="selDis" required disabled><option value=""></option></select>
               <textarea id="taReq" required></textarea>
@@ -1627,6 +1637,85 @@ mod tests {
                 })()"#,
             ),
             "req=true,false,true,false,false,false,false,false,false,false,false|disReq=false,true,false,false,false,false,false,false,false,false,true|roReq=false,true,false,false,false,false,false,false,false,false,true|hiddenReq=false,true,false,false,false,false,false,false,false,false,true|imageReq=false,true,false,false,false,false,false,false,false,false,true|submit=true,true,false,false,false,false,false,false,false,false,true|button=false,true,false,false,false,false,false,false,false,false,true|cbRo=false,false,true,false,false,false,false,false,false,false,true|cbDis=false,false,true,false,false,false,false,false,false,false,true|radioNoname=true,true,false,false,false,false,false,false,false,false,true|radioSolo=true,false,true,false,false,false,false,false,false,false,false|radioG1=true,false,true,false,false,false,false,false,false,false,false|radioG2=true,false,true,false,false,false,false,false,false,false,false|numberReq=true,false,true,false,false,false,false,false,false,false,false|numberOutDis=false,false,false,false,false,false,true,false,false,false,true|emailBad=true,false,false,true,false,false,false,false,false,false,false|emailBadDis=false,false,false,true,false,false,false,false,false,false,true|patternBad=true,false,false,false,true,false,false,false,false,false,false|selReq=true,false,true,false,false,false,false,false,false,false,false|selDis=false,false,true,false,false,false,false,false,false,false,true|taReq=true,false,true,false,false,false,false,false,false,false,false|taDis=false,true,false,false,false,false,false,false,false,false,true|btnReq=true,true,false,false,false,false,false,false,false,false,true|out=false,true,false,false,false,false,false,false,false,false,true|fileDis=false,false,true,false,false,false,false,false,false,false,true|dlList=true,false,true,false,false,false,false,false,false,false,false|dlChild=false,false,true,false,false,false,false,false,false,false,true|fsDis=false,true,false,false,false,false,false,false,false,false,true"
+        );
+        // CSS pattern validation uses the full ferrum_js regexp engine via
+        // the callback installed by JsRuntime initialization.
+        assert_eq!(
+            eval(
+                &mut rt,
+                "[document.getElementById('patternBad').matches(':invalid'), document.getElementById('patternGood').matches(':valid'), document.getElementById('patternBad').matches(':valid'), document.getElementById('patternGood').matches(':invalid')].join('|')"
+            ),
+            "true|true|false|false"
+        );
+        // Barred controls: IDL validity and CSS :valid/:invalid agree with the
+        // Chrome 159 measurements (barred inputs match neither pseudo-class
+        // even when validity.valid is false or true).
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var ids = ['req','disReq','roReq','hiddenReq','imageReq','submit','button',
+                    'cbRo','cbDis','radioNoname','numberOutDis','emailBadDis','selDis','taDis',
+                    'dlChild','fsDis'];
+                  return ids.map(function(id){
+                    var e = document.getElementById(id);
+                    return id + '=' + [e.willValidate, e.matches(':valid'), e.matches(':invalid'), e.validity.valid].join(',');
+                  }).join('|');
+                })()"#,
+            ),
+            "req=true,false,true,false|disReq=false,false,false,true|roReq=false,false,false,true|hiddenReq=false,false,false,true|imageReq=false,false,false,true|submit=true,true,false,true|button=false,false,false,true|cbRo=false,false,false,false|cbDis=false,false,false,false|radioNoname=true,true,false,true|numberOutDis=false,false,false,false|emailBadDis=false,false,false,false|selDis=false,false,false,false|taDis=false,false,false,true|dlChild=false,false,false,false|fsDis=false,false,false,true"
+        );
+    }
+
+    #[test]
+    fn set_range_text_fresh_text_input_matches_chrome_159() {
+        // Chrome 159 probe: form-idl-debt/probe_min.py -> out-min.txt and
+        // probe_selection2.py -> out-selection2.txt. A fresh input type=text
+        // whose selection was never initialized replaces the whole value in
+        // setRangeText even with explicit start/end; focus, setSelectionRange,
+        // value setter and other text-like types behave normally.
+        let mut rt = runtime("<!doctype html><body></body>");
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function mk(type){
+                    var e = document.createElement('input');
+                    if (type !== undefined) e.setAttribute('type', type);
+                    e.setAttribute('value', 'hello');
+                    return e;
+                  }
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection; }
+                  function err(fn){ try { fn(); return 'ok'; } catch(ex){ return ex.name; } }
+                  var e = mk();
+                  e.setRangeText('XY');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk('text');
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk();
+                  e.setSelectionRange(0, 0);
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk('text');
+                  document.body.appendChild(e);
+                  e.focus();
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk();
+                  e.value = 'hello';
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk('search');
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk('text');
+                  out.push(err(function(){ e.setRangeText('X', 3, 1); }));
+                  return out.join('|');
+                })()"#,
+            ),
+            "XY:0:0:forward|X:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|IndexSizeError"
         );
     }
 }

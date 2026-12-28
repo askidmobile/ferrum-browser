@@ -49,6 +49,19 @@ impl State<'_> {
     }
 }
 
+// Shared with ferrum_css through a callback so HTML `pattern` validation in
+// CSS pseudo-classes uses this full ECMAScript regexp engine instead of a
+// second matcher implementation (ferrum_css cannot depend on ferrum_js).
+fn css_pattern_validator(pattern: &str, text: &str) -> Option<bool> {
+    CompiledRegex::compile(&format!("^(?:{pattern})$"), "v")
+        .ok()
+        .map(|re| re.exec(text, 0).is_some())
+}
+
+pub(crate) fn install_css_pattern_validator() {
+    ferrum_css::selector::set_pattern_validator(css_pattern_validator);
+}
+
 fn email_ok(s: &str) -> bool {
     let Some((local, domain)) = s.trim().split_once('@') else {
         return false;
