@@ -343,7 +343,8 @@ fn dialog_lifecycle_events_match_chrome_159_order() {
         "d3:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)",
     );
     assert_eq!(p.eval("d3.open + ':' + d3.returnValue"), "false:rv");
-    // requestClose() prevented on cancel: dialog stays open, no beforetoggle/close/toggle.
+    // requestClose() prevented on cancel: dialog stays open, no beforetoggle
+    // or close; the toggle queued by show() still fires (closed>open).
     p.eval("log.length = 0; rcPrevent(); log.push('sync')");
     p.settle();
     assert_eq!(
@@ -351,10 +352,20 @@ fn dialog_lifecycle_events_match_chrome_159_order() {
         concat!(
             "d4:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | s4 ",
             "| d4:cancel(k=true,old=undefined,new=undefined,b=false,c=false,t=false) | prevented ",
-            "| after-rc4 | sync"
+            "| after-rc4 | sync",
+            " | d4:toggle(k=false,old=closed,new=open,b=false,c=false,t=true)"
         )
     );
     assert_eq!(p.eval("d4.open"), "true");
+    // A prevented requestClose() on the already open dialog: cancel only,
+    // returnValue unchanged, no toggle (ev_verify_probe3.py).
+    p.eval("log.length = 0; d4.requestClose('rv'); log.push('after-rc4b')");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        "d4:cancel(k=true,old=undefined,new=undefined,b=false,c=false,t=false) | prevented | after-rc4b"
+    );
+    assert_eq!(p.eval("d4.open + ':' + d4.returnValue"), "true:");
     // beforetoggle preventDefault on show(): dialog stays closed, no toggle.
     p.eval("log.length = 0; preventShow(); log.push('sync')");
     p.settle();
