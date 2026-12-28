@@ -7,3 +7,4 @@ license-file.workspace = true
 
 [dependencies]
 ferrum_html = { path = "../ferrum_html" }
+ferrum_net = { path = "../ferrum_net" }

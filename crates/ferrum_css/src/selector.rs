@@ -80,6 +80,13 @@ pub enum PseudoClass {
     Checked,
     Disabled,
     Enabled,
+    Valid,
+    Invalid,
+    Required,
+    Optional,
+    InRange,
+    OutOfRange,
+    Indeterminate,
     Empty,
     FirstChild,
     LastChild,
@@ -524,6 +531,13 @@ fn parse_compound(
                     ("checked", None) => PseudoClass::Checked,
                     ("disabled", None) => PseudoClass::Disabled,
                     ("enabled", None) => PseudoClass::Enabled,
+                    ("valid", None) => PseudoClass::Valid,
+                    ("invalid", None) => PseudoClass::Invalid,
+                    ("required", None) => PseudoClass::Required,
+                    ("optional", None) => PseudoClass::Optional,
+                    ("in-range", None) => PseudoClass::InRange,
+                    ("out-of-range", None) => PseudoClass::OutOfRange,
+                    ("indeterminate", None) => PseudoClass::Indeterminate,
                     ("empty", None) => PseudoClass::Empty,
                     ("first-child", None) => PseudoClass::FirstChild,
                     ("last-child", None) => PseudoClass::LastChild,
@@ -1170,16 +1184,29 @@ fn matches_pseudo(
             && el.get_attr("placeholder").is_some()
             && el.is_text_control(),
         PseudoClass::Checked => match el.tag_name.as_str() {
-            "input" => {
-                let t = el.get_attr("type").unwrap_or("text");
-                (t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"))
-                    && el.checked
-            }
+            "input" => match control_kind_string(el).as_str() {
+                // Chrome 159: an indeterminate checkbox does not match
+                // `:checked` even while its checkedness is true; a checked
+                // radio with the indeterminate property does match.
+                "checkbox" => el.checked && !el.indeterminate,
+                "radio" => el.checked,
+                _ => false,
+            },
             "option" => el.selected,
             _ => false,
         },
         PseudoClass::Disabled => is_form_enableable(el) && is_actually_disabled(doc, node, el),
         PseudoClass::Enabled => is_form_enableable(el) && !is_actually_disabled(doc, node, el),
+        PseudoClass::Required => required_matches(el),
+        PseudoClass::Optional => {
+            matches!(el.tag_name.as_str(), "input" | "select" | "textarea" | "button")
+                && !required_matches(el)
+        }
+        PseudoClass::Valid => matches_choice_state(doc, node, el).is_some_and(|valid| valid),
+        PseudoClass::Invalid => matches_choice_state(doc, node, el).is_some_and(|valid| !valid),
+        PseudoClass::InRange => range_state(doc, node, el).is_some_and(|(in_range, _)| in_range),
+        PseudoClass::OutOfRange => range_state(doc, node, el).is_some_and(|(_, out)| out),
+        PseudoClass::Indeterminate => indeterminate_matches(doc, node, el),
         PseudoClass::Empty => doc.children(node).into_iter().all(|c| match &doc.nodes[c.0].kind {
             NodeKind::Comment(_) => true,
             NodeKind::Text(t) => t.is_empty(),
@@ -1392,6 +1419,1056 @@ fn is_disabled_by_fieldset(doc: &Document, node: NodeId) -> bool {
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Form validation pseudo-classes (:valid, :invalid, :required, :optional,
+// :in-range, :out-of-range, :indeterminate). Chrome 159 measurements live in
+// target/agent-tools/chrome-compare/form-idl-debt/out-validity*.txt and
+// out-range.txt; the JS ValidityState lives in ferrum_js::validity and this
+// mirrors its flags with the document state available to the style engine.
+// ---------------------------------------------------------------------------
+
+fn sanitized_input_type(el: &ElementData) -> String {
+    let Some(raw) = el.get_attr("type") else {
+        return String::from("text");
+    };
+    let low = raw.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "hidden"
+            | "text"
+            | "search"
+            | "tel"
+            | "url"
+            | "email"
+            | "password"
+            | "date"
+            | "month"
+            | "week"
+            | "time"
+            | "datetime-local"
+            | "number"
+            | "range"
+            | "color"
+            | "checkbox"
+            | "radio"
+            | "file"
+            | "submit"
+            | "image"
+            | "reset"
+            | "button"
+    ) {
+        low
+    } else {
+        String::from("text")
+    }
+}
+
+fn control_kind_string(el: &ElementData) -> String {
+    match el.tag_name.as_str() {
+        "button" => {
+            let ty = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
+            if matches!(ty.as_str(), "button" | "reset" | "submit") {
+                ty
+            } else {
+                String::from("submit")
+            }
+        }
+        "input" => sanitized_input_type(el),
+        _ => el.tag_name.clone(),
+    }
+}
+
+fn form_scope_is_root(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.nodes[id.0].kind, NodeKind::Document) || doc.shadow(id).is_some()
+}
+
+fn form_find_by_id(doc: &Document, root: NodeId, target: &str) -> Option<NodeId> {
+    if target.is_empty() {
+        return None;
+    }
+    if root == doc.root() {
+        return doc.get_element_by_id(target);
+    }
+    doc.descendants(root).into_iter().find(|&n| {
+        doc.as_element(n)
+            .is_some_and(|e| e.id.as_deref() == Some(target))
+    })
+}
+
+fn form_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let el = doc.as_element(id)?;
+    if let Some(form) = el.get_attr("form") {
+        let root = doc.tree_root(id);
+        if form_scope_is_root(doc, root) {
+            return form_find_by_id(doc, root, form)
+                .filter(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"));
+        }
+        return None;
+    }
+    doc.ancestors(id)
+        .into_iter()
+        .find(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"))
+}
+
+/// JS `forms::disabled` only applies to enableable elements; CSS `:disabled`
+/// additionally covers optgroup/option/fieldset, so candidate checks reuse
+/// `is_actually_disabled` with the same tag gate as the JS validity code.
+fn control_actually_disabled(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    is_form_enableable(el) && is_actually_disabled(doc, node, el)
+}
+
+fn control_candidate(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    if !is_form_enableable(el) {
+        return false;
+    }
+    if control_actually_disabled(doc, node, el) {
+        return false;
+    }
+    let kind = control_kind_string(el);
+    if matches!(
+        kind.as_str(),
+        "hidden" | "image" | "button" | "reset" | "fieldset" | "output"
+    ) {
+        return false;
+    }
+    if matches!(el.tag_name.as_str(), "input" | "textarea") && el.get_attr("readonly").is_some() {
+        return false;
+    }
+    !doc
+        .ancestors(node)
+        .into_iter()
+        .any(|p| doc.as_element(p).is_some_and(|a| a.tag_name == "datalist"))
+}
+
+fn option_skipped_by_default_selection(doc: &Document, id: NodeId) -> bool {
+    let Some(el) = doc.as_element(id) else {
+        return true;
+    };
+    if el.disabled {
+        return true;
+    }
+    for parent in doc.ancestors(id) {
+        let Some(e) = doc.as_element(parent) else {
+            continue;
+        };
+        match e.tag_name.as_str() {
+            "select" | "datalist" => break,
+            "optgroup" if e.disabled => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn select_options(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    doc.descendants(id)
+        .into_iter()
+        .filter(|&n| doc.as_element(n).is_some_and(|e| e.tag_name == "option"))
+        .collect()
+}
+
+fn select_selected(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(el) = doc.as_element(id) else {
+        return vec![];
+    };
+    let opts = select_options(doc, id);
+    let selection: Vec<_> = opts
+        .iter()
+        .copied()
+        .filter(|&n| doc.as_element(n).is_some_and(|e| e.selected))
+        .collect();
+    if el.get_attr("multiple").is_some() {
+        return selection;
+    }
+    selection
+        .last()
+        .copied()
+        .or_else(|| {
+            if el.dirty_value {
+                return None;
+            }
+            opts.into_iter()
+                .find(|&n| !option_skipped_by_default_selection(doc, n))
+        })
+        .into_iter()
+        .collect()
+}
+
+fn form_value(doc: &Document, id: NodeId) -> String {
+    let Some(e) = doc.as_element(id) else {
+        return String::new();
+    };
+    match control_kind_string(e).as_str() {
+        "select" => select_selected(doc, id)
+            .first()
+            .map_or_else(String::new, |&o| form_value(doc, o)),
+        "option" => e.get_attr("value").map(str::to_owned).unwrap_or_else(|| {
+            doc.text_content(id)
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }),
+        "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
+        "range" => e.range_value_string(),
+        _ => e.input_value.clone(),
+    }
+}
+
+fn radio_group_info(doc: &Document, node: NodeId, el: &ElementData) -> (bool, bool) {
+    let name = el.get_attr("name").unwrap_or("");
+    let form = form_owner(doc, node);
+    let root = doc.tree_root(node);
+    let mut any_checked = false;
+    let mut any_required = false;
+    for other in std::iter::once(node).chain(
+        doc.descendants(root)
+            .into_iter()
+            .filter(|&n| n != node),
+    ) {
+        let Some(o) = doc.as_element(other) else {
+            continue;
+        };
+        if o.tag_name != "input" || sanitized_input_type(o) != "radio" {
+            continue;
+        }
+        if o.get_attr("name").unwrap_or("") != name {
+            continue;
+        }
+        if form_owner(doc, other) != form {
+            continue;
+        }
+        any_checked |= o.checked;
+        any_required |= o.get_attr("required").is_some();
+    }
+    (any_checked, any_required)
+}
+
+fn parse_finite_number(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn css_email_ok(s: &str) -> bool {
+    let Some((local, domain)) = s.trim().split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_{}|~-`".contains(c))
+        && domain.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_date_value(s: &str) -> Option<i64> {
+    let mut it = s.split('-');
+    let year: i64 = it.next()?.parse().ok()?;
+    let month: i64 = it.next()?.parse().ok()?;
+    let day: i64 = it.next()?.parse().ok()?;
+    if it.next().is_some()
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+    {
+        return None;
+    }
+    Some(year * 512 + month * 32 + day)
+}
+
+fn parse_month_value(s: &str) -> Option<i64> {
+    let (y, m) = s.split_once('-')?;
+    let year: i64 = y.parse().ok()?;
+    let month: i64 = m.parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    Some(year * 16 + month)
+}
+
+fn parse_week_value(s: &str) -> Option<i64> {
+    let (y, w) = s.split_once("-W")?;
+    let year: i64 = y.parse().ok()?;
+    let week: i64 = w.parse().ok()?;
+    if !(1..=53).contains(&week) {
+        return None;
+    }
+    Some(year * 64 + week)
+}
+
+fn parse_time_value(s: &str) -> Option<f64> {
+    let mut it = s.split(':');
+    let h: f64 = it.next()?.parse().ok()?;
+    let m: f64 = it.next()?.parse().ok()?;
+    let sec: f64 = match it.next() {
+        Some(v) => v.parse().ok()?,
+        None => 0.0,
+    };
+    if it.next().is_some()
+        || !h.is_finite()
+        || !m.is_finite()
+        || !sec.is_finite()
+        || !(0.0..24.0).contains(&h)
+        || !(0.0..60.0).contains(&m)
+        || !(0.0..60.0).contains(&sec)
+    {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+fn parse_datetime_value(s: &str) -> Option<f64> {
+    let (d, t) = s
+        .split_once('T')
+        .or_else(|| s.split_once('t'))
+        .or_else(|| s.split_once(' '))?;
+    let day = parse_date_value(d)?;
+    let time = parse_time_value(t)?;
+    Some(day as f64 * 86400.0 + time)
+}
+
+fn parse_range_value(kind: &str, s: &str) -> Option<f64> {
+    match kind {
+        "date" => parse_date_value(s).map(|v| v as f64),
+        "month" => parse_month_value(s).map(|v| v as f64),
+        "week" => parse_week_value(s).map(|v| v as f64),
+        "time" => parse_time_value(s),
+        "datetime-local" => parse_datetime_value(s),
+        _ => None,
+    }
+}
+
+// --- HTML pattern matcher -------------------------------------------------
+// HTML compiles `pattern` as `^(?:pattern)$` with the `v` flag. This compact
+// backtracking evaluator implements the common syntax (literals, classes and
+// ranges, escapes, groups, alternation, quantifiers, anchors). Invalid
+// patterns are ignored, matching browsers.
+
+#[derive(Clone, Copy)]
+enum ClassItem {
+    Char(char),
+    Range(char, char),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+}
+
+#[derive(Clone)]
+enum PatternAtom {
+    Literal(char),
+    Any,
+    Class { negated: bool, items: Vec<ClassItem> },
+    Group(Box<PatternNode>),
+    Repeat(Box<PatternNode>, usize, Option<usize>),
+    AnchorStart,
+    AnchorEnd,
+}
+
+#[derive(Clone)]
+enum PatternNode {
+    Seq(Vec<PatternAtom>),
+    Alt(Vec<Vec<PatternAtom>>),
+}
+
+struct PatternParser<'a> {
+    chars: &'a [char],
+    pos: usize,
+}
+
+impl<'a> PatternParser<'a> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse(&mut self) -> Result<PatternNode, ()> {
+        let node = self.parse_alt()?;
+        if self.pos != self.chars.len() {
+            return Err(());
+        }
+        Ok(node)
+    }
+
+    fn parse_alt(&mut self) -> Result<PatternNode, ()> {
+        let mut alts = Vec::new();
+        loop {
+            let seq = self.parse_seq()?;
+            alts.push(seq);
+            if self.peek() == Some('|') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if alts.len() == 1 {
+            Ok(PatternNode::Seq(alts.pop().unwrap()))
+        } else {
+            Ok(PatternNode::Alt(alts))
+        }
+    }
+
+    fn parse_seq(&mut self) -> Result<Vec<PatternAtom>, ()> {
+        let mut out = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == ')' || c == '|' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            let atom = self.parse_quantifier(atom)?;
+            out.push(atom);
+        }
+        Ok(out)
+    }
+
+    fn parse_atom(&mut self) -> Result<PatternAtom, ()> {
+        let c = self.next().ok_or(())?;
+        match c {
+            '(' => {
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                    if self.next() != Some(':') {
+                        return Err(());
+                    }
+                }
+                let inner = self.parse_alt()?;
+                if self.next() != Some(')') {
+                    return Err(());
+                }
+                Ok(PatternAtom::Group(Box::new(inner)))
+            }
+            '[' => self.parse_class(),
+            '.' => Ok(PatternAtom::Any),
+            '^' => Ok(PatternAtom::AnchorStart),
+            '$' => Ok(PatternAtom::AnchorEnd),
+            '\\' => self.parse_escape_atom(),
+            '*' | '+' | '?' | ')' => Err(()),
+            c => Ok(PatternAtom::Literal(c)),
+        }
+    }
+
+    fn parse_quantifier(&mut self, atom: PatternAtom) -> Result<PatternAtom, ()> {
+        let Some(c) = self.peek() else {
+            return Ok(atom);
+        };
+        let (min, max) = match c {
+            '*' => {
+                self.pos += 1;
+                (0, None)
+            }
+            '+' => {
+                self.pos += 1;
+                (1, None)
+            }
+            '?' => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            '{' => {
+                let save = self.pos;
+                self.pos += 1;
+                let mut min_s = String::new();
+                while let Some(ch) = self.peek() {
+                    if ch.is_ascii_digit() {
+                        min_s.push(ch);
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if min_s.is_empty() {
+                    self.pos = save;
+                    return Ok(atom);
+                }
+                let min: usize = min_s.parse().map_err(|_| ())?;
+                let max = if self.peek() == Some(',') {
+                    self.pos += 1;
+                    let mut max_s = String::new();
+                    while let Some(ch) = self.peek() {
+                        if ch.is_ascii_digit() {
+                            max_s.push(ch);
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if max_s.is_empty() {
+                        None
+                    } else {
+                        Some(max_s.parse::<usize>().map_err(|_| ())?)
+                    }
+                } else {
+                    Some(min)
+                };
+                if self.next() != Some('}') {
+                    self.pos = save;
+                    return Ok(atom);
+                }
+                if max.is_some_and(|m| m < min) {
+                    return Err(());
+                }
+                (min, max)
+            }
+            _ => return Ok(atom),
+        };
+        if self.peek() == Some('?') {
+            self.pos += 1;
+        }
+        Ok(PatternAtom::Repeat(Box::new(atom), min, max))
+    }
+
+    fn parse_class(&mut self) -> Result<PatternAtom, ()> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut items = Vec::new();
+        let mut first = true;
+        loop {
+            let c = self.next().ok_or(())?;
+            if c == ']' && !first {
+                break;
+            }
+            first = false;
+            let mut item = if c == '\\' {
+                self.parse_class_escape()?
+            } else {
+                ClassItem::Char(c)
+            };
+            if let ClassItem::Char(start) = item
+                && self.peek() == Some('-')
+                && self.chars.get(self.pos + 1).is_some_and(|&n| n != ']')
+            {
+                self.pos += 1;
+                let end = self.next().ok_or(())?;
+                if end == '\\' || start > end {
+                    return Err(());
+                }
+                item = ClassItem::Range(start, end);
+            }
+            items.push(item);
+        }
+        Ok(PatternAtom::Class { negated, items })
+    }
+
+    fn parse_class_escape(&mut self) -> Result<ClassItem, ()> {
+        let c = self.next().ok_or(())?;
+        Ok(match c {
+            'd' => ClassItem::Digit(false),
+            'D' => ClassItem::Digit(true),
+            'w' => ClassItem::Word(false),
+            'W' => ClassItem::Word(true),
+            's' => ClassItem::Space(false),
+            'S' => ClassItem::Space(true),
+            'n' => ClassItem::Char('\n'),
+            'r' => ClassItem::Char('\r'),
+            't' => ClassItem::Char('\t'),
+            'f' => ClassItem::Char('\u{0C}'),
+            'v' => ClassItem::Char('\u{0B}'),
+            '0' => ClassItem::Char('\0'),
+            'x' => {
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    hex.push(self.next().ok_or(())?);
+                }
+                let v = u32::from_str_radix(&hex, 16).map_err(|_| ())?;
+                ClassItem::Char(char::from_u32(v).ok_or(())?)
+            }
+            'u' => {
+                let mut hex = String::new();
+                if self.peek() == Some('{') {
+                    self.pos += 1;
+                    loop {
+                        let ch = self.next().ok_or(())?;
+                        if ch == '}' {
+                            break;
+                        }
+                        if hex.len() >= 6 {
+                            return Err(());
+                        }
+                        hex.push(ch);
+                    }
+                } else {
+                    for _ in 0..4 {
+                        hex.push(self.next().ok_or(())?);
+                    }
+                }
+                let v = u32::from_str_radix(&hex, 16).map_err(|_| ())?;
+                ClassItem::Char(char::from_u32(v).unwrap_or('\u{FFFD}'))
+            }
+            other => ClassItem::Char(other),
+        })
+    }
+
+    fn parse_escape_atom(&mut self) -> Result<PatternAtom, ()> {
+        let item = self.parse_class_escape()?;
+        Ok(match item {
+            ClassItem::Char(c) => PatternAtom::Literal(c),
+            other => PatternAtom::Class {
+                negated: false,
+                items: vec![other],
+            },
+        })
+    }
+}
+
+fn class_item_matches(item: &ClassItem, ch: char) -> bool {
+    match item {
+        ClassItem::Char(c) => *c == ch,
+        ClassItem::Range(a, b) => ch >= *a && ch <= *b,
+        ClassItem::Digit(neg) => ch.is_ascii_digit() != *neg,
+        ClassItem::Word(neg) => (ch.is_ascii_alphanumeric() || ch == '_') != *neg,
+        ClassItem::Space(neg) => ch.is_whitespace() != *neg,
+    }
+}
+
+fn atom_ends(atom: &PatternAtom, chars: &[char], pos: usize) -> Vec<usize> {
+    match atom {
+        PatternAtom::Literal(c) => {
+            if chars.get(pos) == Some(c) {
+                vec![pos + 1]
+            } else {
+                vec![]
+            }
+        }
+        PatternAtom::Any => {
+            if chars.get(pos).is_some_and(|c| {
+                !matches!(*c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+            }) {
+                vec![pos + 1]
+            } else {
+                vec![]
+            }
+        }
+        PatternAtom::Class { negated, items } => {
+            if chars
+                .get(pos)
+                .is_some_and(|c| items.iter().any(|it| class_item_matches(it, *c)) != *negated)
+            {
+                vec![pos + 1]
+            } else {
+                vec![]
+            }
+        }
+        PatternAtom::AnchorStart => {
+            if pos == 0 {
+                vec![pos]
+            } else {
+                vec![]
+            }
+        }
+        PatternAtom::AnchorEnd => {
+            if pos == chars.len() {
+                vec![pos]
+            } else {
+                vec![]
+            }
+        }
+        PatternAtom::Group(node) => pattern_node_ends(node, chars, pos),
+        PatternAtom::Repeat(inner, min, max) => repeat_ends(inner, chars, pos, *min, *max),
+    }
+}
+
+fn pattern_seq_ends(seq: &[PatternAtom], chars: &[char], pos: usize) -> Vec<usize> {
+    let mut positions = vec![pos];
+    for atom in seq {
+        let mut next = Vec::new();
+        for &p in &positions {
+            for e in atom_ends(atom, chars, p) {
+                if !next.contains(&e) {
+                    next.push(e);
+                }
+            }
+        }
+        positions = next;
+        if positions.is_empty() {
+            break;
+        }
+    }
+    positions
+}
+
+fn pattern_node_ends(node: &PatternNode, chars: &[char], pos: usize) -> Vec<usize> {
+    match node {
+        PatternNode::Seq(seq) => pattern_seq_ends(seq, chars, pos),
+        PatternNode::Alt(alts) => {
+            let mut out = Vec::new();
+            for seq in alts {
+                for e in pattern_seq_ends(seq, chars, pos) {
+                    if !out.contains(&e) {
+                        out.push(e);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+fn repeat_ends(
+    inner: &PatternNode,
+    chars: &[char],
+    pos: usize,
+    min: usize,
+    max: Option<usize>,
+) -> Vec<usize> {
+    let limit = max.unwrap_or(chars.len() + 1).min(chars.len() + 1);
+    let mut frontier = vec![pos];
+    let mut result = Vec::new();
+    let mut count = 0usize;
+    loop {
+        if count >= min {
+            for &p in &frontier {
+                if !result.contains(&p) {
+                    result.push(p);
+                }
+            }
+        }
+        if count >= limit {
+            break;
+        }
+        let mut next = Vec::new();
+        for &p in &frontier {
+            for e in pattern_node_ends(inner, chars, p) {
+                if e != p && !next.contains(&e) {
+                    next.push(e);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+        count += 1;
+    }
+    result
+}
+
+fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
+    let pchars: Vec<char> = pattern.chars().collect();
+    let mut parser = PatternParser {
+        chars: &pchars,
+        pos: 0,
+    };
+    let node = parser.parse().ok()?;
+    let chars: Vec<char> = text.chars().collect();
+    Some(pattern_node_ends(&node, &chars, 0).contains(&chars.len()))
+}
+
+fn pattern_full_match(pattern: &str, text: &str, multiple: bool) -> Option<bool> {
+    if multiple {
+        let mut ok = true;
+        for part in text.split(',') {
+            if !pattern_matches(pattern, part.trim())? {
+                ok = false;
+            }
+        }
+        Some(ok)
+    } else {
+        pattern_matches(pattern, text)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ValidityFlags {
+    value_missing: bool,
+    type_mismatch: bool,
+    pattern_mismatch: bool,
+    too_long: bool,
+    too_short: bool,
+    range_underflow: bool,
+    range_overflow: bool,
+    step_mismatch: bool,
+    bad_input: bool,
+    custom_error: bool,
+}
+
+impl ValidityFlags {
+    fn any(&self) -> bool {
+        self.value_missing
+            || self.type_mismatch
+            || self.pattern_mismatch
+            || self.too_long
+            || self.too_short
+            || self.range_underflow
+            || self.range_overflow
+            || self.step_mismatch
+            || self.bad_input
+            || self.custom_error
+    }
+}
+
+struct ConstraintState {
+    candidate: bool,
+    flags: ValidityFlags,
+}
+
+fn constraint_state(doc: &Document, node: NodeId, el: &ElementData) -> ConstraintState {
+    let kind = control_kind_string(el);
+    let candidate = control_candidate(doc, node, el);
+    let has = |name: &str| el.get_attr(name).is_some();
+    let required = has("required");
+    let text = form_value(doc, node);
+    let textual = matches!(
+        kind.as_str(),
+        "text" | "password" | "search" | "tel" | "url" | "email"
+    );
+    let disabled_here = control_actually_disabled(doc, node, el);
+    let mut flags = ValidityFlags::default();
+    flags.value_missing = match kind.as_str() {
+        "checkbox" => required && !el.checked,
+        "radio" => {
+            let name = el.get_attr("name").unwrap_or("");
+            if name.is_empty() {
+                false
+            } else {
+                let (any_checked, any_required) = radio_group_info(doc, node, el);
+                any_required && !any_checked
+            }
+        }
+        "select" => {
+            if required {
+                let chosen = select_selected(doc, node);
+                chosen.is_empty()
+                    || (!has("multiple")
+                        && el
+                            .get_attr("size")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            <= 1
+                        && text.is_empty()
+                        && select_options(doc, node).first() == chosen.first()
+                        && doc.nodes[chosen[0].0].parent == Some(node))
+            } else {
+                false
+            }
+        }
+        "submit" | "image" | "button" | "reset" | "hidden" | "color" | "range" => false,
+        "file" => required && text.is_empty(),
+        _ => required && text.is_empty() && !disabled_here && !has("readonly"),
+    };
+    if !text.is_empty() {
+        let multiple = has("multiple") && kind == "email";
+        flags.type_mismatch = match kind.as_str() {
+            "email" => {
+                if multiple {
+                    !text.split(',').all(css_email_ok)
+                } else {
+                    !css_email_ok(&text)
+                }
+            }
+            "url" => ferrum_net::Url::parse(text.trim()).is_err(),
+            _ => false,
+        };
+        if textual
+            && let Some(pattern) = el.get_attr("pattern")
+            && let Some(ok) = pattern_full_match(pattern, &text, multiple)
+        {
+            flags.pattern_mismatch = !ok;
+        }
+        if el.user_edited && (textual || kind == "textarea") {
+            let len = text.encode_utf16().count();
+            let limit = |name: &str| el.get_attr(name).and_then(|s| s.parse::<usize>().ok());
+            flags.too_long = limit("maxlength").is_some_and(|n| len > n);
+            flags.too_short = limit("minlength").is_some_and(|n| len < n);
+        }
+        match kind.as_str() {
+            "number" | "range" => {
+                let numeric = parse_finite_number;
+                let attr = |name: &str| el.get_attr(name).and_then(numeric);
+                if let Some(n) = numeric(text.as_str()) {
+                    let min = attr("min");
+                    flags.range_underflow = min.is_some_and(|m| n < m);
+                    flags.range_overflow = attr("max").is_some_and(|m| n > m);
+                    if !el
+                        .get_attr("step")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("any"))
+                    {
+                        let step = attr("step").filter(|n| *n > 0.).unwrap_or(1.);
+                        let raw_base = min.or_else(|| attr("value")).unwrap_or(0.);
+                        let base = ferrum_html::RangeSpec::normalized_step_base(n, raw_base, step);
+                        let units = (n - base) / step;
+                        flags.step_mismatch =
+                            units.is_finite() && (units - units.round()).abs() > 1e-8;
+                    }
+                } else {
+                    flags.bad_input = true;
+                }
+            }
+            "date" | "time" | "month" | "week" | "datetime-local" => {
+                if let Some(v) = parse_range_value(kind.as_str(), text.as_str()) {
+                    flags.range_underflow = el
+                        .get_attr("min")
+                        .and_then(|s| parse_range_value(kind.as_str(), s))
+                        .is_some_and(|m| v < m);
+                    flags.range_overflow = el
+                        .get_attr("max")
+                        .and_then(|s| parse_range_value(kind.as_str(), s))
+                        .is_some_and(|m| v > m);
+                }
+            }
+            _ => {}
+        }
+    }
+    flags.custom_error = !el.custom_validity.is_empty();
+    ConstraintState { candidate, flags }
+}
+
+fn required_matches(el: &ElementData) -> bool {
+    let kind = control_kind_string(el);
+    match el.tag_name.as_str() {
+        "input" => {
+            matches!(
+                kind.as_str(),
+                "text"
+                    | "search"
+                    | "url"
+                    | "tel"
+                    | "email"
+                    | "password"
+                    | "date"
+                    | "month"
+                    | "week"
+                    | "time"
+                    | "datetime-local"
+                    | "number"
+                    | "checkbox"
+                    | "radio"
+                    | "file"
+            ) && el.get_attr("required").is_some()
+        }
+        "select" | "textarea" => el.get_attr("required").is_some(),
+        _ => false,
+    }
+}
+
+fn matches_choice_state(doc: &Document, node: NodeId, el: &ElementData) -> Option<bool> {
+    match el.tag_name.as_str() {
+        "form" => {
+            let root = doc.tree_root(node);
+            let invalid = doc.descendants(root).into_iter().any(|c| {
+                let Some(ce) = doc.as_element(c) else {
+                    return false;
+                };
+                if !matches!(ce.tag_name.as_str(), "input" | "button" | "select" | "textarea") {
+                    return false;
+                }
+                if form_owner(doc, c) != Some(node) {
+                    return false;
+                }
+                let st = constraint_state(doc, c, ce);
+                st.candidate && st.flags.any()
+            });
+            Some(!invalid)
+        }
+        "fieldset" => {
+            let invalid = doc.descendants(node).into_iter().any(|c| {
+                let Some(ce) = doc.as_element(c) else {
+                    return false;
+                };
+                if !matches!(ce.tag_name.as_str(), "input" | "button" | "select" | "textarea") {
+                    return false;
+                }
+                let st = constraint_state(doc, c, ce);
+                st.candidate && st.flags.any()
+            });
+            Some(!invalid)
+        }
+        "input" | "button" | "select" | "textarea" => {
+            let st = constraint_state(doc, node, el);
+            if !st.candidate {
+                None
+            } else {
+                Some(!st.flags.any())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn range_state(doc: &Document, node: NodeId, el: &ElementData) -> Option<(bool, bool)> {
+    let kind = control_kind_string(el);
+    if !matches!(
+        kind.as_str(),
+        "number" | "range" | "date" | "time" | "month" | "week" | "datetime-local"
+    ) {
+        return None;
+    }
+    let st = constraint_state(doc, node, el);
+    if !st.candidate {
+        return None;
+    }
+    if st.flags.range_underflow || st.flags.range_overflow {
+        return Some((false, true));
+    }
+    let value = form_value(doc, node);
+    let empty = if value.is_empty() {
+        true
+    } else {
+        match kind.as_str() {
+            "number" => parse_finite_number(value.as_str()).is_none(),
+            "range" => false,
+            other => parse_range_value(other, value.as_str()).is_none(),
+        }
+    };
+    let has_limits = match kind.as_str() {
+        "range" => true,
+        "number" => {
+            el.get_attr("min").and_then(parse_finite_number).is_some()
+                || el.get_attr("max").and_then(parse_finite_number).is_some()
+        }
+        other => {
+            el.get_attr("min")
+                .and_then(|s| parse_range_value(other, s))
+                .is_some()
+                || el
+                    .get_attr("max")
+                    .and_then(|s| parse_range_value(other, s))
+                    .is_some()
+        }
+    };
+    Some((empty || has_limits, false))
+}
+
+fn indeterminate_matches(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    match el.tag_name.as_str() {
+        "input" => match control_kind_string(el).as_str() {
+            "checkbox" => el.indeterminate,
+            "radio" => {
+                let (any_checked, _) = radio_group_info(doc, node, el);
+                !any_checked
+            }
+            _ => false,
+        },
+        "progress" => el.get_attr("value").is_none(),
+        _ => false,
+    }
 }
 
 fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
@@ -1644,5 +2721,159 @@ mod active_tests {
         state.active = None;
         let s2 = cache.compute(&doc, &[sheet], vp, &state);
         assert_eq!(s2[&btn].background_color, CssColor::rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn form_validation_pseudos_match_chrome_159() {
+        // Chrome 159 probes: target/agent-tools/chrome-compare/form-idl-debt/
+        // probe_validity_css.py, probe_validity2.py, probe_range.py ->
+        // out-validity-css.txt, out-validity2.txt, out-range.txt.
+        let mut doc = parse_html(
+            r##"<!doctype html><body>
+            <input id="req_empty" required>
+            <input id="req_val" required value="x">
+            <input id="opt">
+            <input id="req_dis" required disabled>
+            <input id="req_ro" required readonly>
+            <input id="hidden_req" type="hidden" required>
+            <input id="hidden_plain" type="hidden">
+            <input id="image_req" type="image" required>
+            <input id="submit_req" type="submit" required>
+            <input id="email_bad" type="email" value="bad">
+            <input id="pattern_bad" pattern="[a-z]+" value="123">
+            <input id="pattern_ok" pattern="[a-z]+" value="abc">
+            <input id="cb_req" type="checkbox" required>
+            <input id="cb_req_checked" type="checkbox" required checked>
+            <input id="cb_ro_req" type="checkbox" required readonly>
+            <input id="radio_noname" type="radio" required>
+            <input id="radio_g1" type="radio" name="cr" required>
+            <input id="radio_g2" type="radio" name="cr">
+            <input id="radio_g3" type="radio" name="cr3" required checked>
+            <input id="num_in" type="number" min="0" max="10" value="5">
+            <input id="num_out" type="number" min="0" max="10" value="20">
+            <input id="num_empty" type="number" min="0" max="10">
+            <input id="num_nolimits" type="number" value="5">
+            <input id="num_step" type="number" min="0" max="10" step="2" value="5">
+            <input id="num_in_dis" type="number" min="0" max="10" value="5" disabled>
+            <input id="num_out_dis" type="number" min="0" max="10" value="20" disabled>
+            <input id="num_out_ro" type="number" min="0" max="10" value="20" readonly>
+            <input id="range_plain" type="range">
+            <input id="date_in" type="date" min="2020-01-01" max="2020-12-31" value="2020-06-01">
+            <input id="date_out" type="date" min="2020-01-01" max="2020-12-31" value="2021-01-01">
+            <input id="date_empty" type="date" min="2020-01-01" max="2020-12-31">
+            <input id="date_nolimits" type="date" value="2020-06-01">
+            <input id="time_in" type="time" min="09:00" max="17:00" value="10:00">
+            <input id="time_out" type="time" min="09:00" max="17:00" value="18:00">
+            <input id="text_minmax" type="text" min="0" max="10" value="20">
+            <textarea id="ta_req" required></textarea>
+            <select id="sel_req" required><option value=""></option></select>
+            <button id="btn_req" required></button>
+            <output id="out_req" required></output>
+            <fieldset id="fs_req" required></fieldset>
+            <fieldset id="fs_invalid"><input required></fieldset>
+            <form id="form_invalid"><input required></form>
+            <form id="form_valid"><input></form>
+            <form id="form_dis"><input required disabled></form>
+            <progress id="progress_none"></progress>
+            <progress id="progress_val" value="0.5"></progress>
+            <input id="cb_ind_req" type="checkbox" required>
+            <input id="cb_ind_checked" type="checkbox" checked>
+            </body>"##,
+        );
+        let cb_ind_req = doc.get_element_by_id("cb_ind_req").unwrap();
+        doc.as_element_mut(cb_ind_req).unwrap().indeterminate = true;
+        let cb_ind_checked = doc.get_element_by_id("cb_ind_checked").unwrap();
+        doc.as_element_mut(cb_ind_checked).unwrap().indeterminate = true;
+        let radio_g3 = doc.get_element_by_id("radio_g3").unwrap();
+        doc.as_element_mut(radio_g3).unwrap().indeterminate = true;
+
+        let state_of = |id: &str| -> [bool; 7] {
+            let node = doc
+                .get_element_by_id(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            let m = |sel: &str| {
+                element_matches_selector(&doc, node, sel)
+                    .unwrap_or_else(|e| panic!("{id} {sel}: {e}"))
+            };
+            [
+                m(":valid"),
+                m(":invalid"),
+                m(":required"),
+                m(":optional"),
+                m(":in-range"),
+                m(":out-of-range"),
+                m(":indeterminate"),
+            ]
+        };
+        // Columns: valid, invalid, required, optional, in-range, out-of-range, indeterminate.
+        for (id, want) in [
+            ("req_empty", [false, true, true, false, false, false, false]),
+            ("req_val", [true, false, true, false, false, false, false]),
+            ("opt", [true, false, false, true, false, false, false]),
+            ("req_dis", [false, false, true, false, false, false, false]),
+            ("req_ro", [false, false, true, false, false, false, false]),
+            ("hidden_req", [false, false, false, true, false, false, false]),
+            ("hidden_plain", [false, false, false, true, false, false, false]),
+            ("image_req", [false, false, false, true, false, false, false]),
+            ("submit_req", [true, false, false, true, false, false, false]),
+            ("email_bad", [false, true, false, true, false, false, false]),
+            ("pattern_bad", [false, true, false, true, false, false, false]),
+            ("pattern_ok", [true, false, false, true, false, false, false]),
+            ("cb_req", [false, true, true, false, false, false, false]),
+            ("cb_req_checked", [true, false, true, false, false, false, false]),
+            ("cb_ro_req", [false, false, true, false, false, false, false]),
+            ("radio_noname", [true, false, true, false, false, false, true]),
+            ("radio_g1", [false, true, true, false, false, false, true]),
+            ("radio_g2", [false, true, false, true, false, false, true]),
+            ("radio_g3", [true, false, true, false, false, false, false]),
+            ("num_in", [true, false, false, true, true, false, false]),
+            ("num_out", [false, true, false, true, false, true, false]),
+            ("num_empty", [true, false, false, true, true, false, false]),
+            ("num_nolimits", [true, false, false, true, false, false, false]),
+            ("num_step", [false, true, false, true, true, false, false]),
+            ("num_in_dis", [false, false, false, true, false, false, false]),
+            ("num_out_dis", [false, false, false, true, false, false, false]),
+            ("num_out_ro", [false, false, false, true, false, false, false]),
+            ("range_plain", [true, false, false, true, true, false, false]),
+            ("date_in", [true, false, false, true, true, false, false]),
+            ("date_out", [false, true, false, true, false, true, false]),
+            ("date_empty", [true, false, false, true, true, false, false]),
+            ("date_nolimits", [true, false, false, true, false, false, false]),
+            ("time_in", [true, false, false, true, true, false, false]),
+            ("time_out", [false, true, false, true, false, true, false]),
+            ("text_minmax", [true, false, false, true, false, false, false]),
+            ("ta_req", [false, true, true, false, false, false, false]),
+            ("sel_req", [false, true, true, false, false, false, false]),
+            ("btn_req", [true, false, false, true, false, false, false]),
+            ("out_req", [false, false, false, false, false, false, false]),
+            ("fs_req", [true, false, false, false, false, false, false]),
+            ("fs_invalid", [false, true, false, false, false, false, false]),
+            ("form_invalid", [false, true, false, false, false, false, false]),
+            ("form_valid", [true, false, false, false, false, false, false]),
+            ("form_dis", [true, false, false, false, false, false, false]),
+            ("progress_none", [false, false, false, false, false, false, true]),
+            ("progress_val", [false, false, false, false, false, false, false]),
+            ("cb_ind_req", [false, true, true, false, false, false, true]),
+            ("cb_ind_checked", [true, false, false, true, false, false, true]),
+        ] {
+            assert_eq!(state_of(id), want, "{id}");
+        }
+        // Chrome 159: indeterminate checkbox suppresses :checked; a checked
+        // radio keeps :checked even with the indeterminate property set.
+        assert!(!element_matches_selector(&doc, cb_ind_checked, ":checked").unwrap());
+        assert!(element_matches_selector(&doc, radio_g3, ":checked").unwrap());
+        assert!(!element_matches_selector(&doc, radio_g3, ":indeterminate").unwrap());
+        // CSS.supports('selector(...)') must accept every new pseudo-class.
+        for sel in [
+            ":valid",
+            ":invalid",
+            ":required",
+            ":optional",
+            ":in-range",
+            ":out-of-range",
+            ":indeterminate",
+        ] {
+            assert!(is_supported_selector(sel), "selector({sel})");
+        }
     }
 }
