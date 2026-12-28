@@ -371,6 +371,42 @@ mod tests {
             ("<table><colgroup>x<col></colgroup>", "<table><colgroup></colgroup>x<colgroup><col></colgroup></table>"),
             ("<table><colgroup></span><col></colgroup>", "<table><colgroup></colgroup><colgroup><col></colgroup></table>"),
             ("<table><colgroup> <col></colgroup>", "<table><colgroup> <col></colgroup></table>"),
+            // Chrome 159 (colgroup_template_159.py): a `template` stays in the
+            // group and the group resumes after it; a comment stays too.
+            // `script`, `style` and `<input type=hidden>` close the group and
+            // go under the table; the next `col` opens a new group.
+            (
+                "<table><colgroup><template id=t></template><col></colgroup></table>",
+                "<table><colgroup><template id=\"t\"></template><col></colgroup></table>",
+            ),
+            (
+                "<table><colgroup><template><col></template></colgroup></table>",
+                "<table><colgroup><template><col></template></colgroup></table>",
+            ),
+            (
+                "<table><colgroup><template></template><tr><td>1</td></tr></table>",
+                "<table><colgroup><template></template></colgroup><tbody><tr><td>1</td></tr></tbody></table>",
+            ),
+            (
+                "<table><colgroup><col><template></template><col></colgroup><tr><td>1</td></tr></table>",
+                "<table><colgroup><col><template></template><col></colgroup><tbody><tr><td>1</td></tr></tbody></table>",
+            ),
+            (
+                "<table><colgroup><script>1</script><col></colgroup></table>",
+                "<table><colgroup></colgroup><script>1</script><colgroup><col></colgroup></table>",
+            ),
+            (
+                "<table><colgroup><style>1</style><col></colgroup></table>",
+                "<table><colgroup></colgroup><style>1</style><colgroup><col></colgroup></table>",
+            ),
+            (
+                "<table><colgroup><input type=hidden><col></colgroup></table>",
+                "<table><colgroup></colgroup><input type=\"hidden\"><colgroup><col></colgroup></table>",
+            ),
+            (
+                "<table><colgroup><!--c--><col></colgroup></table>",
+                "<table><colgroup><!--c--><col></colgroup></table>",
+            ),
         ] {
             let doc = parse_html(&format!("<!doctype html><body>{markup}"));
             let fragment = parse_fragment(markup, Namespace::Html);
@@ -394,6 +430,9 @@ mod tests {
             ("table", "<col><caption>c", "<colgroup><col></colgroup><caption>c</caption>"),
             ("table", "<colgroup><col><tbody><tr><td>x</td></tr></tbody>", "<colgroup><col></colgroup><tbody><tr><td>x</td></tr></tbody>"),
             ("table", "<col><tr><td>x", "<colgroup><col></colgroup><tbody><tr><td>x</td></tr></tbody>"),
+            ("table", "<colgroup><template id=t></template><col></colgroup>", "<colgroup><template id=\"t\"></template><col></colgroup>"),
+            ("table", "<colgroup><template><col></template></colgroup>", "<colgroup><template><col></template></colgroup>"),
+            ("table", "<colgroup><script>1</script><col></colgroup>", "<colgroup></colgroup><script>1</script><colgroup><col></colgroup>"),
             ("table", "<div>d</div>", "<div>d</div>"),
             ("tbody", "<tr><td>a</td></tr>", "<tr><td>a</td></tr>"),
             ("tbody", "<td>x", "<tr><td>x</td></tr>"),

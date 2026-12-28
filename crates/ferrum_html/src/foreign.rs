@@ -201,8 +201,15 @@ pub(crate) fn auto_close_html<'a>(
         })
     };
     // "in column group": anything but `col` leaves the column group, so a
-    // stray element inside one never keeps it as the insertion point.
-    if !TABLE_PARTS.contains(&new_tag) && len > min_depth && html(len - 1) == Some("colgroup") {
+    // stray element inside one never keeps it as the insertion point. A
+    // `template` is inserted where it stands and, once closed, the group
+    // resumes (Chrome 159: `<colgroup><template></template><col>` is one
+    // group; `<script>` closes it).
+    if new_tag != "template"
+        && !TABLE_PARTS.contains(&new_tag)
+        && len > min_depth
+        && html(len - 1) == Some("colgroup")
+    {
         len -= 1;
     }
     if new_tag == "col" {
