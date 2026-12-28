@@ -234,21 +234,28 @@ fn details_toggle_is_async_and_coalesces_like_chrome_159() {
         p.eval(
             r#"
         log.length = 0;
-        document.getElementById('s').click(); log.push('after-click:' + e.open);
-        "#
-        ),
-        ""
-    );
-    assert_eq!(
-        p.eval(
-            r#"
-        e.open
+        document.getElementById('s').click(); log.push('after-click:' + e.open); e.open
         "#
         ),
         "true"
     );
     p.settle();
     assert_eq!(p.eval("log.join(' | ')"), "after-click:true | e:closed>open");
+}
+
+/// The queued `toggle` (DOM manipulation task source) and `close` (dialog
+/// task source) events of a dialog have no fixed relative order in Chrome
+/// 159: measured `close | toggle` (ev_verify_probe2.py) and `toggle | close`
+/// on another run. The synchronous part must match exactly; the two queued
+/// events may follow in either order.
+fn assert_queued_toggle_and_close(log: &str, sync_part: &str, toggle: &str, close: &str) {
+    let Some(tail) = log.strip_prefix(sync_part) else {
+        panic!("unexpected synchronous part: {log}");
+    };
+    assert!(
+        tail == format!(" | {toggle} | {close}") || tail == format!(" | {close} | {toggle}"),
+        "unexpected queued events: {tail}"
+    );
 }
 
 #[test]
@@ -301,34 +308,39 @@ fn dialog_lifecycle_events_match_chrome_159_order() {
     // close(): beforetoggle(not cancelable) sync, then close and toggle queued.
     p.eval("log.length = 0; close1(); log.push('sync')");
     p.settle();
-    assert_eq!(
-        p.eval("log.join(' | ')"),
-        "d:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | after-close | sync | d:toggle(k=false,old=open,new=closed,b=false,c=false,t=true) | d:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)"
+    assert_queued_toggle_and_close(
+        &p.eval("log.join(' | ')"),
+        "d:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | after-close | sync",
+        "d:toggle(k=false,old=open,new=closed,b=false,c=false,t=true)",
+        "d:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)",
     );
-    // show(); close() same task: beforetoggle(open), then beforetoggle(closed), then toggle, close.
+    // show(); close() same task: beforetoggle(open), then beforetoggle(closed),
+    // then toggle (closed>closed: the state before and after the task) and close.
     p.eval("log.length = 0; showClose(); log.push('sync')");
     p.settle();
-    assert_eq!(
-        p.eval("log.join(' | ')"),
+    assert_queued_toggle_and_close(
+        &p.eval("log.join(' | ')"),
         concat!(
             "d2:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | s ",
-            "| d2:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | c | sync ",
-            "| d2:toggle(k=false,old=closed,new=closed,b=false,c=false,t=true) ",
-            "| d2:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)"
-        )
+            "| d2:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | c | sync"
+        ),
+        "d2:toggle(k=false,old=closed,new=closed,b=false,c=false,t=true)",
+        "d2:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)",
     );
-    // requestClose(): cancel(cancelable) sync, beforetoggle(not cancelable) sync, toggle+close tasks.
+    // requestClose(): cancel(cancelable) sync, beforetoggle(not cancelable)
+    // sync, toggle+close tasks; show() and the close in one task coalesce the
+    // toggle into closed>closed like show(); close().
     p.eval("log.length = 0; rc(); log.push('sync')");
     p.settle();
-    assert_eq!(
-        p.eval("log.join(' | ')"),
+    assert_queued_toggle_and_close(
+        &p.eval("log.join(' | ')"),
         concat!(
             "d3:beforetoggle(k=true,old=closed,new=open,b=false,c=false,t=true) | s3 ",
             "| d3:cancel(k=true,old=undefined,new=undefined,b=false,c=false,t=false) ",
-            "| d3:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | after-rc | sync ",
-            "| d3:toggle(k=false,old=open,new=closed,b=false,c=false,t=true) ",
-            "| d3:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)"
-        )
+            "| d3:beforetoggle(k=false,old=open,new=closed,b=false,c=false,t=true) | after-rc | sync"
+        ),
+        "d3:toggle(k=false,old=closed,new=closed,b=false,c=false,t=true)",
+        "d3:close(k=false,old=undefined,new=undefined,b=false,c=false,t=false)",
     );
     assert_eq!(p.eval("d3.open + ':' + d3.returnValue"), "false:rv");
     // requestClose() prevented on cancel: dialog stays open, no beforetoggle/close/toggle.
