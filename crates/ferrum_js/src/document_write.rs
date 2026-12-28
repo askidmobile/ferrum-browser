@@ -485,6 +485,42 @@ fn temp_is_descendant(nodes: &[TempNode], index: usize, ancestor: usize) -> bool
     false
 }
 
+fn normalize_temp_document(doc: &mut Document) {
+    // The Ferrum parser keeps leading text tokens as direct children of
+    // `<html>` until a body-opening tag arrives; browsers place that text in
+    // the implicit body before any later body content.
+    let Some(html) = doc
+        .children(doc.root())
+        .into_iter()
+        .find(|&id| {
+            doc.as_element(id).is_some_and(|el| {
+                el.namespace == Namespace::Html && el.tag_name == "html"
+            })
+        })
+    else {
+        return;
+    };
+    let Some(body) = doc.children(html).into_iter().find(|&id| {
+        doc.as_element(id)
+            .is_some_and(|el| el.namespace == Namespace::Html && el.tag_name == "body")
+    }) else {
+        return;
+    };
+    let texts: Vec<NodeId> = doc
+        .children(html)
+        .into_iter()
+        .filter(|&id| matches!(doc.nodes[id.0].kind, NodeKind::Text(_)))
+        .collect();
+    if texts.is_empty() {
+        return;
+    }
+    let anchor = doc.children(body).first().copied();
+    for tid in texts {
+        doc.detach(tid);
+        doc.insert_before(body, tid, anchor);
+    }
+}
+
 fn copy_temp_shallow(
     rt: &mut JsRuntime,
     temp: &Document,
@@ -884,7 +920,8 @@ fn attempt_merge_inner(
         .filter(|stream| stream.generation == generation)
         .map_or(0, |stream| stream.reentry);
 
-    let temp = ferrum_html::parser::parse_inert_html(prefix);
+    let mut temp = ferrum_html::parser::parse_inert_html(prefix);
+    normalize_temp_document(&mut temp);
     update_stream_compat(rt, doc_nid, generation, prefix, &temp);
 
     let keep_leading_doctype = leading_doctype_from_html(prefix).is_some();
@@ -1395,6 +1432,21 @@ mod tests {
             &rt.doc.nodes[children[0].0].kind,
             NodeKind::Text(text) if text.as_str() == "ab"
         ));
+
+        open_document(&mut rt, root);
+        write_markup(&mut rt, root, "a");
+        write_markup(&mut rt, root, "<p id=\"p\">b</p>");
+        let body = rt.doc.body().expect("body exists");
+        let children = rt.doc.children(body);
+        assert_eq!(children.len(), 2);
+        assert!(matches!(
+            &rt.doc.nodes[children[0].0].kind,
+            NodeKind::Text(text) if text.as_str() == "a"
+        ));
+        assert_eq!(
+            rt.doc.as_element(children[1]).and_then(|el| el.get_attr("id")),
+            Some("p")
+        );
     }
 
     #[test]
