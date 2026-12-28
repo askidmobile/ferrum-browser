@@ -121,8 +121,9 @@ impl JsRuntime {
             ObjectKind::Dataset(n) => crate::element_maps::data(self, *n, k).map(PropSlot::data),
             ObjectKind::DomClassList(n) | ObjectKind::DomForList(n) => {
                 let attr = if matches!(&o.kind, ObjectKind::DomForList(_)) { "for" } else { "class" };
-                let item = crate::element_maps::list_tokens(self, *n, attr).get(array::index(k)?)?;
-                let mut slot = PropSlot::data(JsVal::str(item));
+                let i = array::index(k)?;
+                let items = crate::element_maps::list_tokens(self, *n, attr);
+                let mut slot = PropSlot::data(JsVal::str(items.get(i)?));
                 slot.writable = false;
                 Some(slot)
             }
