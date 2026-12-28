@@ -897,6 +897,45 @@ fn number_large_step_uses_decimal_serialization() {
         p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('step', '1e308'); document.body.appendChild(i); i.value = '1e308'; i.stepUp(); return i.value; })()"),
         "1e+308"
     );
+    // Chrome 159 form-step-base-159-r1.out: value content attribute is the
+    // step base, so the base-minus-step guard keeps large raw strings intact;
+    // IDL assignment uses step base 0 and preserves 18-digit Decimal precision.
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('value', '1e20'); document.body.appendChild(i); i.stepUp(); return i.value; })()"),
+        "1e20"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('min', '0'); i.setAttribute('value', '1e20'); document.body.appendChild(i); i.stepUp(); return i.value; })()"),
+        "1e+20"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('max', '1e20'); i.setAttribute('value', '1e20'); document.body.appendChild(i); i.stepUp(); return i.value; })()"),
+        "1e20"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('value', '1e17'); document.body.appendChild(i); i.stepUp(); return i.value; })()"),
+        "100000000000000001"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('max', '1e17'); i.setAttribute('value', '1e17'); document.body.appendChild(i); i.stepUp(); return i.value; })()"),
+        "1e+17"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; document.body.appendChild(i); i.value = '1e18'; i.stepUp(); return i.value; })()"),
+        "1e+18"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('min', '0'); i.setAttribute('value', '1e18'); document.body.appendChild(i); i.stepUp(); return i.value; })()"),
+        "1e+18"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; document.body.appendChild(i); i.value = '-1e20'; i.stepUp(); return i.value; })()"),
+        "-1e+20"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('min', '0'); i.setAttribute('value', '-1e20'); document.body.appendChild(i); i.stepUp(); return i.value; })()"),
+        "0"
+    );
 }
 
 #[test]

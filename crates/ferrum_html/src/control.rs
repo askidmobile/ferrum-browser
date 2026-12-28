@@ -1,5 +1,6 @@
 //! Form control state shared by the DOM, layout and native input.
 use crate::ElementData;
+use std::cmp::Ordering;
 use std::ops::Range;
 
 /// Sanitized numeric range parameters for `<input type="range">` per HTML §4.10.5.1.13.
@@ -693,6 +694,515 @@ fn parse_valid_number(s: &str) -> Option<f64> {
     Some(if value == 0.0 { 0.0 } else { value })
 }
 
+
+const DECIMAL_MAX_COEFFICIENT: u64 = 1_000_000_000_000_000_000;
+const DECIMAL_PRECISION: i32 = 18;
+
+/// Minimal decimal with Blink `WTF::Decimal` precision rules (coefficient
+/// capped at 10^18, 18 significant digits for exponent alignment). Number
+/// stepping uses this instead of f64 so exact values such as `1e17 + 1`
+/// survive and `Decimal` formatting matches Chrome.
+#[derive(Clone, Copy, Debug)]
+struct Decimal {
+    negative: bool,
+    exponent: i32,
+    coefficient: u64,
+}
+
+fn decimal_digit_count(mut value: u128) -> i32 {
+    if value == 0 {
+        return 1;
+    }
+    let mut digits = 0;
+    while value > 0 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn decimal_scale(value: u128, places: u32) -> u128 {
+    value * 10u128.pow(places)
+}
+
+impl Decimal {
+    fn zero() -> Self {
+        Self {
+            negative: false,
+            exponent: 0,
+            coefficient: 0,
+        }
+    }
+
+    fn one() -> Self {
+        Self {
+            negative: false,
+            exponent: 0,
+            coefficient: 1,
+        }
+    }
+
+    fn from_u64(value: u64) -> Self {
+        Self::normalize(false, 0, u128::from(value))
+    }
+
+    fn from_i64(value: i64) -> Self {
+        Self::normalize(value < 0, 0, u128::from(value.unsigned_abs()))
+    }
+
+    fn normalize(negative: bool, mut exponent: i32, mut coefficient: u128) -> Self {
+        if coefficient == 0 {
+            return Self::zero();
+        }
+        while coefficient > u128::from(DECIMAL_MAX_COEFFICIENT) {
+            coefficient /= 10;
+            exponent += 1;
+        }
+        Self {
+            negative,
+            exponent,
+            coefficient: coefficient as u64,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let parsed = parse_valid_number(s)?;
+        if parsed == 0.0 {
+            return Some(Self::zero());
+        }
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        let negative = if bytes.first() == Some(&b'-') {
+            i = 1;
+            true
+        } else {
+            false
+        };
+        let mut digits = String::new();
+        let mut fraction_digits = 0i64;
+        let mut seen_dot = false;
+        let mut explicit_exponent = 0i64;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'0'..=b'9' => {
+                    digits.push(bytes[i] as char);
+                    if seen_dot {
+                        fraction_digits += 1;
+                    }
+                    i += 1;
+                }
+                b'.' => {
+                    seen_dot = true;
+                    i += 1;
+                }
+                b'e' | b'E' => {
+                    i += 1;
+                    let mut exponent_negative = false;
+                    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        exponent_negative = bytes[i] == b'-';
+                        i += 1;
+                    }
+                    let start = i;
+                    let mut value = 0i64;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        value = value
+                            .saturating_mul(10)
+                            .saturating_add(i64::from(bytes[i] - b'0'));
+                        i += 1;
+                    }
+                    if start == i {
+                        return None;
+                    }
+                    explicit_exponent = if exponent_negative { -value } else { value };
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let trimmed = digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(Self::zero());
+        }
+        let mut exponent = explicit_exponent.saturating_sub(fraction_digits);
+        let mut coefficient = 0u64;
+        let mut dropped = 0i64;
+        for (index, byte) in trimmed.bytes().enumerate() {
+            let digit = u64::from(byte - b'0');
+            if coefficient <= (DECIMAL_MAX_COEFFICIENT - digit) / 10 {
+                coefficient = coefficient * 10 + digit;
+            } else {
+                dropped = (trimmed.len() - index) as i64;
+                break;
+            }
+        }
+        exponent = exponent.saturating_add(dropped);
+        if coefficient == 0 {
+            return Some(Self::zero());
+        }
+        Some(Self {
+            negative,
+            exponent: exponent.clamp(-1_000_000, 1_000_000) as i32,
+            coefficient,
+        })
+    }
+
+    fn double_max() -> Self {
+        Self::parse(&format!("{:e}", f64::MAX)).unwrap_or_else(Self::zero)
+    }
+
+    fn is_zero(self) -> bool {
+        self.coefficient == 0
+    }
+
+    fn is_positive(self) -> bool {
+        !self.negative && self.coefficient != 0
+    }
+
+    fn negate(self) -> Self {
+        if self.is_zero() {
+            Self::zero()
+        } else {
+            Self {
+                negative: !self.negative,
+                ..self
+            }
+        }
+    }
+
+    fn abs(self) -> Self {
+        Self {
+            negative: false,
+            ..self
+        }
+    }
+
+    fn compare_magnitude(a: Self, b: Self) -> Ordering {
+        if a.is_zero() && b.is_zero() {
+            return Ordering::Equal;
+        }
+        if a.is_zero() {
+            return Ordering::Less;
+        }
+        if b.is_zero() {
+            return Ordering::Greater;
+        }
+        let digits_a = decimal_digit_count(u128::from(a.coefficient));
+        let digits_b = decimal_digit_count(u128::from(b.coefficient));
+        let adjusted_a = a.exponent + digits_a - 1;
+        let adjusted_b = b.exponent + digits_b - 1;
+        if adjusted_a != adjusted_b {
+            return adjusted_a.cmp(&adjusted_b);
+        }
+        let target = a.exponent.min(b.exponent);
+        let scaled_a = decimal_scale(
+            u128::from(a.coefficient),
+            (a.exponent - target) as u32,
+        );
+        let scaled_b = decimal_scale(
+            u128::from(b.coefficient),
+            (b.exponent - target) as u32,
+        );
+        scaled_a.cmp(&scaled_b)
+    }
+
+    fn compare(self, other: Self) -> Ordering {
+        if self.is_zero() && other.is_zero() {
+            return Ordering::Equal;
+        }
+        if self.negative != other.negative {
+            return if self.negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let ordering = Self::compare_magnitude(self, other);
+        if self.negative {
+            ordering.reverse()
+        } else {
+            ordering
+        }
+    }
+
+    fn add(self, other: Self) -> Self {
+        if self.is_zero() {
+            return other;
+        }
+        if other.is_zero() {
+            return self;
+        }
+        let gap = (self.exponent - other.exponent).abs();
+        if gap >= DECIMAL_PRECISION {
+            return if self.exponent >= other.exponent {
+                self
+            } else {
+                other
+            };
+        }
+        let target = self.exponent.min(other.exponent);
+        let scaled_self = decimal_scale(
+            u128::from(self.coefficient),
+            (self.exponent - target) as u32,
+        );
+        let scaled_other = decimal_scale(
+            u128::from(other.coefficient),
+            (other.exponent - target) as u32,
+        );
+        if self.negative == other.negative {
+            Self::normalize(self.negative, target, scaled_self + scaled_other)
+        } else if scaled_self == scaled_other {
+            Self::zero()
+        } else if scaled_self > scaled_other {
+            Self::normalize(self.negative, target, scaled_self - scaled_other)
+        } else {
+            Self::normalize(other.negative, target, scaled_other - scaled_self)
+        }
+    }
+
+    fn sub(self, other: Self) -> Self {
+        self.add(other.negate())
+    }
+
+    fn mul(self, other: Self) -> Self {
+        if self.is_zero() || other.is_zero() {
+            return Self::zero();
+        }
+        Self::normalize(
+            self.negative != other.negative,
+            self.exponent.saturating_add(other.exponent),
+            u128::from(self.coefficient) * u128::from(other.coefficient),
+        )
+    }
+
+    fn div(self, other: Self) -> Self {
+        if self.is_zero() || other.is_zero() {
+            return Self::zero();
+        }
+        let negative = self.negative != other.negative;
+        let mut num = u128::from(self.coefficient);
+        let mut den = u128::from(other.coefficient);
+        let mut x = num;
+        let mut y = den;
+        while y != 0 {
+            let rest = x % y;
+            x = y;
+            y = rest;
+        }
+        num /= x;
+        den /= x;
+        let mut exponent = self.exponent.saturating_sub(other.exponent);
+        if den == 1 {
+            return Self::normalize(negative, exponent, num);
+        }
+        let (shift, integer_digits) = if num < den {
+            let mut shifted = num;
+            let mut count = 0i32;
+            while shifted < den && count < 40 {
+                shifted = shifted.saturating_mul(10);
+                count += 1;
+            }
+            (count, 0)
+        } else {
+            (0, decimal_digit_count(num / den))
+        };
+        let scale = if integer_digits == 0 {
+            17 + shift
+        } else {
+            18 - integer_digits
+        };
+        if scale < 0 {
+            return Self::zero();
+        }
+        let scaled = decimal_scale(num, scale as u32);
+        let quotient = scaled / den;
+        exponent = exponent.saturating_sub(scale);
+        Self::normalize(negative, exponent, quotient)
+    }
+
+    fn integer_part_and_remainder(self) -> (u64, u64, u64) {
+        let places = (-self.exponent) as u32;
+        if places > 18 {
+            return (0, self.coefficient, 0);
+        }
+        let divisor = 10u64.pow(places);
+        (self.coefficient / divisor, self.coefficient % divisor, divisor)
+    }
+
+    fn floor(self) -> Self {
+        if self.is_zero() || self.exponent >= 0 {
+            return self;
+        }
+        let (quotient, remainder, _) = self.integer_part_and_remainder();
+        let magnitude = if self.negative && remainder != 0 {
+            quotient.saturating_add(1)
+        } else {
+            quotient
+        };
+        Self::normalize(self.negative, 0, u128::from(magnitude))
+    }
+
+    fn ceil(self) -> Self {
+        if self.is_zero() || self.exponent >= 0 {
+            return self;
+        }
+        let (quotient, remainder, _) = self.integer_part_and_remainder();
+        let magnitude = if !self.negative && remainder != 0 {
+            quotient.saturating_add(1)
+        } else {
+            quotient
+        };
+        Self::normalize(self.negative, 0, u128::from(magnitude))
+    }
+
+    fn round(self) -> Self {
+        if self.is_zero() || self.exponent >= 0 {
+            return self;
+        }
+        let (mut quotient, remainder, divisor) = self.integer_part_and_remainder();
+        if divisor == 0 {
+            return Self::zero();
+        }
+        if remainder.saturating_mul(2) >= divisor {
+            quotient = quotient.saturating_add(1);
+        }
+        Self::normalize(self.negative, 0, u128::from(quotient))
+    }
+
+    fn serialize(self) -> String {
+        if self.is_zero() {
+            return "0".to_owned();
+        }
+        let mut out = String::new();
+        if self.negative {
+            out.push('-');
+        }
+        let mut original_exponent = self.exponent;
+        let mut coefficient = self.coefficient;
+        if original_exponent < 0 {
+            const MAX_DIGITS: i32 = 15;
+            let mut last_digit = 0u64;
+            while decimal_digit_count(u128::from(coefficient)) > MAX_DIGITS {
+                last_digit = coefficient % 10;
+                coefficient /= 10;
+                original_exponent += 1;
+            }
+            if last_digit >= 5 {
+                coefficient = coefficient.saturating_add(1);
+            }
+            while original_exponent < 0 && coefficient != 0 && coefficient % 10 == 0 {
+                coefficient /= 10;
+                original_exponent += 1;
+            }
+        }
+        let digits = coefficient.to_string();
+        let coefficient_length = digits.len() as i32;
+        let adjusted_exponent = original_exponent + coefficient_length - 1;
+        if original_exponent <= 0 && adjusted_exponent >= -6 {
+            if original_exponent == 0 {
+                out.push_str(&digits);
+                return out;
+            }
+            if adjusted_exponent >= 0 {
+                for (index, ch) in digits.chars().enumerate() {
+                    out.push(ch);
+                    if index as i32 == adjusted_exponent {
+                        out.push('.');
+                    }
+                }
+                return out;
+            }
+            out.push_str("0.");
+            let mut index = adjusted_exponent + 1;
+            while index < 0 {
+                out.push('0');
+                index += 1;
+            }
+            out.push_str(&digits);
+        } else {
+            out.push_str(&digits[..1]);
+            let mut length = digits.len();
+            while length >= 2 && digits.as_bytes()[length - 1] == b'0' {
+                length -= 1;
+            }
+            if length >= 2 {
+                out.push('.');
+                out.push_str(&digits[1..length]);
+            }
+            if adjusted_exponent != 0 {
+                out.push_str(if adjusted_exponent < 0 { "e" } else { "e+" });
+                out.push_str(&adjusted_exponent.to_string());
+            }
+        }
+        out
+    }
+}
+
+impl PartialEq for Decimal {
+    fn eq(&self, other: &Self) -> bool {
+        self.compare(*other) == Ordering::Equal
+    }
+}
+impl Eq for Decimal {}
+
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.compare(*other))
+    }
+}
+
+impl Ord for Decimal {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.compare(*other)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NumberDecimalSpec {
+    min: Decimal,
+    max: Decimal,
+    step: Decimal,
+    step_base: Decimal,
+}
+
+impl NumberDecimalSpec {
+    fn step_mismatch(self, value: Decimal) -> bool {
+        let diff = value.sub(self.step_base).abs();
+        let mantissa_bits = Decimal::from_u64(1u64 << 52);
+        if diff.div(mantissa_bits) > self.step {
+            return false;
+        }
+        let ratio = diff.div(self.step);
+        let remainder = diff.sub(self.step.mul(ratio.round())).abs();
+        let error = self.step.div(Decimal::from_u64(1u64 << 24));
+        error < remainder && remainder < self.step.sub(error)
+    }
+
+    fn round_by_step(self, value: Decimal) -> Decimal {
+        let units = value.sub(self.step_base).div(self.step).round();
+        self.step_base.add(units.mul(self.step))
+    }
+
+    fn snapped_maximum(self) -> Option<Decimal> {
+        if self.step_base.sub(self.step) == self.step_base {
+            return None;
+        }
+        let divided = self.max.sub(self.step_base).div(self.step);
+        let floored = divided.floor();
+        let mut aligned = if divided == floored {
+            self.max
+        } else {
+            self.step_base.add(floored.mul(self.step))
+        };
+        if aligned > self.max {
+            aligned = aligned.sub(self.step);
+        }
+        if aligned < self.min {
+            return None;
+        }
+        Some(aligned)
+    }
+}
+
 /// User-typed number buffer: a trailing decimal separator is a valid in-progress
 /// input (`1.`), while the IDL value reports the parsed prefix (`1`) like Chrome.
 fn number_idl_source(raw: &str) -> &str {
@@ -800,29 +1310,19 @@ pub fn format_js_number(n: f64) -> String {
     out
 }
 
-/// Blink `Decimal::ToString` approximation used for number step results.
+/// Blink `Decimal::ToString` formatting used for number step results.
 /// Chrome serializes stepping results from its Decimal arithmetic, which
 /// switches to scientific notation above the 10^18 coefficient cap (for
 /// example stepUp on `1e20` yields `1e+20`, unlike JS Number::toString).
+#[cfg(test)]
 pub fn format_decimal_number(n: f64) -> String {
-    if n.is_finite() && n != 0.0 && n.abs() > 1e18 {
-        let negative = n.is_sign_negative();
-        let (digits, exp) = scientific_parts(n.abs());
-        format_scientific(negative, &digits, exp)
-    } else {
-        format_js_number(n)
+    if !n.is_finite() || n == 0.0 {
+        return format_js_number(n);
     }
-}
-
-fn snap_number_decimal(value: f64, step: f64, decimals: u32) -> f64 {
-    if decimals <= 12 && step >= 1e-12 && value.abs() < 1e14 {
-        let factor = 10f64.powi(decimals as i32);
-        let rounded = (value * factor).round() / factor;
-        if (rounded - value).abs() <= 1e-9 * step {
-            return if rounded == 0.0 { 0.0 } else { rounded };
-        }
+    match Decimal::parse(&format!("{n:e}")) {
+        Some(decimal) => decimal.serialize(),
+        None => format_js_number(n),
     }
-    if value == 0.0 { 0.0 } else { value }
 }
 
 fn number_step_mismatch_raw(value: f64, base: f64, step: f64) -> bool {
@@ -886,7 +1386,6 @@ struct NumberSpec {
     max: Option<f64>,
     step: Option<f64>,
     step_base: f64,
-    step_decimals: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1313,17 +1812,40 @@ impl ElementData {
         let step_base = min
             .or_else(|| value_attr.as_deref().and_then(parse_valid_number))
             .unwrap_or(0.0);
-        let base_attr = if min.is_some() {
-            min_attr.as_deref()
-        } else {
-            value_attr.as_deref()
-        };
         NumberSpec {
             min,
             max,
             step,
             step_base,
-            step_decimals: decimal_places(base_attr).max(decimal_places(valid_step_attr)),
+        }
+    }
+
+    fn number_decimal_spec(&self) -> NumberDecimalSpec {
+        let min_attr = self.get_attr("min").and_then(|s| Decimal::parse(&s));
+        let max_attr = self.get_attr("max").and_then(|s| Decimal::parse(&s));
+        let value_attr = self.get_attr("value").and_then(|s| Decimal::parse(&s));
+        let step_attr = self.get_attr("step");
+        let step_any = step_attr
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("any"));
+        let step = if step_any {
+            Decimal::one()
+        } else {
+            step_attr
+                .as_deref()
+                .and_then(Decimal::parse)
+                .filter(|d| d.is_positive())
+                .unwrap_or_else(Decimal::one)
+        };
+        let double_max = Decimal::double_max();
+        let min = min_attr.unwrap_or_else(|| double_max.negate());
+        let max = max_attr.unwrap_or(double_max);
+        let step_base = min_attr.or(value_attr).unwrap_or_else(Decimal::zero);
+        NumberDecimalSpec {
+            min,
+            max,
+            step,
+            step_base,
         }
     }
 
@@ -1625,74 +2147,63 @@ impl ElementData {
     }
 
     fn number_step_apply(&self, n: i64, from_layout: bool) -> Result<Option<String>, StepError> {
-        let spec = self.number_spec();
         let step_any_attr = self
             .get_attr("step")
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("any"));
-        let step = match spec.step {
-            Some(step) => step,
-            None if from_layout => 1.0,
-            None => return Err(StepError::NoStep),
-        };
-        if let (Some(min), Some(max)) = (spec.min, spec.max)
-            && min > max
-        {
+        if step_any_attr && !from_layout {
+            return Err(StepError::NoStep);
+        }
+        let spec = self.number_decimal_spec();
+        if spec.min > spec.max {
             return Ok(None);
         }
-        let min_bound = spec.min.unwrap_or(-f64::MAX);
-        let max_bound = spec.max.unwrap_or(f64::MAX);
-        let aligned_max = match number_aligned_max(spec.step_base, max_bound, step, min_bound) {
-            Some(v) => v,
-            None if spec.max.is_none()
-                && spec.step_base - step != spec.step_base
-                && (spec.step_base / step).is_finite() =>
-            {
-                max_bound
-            }
-            None => return Ok(None),
+        let Some(aligned_max) = spec.snapped_maximum() else {
+            return Ok(None);
         };
         let parsed = if self.bad_input {
             None
         } else {
-            parse_valid_number(number_idl_source(&self.input_value))
+            Decimal::parse(number_idl_source(&self.input_value))
         };
         let current_was_invalid = parsed.is_none();
-        let current = parsed.unwrap_or(0.0);
-        let base = spec.step_base;
+        let current = parsed.unwrap_or_else(Decimal::zero);
+        let step = spec.step;
         let mut new_value = current;
-        let mut count = n as f64;
-        let use_grid = !step_any_attr;
-        let current_mismatch = use_grid && number_step_mismatch_raw(current, base, step);
-        if current_mismatch {
-            if count < 0.0 {
-                new_value = base + ((new_value - base) / step).floor() * step;
-                count += 1.0;
-            } else if count > 0.0 {
-                new_value = base + ((new_value - base) / step).ceil() * step;
-                count -= 1.0;
+        let mut count = n;
+        if !step_any_attr && spec.step_mismatch(current) {
+            if count < 0 {
+                let units = new_value.sub(spec.step_base).div(step).floor();
+                new_value = spec.step_base.add(units.mul(step));
+                count += 1;
+            } else if count > 0 {
+                let units = new_value.sub(spec.step_base).div(step).ceil();
+                new_value = spec.step_base.add(units.mul(step));
+                count -= 1;
             }
         }
-        new_value += step * count;
-        if use_grid && !current_mismatch && new_value < 1e21 {
-            new_value = base + ((new_value - base) / step).round() * step;
+        new_value = new_value.add(step.mul(Decimal::from_i64(count)));
+        let ten_power_of_21 = Decimal {
+            negative: false,
+            exponent: 21,
+            coefficient: 1,
+        };
+        if !step_any_attr && new_value < ten_power_of_21 && !spec.step_mismatch(current) {
+            new_value = spec.round_by_step(new_value);
         }
-        if new_value < min_bound && spec.min.is_some() {
-            new_value = base + ((min_bound - base) / step).ceil() * step;
+        if new_value < spec.min {
+            let units = spec.min.sub(spec.step_base).div(step).ceil();
+            new_value = spec.step_base.add(units.mul(step));
         }
-        if new_value > max_bound {
+        if new_value > spec.max {
             new_value = aligned_max;
         }
         if !current_was_invalid
-            && ((count < 0.0 && current < new_value) || (count > 0.0 && current > new_value))
+            && ((count < 0 && current < new_value) || (count > 0 && current > new_value))
         {
             return Ok(None);
         }
-        if !new_value.is_finite() {
-            return Ok(Some(String::new()));
-        }
-        let snapped = snap_number_decimal(new_value, step, spec.step_decimals);
-        Ok(Some(format_decimal_number(snapped)))
+        Ok(Some(new_value.serialize()))
     }
 
     fn temporal_step_apply(&self, kind: TemporalKind, n: i64) -> Result<Option<String>, StepError> {
@@ -2669,7 +3180,7 @@ mod tests {
         // probe_edge.py (1e+20 from stepUp) and the ru-RU keyboard probe.
         assert_eq!(format_decimal_number(1e20), "1e+20");
         assert_eq!(format_decimal_number(1.5e18), "1.5e+18");
-        assert_eq!(format_decimal_number(1e18), "1000000000000000000");
+        assert_eq!(format_decimal_number(1e18), "1e+18");
         assert_eq!(format_decimal_number(1e21), "1e+21");
         assert_eq!(format_decimal_number(-1e21), "-1e+21");
         assert_eq!(format_decimal_number(0.1), "0.1");
@@ -2682,6 +3193,7 @@ mod tests {
             <input id="en" type="number">
             <input id="big1" type="number" step="1e20" value="0">
             <input id="big2" type="number" value="1e20">
+            <input id="big2idl" type="number">
             <input id="tdef" type="time" value="10:20:30">
             <input id="t1" type="time" step="1" value="10:20:30">
             <input id="tfrac" type="time" step="0.5" value="10:00">
@@ -2717,12 +3229,25 @@ mod tests {
             Ok(true)
         );
         assert_eq!(doc.as_element(big1).unwrap().input_value, "1e+20");
+        // Chrome 159 form-step-base-159-r1.out: the value content attribute is
+        // the step base, so for `1e20` the base-minus-step check bails out and
+        // the raw markup string is preserved. IDL assignment (no value attribute)
+        // has step base 0 and serializes through Blink Decimal to `1e+20`.
         let big2 = doc.get_element_by_id("big2").unwrap();
         assert_eq!(
             doc.as_element_mut(big2).unwrap().step_input_value(1, false),
+            Ok(false)
+        );
+        assert_eq!(doc.as_element(big2).unwrap().input_value, "1e20");
+        let big2idl = doc.get_element_by_id("big2idl").unwrap();
+        doc.as_element_mut(big2idl)
+            .unwrap()
+            .assign_value("1e20".to_owned());
+        assert_eq!(
+            doc.as_element_mut(big2idl).unwrap().step_input_value(1, false),
             Ok(true)
         );
-        assert_eq!(doc.as_element(big2).unwrap().input_value, "1e+20");
+        assert_eq!(doc.as_element(big2idl).unwrap().input_value, "1e+20");
 
         let tdef = doc.get_element_by_id("tdef").unwrap();
         {
@@ -2749,6 +3274,90 @@ mod tests {
             assert!(el.temporal_segment_move(true));
             assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
             assert_eq!(el.input_value, "10:00:01.000");
+        }
+    }
+
+    fn number_step_probe_case(source: &str, kind: &str) -> (String, String, bool, bool) {
+        let html = match kind {
+            "markup" => format!("<input id=\"i\" type=\"number\" value=\"{source}\">"),
+            "attr" | "idl" => "<input id=\"i\" type=\"number\">".to_owned(),
+            "min0" => format!("<input id=\"i\" type=\"number\" min=\"0\" value=\"{source}\">"),
+            "max" => {
+                format!("<input id=\"i\" type=\"number\" max=\"{source}\" value=\"{source}\">")
+            }
+            _ => unreachable!(),
+        };
+        let mut doc = parse_html(&html);
+        let id = doc.get_element_by_id("i").unwrap();
+        match kind {
+            "attr" => doc.set_attribute(id, "value", source),
+            "idl" => doc
+                .as_element_mut(id)
+                .unwrap()
+                .assign_value(source.to_owned()),
+            _ => {}
+        }
+        let before = doc.as_element(id).unwrap().input_value.clone();
+        let changed = doc
+            .as_element_mut(id)
+            .unwrap()
+            .step_input_value(1, false)
+            .unwrap();
+        let el = doc.as_element(id).unwrap();
+        let mismatch = el.numeric_step_mismatch(el.value_as_number());
+        (before, el.input_value.clone(), changed, mismatch)
+    }
+
+    #[test]
+    fn number_step_base_and_decimal_precision_match_chrome_159() {
+        // All numeric rows from Chrome 159 editing-probe/form_step_base_159.py,
+        // saved as form-step-base-159-r1.out. Columns:
+        // (src, markup, attr, idl, min0, max).
+        let rows = [
+            ("1e20", "1e20", "1e20", "1e+20", "1e+20", "1e20"),
+            ("1e+20", "1e+20", "1e+20", "1e+20", "1e+20", "1e+20"),
+            ("1e21", "1e21", "1e21", "1e+21", "1e+21", "1e21"),
+            ("1e18", "1e18", "1e18", "1e+18", "1e+18", "1e18"),
+            (
+                "1e17",
+                "100000000000000001",
+                "100000000000000001",
+                "100000000000000001",
+                "100000000000000001",
+                "1e+17",
+            ),
+            (
+                "1e16",
+                "10000000000000001",
+                "10000000000000001",
+                "10000000000000001",
+                "10000000000000001",
+                "1e+16",
+            ),
+            (
+                "1e15",
+                "1000000000000001",
+                "1000000000000001",
+                "1000000000000001",
+                "1000000000000001",
+                "1e+15",
+            ),
+            ("1e308", "1e308", "1e308", "1e+308", "1e+308", "1e308"),
+            ("-1e20", "-1e20", "-1e20", "-1e+20", "0", "-1e20"),
+        ];
+        for (source, markup, attr, idl, min0, max) in rows {
+            for (kind, expected) in [
+                ("markup", markup),
+                ("attr", attr),
+                ("idl", idl),
+                ("min0", min0),
+                ("max", max),
+            ] {
+                let (before, after, _changed, mismatch) = number_step_probe_case(source, kind);
+                assert_eq!(before, source, "{source} {kind} before");
+                assert_eq!(after, expected, "{source} {kind} after");
+                assert!(!mismatch, "{source} {kind} stepMismatch");
+            }
         }
     }
 }
