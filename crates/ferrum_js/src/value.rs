@@ -626,6 +626,7 @@ pub enum ObjectKind {
     DomStyle(NodeId),
     ResolvedStyle(NodeId,i8),
     DomClassList(NodeId),
+    DomForList(NodeId),
     Dataset(NodeId),
     TreeWalker(usize),
     DomRange(usize),

@@ -295,6 +295,9 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             "HTMLSelectElement",
             "HTMLOptionElement",
             "HTMLButtonElement",
+            "HTMLOutputElement",
+            "HTMLProgressElement",
+            "HTMLMeterElement",
         ] {
             let id = rt.dom_interfaces[name];
             rt.heap[id.0].put("value", slot.clone());
@@ -582,6 +585,15 @@ fn descriptors(rt: &mut JsRuntime) {
     mutable!(script, "src", "text", "innerText", "textContent", "async", "defer", "noModule");
     let frame = rt.dom_interfaces["HTMLIFrameElement"];
     mutable!(frame, "srcdoc", "allow", "allowFullscreen");
+    let output = rt.dom_interfaces["HTMLOutputElement"];
+    mutable!(output, "defaultValue", "htmlFor", "name");
+    read!(output, "form", "labels", "type");
+    let progress = rt.dom_interfaces["HTMLProgressElement"];
+    mutable!(progress, "max");
+    read!(progress, "labels", "position");
+    let meter = rt.dom_interfaces["HTMLMeterElement"];
+    mutable!(meter, "min", "max", "low", "high", "optimum");
+    read!(meter, "labels");
     mutable!(html, "innerText", "style", "hidden", "contentEditable");
     read!(html, "isContentEditable");
     read!(

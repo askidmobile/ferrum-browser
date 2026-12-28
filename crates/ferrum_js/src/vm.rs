@@ -2483,7 +2483,8 @@ impl JsRuntime {
     pub(crate) fn trace_dom_nodes(&self, kind: &ObjectKind, mut visit: impl FnMut(NodeId)) {
         match kind {
             ObjectKind::DomNode(node) | ObjectKind::DomStyle(node)
-            | ObjectKind::DomClassList(node) | ObjectKind::Dataset(node)
+            | ObjectKind::DomClassList(node) | ObjectKind::DomForList(node)
+            | ObjectKind::Dataset(node)
             | ObjectKind::NamedNodeMap(node) | ObjectKind::ValidityState(node)
             | ObjectKind::ResolvedStyle(node, _) => {
                 visit(*node);
@@ -7182,11 +7183,15 @@ impl JsRuntime {
                     ObjectKind::Dataset(nid) => {
                         if let Some(v)=crate::element_maps::data(self,*nid,key){return Ok(v);}
                     }
-                    ObjectKind::DomClassList(nid) => {
-                        let items=crate::element_maps::tokens(self,*nid);
-                        if key=="length" {return Ok(JsVal::Number(items.len() as f64));}
-                        if key=="value" {return Ok(crate::element_maps::value(self,*nid));}
-                        if let Some(i)=array::index(key) {
+                    ObjectKind::DomClassList(nid) | ObjectKind::DomForList(nid) => {
+                        let attr = match &self.heap[obj_id.0].kind {
+                            ObjectKind::DomForList(_) => "for",
+                            _ => "class",
+                        };
+                        let items = crate::element_maps::list_tokens(self, *nid, attr);
+                        if key == "length" { return Ok(JsVal::Number(items.len() as f64)); }
+                        if key == "value" { return Ok(crate::element_maps::value_for(self, *nid, attr)); }
+                        if let Some(i) = array::index(key) {
                             return Ok(items.get(i).map(JsVal::str).unwrap_or(JsVal::Undefined));
                         }
                     }
@@ -7380,12 +7385,12 @@ impl JsRuntime {
         if let ObjectKind::Dataset(nid)=self.heap[obj_id.0].kind && !key.starts_with("@@"){
             return crate::element_maps::write(self,nid,key,&val);
         }
-        if let ObjectKind::DomClassList(nid)=self.heap[obj_id.0].kind {
-            if key=="value" {
-                crate::element_maps::set_value(self,nid,&val);
+        if let Some((nid, attr)) = crate::element_maps::token_kind(&self.heap[obj_id.0].kind) {
+            if key == "value" {
+                crate::element_maps::set_value_for(self, nid, attr, &val);
                 return Ok(());
             }
-            if key=="length" || array::index(key).is_some() {return Ok(());}
+            if key == "length" || array::index(key).is_some() { return Ok(()); }
         }
         if matches!(key,"readyState"|"result"|"error") && matches!(self.heap[obj_id.0].kind,ObjectKind::FileReader{..}){
             return Ok(());
@@ -10494,7 +10499,8 @@ impl JsRuntime {
                     Ok(pairs.into_iter().map(|(k, v)| JsVal::Object(self.alloc_array(vec![k,v]))).collect())
                 }
                 ObjectKind::Array(_) => self.array_like(val),
-                ObjectKind::DomClassList(n) => Ok(crate::element_maps::tokens(self,*n).iter().map(JsVal::str).collect()),
+                ObjectKind::DomClassList(n) => Ok(crate::element_maps::list_tokens(self, *n, "class").into_iter().map(JsVal::str).collect()),
+                ObjectKind::DomForList(n) => Ok(crate::element_maps::list_tokens(self, *n, "for").into_iter().map(JsVal::str).collect()),
                 ObjectKind::TypedArray {..} => {
                     let Some((kind,buffer,byte_offset,length))=self.typed_info(*oid)
                         else{return Err(self.throw_str("TypeError: out-of-bounds typed array"));};
@@ -11220,7 +11226,7 @@ impl JsRuntime {
                     ObjectKind::SubtleCrypto => "SubtleCrypto",
                     ObjectKind::CryptoKey { .. } => "CryptoKey",
                     ObjectKind::NodeCollection(c) if c.is_all() => "HTMLAllCollection",
-                    ObjectKind::DomClassList(_) => "DOMTokenList",
+                    ObjectKind::DomClassList(_) | ObjectKind::DomForList(_) => "DOMTokenList",
                     ObjectKind::Dataset(_) => "DOMStringMap",
                     ObjectKind::DomStyle(_) | ObjectKind::ResolvedStyle(..) => "CSSStyleDeclaration",
                     ObjectKind::ValidityState(_) => "ValidityState",

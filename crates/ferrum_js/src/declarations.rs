@@ -653,6 +653,20 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
     }
     match k {
         "display" => s.display.css_text().to_owned(),
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => {
+            let tag = rt
+                .doc
+                .as_element(n)
+                .map(|e| e.tag_name.as_str())
+                .unwrap_or("");
+            if matches!(tag, "progress" | "meter") {
+                if s.appearance_none { "none" } else { "auto" }.into()
+            } else if tag == "output" {
+                "none".into()
+            } else {
+                String::new()
+            }
+        }
         "reading-flow" => keyword(s.reading_flow),
         "reading-order" => s.reading_order.to_string(),
         "direction" => if s.direction_rtl { "rtl" } else { "ltr" }.into(),

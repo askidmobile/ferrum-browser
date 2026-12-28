@@ -207,9 +207,104 @@ pub fn value(doc: &Document, id: NodeId) -> String {
         }),
         "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
         "range" => e.range_value_string(),
+        "output" => doc.text_content(id),
         _ => e.input_value.clone(),
     }
 }
+/// Chrome 159: `HTMLOutputElement` keeps a default value snapshot in
+/// `input_value` once `value` is set (`dirty_value`), while `value` and the
+/// text content always stay synchronized.
+pub(crate) fn output_default_value(rt: &JsRuntime, id: NodeId) -> String {
+    match rt.doc.as_element(id) {
+        Some(e) if e.dirty_value => e.input_value.clone(),
+        _ => rt.doc.text_content(id),
+    }
+}
+
+pub(crate) fn set_output_text(rt: &mut JsRuntime, id: NodeId, text: &str) {
+    for c in rt.doc.children(id) {
+        crate::realms::detach_subtree(rt, c);
+    }
+    rt.doc.set_text_content(id, text);
+    rt.dom_mutated = true;
+}
+
+pub(crate) fn set_output_value(rt: &mut JsRuntime, id: NodeId, text: &str) {
+    let dirty = rt
+        .doc
+        .as_element(id)
+        .is_some_and(|e| e.dirty_value);
+    if !dirty {
+        let current = rt.doc.text_content(id);
+        if let Some(e) = rt.doc.as_element_mut(id) {
+            e.input_value = current;
+            e.dirty_value = true;
+        }
+    }
+    set_output_text(rt, id, text);
+}
+
+pub(crate) fn set_output_default_value(rt: &mut JsRuntime, id: NodeId, text: &str) {
+    let dirty = rt
+        .doc
+        .as_element(id)
+        .is_some_and(|e| e.dirty_value);
+    if let Some(e) = rt.doc.as_element_mut(id) {
+        e.input_value = text.to_owned();
+    }
+    if dirty {
+        rt.dom_mutated = true;
+    } else {
+        set_output_text(rt, id, text);
+    }
+}
+
+/// Labelable-element helper shared by `labels`: HTML form controls that can be
+/// associated with a `<label>` (HTML §4.10.2). Used by output/progress/meter
+/// now and ready to be reused by input/select/textarea/button.
+pub fn is_labelable(el: &ElementData) -> bool {
+    match el.tag_name.as_str() {
+        "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
+        "input" => !el
+            .get_attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        _ => false,
+    }
+}
+
+/// Chrome 159: `<label>` association resolves inside the element's own tree
+/// (document or shadow tree), like form association. A label with a `for`
+/// attribute associates only by matching id; otherwise it must wrap the
+/// element. Labels are returned in tree order.
+pub fn labels(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(el) = doc.as_element(id) else {
+        return Vec::new();
+    };
+    if !is_labelable(el) {
+        return Vec::new();
+    }
+    let target_id = el.id.clone();
+    let root = doc.tree_root(id);
+    let ancestors = doc.ancestors(id);
+    let mut candidates = Vec::new();
+    if doc.as_element(root).is_some_and(|e| e.tag_name == "label") {
+        candidates.push(root);
+    }
+    candidates.extend(doc.descendants(root));
+    candidates
+        .into_iter()
+        .filter(|&n| {
+            if !doc.as_element(n).is_some_and(|e| e.tag_name == "label") {
+                return false;
+            }
+            match doc.get_attribute(n, "for") {
+                Some(target) => target_id.as_deref() == Some(target.as_str()),
+                None => ancestors.contains(&n),
+            }
+        })
+        .collect()
+}
+
 pub fn select_option(doc: &mut Document, id: NodeId, choice: Option<NodeId>) {
     let mut changed_options: Vec<NodeId> = Vec::new();
     for option in options(doc, id) {
@@ -559,6 +654,24 @@ fn reset(rt: &mut JsRuntime, form: NodeId) {
         return;
     }
     for n in controls(&rt.doc, form) {
+        if rt
+            .doc
+            .as_element(n)
+            .is_some_and(|e| e.tag_name == "output")
+        {
+            // Chrome 159: reset restores an <output> to its default value
+            // (the snapshot taken before the first `value` assignment or the
+            // current text content when never assigned), then clears the
+            // dirty flag so later text changes track defaultValue again.
+            let default = output_default_value(rt, n);
+            set_output_text(rt, n, &default);
+            if let Some(e) = rt.doc.as_element_mut(n) {
+                e.input_value = default;
+                e.dirty_value = false;
+                e.selection = None;
+            }
+            continue;
+        }
         let value = if rt
             .doc
             .as_element(n)
@@ -1035,6 +1148,164 @@ mod tests {
                 "[document.getElementById('host').shadowRoot.getElementById('sdis').matches(':disabled'), document.getElementById('host').shadowRoot.getElementById('sleg').matches(':disabled')].join('|')"
             ),
             "true|false"
+        );
+    }
+
+    #[test]
+    fn output_progress_meter_idl_matches_chrome_159() {
+        // Probes: target/agent-tools/chrome-compare/output-progress-meter/
+        // probe_idl.py, probe_idl2.py, probe_misc.py, probe_misc2.py
+        // (Chrome 159.0.8154.113).
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <label id="outer" for="so">outer</label>
+            <form id="f">
+              <output id="o" name="out" for="a b">hello</output>
+              <label id="lo" for="o">L</label>
+              <input id="inp" name="inp" value="orig">
+            </form>
+            <div id="host"></div></body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var f=document.getElementById('f'), o=document.getElementById('o');
+                  var r=[];
+                  r.push([o.value,o.defaultValue,o.type,o.form===f,o.htmlFor instanceof DOMTokenList,String(o.htmlFor),o.htmlFor.length,Array.from(o.labels).map(function(l){return l.id}).join('+')].join(','));
+                  o.value='X';
+                  r.push([o.value,o.defaultValue,o.textContent].join(','));
+                  o.defaultValue='D';
+                  r.push([o.value,o.defaultValue,o.textContent].join(','));
+                  f.reset();
+                  r.push([o.value,o.defaultValue,o.textContent].join(','));
+                  o.appendChild(document.createTextNode('Y'));
+                  r.push([o.value,o.defaultValue,o.textContent].join(','));
+                  r.push(Array.from(new FormData(f).entries()).map(function(p){return p.join('=')}).join('&'));
+                  o.htmlFor.add('c');
+                  r.push([o.getAttribute('for'),String(o.htmlFor),o.htmlFor.contains('c'),o.htmlFor.length].join(','));
+                  o.value=null;
+                  r.push([o.value,o.defaultValue].join(','));
+                  var c=document.createElement('output'); c.textContent='x';
+                  c.value=undefined;
+                  r.push([c.value,c.outerHTML].join(','));
+                  return r.join('|');
+                })()"#
+            ),
+            "hello,hello,output,true,true,a b,2,lo|X,hello,X|X,D,X|D,D,D|DY,DY,DY|inp=orig|a b c,a b c,true,3|null,DY|undefined,<output>undefined</output>"
+        );
+
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var r=[];
+                  function mk(h){var d=document.createElement('div');d.innerHTML=h;document.body.appendChild(d);return d.firstElementChild;}
+                  function probe(e){return [e.value,e.max,e.position,e.matches(':indeterminate')].join(',');}
+                  r.push(probe(mk('<progress></progress>')));
+                  r.push(probe(mk('<progress value="0.5"></progress>')));
+                  r.push(probe(mk('<progress value="-1"></progress>')));
+                  r.push(probe(mk('<progress value="5"></progress>')));
+                  r.push(probe(mk('<progress max="0" value="0.5"></progress>')));
+                  r.push(probe(mk('<progress value="abc"></progress>')));
+                  r.push(probe(mk('<progress max="10" value="5"></progress>')));
+                  r.push(probe(mk('<progress max="0.5" value="0.5"></progress>')));
+                  var p=mk('<progress></progress>');
+                  p.value=-1; r.push([p.value,p.getAttribute('value'),p.position].join(','));
+                  p.value=2; r.push([p.value,p.getAttribute('value'),p.position].join(','));
+                  p.value=0.3; r.push([p.value,p.getAttribute('value'),p.position].join(','));
+                  p.max=0; r.push([p.max,String(p.getAttribute('max')),p.value,p.position].join(','));
+                  p.max=0.5; r.push([p.max,p.getAttribute('max'),p.value,p.position].join(','));
+                  p.value=0.25; r.push([p.value,p.position].join(','));
+                  p.removeAttribute('value'); p.setAttribute('value','-0');
+                  r.push([p.value,p.position,p.getAttribute('value'),p.matches(':indeterminate')].join(','));
+                  try { p.value=NaN; r.push('noerr'); } catch(e){ r.push(e.name+':'+e.message); }
+                  try { p.max=Infinity; r.push('noerr'); } catch(e){ r.push(e.name+':'+e.message); }
+                  var p2=mk('<progress></progress>'); p2.value=null;
+                  r.push([p2.value,p2.getAttribute('value')].join(','));
+                  var p3=mk('<progress value="0.5" max="10"></progress>');
+                  r.push([p3.value,p3.max,p3.position,p3.labels.length,'form' in p3,'name' in p3,'type' in p3].join(','));
+                  return r.join('|');
+                })()"#
+            ),
+            "0,1,-1,true|0.5,1,0.5,false|0,1,0,false|1,1,1,false|0.5,1,0.5,false|0,1,0,false|5,10,0.5,false|0.5,0.5,1,false|\
+0,0,0|1,2,1|0.3,0.3,0.3|1,null,0.3,0.3|0.5,0.5,0.3,0.6|0.25,0.5|0,0,-0,false|\
+TypeError:Failed to set the 'value' property on 'HTMLProgressElement': The provided double value is non-finite.|\
+TypeError:Failed to set the 'max' property on 'HTMLProgressElement': The provided double value is non-finite.|\
+0,0|0.5,10,0.5,0,false,false,false"
+        );
+
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var r=[];
+                  function mk(h){var d=document.createElement('div');d.innerHTML=h;document.body.appendChild(d);return d.firstElementChild;}
+                  function probe(e){return [e.value,e.min,e.max,e.low,e.high,e.optimum].join(',');}
+                  var m=mk('<meter></meter>');
+                  r.push([m.value,m.min,m.max,m.low,m.high,m.optimum,'form' in m,'position' in m,'name' in m,'type' in m].join(','));
+                  r.push(probe(mk('<meter max="0" value="0.5"></meter>')));
+                  r.push(probe(mk('<meter min="2" max="1" value="5"></meter>')));
+                  r.push(probe(mk('<meter low="-1" value="0.5"></meter>')));
+                  r.push(probe(mk('<meter low="5" value="0.5"></meter>')));
+                  r.push(probe(mk('<meter high="-5" value="0.5"></meter>')));
+                  r.push(probe(mk('<meter low="0.8" high="0.2" value="0.5"></meter>')));
+                  r.push(probe(mk('<meter optimum="-5" value="0.5"></meter>')));
+                  r.push(probe(mk('<meter optimum="5" value="0.5"></meter>')));
+                  r.push(probe(mk('<meter min="-1" max="1" value="0"></meter>')));
+                  r.push(probe(mk('<meter min="1" max="1" low="0" high="2" optimum="0" value="5"></meter>')));
+                  r.push(probe(mk('<meter value="abc" min="abc" max="abc" low="abc" high="abc" optimum="abc"></meter>')));
+                  var e=mk('<meter></meter>');
+                  e.value=0.7; r.push([e.value,e.getAttribute('value')].join(','));
+                  e.value=-1; r.push([e.value,e.getAttribute('value')].join(','));
+                  e.value=2; r.push([e.value,e.getAttribute('value')].join(','));
+                  e.value=0.8; e.min=0.2; e.max=0.6; e.low=0.3; e.high=0.5; e.optimum=0.4;
+                  r.push([e.value,e.min,e.max,e.low,e.high,e.optimum,e.getAttribute('value'),e.getAttribute('min'),e.getAttribute('max'),e.getAttribute('low'),e.getAttribute('high'),e.getAttribute('optimum')].join(','));
+                  e.optimum=null; r.push([e.optimum,e.getAttribute('optimum')].join(','));
+                  try { e.min=NaN; r.push('noerr'); } catch(err){ r.push(err.name+':'+err.message); }
+                  try { e.value=Infinity; r.push('noerr'); } catch(err){ r.push(err.name+':'+err.message); }
+                  return r.join('|');
+                })()"#
+            ),
+            "0,0,1,0,1,0.5,false,false,false,false|0,0,0,0,0,0|2,2,2,2,2,2|0.5,0,1,0,1,0.5|0.5,0,1,1,1,0.5|\
+0.5,0,1,0,0,0.5|0.5,0,1,0.8,0.8,0.5|0.5,0,1,0,1,0|0.5,0,1,0,1,1|0,-1,1,-1,1,0|1,1,1,1,1,1|0,0,1,0,1,0.5|\
+0.7,0.7|0,-1|1,2|0.6,0.2,0.6,0.3,0.5,0.4,0.8,0.2,0.6,0.3,0.5,0.4|0,0|\
+TypeError:Failed to set the 'min' property on 'HTMLMeterElement': The provided double value is non-finite.|\
+TypeError:Failed to set the 'value' property on 'HTMLMeterElement': The provided double value is non-finite."
+        );
+    }
+
+    #[test]
+    fn labels_resolve_inside_the_own_tree_for_output_progress_meter() {
+        // Chrome 159 (probe_misc2.py): labels are same-tree only, like form
+        // association; a light label[for] never reaches a shadow-tree control.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <label id="outer" for="so">outer</label>
+            <div id="host"></div></body>"#,
+        );
+        eval(
+            &mut rt,
+            r#"
+            var host = document.getElementById('host'), sr = host.attachShadow({mode:'open'});
+            sr.innerHTML = '<output id="so">x</output><label id="sl" for="so">s</label>' +
+              '<progress id="sp"></progress><label id="spl" for="sp">p</label>' +
+              '<meter id="sm"></meter><label id="sml" for="sm">m</label>' +
+              '<label id="sw"><meter id="sm2"></meter></label>';
+            "#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var sr=document.getElementById('host').shadowRoot;
+                  function ids(id){return Array.from(sr.getElementById(id).labels).map(function(l){return l.id}).join('+');}
+                  return [ids('so'),ids('sp'),ids('sm'),ids('sm2'),
+                    sr.getElementById('so').labels instanceof NodeList,
+                    Object.prototype.toString.call(sr.getElementById('sp').labels)].join(',');
+                })()"#
+            ),
+            "sl,spl,sml,sw,true,[object NodeList]"
         );
     }
 }
