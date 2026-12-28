@@ -1342,31 +1342,6 @@ fn number_step_mismatch_raw(value: f64, base: f64, step: f64) -> bool {
     remainder > error && remainder < step - error
 }
 
-fn number_aligned_max(base: f64, max: f64, step: f64, min: f64) -> Option<f64> {
-    if !(step > 0.0) || base - step == base || !(base / step).is_finite() {
-        return None;
-    }
-    let divided = (max - base) / step;
-    if !divided.is_finite() {
-        return None;
-    }
-    let mut aligned = if divided == divided.floor() {
-        max
-    } else {
-        base + divided.floor() * step
-    };
-    if !aligned.is_finite() {
-        return None;
-    }
-    if aligned > max {
-        aligned -= step;
-    }
-    if aligned < min {
-        return None;
-    }
-    Some(aligned)
-}
-
 fn floor_div_i128(a: i128, b: i128) -> i128 {
     a.div_euclid(b)
 }
