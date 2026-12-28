@@ -4140,7 +4140,6 @@ impl Tab {
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
         let mut favicon_url: Option<Url> = None;
-        let mut autofocus_node: Option<NodeId> = None;
 
         for (nid,scope) in doc.active_elements(self.js_enabled) {
             let Some(el) = doc.as_element(nid) else {
@@ -4299,15 +4298,6 @@ impl Tab {
                 }
                 "img" => {}
                 "input" | "textarea" => {
-                    if autofocus_node.is_none()
-                        && el.get_attr("autofocus").is_some()
-                        && el
-                            .get_attr("type")
-                            .map(|t| !t.eq_ignore_ascii_case("hidden"))
-                            .unwrap_or(true)
-                    {
-                        autofocus_node = Some(nid);
-                    }
                     if el.tag_name == "input"
                         && el
                             .get_attr("type")
@@ -4448,6 +4438,7 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        rt.begin_autofocus(0);
         rt.set_ast_budget(tab_ast_budget());
         rt.view.cascade.set_cpu_pressure_probe(ferrum_platform::system::cpu_saturated);
         // Fetched ES modules pre-parse on the shared parser pool so the
@@ -4939,17 +4930,12 @@ impl Tab {
 
         }
 
-        let initial_focus_changed = if rt.focus_changed {
-            rt.focus_changed = false;
-            self.interaction.focused = rt.focused_node_in_main_realm();
-            true
-        } else if let Some(af) = autofocus_node {
-            self.interaction.focused = Some(af);
+        // With scripting enabled the ordered queue may still contain
+        // parser-blocking work, even after the initial paint deadline.
+        if !self.js_enabled && let Some(af) = rt.finish_main_autofocus(false) {
             rt.focused_node = Some(af);
-            false
-        } else {
-            false
-        };
+            rt.focus_changed = true;
+        }
 
         self.title = rt
             .doc
@@ -5019,12 +5005,7 @@ impl Tab {
         }
 
         self.discover_frames(storage);
-        if initial_focus_changed
-            && let Some(js) = &mut self.js
-        {
-            js.focus_changed = true;
-            let _ = self.sync_focus_from_js();
-        }
+        let _ = self.sync_focus_from_js();
         let mut defer_after_install = self.deferred_tick_work;
         if self.js_enabled {
             self.flush_ordered_scripts_budgeted(pre_paint_script_deadline);
@@ -9368,6 +9349,11 @@ impl Tab {
                 return;
             }
             if !self.document_interactive {
+                if let Some(af) = js.finish_main_autofocus(self.js_enabled) {
+                    js.focused_node = Some(af);
+                    js.focus_changed = true;
+                    js.view.invalidate_interaction_styles();
+                }
                 self.document_interactive = true;
                 js.set_ready_state("interactive");
                 ran_any = true;
@@ -9560,15 +9546,12 @@ impl Tab {
         }
 
         if ran_any {
-            if js.focus_changed {
-                js.focus_changed = false;
-                self.interaction.focused = js.focused_node_in_main_realm();
-            }
+            // Synchronize the actual keyboard target, including child frames,
+            // rather than the host exposed by document.activeElement.
+            let _ = self.sync_focus_from_js();
             self.video_only_nodes.clear();
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
-        }
-        if ran_any {
             self.bump_paint_epoch();
             // A freshly loaded document's `pageshow` listener may rename the
             // browsing context; capture it after the lifecycle handler so the
@@ -12601,7 +12584,12 @@ impl Tab {
                             })
                     } else {
                         hit.as_ref().and_then(|h| {
-                            h.form_input.or_else(|| {
+                            // A hit on an inherited-disabled control may still
+                            // focus its nearest focusable ancestor.
+                            let control = h.form_input.filter(|&n| {
+                                !ferrum_js::focus::is_actually_disabled(&js.doc, n)
+                            });
+                            control.or_else(|| {
                                 if let Some(host) = editable_host {
                                     // A focusable descendant below the editing
                                     // host may win, but an ancestor wrapper's
@@ -12618,22 +12606,63 @@ impl Tab {
                                         })
                                         .or(Some(host));
                                 }
-                                std::iter::once(h.node)
-                                    .chain(ferrum_js::forms::composed_ancestors(&js.doc, h.node))
-                                    .find(|&n| {
-                                        js.doc.as_element(n).is_some_and(|e| {
-                                            e.get_attr("tabindex").is_some()
-                                                || (e.tag_name == "a"
-                                                    && e.get_attr("href").is_some())
-                                        })
-                                    })
+                                // Walk flat-tree ancestors (assigned slot ->
+                                // shadow root -> host) so clicks on shadow
+                                // content reach the enclosing host, and a
+                                // delegating host focuses its focus delegate.
+                                let mut cur = Some(h.node);
+                                let mut hops = 0usize;
+                                let limit = js.doc.nodes.len().saturating_add(1);
+                                while let Some(n) = cur {
+                                    hops += 1;
+                                    if hops > limit {
+                                        break;
+                                    }
+                                    if let Some(el) = js.doc.as_element(n)
+                                        && !ferrum_js::focus::is_actually_disabled(&js.doc, n)
+                                    {
+                                        if ferrum_js::focus::is_delegating_host(&js.doc, n).is_some()
+                                            || el.get_attr("tabindex").is_some()
+                                            || matches!(
+                                                el.tag_name.as_str(),
+                                                "input"
+                                                    | "textarea"
+                                                    | "select"
+                                                    | "button"
+                                                    | "summary"
+                                            )
+                                            || (el.tag_name == "a"
+                                                && el.get_attr("href").is_some())
+                                            || ferrum_js::content_editable::is_editing_host(
+                                                js, n,
+                                            )
+                                        {
+                                            return Some(n);
+                                        }
+                                    }
+                                    cur = js.doc.flat_parent(n);
+                                }
+                                None
                             })
                         })
                     }
                     .filter(|&n| {
-                        js.doc.as_element(n).is_some_and(|_| {
-                            !ferrum_js::forms::disabled(&js.doc, n)
-                        })
+                        js.doc.as_element(n).is_some()
+                            && !ferrum_js::focus::is_actually_disabled(&js.doc, n)
+                    });
+                    let next = next.and_then(|n| {
+                        if ferrum_js::focus::is_delegating_host(&js.doc, n).is_some() {
+                            // A delegating host is never focused itself:
+                            // resolve its focus delegate (editing host click
+                            // path included) or report no focus target.
+                            ferrum_js::focus::focus_delegate(
+                                js,
+                                n,
+                                ferrum_js::focus::FocusTrigger::Click,
+                            )
+                        } else {
+                            Some(n)
+                        }
                     });
                     if editable_host.is_some() {
                         ferrum_js::content_editable::reset_composition(js);
