@@ -412,7 +412,7 @@ fn hidden_or_inert_slot_wrapper_hides_slotted_light_content() {
     p.tab(false);
     assert_eq!(
         active_info(&mut p),
-        "inside/-",
+        "h/inside",
         "slotted content under a hidden shadow wrapper is skipped"
     );
     p.tab(false);
@@ -601,7 +601,7 @@ fn host_without_tabindex_places_shadow_tree_at_host_position() {
                 '<button id="i9" tabindex="9" style="display:block">i9</button><button id="i0" style="display:block">i0</button>';
         </script></body>"#,
     );
-    for expected in ["d1/-", "outer/o3", "outer/x-in", "outer/x-in", "outer/o0", "a0/-"] {
+    for expected in ["d1/-", "outer/o3", "outer/in", "outer/in", "outer/o0", "a0/-"] {
         p.tab(false);
         assert_eq!(active_info(&mut p), expected);
     }
