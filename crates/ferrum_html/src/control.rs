@@ -1371,6 +1371,14 @@ struct TemporalSpec {
     step_base: i128,
 }
 
+impl TemporalSpec {
+    fn step_mismatch(&self, value: i128) -> bool {
+        // Unlike floating-point numbers, temporal units are exact even
+        // when the step base is many years away from the entered value.
+        self.step.is_some_and(|step| value.abs_diff(self.step_base) % (step as u128) != 0)
+    }
+}
+
 fn temporal_parse_numeric(kind: TemporalKind, s: &str) -> Option<i128> {
     match kind {
         TemporalKind::Date => {
@@ -1961,16 +1969,7 @@ impl ElementData {
                 number_step_mismatch_raw(value, spec.step_base, step)
             }
             InputKind::Temporal(kind) => {
-                let spec = self.temporal_step_spec(kind);
-                let Some(step) = spec.step else {
-                    return false;
-                };
-                let v = value.round() as i128;
-                let diff = (v - spec.step_base).abs();
-                if diff / 16_777_216 > step {
-                    return false;
-                }
-                diff % step != 0
+                self.temporal_step_spec(kind).step_mismatch(value.round() as i128)
             }
             _ => false,
         }
@@ -2205,8 +2204,7 @@ impl ElementData {
         let current_was_invalid = parsed.is_none();
         let current = parsed.unwrap_or(0);
         let base = spec.step_base;
-        let diff = (current - base).abs();
-        let current_mismatch = !(diff / 16_777_216 > step) && diff % step != 0;
+        let current_mismatch = spec.step_mismatch(current);
         let mut new_value = current;
         let mut count = i128::from(n);
         if current_mismatch {

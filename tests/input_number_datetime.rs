@@ -676,6 +676,42 @@ fn temporal_step_up_down_and_validation() {
 }
 
 #[test]
+fn datetime_local_step_uses_integer_milliseconds_even_far_from_the_base() {
+    let mut p = Page::new("<!doctype html><body>");
+    let got = p.eval(&format!(
+        r#"(() => {{
+            {MK}
+            const out = [];
+            for (const value of [
+                '2024-01-15T10:00:01', '1970-01-01T10:00:01', '1960-01-01T10:00:01',
+                '275760-09-12T10:00:01', '2024-01-15T10:00:00.001', '2024-01-15T10:00:02',
+            ]) {{
+                for (const attrs of [{{}}, {{value}}, {{min:'1950-01-01T10:00:00'}}]) {{
+                    const i = mk('datetime-local', {{step:'2', ...attrs}}, value);
+                    const mismatch = i.validity.stepMismatch;
+                    i.stepUp();
+                    out.push(mismatch + ':' + i.value);
+                }}
+            }}
+            return out.join('|');
+        }})()"#
+    ));
+    let mut expected = Vec::new();
+    for date in ["2024-01-15", "1970-01-01", "1960-01-01", "275760-09-12"] {
+        expected.push(format!("true:{date}T10:00:02"));
+        expected.push(format!("false:{date}T10:00:03"));
+        expected.push(format!("true:{date}T10:00:02"));
+    }
+    expected.extend([
+        "true:2024-01-15T10:00:02".to_owned(),
+        "false:2024-01-15T10:00:02.001".to_owned(),
+        "true:2024-01-15T10:00:02".to_owned(),
+    ]);
+    expected.extend(vec!["false:2024-01-15T10:00:04".to_owned(); 3]);
+    assert_eq!(got, expected.join("|"));
+}
+
+#[test]
 fn temporal_keyboard_segments_match_chrome_ru_locale_order() {
     let mut p = Page::new(&format!(
         "<!doctype html><body><script>{MK}window.watch = function(i) {{ window.ev = []; i.addEventListener('input', () => ev.push('i:' + i.value)); i.addEventListener('change', () => ev.push('c:' + i.value)); }};</script></body>"
