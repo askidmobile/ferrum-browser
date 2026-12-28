@@ -37,6 +37,12 @@ pub enum PseudoElement {
     After,
     Placeholder,
     WebkitScrollbar,
+    WebkitProgressBar,
+    WebkitProgressValue,
+    WebkitMeterBar,
+    WebkitMeterOptimumValue,
+    WebkitMeterSuboptimumValue,
+    WebkitMeterEvenLessGoodValue,
     FirstLetter,
     FirstLine,
 }
@@ -443,6 +449,22 @@ fn parse_compound(
                     pseudo_el = Some(PseudoElement::WebkitScrollbar);
                     i = next;
                     continue;
+                }
+                if double_colon {
+                    let form_pseudo = match lname.as_str() {
+                        "-webkit-progress-bar" => Some(PseudoElement::WebkitProgressBar),
+                        "-webkit-progress-value" => Some(PseudoElement::WebkitProgressValue),
+                        "-webkit-meter-bar" => Some(PseudoElement::WebkitMeterBar),
+                        "-webkit-meter-optimum-value" => Some(PseudoElement::WebkitMeterOptimumValue),
+                        "-webkit-meter-suboptimum-value" => Some(PseudoElement::WebkitMeterSuboptimumValue),
+                        "-webkit-meter-even-less-good-value" => Some(PseudoElement::WebkitMeterEvenLessGoodValue),
+                        _ => None,
+                    };
+                    if let Some(pe) = form_pseudo {
+                        pseudo_el = Some(pe);
+                        i = next;
+                        continue;
+                    }
                 }
                 if lname == "before" {
                     pseudo_el = Some(PseudoElement::Before);

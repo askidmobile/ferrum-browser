@@ -808,6 +808,20 @@ pub mod text_prop_bits {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ProgressWebkitStyles {
+    pub bar: Option<Box<ComputedStyle>>,
+    pub value: Option<Box<ComputedStyle>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeterWebkitStyles {
+    pub bar: Option<Box<ComputedStyle>>,
+    pub optimum_value: Option<Box<ComputedStyle>>,
+    pub suboptimum_value: Option<Box<ComputedStyle>>,
+    pub even_less_good_value: Option<Box<ComputedStyle>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct StyleData {
     pub display: Display,
     /// True if the element's outer display was inline-level before blockification
@@ -991,6 +1005,8 @@ pub struct StyleData {
     pub after_positioned: Option<Box<PositionedPseudo>>,
     pub before_block: Option<Box<ComputedStyle>>,
     pub after_block: Option<Box<ComputedStyle>>,
+    pub progress_webkit: Option<Box<ProgressWebkitStyles>>,
+    pub meter_webkit: Option<Box<MeterWebkitStyles>>,
     pub first_letter: Option<Box<ComputedStyle>>,
     pub first_line: Option<Box<ComputedStyle>>,
     pub cursor_pointer: bool,
@@ -1196,6 +1212,8 @@ impl Default for StyleData {
             after_positioned: None,
             before_block: None,
             after_block: None,
+            progress_webkit: None,
+            meter_webkit: None,
             first_letter: None,
             first_line: None,
             cursor_pointer: false,
@@ -2291,6 +2309,8 @@ pub(crate) fn inherited_only_color_diff(old: &ComputedStyle, new: &ComputedStyle
         && old.pointer_events == new.pointer_events
         && old.accent_color == new.accent_color
         && old.dark_color_scheme == new.dark_color_scheme
+        && old.progress_webkit == new.progress_webkit
+        && old.meter_webkit == new.meter_webkit
 }
 
 /// True when a style has no fields whose computed value may embed the
@@ -2301,6 +2321,8 @@ pub(crate) fn can_patch_inherited_color(st: &ComputedStyle) -> bool {
         && st.before_block.is_none()
         && st.after_block.is_none()
         && st.after_positioned.is_none()
+        && st.progress_webkit.is_none()
+        && st.meter_webkit.is_none()
         && st.first_letter.is_none()
         && st.first_line.is_none()
         && st.filters.is_none()
@@ -2651,6 +2673,12 @@ fn compute_node<'a, 'b>(
     let mut after_decls: Vec<&Declaration> = Vec::new();
     let mut first_letter_decls: Vec<&Declaration> = Vec::new();
     let mut first_line_decls: Vec<&Declaration> = Vec::new();
+    let mut progress_bar_decls: Vec<&Declaration> = Vec::new();
+    let mut progress_value_decls: Vec<&Declaration> = Vec::new();
+    let mut meter_bar_decls: Vec<&Declaration> = Vec::new();
+    let mut meter_optimum_decls: Vec<&Declaration> = Vec::new();
+    let mut meter_suboptimum_decls: Vec<&Declaration> = Vec::new();
+    let mut meter_even_less_good_decls: Vec<&Declaration> = Vec::new();
     let mut before_content_url: Option<String> = None;
     let mut after_content_url: Option<String> = None;
     let mut ua_snapshot: Option<ComputedStyle> = None;
@@ -2672,6 +2700,30 @@ fn compute_node<'a, 'b>(
                 PseudoElement::Placeholder => continue,
                 PseudoElement::WebkitScrollbar => {
                     scrollbar_decls.push(m.decl);
+                    continue;
+                }
+                PseudoElement::WebkitProgressBar => {
+                    progress_bar_decls.push(m.decl);
+                    continue;
+                }
+                PseudoElement::WebkitProgressValue => {
+                    progress_value_decls.push(m.decl);
+                    continue;
+                }
+                PseudoElement::WebkitMeterBar => {
+                    meter_bar_decls.push(m.decl);
+                    continue;
+                }
+                PseudoElement::WebkitMeterOptimumValue => {
+                    meter_optimum_decls.push(m.decl);
+                    continue;
+                }
+                PseudoElement::WebkitMeterSuboptimumValue => {
+                    meter_suboptimum_decls.push(m.decl);
+                    continue;
+                }
+                PseudoElement::WebkitMeterEvenLessGoodValue => {
+                    meter_even_less_good_decls.push(m.decl);
                     continue;
                 }
                 PseudoElement::Before => before_decls.push(m.decl),
@@ -2778,6 +2830,12 @@ fn compute_node<'a, 'b>(
                 match pe {
                     PseudoElement::Placeholder
                     | PseudoElement::WebkitScrollbar
+                    | PseudoElement::WebkitProgressBar
+                    | PseudoElement::WebkitProgressValue
+                    | PseudoElement::WebkitMeterBar
+                    | PseudoElement::WebkitMeterOptimumValue
+                    | PseudoElement::WebkitMeterSuboptimumValue
+                    | PseudoElement::WebkitMeterEvenLessGoodValue
                     | PseudoElement::FirstLetter
                     | PseudoElement::FirstLine => continue,
                     PseudoElement::Before => {
@@ -3282,6 +3340,75 @@ fn compute_node<'a, 'b>(
         style.first_line = Some(Box::new(fl));
     }
 
+    // WebKit form-control pseudo-elements (`::-webkit-progress-*`, `::-webkit-meter-*`)
+    // have their own cascade inherited from the host control. They affect only
+    // the native/pseudo painter, not the host box geometry.
+    let progress_bar = if el.tag_name == "progress" {
+        build_webkit_pseudo_style(&style, &progress_bar_decls, unit_ctx, viewport.dark_mode)
+    } else {
+        None
+    };
+    let progress_value = if el.tag_name == "progress" {
+        build_webkit_pseudo_style(&style, &progress_value_decls, unit_ctx, viewport.dark_mode)
+    } else {
+        None
+    };
+    let meter_bar = if el.tag_name == "meter" {
+        build_webkit_pseudo_style(&style, &meter_bar_decls, unit_ctx, viewport.dark_mode)
+    } else {
+        None
+    };
+    let meter_optimum = if el.tag_name == "meter" {
+        build_webkit_pseudo_style(&style, &meter_optimum_decls, unit_ctx, viewport.dark_mode)
+    } else {
+        None
+    };
+    let meter_suboptimum = if el.tag_name == "meter" {
+        build_webkit_pseudo_style(&style, &meter_suboptimum_decls, unit_ctx, viewport.dark_mode)
+    } else {
+        None
+    };
+    let meter_even_less_good = if el.tag_name == "meter" {
+        build_webkit_pseudo_style(
+            &style,
+            &meter_even_less_good_decls,
+            unit_ctx,
+            viewport.dark_mode,
+        )
+    } else {
+        None
+    };
+    for pseudo in [
+        &progress_bar,
+        &progress_value,
+        &meter_bar,
+        &meter_optimum,
+        &meter_suboptimum,
+        &meter_even_less_good,
+    ] {
+        if let Some(st) = pseudo {
+            style.parent_dependent |= st.parent_dependent;
+        }
+    }
+    if progress_bar.is_some() || progress_value.is_some() {
+        style.progress_webkit = Some(Box::new(ProgressWebkitStyles {
+            bar: progress_bar.map(Box::new),
+            value: progress_value.map(Box::new),
+        }));
+    }
+    if meter_bar.is_some()
+        || meter_optimum.is_some()
+        || meter_suboptimum.is_some()
+        || meter_even_less_good.is_some()
+    {
+        style.meter_webkit = Some(Box::new(MeterWebkitStyles {
+            bar: meter_bar.map(Box::new),
+            optimum_value: meter_optimum.map(Box::new),
+            suboptimum_value: meter_suboptimum.map(Box::new),
+            even_less_good_value: meter_even_less_good.map(Box::new),
+        }));
+    }
+
     if legacy_box {
         style.flex_direction = legacy_direction;
     }
@@ -3699,6 +3826,32 @@ fn map_logical_prop(prop: &str, rtl: bool) -> &str {
             _ => prop,
         }
     }
+}
+
+fn build_webkit_pseudo_style(
+    base: &ComputedStyle,
+    decls: &[&Declaration],
+    unit_ctx: UnitContext,
+    viewport_dark_mode: bool,
+) -> Option<ComputedStyle> {
+    if decls.is_empty() {
+        return None;
+    }
+    let mut st = ComputedStyle::inherit_from(base);
+    st.custom_props
+        .cascade(decls.iter().filter(|d| d.property.starts_with("--"))
+            .map(|d| (d.property.as_str(), d.value.as_str())));
+    let ctx = resolve_pseudo_unit_ctx(&mut st, base, decls, unit_ctx, viewport_dark_mode);
+    for decl in decls {
+        if decl.property.starts_with("--") {
+            continue;
+        }
+        let val = st.custom_props.substitute(&decl.value);
+        apply_declaration(&mut st, base, &decl.property, val.trim(), ctx, unit_ctx);
+    }
+    st.finish_line_height();
+    finalize_box_paint(&mut st);
+    Some(st)
 }
 
 fn apply_declaration(
@@ -7400,5 +7553,51 @@ mod stacking_and_bg_tests {
             let p = &styles[&doc.get_element_by_id("p").unwrap()];
             assert_eq!(p.color, expected, "dark={dark} inherited");
         }
+    }
+
+    #[test]
+    fn webkit_progress_and_meter_pseudo_elements_cascade_separately() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <progress id="p" value="0.5"></progress>
+                <meter id="m" value="0.5"></meter>
+            </body></html>"#,
+            r#"
+                progress::-webkit-progress-bar { background: rgb(1, 2, 3); border-radius: 4px; }
+                progress::-webkit-progress-value { background: rgb(4, 5, 6); }
+                meter::-webkit-meter-bar { background: rgb(7, 8, 9); }
+                meter::-webkit-meter-optimum-value { background: rgb(10, 11, 12); }
+                meter::-webkit-meter-suboptimum-value { background: rgb(13, 14, 15); }
+                meter::-webkit-meter-even-less-good-value { background: rgb(16, 17, 18); }
+            "#,
+        );
+        let p = &styles[&doc.get_element_by_id("p").unwrap()];
+        let pp = p.progress_webkit.as_deref().expect("progress pseudo styles");
+        let bar = pp.bar.as_deref().expect("progress bar");
+        let value = pp.value.as_deref().expect("progress value");
+        assert_eq!(bar.background_color, CssColor::rgb(1, 2, 3));
+        assert!(bar.has_border_radius());
+        assert_eq!(value.background_color, CssColor::rgb(4, 5, 6));
+        assert_eq!(p.background_color, CssColor::TRANSPARENT);
+
+        let m = &styles[&doc.get_element_by_id("m").unwrap()];
+        let mp = m.meter_webkit.as_deref().expect("meter pseudo styles");
+        assert_eq!(
+            mp.bar.as_deref().unwrap().background_color,
+            CssColor::rgb(7, 8, 9)
+        );
+        assert_eq!(
+            mp.optimum_value.as_deref().unwrap().background_color,
+            CssColor::rgb(10, 11, 12)
+        );
+        assert_eq!(
+            mp.suboptimum_value.as_deref().unwrap().background_color,
+            CssColor::rgb(13, 14, 15)
+        );
+        assert_eq!(
+            mp.even_less_good_value.as_deref().unwrap().background_color,
+            CssColor::rgb(16, 17, 18)
+        );
+        assert_eq!(m.background_color, CssColor::TRANSPARENT);
     }
 }

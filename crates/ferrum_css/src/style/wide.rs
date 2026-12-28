@@ -114,6 +114,8 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
         reset.after_positioned = None;
         reset.before_block = None;
         reset.after_block = None;
+        reset.progress_webkit = None;
+        reset.meter_webkit = None;
         reset.first_letter = None;
         reset.first_line = None;
         *st = reset;
@@ -153,6 +155,8 @@ pub(super) fn copy_all(st: &mut ComputedStyle, from: &ComputedStyle) {
     reset.after_positioned = None;
     reset.before_block = None;
     reset.after_block = None;
+    reset.progress_webkit = None;
+    reset.meter_webkit = None;
     reset.first_letter = None;
     reset.first_line = None;
     *st = reset;

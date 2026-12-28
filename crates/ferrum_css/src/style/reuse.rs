@@ -2333,6 +2333,8 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
             _ => true,
         }
         || old.after_positioned != new.after_positioned
+        || old.progress_webkit != new.progress_webkit
+        || old.meter_webkit != new.meter_webkit
         || old.mask_image_url != new.mask_image_url
         || old.mask_gradients != new.mask_gradients
         || old.content_url != new.content_url

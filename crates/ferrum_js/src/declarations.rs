@@ -651,6 +651,15 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
     {
         return motion_val;
     }
+    let intrinsic_control_size = if pseudo == 0 && metrics.is_none() {
+        rt.doc.as_element(n).and_then(|e| match e.tag_name.as_str() {
+            "progress" => Some((10.0_f32, 1.0_f32)),
+            "meter" => Some((5.0_f32, 1.0_f32)),
+            _ => None,
+        })
+    } else {
+        None
+    };
     match k {
         "display" => s.display.css_text().to_owned(),
         "appearance" | "-webkit-appearance" | "-moz-appearance" => {
@@ -819,6 +828,20 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         }
         .into(),
         "box-sizing" => keyword(s.box_sizing),
+        "width" | "inline-size"
+            if intrinsic_control_size.is_some()
+                && s.width.is_auto()
+                && s.width_intrinsic == ferrum_css::IntrinsicSize::None =>
+        {
+            px(s.font_size * intrinsic_control_size.unwrap().0)
+        }
+        "height" | "block-size"
+            if intrinsic_control_size.is_some()
+                && s.height.is_auto()
+                && s.height_intrinsic == ferrum_css::IntrinsicSize::None =>
+        {
+            px(s.font_size * intrinsic_control_size.unwrap().1)
+        }
         "width" | "inline-size" if metrics.is_some() && pseudo == 0 => {
             px(if s.box_sizing == BoxSizing::BorderBox {
                 width
