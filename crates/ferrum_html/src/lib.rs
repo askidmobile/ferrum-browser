@@ -206,6 +206,52 @@ mod tests {
     }
 
     #[test]
+    fn html_auto_closing_stays_inside_foreign_integration_points() {
+        let check = |markup: &str, expected: &str| {
+            let doc = parse_html(&format!("<!doctype html><body>{markup}"));
+            let fragment = parse_fragment(markup, Namespace::Html);
+            let actual = [doc.inner_html(doc.body().unwrap()), fragment.inner_html(fragment.root())];
+            assert_eq!(actual, [expected, expected], "{markup}");
+        };
+        for (outer, inner) in [("p", "div"), ("p", "p"), ("li", "li"), ("dt", "dd"), ("dd", "dt")] {
+            for (root, point) in [("svg", "foreignObject"), ("svg", "desc"), ("svg", "title"), ("math", "mtext")] {
+                let markup = format!("<{outer}><{root}><{point}><{inner}>x</{inner}></{point}></{root}>y");
+                check(&markup, &format!("{markup}</{outer}>"));
+            }
+        }
+        check(
+            "<p><svg><foreignObject><p>a<div>x</div></foreignObject></svg>y",
+            "<p><svg><foreignObject><p>a</p><div>x</div></foreignObject></svg>y</p>",
+        );
+    }
+
+    #[test]
+    fn svg_under_annotation_xml_does_not_depend_on_encoding() {
+        for encoding in ["", " encoding='application/xml'", " encoding='text/html'"] {
+            let markup = format!("<math><annotation-xml id=a{encoding}><svg><circle/></svg></annotation-xml></math>");
+            let mut doc = parse_html(&markup);
+            let fragment = parse_fragment(&markup, Namespace::Html);
+            let a = doc.get_element_by_id("a").unwrap();
+            let namespaces = |tree: &Document| {
+                ["svg", "circle"].map(|tag| {
+                    let id = tree.get_elements_by_tag_name(tree.root(), tag)[0];
+                    tree.as_element(id).unwrap().namespace
+                })
+            };
+            let parsed = namespaces(&doc);
+            let parsed_fragment = namespaces(&fragment);
+            doc.set_inner_html(a, "<svg><circle/></svg><x></x>");
+            let x = doc.get_elements_by_tag_name(a, "x")[0];
+            let other = if encoding.contains("text/html") { Namespace::Html } else { Namespace::MathMl };
+            assert_eq!(doc.as_element(x).unwrap().namespace, other);
+            assert_eq!([parsed, parsed_fragment, namespaces(&doc)], [[Namespace::Svg; 2]; 3], "{markup}");
+        }
+        let doc = parse_html("<math><annotation-xml><x><svg><circle/></svg></x></annotation-xml></math>");
+        let circle = doc.get_elements_by_tag_name(doc.root(), "circle")[0];
+        assert_eq!(doc.as_element(circle).unwrap().namespace, Namespace::MathMl);
+    }
+
+    #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");
         let id = doc.get_elements_by_tag_name(doc.root(), "script")[0];

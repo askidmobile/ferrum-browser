@@ -69,7 +69,7 @@ fn open_start_tag(
     let mut rule = current_start_tag_rule(stack, name, attrs);
     if rule == StartTagRule::Breakout {
         while stack.last().is_some_and(|top| {
-            top.ns != Namespace::Html && top.integration == IntegrationPoint::None
+            top.ns != Namespace::Html && !top.integration.stops_breakout()
         }) {
             stack.pop();
         }
