@@ -93,7 +93,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut in_head = true;
     // Chrome leaves "before head" at the first element or non-space text.
     let mut before_head = true;
-    let mut fresh_template = false;
+    // "In template" per open template: its insertion mode is still the one
+    // its start tag switched to.
+    let mut template_modes: Vec<bool> = Vec::new();
     // The form element pointer of the tree builder.
     let mut form_pointer: Option<NodeId> = None;
 
@@ -140,8 +142,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 attrs,
                 self_closing,
             } => {
-                if !IN_HEAD_START_TAGS.contains(&name.as_str()) {
-                    fresh_template = false;
+                if !IN_HEAD_START_TAGS.contains(&name.as_str())
+                    && let Some(mode) = template_modes.last_mut()
+                {
+                    *mode = false;
                 }
                 let in_template = open_stack.iter().rev().any(|&id| doc.template_contents(id).is_some());
                 if in_template && matches!(name.as_str(),"html" | "head" | "body"){continue;}
@@ -292,7 +296,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el_id);
                     if name == "template" {
-                        fresh_template = true;
+                        template_modes.push(true);
                     }
                 }
             }
@@ -308,7 +312,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 if matches!(name.as_str(), "br" | "p") {
                     pop_foreign_for_end_tag(doc, &mut open_stack);
                 }
-                let fresh = in_fresh_template(doc, &open_stack, fresh_template, false);
+                let fresh = in_fresh_template(doc, &open_stack, &template_modes, false);
                 if is_void_element(&name) {
                     // `</br>` acts as a `<br>` start tag (Chrome 159).
                     if name == "br" && !fresh {
@@ -328,6 +332,12 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     continue;
                 }
                 let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
+                if let Some(matched) = closed
+                    && doc.template_contents(matched).is_some()
+                {
+                    // "Close the template": its insertion mode goes with it.
+                    template_modes.pop();
+                }
                 // "In body": without a `p` in button scope, `</p>` inserts `<p></p>`.
                 if name == "p" && closed.is_none() && !fresh {
                     let parent = *open_stack.last().unwrap_or(&body_id);
@@ -388,8 +398,12 @@ pub(crate) fn fragment_roots(
     let mut roots = Vec::new();
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
     // A template context starts "in template".
-    let mut fresh_template =
-        context.namespace == Namespace::Html && context.tag_name == "template";
+    let mut template_modes: Vec<bool> =
+        if context.namespace == Namespace::Html && context.tag_name == "template" {
+            vec![true]
+        } else {
+            Vec::new()
+        };
     // The form element pointer of the tree builder.
     let mut form_pointer: Option<NodeId> = None;
     let mut append = |doc: &mut Document, parent, child| {
@@ -422,8 +436,10 @@ pub(crate) fn fragment_roots(
                 attrs,
                 self_closing,
             } => {
-                if !IN_HEAD_START_TAGS.contains(&name.as_str()) {
-                    fresh_template = false;
+                if !IN_HEAD_START_TAGS.contains(&name.as_str())
+                    && let Some(mode) = template_modes.last_mut()
+                {
+                    *mode = false;
                 }
                 let (adjusted_ns, adjusted_integration) =
                     current_adjusted(doc, &open_stack, Some(context));
@@ -473,7 +489,7 @@ pub(crate) fn fragment_roots(
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el);
                     if name == "template" {
-                        fresh_template = true;
+                        template_modes.push(true);
                     }
                 }
             }
@@ -485,7 +501,7 @@ pub(crate) fn fragment_roots(
                 let fresh = in_fresh_template(
                     doc,
                     &open_stack,
-                    fresh_template,
+                    &template_modes,
                     context.namespace == Namespace::Html && context.tag_name == "template",
                 );
                 if is_void_element(&name) {
@@ -506,6 +522,12 @@ pub(crate) fn fragment_roots(
                     continue;
                 }
                 let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
+                if let Some(matched) = closed
+                    && doc.template_contents(matched).is_some()
+                {
+                    // "Close the template": its insertion mode goes with it.
+                    template_modes.pop();
+                }
                 if name == "p" && closed.is_none() && !fresh {
                     let parent = *open_stack.last().unwrap();
                     let p = doc.create_element("p", Namespace::Html, Vec::new());
@@ -613,17 +635,17 @@ fn remove_form_from_stack(doc: &Document, stack: &mut Vec<NodeId>, form: NodeId)
     }
 }
 
-/// True while the tree builder is "in template": the mode starts with a
-/// `template` start tag and ends at the first start tag that "in head" does
-/// not handle. Every end tag but `</template>` is ignored there. A fragment
-/// whose context element is a template starts in the mode too.
+/// True while the tree builder is "in template": the mode of the current
+/// template starts with its start tag and ends at the first start tag that
+/// "in head" does not handle. Every end tag but `</template>` is ignored
+/// there. A fragment whose context element is a template starts in the mode.
 fn in_fresh_template(
     doc: &Document,
     stack: &[NodeId],
-    fresh: bool,
+    template_modes: &[bool],
     context_template: bool,
 ) -> bool {
-    if !fresh {
+    if template_modes.last() != Some(&true) {
         return false;
     }
     if stack.len() == 1 {

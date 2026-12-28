@@ -76,12 +76,14 @@ fn open_start_tag<'a>(
     context_tag: &str,
     form_pointer: &mut Option<u32>,
     next_form_id: &mut u32,
-    fresh_template: &mut bool,
+    template_modes: &mut Vec<bool>,
 ) {
     // "In template" ends at the first start tag that "in head" does not
     // handle, as in the tree builders.
-    if !crate::parser::IN_HEAD_START_TAGS.contains(&name) {
-        *fresh_template = false;
+    if !crate::parser::IN_HEAD_START_TAGS.contains(&name)
+        && let Some(mode) = template_modes.last_mut()
+    {
+        *mode = false;
     }
     let mut rule = current_start_tag_rule(stack, name, attrs);
     if rule == StartTagRule::Breakout {
@@ -164,7 +166,7 @@ fn open_start_tag<'a>(
         }
     }
     if name == "template" {
-        *fresh_template = true;
+        template_modes.push(true);
     }
     stack.push(OpenElement {
         name: Some(if raw.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -193,12 +195,12 @@ fn close_end_tag(
     stack: &mut Vec<OpenElement>,
     name: &str,
     form_pointer: &mut Option<u32>,
-    fresh_template: bool,
+    template_modes: &mut Vec<bool>,
     template_context: bool,
 ) {
     // "In template" ignores every end tag but `</template>`; with only the
     // sentinel left, the current node is the fragment's context element.
-    if fresh_template
+    if template_modes.last() == Some(&true)
         && name != "template"
         && stack.last().is_some_and(|top| {
             top.name.as_deref() == Some("template") || (top.name.is_none() && template_context)
@@ -222,11 +224,11 @@ fn close_end_tag(
         return;
     }
     if name == "form" {
-        // With a template open `</form>` is the generic walk; otherwise "in
-        // body" removes the form element pointer's element from the stack and
-        // keeps what is open above it.
-        let pointer = form_pointer.take();
+        // With a template open `</form>` is the generic walk and the pointer
+        // stays; otherwise "in body" nulls the pointer and removes its
+        // element from the stack, keeping what is open above it.
         if !stack.iter().any(|open| open.name.as_deref() == Some("template")) {
+            let pointer = form_pointer.take();
             if let Some(index) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id))
                 && crate::foreign::scope_contains(open_entries(stack), index)
             {
@@ -236,6 +238,10 @@ fn close_end_tag(
         }
     }
     if let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name) {
+        // "Close the template": the insertion mode of that template goes with it.
+        if stack[pos].name.as_deref() == Some("template") {
+            template_modes.pop();
+        }
         stack.truncate(pos);
     }
 }
@@ -325,8 +331,13 @@ pub(crate) fn tokenize_with_context<'a>(
     let mut form_pointer: Option<u32> = None;
     let mut next_form_id = 1u32;
     // A template context starts "in template", as in the fragment builder.
-    let mut fresh_template = context.namespace == Namespace::Html && context.tag_name == "template";
-    let template_context = fresh_template;
+    let mut template_modes: Vec<bool> =
+        if context.namespace == Namespace::Html && context.tag_name == "template" {
+            vec![true]
+        } else {
+            Vec::new()
+        };
+    let template_context = !template_modes.is_empty();
     let mut foreign: Vec<OpenElement> = Vec::new();
     // The sentinel below every open element: the document's `html`/`body` or
     // the fragment's context element. It has no matching tag in the input.
@@ -386,7 +397,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 &mut foreign,
                 raw_tag,
                 &mut form_pointer,
-                fresh_template,
+                &mut template_modes,
                 template_context,
             );
             tokens.push(HtmlToken::EndTag(raw_tag.clone()));
@@ -508,7 +519,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 &mut foreign,
                 &tag,
                 &mut form_pointer,
-                fresh_template,
+                &mut template_modes,
                 template_context,
             );
             tokens.push(HtmlToken::EndTag(tag));
@@ -547,7 +558,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 context_tag,
                 &mut form_pointer,
                 &mut next_form_id,
-                &mut fresh_template,
+                &mut template_modes,
             );
             if enters_raw {
                 raw_text_end_tag = Some((tokens.len(), name.clone()));

@@ -914,6 +914,96 @@ mod tests {
     }
 
     #[test]
+    fn codex7_end_tags_follow_chrome_159() {
+        // Chrome 159 (codex7_159.py: a foreign end tag closes its element through integration points, address/div/p do not stop `<dt>`/`<dd>`, the form pointer survives `</form>` under a template, and "in template" is tracked per template).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr, $frag:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                let expected = [$doc.to_owned(), $frag.to_owned()];
+                if actual != expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], expected[0], actual[1], expected[1]
+                    ));
+                }
+            };
+        }
+        macro_rules! in_template {
+            ($markup:expr, $expected:expr) => {{
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: "template",
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} (template)
+  got: {}
+   vs: {}", $markup, actual, $expected));
+                }
+            }};
+        }
+        check!("<svg><desc>x</svg><p>y", "<svg><desc>x</desc></svg><p>y</p>", "<svg><desc>x</desc></svg><p>y</p>");
+        check!("<svg><desc><g></svg>", "<svg><desc><g></g></desc></svg>", "<svg><desc><g></g></desc></svg>");
+        check!("<svg><foreignObject><g></svg>", "<svg><foreignObject><g></g></foreignObject></svg>", "<svg><foreignObject><g></g></foreignObject></svg>");
+        check!("<svg><title>x</svg>", "<svg><title>x</title></svg>", "<svg><title>x</title></svg>");
+        check!("<math><mtext>x</math>", "<math><mtext>x</mtext></math>", "<math><mtext>x</mtext></math>");
+        check!("<math><annotation-xml encoding=text/html><g></math>", "<math><annotation-xml encoding=\"text/html\"><g></g></annotation-xml></math>", "<math><annotation-xml encoding=\"text/html\"><g></g></annotation-xml></math>");
+        check!("<math><annotation-xml encoding=application/xml><g></math>", "<math><annotation-xml encoding=\"application/xml\"><g></g></annotation-xml></math>", "<math><annotation-xml encoding=\"application/xml\"><g></g></annotation-xml></math>");
+        check!("<math><mi><g></math>", "<math><mi><g></g></mi></math>", "<math><mi><g></g></mi></math>");
+        check!("<svg><desc><b>x</svg>", "<svg><desc><b>x</b></desc></svg>", "<svg><desc><b>x</b></desc></svg>");
+        check!("<svg><desc>x</desc><g></svg>", "<svg><desc>x</desc><g></g></svg>", "<svg><desc>x</desc><g></g></svg>");
+        check!("<svg><desc>x</svg><textarea>a<b>c</textarea>", "<svg><desc>x</desc></svg><textarea>a&lt;b&gt;c</textarea>", "<svg><desc>x</desc></svg><textarea>a&lt;b&gt;c</textarea>");
+        check!("<svg><desc>x</svg><![CDATA[y]]><textarea>t</textarea>", "<svg><desc>x</desc></svg><!--[CDATA[y]]--><textarea>t</textarea>", "<svg><desc>x</desc></svg><!--[CDATA[y]]--><textarea>t</textarea>");
+        check!("<svg><desc>x</svg><script>a<b>c</script>", "<svg><desc>x</desc></svg><script>a<b>c</script>", "<svg><desc>x</desc></svg><script>a<b>c</script>");
+        check!("<div><svg><desc>x</svg></div><textarea>a<b>c</textarea>", "<div><svg><desc>x</desc></svg></div><textarea>a&lt;b&gt;c</textarea>", "<div><svg><desc>x</desc></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<svg><g><desc>x</g>", "<svg><g><desc>x</desc></g></svg>", "<svg><g><desc>x</desc></g></svg>");
+        check!("<svg><g><desc>x</desc></g><textarea>a<b>c</textarea>", "<svg><g><desc>x</desc></g><textarea>a</textarea></svg><b>c</b>", "<svg><g><desc>x</desc></g><textarea>a</textarea></svg><b>c</b>");
+        check!("<svg><foreignObject><p>x</foreignObject><g></svg>", "<svg><foreignObject><p>x<g></g></p></foreignObject></svg>", "<svg><foreignObject><p>x<g></g></p></foreignObject></svg>");
+        check!("<svg><desc><svg><desc>x</svg>", "<svg><desc><svg><desc>x</desc></svg></desc></svg>", "<svg><desc><svg><desc>x</desc></svg></desc></svg>");
+        check!("<svg><desc><svg><desc>x</desc></svg></svg><textarea>a<b>c</textarea>", "<svg><desc><svg><desc>x</desc></svg></desc></svg><textarea>a&lt;b&gt;c</textarea>", "<svg><desc><svg><desc>x</desc></svg></desc></svg><textarea>a&lt;b&gt;c</textarea>");
+        check!("<math><mtext><math><mtext>x</math>", "<math><mtext><math><mtext>x</mtext></math></mtext></math>", "<math><mtext><math><mtext>x</mtext></math></mtext></math>");
+        check!("<dl><dt><p>first<dd>second", "<dl><dt><p>first</p></dt><dd>second</dd></dl>", "<dl><dt><p>first</p></dt><dd>second</dd></dl>");
+        check!("<dl><dd><address>a<dt>b", "<dl><dd><address>a</address></dd><dt>b</dt></dl>", "<dl><dd><address>a</address></dd><dt>b</dt></dl>");
+        check!("<dl><dt><div>a<dd>b", "<dl><dt><div>a</div></dt><dd>b</dd></dl>", "<dl><dt><div>a</div></dt><dd>b</dd></dl>");
+        check!("<dl><dt><p>a<dt>b", "<dl><dt><p>a</p></dt><dt>b</dt></dl>", "<dl><dt><p>a</p></dt><dt>b</dt></dl>");
+        check!("<dl><dt><section>a<dd>b", "<dl><dt><section>a<dd>b</dd></section></dt></dl>", "<dl><dt><section>a<dd>b</dd></section></dt></dl>");
+        check!("<dl><dt><address>a<dd>b", "<dl><dt><address>a</address></dt><dd>b</dd></dl>", "<dl><dt><address>a</address></dt><dd>b</dd></dl>");
+        check!("<dl><dd><div>a<dt>b", "<dl><dd><div>a</div></dd><dt>b</dt></dl>", "<dl><dd><div>a</div></dd><dt>b</dt></dl>");
+        check!("<dl><dt><p>a<dd>b<dl>", "<dl><dt><p>a</p></dt><dd>b<dl></dl></dd></dl>", "<dl><dt><p>a</p></dt><dd>b<dl></dl></dd></dl>");
+        check!("<dl><dt><ul><li>a<dd>b", "<dl><dt><ul><li>a<dd>b</dd></li></ul></dt></dl>", "<dl><dt><ul><li>a<dd>b</dd></li></ul></dt></dl>");
+        check!("<form><template><form></form></template><svg><foreignObject><form></foreignObject><script><![CDATA[x]]></script></svg>", "<form><template><form></form></template><svg><foreignObject></foreignObject><script>x</script></svg></form>", "<form><template><form></form></template><svg><foreignObject></foreignObject><script>x</script></svg></form>");
+        check!("<form><template><form id=b></form></template></form>x", "<form><template><form id=\"b\"></form></template></form>x", "<form><template><form id=\"b\"></form></template></form>x");
+        check!("<form><template></form></template><form id=c>x", "<form><template></template>x</form>", "<form><template></template>x</form>");
+        check!("<form id=a><template></form><form id=b>x</form></template></form>y", "<form id=\"a\"><template><form id=\"b\">x</form></template></form>y", "<form id=\"a\"><template><form id=\"b\">x</form></template></form>y");
+        check!("<form><template><form id=b>x</form></template><form id=c>y", "<form><template><form id=\"b\">x</form></template>y</form>", "<form><template><form id=\"b\">x</form></template>y</form>");
+        check!("<form><template><div></div></form><form id=b>x</form></template></form>y", "<form><template><div></div><form id=\"b\">x</form></template></form>y", "<form><template><div></div><form id=\"b\">x</form></template></form>y");
+        check!("<form><template><form></form></template></form><form id=b>x", "<form><template><form></form></template></form><form id=\"b\">x</form>", "<form><template><form></form></template></form><form id=\"b\">x</form>");
+        check!("<template><template><div></div></template></p>x", "<template><template><div></div></template>x</template>", "<template><template><div></div></template>x</template>");
+        check!("<template><div><template><div></div></template></p>x", "<template><div><template><div></div></template><p></p>x</div></template>", "<template><div><template><div></div></template><p></p>x</div></template>");
+        check!("<template><template><div></div></template><br></p>x", "<template><template><div></div></template><br><p></p>x</template>", "<template><template><div></div></template><br><p></p>x</template>");
+        check!("<template><template><div></div></template></template></p>x", "<template><template><div></div></template></template><p></p>x", "<template><template><div></div></template></template><p></p>x");
+        in_template!("<template><template><div></div></template></template></p>x", "<template><template><div></div></template></template>x");
+        check!("<template><template><template><div></div></template></template></p>x", "<template><template><template><div></div></template></template>x</template>", "<template><template><template><div></div></template></template>x</template>");
+        check!("<template><template></template></p>x", "<template><template></template>x</template>", "<template><template></template>x</template>");
+        check!("<template><template><div></div></template></br>x", "<template><template><div></div></template>x</template>", "<template><template><div></div></template>x</template>");
+        check!("<template><div></div><template><div></div></template></p>x", "<template><div></div><template><div></div></template><p></p>x</template>", "<template><div></div><template><div></div></template><p></p>x</template>");
+        check!("<template><template><div></div></template></form><form>y", "<template><template><div></div></template><form>y</form></template>", "<template><template><div></div></template><form>y</form></template>");
+        check!("<template><template><table></table></template></p>x", "<template><template><table></table></template>x</template>", "<template><template><table></table></template>x</template>");
+        check!("<div><template><template><div></div></template></p>x", "<div><template><template><div></div></template>x</template></div>", "<div><template><template><div></div></template>x</template></div>");
+        check!("<template><template><div></div></template></template></div><textarea>a<b>c</textarea>", "<template><template><div></div></template></template><textarea>a&lt;b&gt;c</textarea>", "<template><template><div></div></template></template><textarea>a&lt;b&gt;c</textarea>");
+        check!("<form><template><template><form id=b></form></template></form></template></form>x", "<form><template><template><form id=\"b\"></form></template></template></form>x", "<form><template><template><form id=\"b\"></form></template></template></form>x");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
     fn table_end_tags_follow_chrome_159() {
         // Chrome 159 (endtag_table_159.py: `</tbody>`, `</thead>` and `</tfoot>` use the default scope, the other table end tags the table scope; a template context starts "in template").
         // Left out: 8 cases that need foster parenting (not modeled yet).

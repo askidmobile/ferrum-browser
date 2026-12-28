@@ -328,7 +328,9 @@ pub(crate) fn auto_close_html<'a>(
                         len = index;
                         break;
                     }
-                    Some(tag) if SPECIAL_HTML.contains(&tag) => break,
+                    Some(tag) if SPECIAL_HTML.contains(&tag) && !matches!(tag, "address" | "div" | "p") => {
+                        break;
+                    }
                     Some(_) => {}
                 }
             }
@@ -482,10 +484,11 @@ pub(crate) fn table_context<'a>(
 /// * any other end tag stops at every special HTML element; `</optgroup>`
 ///   walks through the `option`s.
 ///
-/// The MathML and SVG scope elements stop every walk but the table one. A
-/// foreign element can only be the target while no HTML child is open above
-/// it, and an unrelated end tag leaves an open column group ("in column
-/// group": anything else).
+/// A foreign end tag closes its element through foreign scope elements
+/// (`<svg><desc><g></svg>` closes the `svg`); an HTML end tag does not look
+/// past them. A foreign element can only be the target while no HTML child is
+/// open above it, and an unrelated end tag leaves an open column group ("in
+/// column group": anything else).
 ///
 /// The tokenizer must stop at exactly the same boundaries as the tree builder
 /// or it may parse subsequent HTML script data as CDATA.
@@ -514,12 +517,19 @@ fn walk_end_tag<'a>(
 ) -> Option<usize> {
     let list_item = tag == "li";
     let mut in_html = false;
+    // A scope element of MathML or SVG met in foreign content: the walk goes
+    // on looking for a foreign element with that name, but the HTML rules
+    // that start at the first HTML element stop at it.
+    let mut foreign_scope_above = false;
     let mut innermost = None;
     for (index, namespace, name) in open {
         if innermost.is_none() {
             innermost = Some((index, namespace, name));
         }
         if name == tag && (namespace == Namespace::Html || !in_html) {
+            if namespace == Namespace::Html && foreign_scope_above {
+                break;
+            }
             return Some(index);
         }
         if namespace == Namespace::Html {
@@ -529,8 +539,12 @@ fn walk_end_tag<'a>(
             if boundary {
                 break;
             }
-        } else if foreign_scope && (in_html || SCOPE_FOREIGN.contains(&name)) {
-            break;
+        } else if in_html {
+            if foreign_scope && SCOPE_FOREIGN.contains(&name) {
+                break;
+            }
+        } else if foreign_scope && SCOPE_FOREIGN.contains(&name) {
+            foreign_scope_above = true;
         }
     }
     match innermost {
