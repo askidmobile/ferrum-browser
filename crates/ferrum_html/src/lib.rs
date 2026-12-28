@@ -650,6 +650,532 @@ mod tests {
     }
 
     #[test]
+    fn html_ancestors_close_foreign_subtrees_like_chrome_159() {
+        // Chrome 159 (ancestor_close_159.py: an end tag that closes an HTML ancestor also closes the unclosed foreign subtree inside it, so the next raw text element is HTML again; a scope boundary keeps the ancestor and the subtree open): the same in a document and in a fragment.
+        let check = |markup: &str, expected: &str| {
+            let doc = parse_html(&format!("<!doctype html><body>{markup}"));
+            let fragment = parse_fragment(markup, Namespace::Html);
+            assert_eq!(
+                [doc.inner_html(doc.body().unwrap()), fragment.inner_html(fragment.root())],
+                [expected.to_owned(), expected.to_owned()],
+                "{markup}"
+            );
+        };
+        check("<div><svg></div><textarea>a<b>c</textarea>", "<div><svg></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check("<div><svg></div><title>a<b>c</title>", "<div><svg></svg></div><title>a&lt;b&gt;c</title>");
+        check("<p><svg></p><textarea>a<b>c</textarea>", "<p><svg></svg></p><textarea>a&lt;b&gt;c</textarea>");
+        check("<ul><li><svg></li><li><textarea>a<b>c</textarea>", "<ul><li><svg></svg></li><li><textarea>a&lt;b&gt;c</textarea></li></ul>");
+        check("<table><tr><td><svg></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check("<div><math></div><textarea>a<b>c</textarea>", "<div><math></math></div><textarea>a&lt;b&gt;c</textarea>");
+        check("<div><svg><desc></div><textarea>a<b>c</textarea>", "<div><svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></div>");
+        check("<template><svg></template><textarea>a<b>c</textarea>", "<template><svg></svg></template><textarea>a&lt;b&gt;c</textarea>");
+        check("<div><svg></span><textarea>a<b>c</textarea>", "<div><svg><textarea>a</textarea></svg><b>c</b></div>");
+        check("<div><svg></div><script>a<b>c</script>", "<div><svg></svg></div><script>a<b>c</script>");
+        check("<div><svg></div><style>a<b>c</style>", "<div><svg></svg></div><style>a<b>c</style>");
+        check("<div><svg></div><![CDATA[x]]><textarea>t</textarea>", "<div><svg></svg></div><!--[CDATA[x]]--><textarea>t</textarea>");
+        check("<div><svg><g></div><textarea>a<b>c</textarea>", "<div><svg><g></g></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check("<span><svg></span><textarea>a<b>c</textarea>", "<span><svg></svg></span><textarea>a&lt;b&gt;c</textarea>");
+        check("<div><svg></div><xmp>a<b>c</xmp>", "<div><svg></svg></div><xmp>a<b>c</xmp>");
+        check("<option><svg></option><textarea>a<b>c</textarea>", "<option><svg></svg></option><textarea>a&lt;b&gt;c</textarea>");
+        check("<div><object></div><textarea>a<b>c</textarea>", "<div><object><textarea>a&lt;b&gt;c</textarea></object></div>");
+        check("<div><marquee></div><textarea>a<b>c</textarea>", "<div><marquee><textarea>a&lt;b&gt;c</textarea></marquee></div>");
+        check("<div><math><mtext></div><textarea>a<b>c</textarea>", "<div><math><mtext><textarea>a&lt;b&gt;c</textarea></mtext></math></div>");
+        check("<div><svg><title></div><textarea>a<b>c</textarea>", "<div><svg><title><textarea>a&lt;b&gt;c</textarea></title></svg></div>");
+        check("<div><math><mi></div><textarea>a<b>c</textarea>", "<div><math><mi><textarea>a&lt;b&gt;c</textarea></mi></math></div>");
+        check("<div><math><annotation-xml encoding=text/html></div><textarea>a<b>c</textarea>", "<div><math><annotation-xml encoding=\"text/html\"><textarea>a&lt;b&gt;c</textarea></annotation-xml></math></div>");
+        check("<div><math><annotation-xml encoding=application/xml></div><textarea>a<b>c</textarea>", "<div><math><annotation-xml encoding=\"application/xml\"><textarea>a</textarea></annotation-xml></math><b>c</b></div>");
+        check("<div><object><p></div><textarea>a<b>c</textarea>", "<div><object><p><textarea>a&lt;b&gt;c</textarea></p></object></div>");
+        check("<div><svg><foreignObject><p></div><textarea>a<b>c</textarea>", "<div><svg><foreignObject><p><textarea>a&lt;b&gt;c</textarea></p></foreignObject></svg></div>");
+        check("<div><math><ms></div><textarea>a<b>c</textarea>", "<div><math><ms><textarea>a&lt;b&gt;c</textarea></ms></math></div>");
+}
+
+    #[test]
+    fn implied_end_tags_stop_at_scope_boundaries_like_chrome_159() {
+        // Chrome 159 (scope_close_159.py: a `p`, `li`, `dt` or `dd` is not closed through an element of its scope such as `object`, `button` or `marquee`; the new element goes inside): the same in a document and in a fragment.
+        let check = |markup: &str, expected: &str| {
+            let doc = parse_html(&format!("<!doctype html><body>{markup}"));
+            let fragment = parse_fragment(markup, Namespace::Html);
+            assert_eq!(
+                [doc.inner_html(doc.body().unwrap()), fragment.inner_html(fragment.root())],
+                [expected.to_owned(), expected.to_owned()],
+                "{markup}"
+            );
+        };
+        check("<p>x<div>y</div>", "<p>x</p><div>y</div>");
+        check("<p>x<object><div>y</div>", "<p>x<object><div>y</div></object></p>");
+        check("<p>x<button><div>y</div>", "<p>x<button><div>y</div></button></p>");
+        check("<p>x<marquee><div>y</div>", "<p>x<marquee><div>y</div></marquee></p>");
+        check("<p>x<applet><div>y</div>", "<p>x<applet><div>y</div></applet></p>");
+        check("<p>x<object></object><div>y</div>", "<p>x<object></object></p><div>y</div>");
+        check("<ul><li>a<object><li>b", "<ul><li>a<object><li>b</li></object></li></ul>");
+        check("<ul><li>a<button><li>b", "<ul><li>a<button><li>b</li></button></li></ul>");
+        check("<dl><dt>a<object><dd>b", "<dl><dt>a<object><dd>b</dd></object></dt></dl>");
+        check("<dl><dt>a<marquee><dd>b", "<dl><dt>a<marquee><dd>b</dd></marquee></dt></dl>");
+        check("<p>x<button><p>y", "<p>x<button><p>y</p></button></p>");
+        check("<p>x<object><p>y", "<p>x<object><p>y</p></object></p>");
+        check("<ul><li>a<button><li>b<li>c", "<ul><li>a<button><li>b</li><li>c</li></button></li></ul>");
+        check("<div><object><p>a</div><p>b", "<div><object><p>a</p><p>b</p></object></div>");
+        check("<div><button><p>a</div>", "<div><button><p>a</p></button></div>");
+        check("<select><option>a<object><option>b", "<select><option>a<object><option>b</option></object></option></select>");
+        check("<div><object><h1>t</h1>", "<div><object><h1>t</h1></object></div>");
+        check("<div><object><li>x", "<div><object><li>x</li></object></div>");
+        check("<div><marquee><blockquote>x", "<div><marquee><blockquote>x</blockquote></marquee></div>");
+}
+
+    // END-TAG-TESTS-START
+    #[test]
+    fn template_and_void_end_tags_follow_chrome_159() {
+        // Chrome 159 (template_close_159.py: "in template" ignores every end tag but `</template>`, which pops up to the nearest template; void end tags are dropped and `</br>` is a `<br>`).
+        // Left out: 1 case that need foster parenting (not modeled yet).
+        // Left out: 1 case that need table insertion modes: `</table>` without a table closes the open row and section (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr, $frag:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                let expected = [$doc.to_owned(), $frag.to_owned()];
+                if actual != expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], expected[0], actual[1], expected[1]
+                    ));
+                }
+            };
+        }
+        macro_rules! in_template {
+            ($markup:expr, $expected:expr) => {{
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: "template",
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} (template)
+  got: {}
+   vs: {}", $markup, actual, $expected));
+                }
+            }};
+        }
+        check!("<div><template></div><textarea>a<b>c</textarea>", "<div><template><textarea>a&lt;b&gt;c</textarea></template></div>", "<div><template><textarea>a&lt;b&gt;c</textarea></template></div>");
+        check!("<div><template></div>x", "<div><template>x</template></div>", "<div><template>x</template></div>");
+        check!("<div><template><template></div>x", "<div><template><template>x</template></template></div>", "<div><template><template>x</template></template></div>");
+        check!("<div><template>x<div>y</div>z</div><p>q", "<div><template>x<div>y</div>z<p>q</p></template></div>", "<div><template>x<div>y</div>z<p>q</p></template></div>");
+        check!("<object><template></object>x", "<object><template>x</template></object>", "<object><template>x</template></object>");
+        check!("<object><template></object><textarea>a<b>c</textarea>", "<object><template><textarea>a&lt;b&gt;c</textarea></template></object>", "<object><template><textarea>a&lt;b&gt;c</textarea></template></object>");
+        check!("<table><template></table>x", "<table><template>x</template></table>", "<table><template>x</template></table>");
+        check!("<table><tr><td><template></table>x", "<table><tbody><tr><td><template>x</template></td></tr></tbody></table>", "<table><tbody><tr><td><template>x</template></td></tr></tbody></table>");
+        check!("<table><template><div>x</div>y</table>z", "<table><template><div>x</div>yz</template></table>", "<table><template><div>x</div>yz</template></table>");
+        check!("<div><template></span>x", "<div><template>x</template></div>", "<div><template>x</template></div>");
+        check!("<div><template></template></div>x", "<div><template></template></div>x", "<div><template></template></div>x");
+        check!("<div><template></body>", "<div><template></template></div>", "<div><template></template></div>");
+        check!("<ul><li><template></li><li>x", "<ul><li><template><li>x</li></template></li></ul>", "<ul><li><template><li>x</li></template></li></ul>");
+        check!("<p><template><hr>", "<p><template><hr></template></p>", "<p><template><hr></template></p>");
+        check!("<select><option><template></option><option>x", "<select><option><template><option>x</option></template></option></select>", "<select><option><template><option>x</option></template></option></select>");
+        check!("<table><colgroup><template></colgroup><col>", "<table><colgroup><template><col></template></colgroup></table>", "<table><colgroup><template><col></template></colgroup></table>");
+        check!("<table><colgroup><template></span>", "<table><colgroup><template></template></colgroup></table>", "<table><colgroup><template></template></colgroup></table>");
+        check!("<table><colgroup><col></col><col>", "<table><colgroup><col><col></colgroup></table>", "<table><colgroup><col><col></colgroup></table>");
+        check!("<table><colgroup><col></col>", "<table><colgroup><col></colgroup></table>", "<table><colgroup><col></colgroup></table>");
+        check!("<table><colgroup></span><col>", "<table><colgroup></colgroup><colgroup><col></colgroup></table>", "<table><colgroup></colgroup><colgroup><col></colgroup></table>");
+        check!("<template><table><tr><td></template>x", "<template><table><tbody><tr><td></td></tr></tbody></table></template>x", "<template><table><tbody><tr><td></td></tr></tbody></table></template>x");
+        check!("<div><object><template></div><textarea>a<b>c</textarea>", "<div><object><template><textarea>a&lt;b&gt;c</textarea></template></object></div>", "<div><object><template><textarea>a&lt;b&gt;c</textarea></template></object></div>");
+        check!("<div><object><template></template></div>", "<div><object><template></template></object></div>", "<div><object><template></template></object></div>");
+        check!("<template><div></template>x", "<template><div></div></template>x", "<template><div></div></template>x");
+        check!("<div><svg></body><textarea>a<b>c</textarea>", "<div><svg><textarea>a</textarea></svg><b>c</b></div>", "<div><svg><textarea>a</textarea></svg><b>c</b></div>");
+        check!("<div><svg></html><textarea>a<b>c</textarea>", "<div><svg><textarea>a</textarea></svg><b>c</b></div>", "<div><svg><textarea>a</textarea></svg><b>c</b></div>");
+        check!("<div><svg><desc></body><textarea>a<b>c</textarea>", "<div><svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></div>", "<div><svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></div>");
+        check!("<table><template></template></table>x", "<table><template></template></table>x", "<table><template></template></table>x");
+        check!("<template><template></template>x", "<template><template></template>x</template>", "<template><template></template>x</template>");
+        check!("<template><template>x</template>y", "<template><template>x</template>y</template>", "<template><template>x</template>y</template>");
+        check!("<div><template></div><script>a<b>c</script>", "<div><template><script>a<b>c</script></template></div>", "<div><template><script>a<b>c</script></template></div>");
+        check!("<div><template></div><![CDATA[x]]><textarea>t</textarea>", "<div><template><!--[CDATA[x]]--><textarea>t</textarea></template></div>", "<div><template><!--[CDATA[x]]--><textarea>t</textarea></template></div>");
+        check!("<table><colgroup><template></template></colgroup></table>x", "<table><colgroup><template></template></colgroup></table>x", "<table><colgroup><template></template></colgroup></table>x");
+        check!("<div><p><template></div>", "<div><p><template></template></p></div>", "<div><p><template></template></p></div>");
+        check!("<ul><li><template></ul>", "<ul><li><template></template></li></ul>", "<ul><li><template></template></li></ul>");
+        check!("<dl><dt><template></dl>", "<dl><dt><template></template></dt></dl>", "<dl><dt><template></template></dt></dl>");
+        check!("<table><tr><td><template></td></tr></table>x", "<table><tbody><tr><td><template>x</template></td></tr></tbody></table>", "<table><tbody><tr><td><template>x</template></td></tr></tbody></table>");
+        check!("<div><template></div><style>a<b>c</style>", "<div><template><style>a<b>c</style></template></div>", "<div><template><style>a<b>c</style></template></div>");
+        check!("a</br>b", "a<br>b", "a<br>b");
+        in_template!("a</br>b", "ab");
+        check!("</br>", "<br>", "<br>");
+        in_template!("</br>", "");
+        check!("<p>x</br>y", "<p>x<br>y</p>", "<p>x<br>y</p>");
+        check!("a</img>b", "ab", "ab");
+        check!("a</col>b", "ab", "ab");
+        check!("<table><tr><td>x</td></tr></table></td>", "<table><tbody><tr><td>x</td></tr></tbody></table>", "<table><tbody><tr><td>x</td></tr></tbody></table>");
+        check!("<span></span></br>", "<span></span><br>", "<span></span><br>");
+        check!("</br></br>", "<br><br>", "<br><br>");
+        in_template!("</br></br>", "");
+        check!("<ul><li>a</li></ul></li>x", "<ul><li>a</li></ul>x", "<ul><li>a</li></ul>x");
+        check!("<b>a</br></b>", "<b>a<br></b>", "<b>a<br></b>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn end_tag_classes_follow_chrome_159() {
+        // Chrome 159 (endtag_class_159.py: `</p>` and `</br>` pop a foreign current node, `</form>` needs the current node, foreign scope elements stop the walks but the table one).
+        // Left out: 4 cases that need foster parenting (not modeled yet).
+        // Left out: 2 cases that need reconstruction of the active formatting elements (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr, $frag:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                let expected = [$doc.to_owned(), $frag.to_owned()];
+                if actual != expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], expected[0], actual[1], expected[1]
+                    ));
+                }
+            };
+        }
+        check!("<div><svg></br><textarea>a<b>c</textarea>", "<div><svg></svg><br><textarea>a&lt;b&gt;c</textarea></div>", "<div><svg></svg><br><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<div><svg></p><textarea>a<b>c</textarea>", "<div><svg></svg><p></p><textarea>a&lt;b&gt;c</textarea></div>", "<div><svg></svg><p></p><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<div><svg><g></br><textarea>a<b>c</textarea>", "<div><svg><g></g></svg><br><textarea>a&lt;b&gt;c</textarea></div>", "<div><svg><g></g></svg><br><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<div><svg><desc></br><textarea>a<b>c</textarea>", "<div><svg><desc><br><textarea>a&lt;b&gt;c</textarea></desc></svg></div>", "<div><svg><desc><br><textarea>a&lt;b&gt;c</textarea></desc></svg></div>");
+        check!("<div><math></p><textarea>a<b>c</textarea>", "<div><math></math><p></p><textarea>a&lt;b&gt;c</textarea></div>", "<div><math></math><p></p><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<div><math><mtext></p><textarea>a<b>c</textarea>", "<div><math><mtext><p></p><textarea>a&lt;b&gt;c</textarea></mtext></math></div>", "<div><math><mtext><p></p><textarea>a&lt;b&gt;c</textarea></mtext></math></div>");
+        check!("<div><svg><foreignObject></br><textarea>a<b>c</textarea>", "<div><svg><foreignObject><br><textarea>a&lt;b&gt;c</textarea></foreignObject></svg></div>", "<div><svg><foreignObject><br><textarea>a&lt;b&gt;c</textarea></foreignObject></svg></div>");
+        check!("<div><svg></br>", "<div><svg></svg><br></div>", "<div><svg></svg><br></div>");
+        check!("<div><svg></p>", "<div><svg></svg><p></p></div>", "<div><svg></svg><p></p></div>");
+        check!("<p>x<svg></p>y", "<p>x<svg></svg></p>y", "<p>x<svg></svg></p>y");
+        check!("<select><option><svg></option><textarea>a<b>c</textarea>", "<select><option><svg></svg></option><textarea>a&lt;b&gt;c</textarea></select>", "<select><option><svg></svg></option><textarea>a&lt;b&gt;c</textarea></select>");
+        check!("<select><option><div>x</option>y", "<select><option><div>xy</div></option></select>", "<select><option><div>xy</div></option></select>");
+        check!("<select><option><svg></optgroup><textarea>a<b>c</textarea>", "<select><option><svg><textarea>a</textarea></svg><b>c</b></option></select>", "<select><option><svg><textarea>a</textarea></svg><b>c</b></option></select>");
+        check!("<span><svg><desc></span><textarea>a<b>c</textarea>", "<span><svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></span>", "<span><svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></span>");
+        check!("<table><tr><td><svg><desc></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td><svg></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><svg></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td><math><mi></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><math><mi></mi></math></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><math><mi></mi></math></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<p>x<button></p>y", "<p>x<button><p></p>y</button></p>", "<p>x<button><p></p>y</button></p>");
+        check!("<p>x<button></p><textarea>a<b>c</textarea>", "<p>x<button><p></p><textarea>a&lt;b&gt;c</textarea></button></p>", "<p>x<button><p></p><textarea>a&lt;b&gt;c</textarea></button></p>");
+        check!("<ul><li><svg></ul><textarea>a<b>c</textarea>", "<ul><li><svg></svg></li></ul><textarea>a&lt;b&gt;c</textarea>", "<ul><li><svg></svg></li></ul><textarea>a&lt;b&gt;c</textarea>");
+        check!("<dl><dt><svg></dd><textarea>a<b>c</textarea>", "<dl><dt><svg><textarea>a</textarea></svg><b>c</b></dt></dl>", "<dl><dt><svg><textarea>a</textarea></svg><b>c</b></dt></dl>");
+        check!("<p><svg><desc></p><textarea>a<b>c</textarea>", "<p><svg><desc><p></p><textarea>a&lt;b&gt;c</textarea></desc></svg></p>", "<p><svg><desc><p></p><textarea>a&lt;b&gt;c</textarea></desc></svg></p>");
+        check!("<h1><svg></h1><textarea>a<b>c</textarea>", "<h1><svg></svg></h1><textarea>a&lt;b&gt;c</textarea>", "<h1><svg></svg></h1><textarea>a&lt;b&gt;c</textarea>");
+        check!("<a><svg></a><textarea>a<b>c</textarea>", "<a><svg></svg></a><textarea>a&lt;b&gt;c</textarea>", "<a><svg></svg></a><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><g></a><textarea>a<b>c</textarea>", "<div><svg><g><textarea>a</textarea></g></svg><b>c</b></div>", "<div><svg><g><textarea>a</textarea></g></svg><b>c</b></div>");
+        check!("<custom><svg></custom><textarea>a<b>c</textarea>", "<custom><svg></svg></custom><textarea>a&lt;b&gt;c</textarea>", "<custom><svg></svg></custom><textarea>a&lt;b&gt;c</textarea>");
+        check!("<b><svg></b><textarea>a<b>c</textarea>", "<b><svg></svg></b><textarea>a&lt;b&gt;c</textarea>", "<b><svg></svg></b><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><object><svg></div><textarea>a<b>c</textarea>", "<div><object><svg><textarea>a</textarea></svg><b>c</b></object></div>", "<div><object><svg><textarea>a</textarea></svg><b>c</b></object></div>");
+        check!("<table><tr><td><svg></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><svg></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg></p></p><textarea>a<b>c</textarea>", "<div><svg></svg><p></p><p></p><textarea>a&lt;b&gt;c</textarea></div>", "<div><svg></svg><p></p><p></p><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<div><svg><g></p>y", "<div><svg><g></g></svg><p></p>y</div>", "<div><svg><g></g></svg><p></p>y</div>");
+        check!("<div><svg><desc><b>x</p>y", "<div><svg><desc><b>x<p></p>y</b></desc></svg></div>", "<div><svg><desc><b>x<p></p>y</b></desc></svg></div>");
+        check!("<p><svg><g></p>y", "<p><svg><g></g></svg></p>y", "<p><svg><g></g></svg></p>y");
+        check!("<div><span><svg></span><textarea>a<b>c</textarea>", "<div><span><svg></svg></span><textarea>a&lt;b&gt;c</textarea></div>", "<div><span><svg></svg></span><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<select><option><object></option>y", "<select><option><object>y</object></option></select>", "<select><option><object>y</object></option></select>");
+        check!("<select><option><template></option>y", "<select><option><template>y</template></option></select>", "<select><option><template>y</template></option></select>");
+        check!("<div><svg><script></p>x", "<div><svg><script></script></svg><p></p>x</div>", "<div><svg><script></script></svg><p></p>x</div>");
+        check!("<p><button></p><textarea>a<b>c</textarea>", "<p><button><p></p><textarea>a&lt;b&gt;c</textarea></button></p>", "<p><button><p></p><textarea>a&lt;b&gt;c</textarea></button></p>");
+        check!("<div><svg></dd>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></dt>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></h3>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></form>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<form><svg></form><textarea>a<b>c</textarea>", "<form><svg><textarea>a</textarea></svg></form><b>c</b>", "<form><svg><textarea>a</textarea></svg></form><b>c</b>");
+        check!("<div><svg></address>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></listing>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></center>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></plaintext>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></nobr>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></font>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></label>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<div><svg></em>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn option_end_tags_follow_chrome_159() {
+        // Chrome 159 (endtag_opt_159.py: `</option>` and `</optgroup>` walk through non-special elements, `</p>` without a `p` in button scope inserts `<p></p>`).
+        // Left out: 1 case that need foster parenting (not modeled yet).
+        // Left out: 4 cases that need reconstruction of the active formatting elements (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr, $frag:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                let expected = [$doc.to_owned(), $frag.to_owned()];
+                if actual != expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], expected[0], actual[1], expected[1]
+                    ));
+                }
+            };
+        }
+        check!("<select><option><span>x</option>y", "<select><option><span>x</span></option>y</select>", "<select><option><span>x</span></option>y</select>");
+        check!("<select><option><custom>x</option>y", "<select><option><custom>x</custom></option>y</select>", "<select><option><custom>x</custom></option>y</select>");
+        check!("<select><option><label>x</option>y", "<select><option><label>x</label></option>y</select>", "<select><option><label>x</label></option>y</select>");
+        check!("<select><optgroup><option><span>x</optgroup>y", "<select><optgroup><option><span>x</span></option></optgroup>y</select>", "<select><optgroup><option><span>x</span></option></optgroup>y</select>");
+        check!("<select><optgroup><option><div>x</optgroup>y", "<select><optgroup><option><div>xy</div></option></optgroup></select>", "<select><optgroup><option><div>xy</div></option></optgroup></select>");
+        check!("<select><optgroup><option>x</optgroup>y", "<select><optgroup><option>x</option></optgroup>y</select>", "<select><optgroup><option>x</option></optgroup>y</select>");
+        check!("<select><option><svg><desc></option><textarea>a<b>c</textarea>", "<select><option><svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></option></select>", "<select><option><svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></option></select>");
+        check!("<select><option><object><svg></option><textarea>a<b>c</textarea>", "<select><option><object><svg><textarea>a</textarea></svg><b>c</b></object></option></select>", "<select><option><object><svg><textarea>a</textarea></svg><b>c</b></object></option></select>");
+        check!("<select><option><b><svg></option><textarea>a<b>c</textarea>", "<select><option><b><svg></svg></b></option><textarea>a&lt;b&gt;c</textarea></select>", "<select><option><b><svg></svg></b></option><textarea>a&lt;b&gt;c</textarea></select>");
+        check!("<select><option><svg></option></select><textarea>a<b>c</textarea>", "<select><option><svg></svg></option></select><textarea>a&lt;b&gt;c</textarea>", "<select><option><svg></svg></option></select><textarea>a&lt;b&gt;c</textarea>");
+        check!("<select><optgroup><option><svg></optgroup><textarea>a<b>c</textarea>", "<select><optgroup><option><svg></svg></option></optgroup><textarea>a&lt;b&gt;c</textarea></select>", "<select><optgroup><option><svg></svg></option></optgroup><textarea>a&lt;b&gt;c</textarea></select>");
+        check!("<select><optgroup><svg><option>x</optgroup><textarea>a<b>c</textarea>", "<select><optgroup><svg><option>x</option></svg></optgroup><textarea>a&lt;b&gt;c</textarea></select>", "<select><optgroup><svg><option>x</option></svg></optgroup><textarea>a&lt;b&gt;c</textarea></select>");
+        check!("<select><option><b>x</optgroup>y", "<select><option><b>xy</b></option></select>", "<select><option><b>xy</b></option></select>");
+        check!("<select><option><b>x<optgroup>y", "<select><option><b>x<optgroup>y</optgroup></b></option></select>", "<select><option><b>x<optgroup>y</optgroup></b></option></select>");
+        check!("<select><option><b>x<option>y", "<select><option><b>x<option>y</option></b></option></select>", "<select><option><b>x<option>y</option></b></option></select>");
+        check!("<select><option><object></option>y", "<select><option><object>y</object></option></select>", "<select><option><object>y</object></option></select>");
+        check!("<select><option><template></option>y", "<select><option><template>y</template></option></select>", "<select><option><template>y</template></option></select>");
+        check!("<select><option><template><b>x</option>y", "<select><option><template><b>xy</b></template></option></select>", "<select><option><template><b>xy</b></template></option></select>");
+        check!("<select><option>a<object><option>b", "<select><option>a<object><option>b</option></object></option></select>", "<select><option>a<object><option>b</option></object></option></select>");
+        check!("<select><option><b>a<object><option>b", "<select><option><b>a<object><option>b</option></object></b></option></select>", "<select><option><b>a<object><option>b</option></object></b></option></select>");
+        check!("<select><option><div>a<object><option>b", "<select><option><div>a<object><option>b</option></object></div></option></select>", "<select><option><div>a<object><option>b</option></object></div></option></select>");
+        check!("<select><option><svg><option>b</select>", "<select><option><svg><option>b</option></svg></option></select>", "<select><option><svg><option>b</option></svg></option></select>");
+        check!("<form><b></form><textarea>a<b>c</textarea>", "<form><b><textarea>a&lt;b&gt;c</textarea></b></form>", "<form><b><textarea>a&lt;b&gt;c</textarea></b></form>");
+        check!("<form><b></b></form><textarea>a<b>c</textarea>", "<form><b></b></form><textarea>a&lt;b&gt;c</textarea>", "<form><b></b></form><textarea>a&lt;b&gt;c</textarea>");
+        check!("<form><div></form>x", "<form><div>x</div></form>", "<form><div>x</div></form>");
+        check!("<button>a</p>b", "<button>a<p></p>b</button>", "<button>a<p></p>b</button>");
+        check!("<form><svg></form><textarea>a<b>c</textarea>", "<form><svg><textarea>a</textarea></svg></form><b>c</b>", "<form><svg><textarea>a</textarea></svg></form><b>c</b>");
+        check!("<form><p><svg></form><textarea>a<b>c</textarea>", "<form><p><svg><textarea>a</textarea></svg><b>c</b></p></form>", "<form><p><svg><textarea>a</textarea></svg><b>c</b></p></form>");
+        check!("<template><form><svg></form><textarea>a<b>c</textarea>", "<template><form><svg></svg></form><textarea>a&lt;b&gt;c</textarea></template>", "<template><form><svg></svg></form><textarea>a&lt;b&gt;c</textarea></template>");
+        check!("<form id=f><svg></form><textarea>a<b>c</textarea></form>x", "<form id=\"f\"><svg><textarea>a</textarea></svg></form><b>cx</b>", "<form id=\"f\"><svg><textarea>a</textarea></svg></form><b>cx</b>");
+        check!("<div><p></p>a</p>b", "<div><p></p>a<p></p>b</div>", "<div><p></p>a<p></p>b</div>");
+        check!("<select><option></p>a</option>", "<select><option><p></p>a</option></select>", "<select><option><p></p>a</option></select>");
+        check!("<svg></p>a</svg>", "<svg></svg><p></p>a", "<svg></svg><p></p>a");
+        check!("<math></p>a", "<math></math><p></p>a", "<math></math><p></p>a");
+        check!("<div><svg><desc></p>a</div>", "<div><svg><desc><p></p>a</desc></svg></div>", "<div><svg><desc><p></p>a</desc></svg></div>");
+        check!("<div><svg><g></br></g>a", "<div><svg><g></g></svg><br>a</div>", "<div><svg><g></g></svg><br>a</div>");
+        check!("<div><svg></br></br>a", "<div><svg></svg><br><br>a</div>", "<div><svg></svg><br><br>a</div>");
+        check!("<p>a<br></p>b", "<p>a<br></p>b", "<p>a<br></p>b");
+        check!("<table><tr><td><svg></p></td></tr></table>x", "<table><tbody><tr><td><svg></svg><p></p></td></tr></tbody></table>x", "<table><tbody><tr><td><svg></svg><p></p></td></tr></tbody></table>x");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn form_end_tags_follow_chrome_159() {
+        // Chrome 159 (endtag_form_159.py: `</br>` and `</p>` pop foreign content up to an integration point; a nested `form` is ignored, `</form>` removes the form from the stack and keeps what is open above it).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr, $frag:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                let expected = [$doc.to_owned(), $frag.to_owned()];
+                if actual != expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], expected[0], actual[1], expected[1]
+                    ));
+                }
+            };
+        }
+        check!("<div><svg><g></br><textarea>a<b>c</textarea>", "<div><svg><g></g></svg><br><textarea>a&lt;b&gt;c</textarea></div>", "<div><svg><g></g></svg><br><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<div><svg><g><g></br><textarea>a<b>c</textarea>", "<div><svg><g><g></g></g></svg><br><textarea>a&lt;b&gt;c</textarea></div>", "<div><svg><g><g></g></g></svg><br><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<div><svg><desc><svg><g></br><textarea>a<b>c</textarea>", "<div><svg><desc><svg><g></g></svg><br><textarea>a&lt;b&gt;c</textarea></desc></svg></div>", "<div><svg><desc><svg><g></g></svg><br><textarea>a&lt;b&gt;c</textarea></desc></svg></div>");
+        check!("<div><svg><foreignObject><svg><g></br><textarea>a<b>c</textarea>", "<div><svg><foreignObject><svg><g></g></svg><br><textarea>a&lt;b&gt;c</textarea></foreignObject></svg></div>", "<div><svg><foreignObject><svg><g></g></svg><br><textarea>a&lt;b&gt;c</textarea></foreignObject></svg></div>");
+        check!("<div><svg><desc><svg><g></p><textarea>a<b>c</textarea>", "<div><svg><desc><svg><g></g></svg><p></p><textarea>a&lt;b&gt;c</textarea></desc></svg></div>", "<div><svg><desc><svg><g></g></svg><p></p><textarea>a&lt;b&gt;c</textarea></desc></svg></div>");
+        check!("<div><math><mtext><math><mi></p><textarea>a<b>c</textarea>", "<div><math><mtext><math><mi><p></p><textarea>a&lt;b&gt;c</textarea></mi></math></mtext></math></div>", "<div><math><mtext><math><mi><p></p><textarea>a&lt;b&gt;c</textarea></mi></math></mtext></math></div>");
+        check!("<div><svg><g></p><textarea>a<b>c</textarea>", "<div><svg><g></g></svg><p></p><textarea>a&lt;b&gt;c</textarea></div>", "<div><svg><g></g></svg><p></p><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<div><svg><g></br></br><textarea>a<b>c</textarea>", "<div><svg><g></g></svg><br><br><textarea>a&lt;b&gt;c</textarea></div>", "<div><svg><g></g></svg><br><br><textarea>a&lt;b&gt;c</textarea></div>");
+        check!("<form><form>x", "<form>x</form>", "<form>x</form>");
+        check!("<form><div><form>y", "<form><div>y</div></form>", "<form><div>y</div></form>");
+        check!("<template><form><form>x", "<template><form><form>x</form></form></template>", "<template><form><form>x</form></form></template>");
+        check!("<form><object></form><form>2", "<form><object><form>2</form></object></form>", "<form><object><form>2</form></object></form>");
+        check!("<form><p></form><form>2", "<form><p></p></form><form>2</form>", "<form><p></p></form><form>2</form>");
+        check!("<form><svg></form><b>c</b><textarea>a<b>c</textarea>", "<form><svg></svg></form><b>c</b><textarea>a&lt;b&gt;c</textarea>", "<form><svg></svg></form><b>c</b><textarea>a&lt;b&gt;c</textarea>");
+        check!("<form><svg></form></form><b>c</b><textarea>a<b>c</textarea>", "<form><svg></svg></form><b>c</b><textarea>a&lt;b&gt;c</textarea>", "<form><svg></svg></form><b>c</b><textarea>a&lt;b&gt;c</textarea>");
+        check!("<form><object><b></form>x", "<form><object><b>x</b></object></form>", "<form><object><b>x</b></object></form>");
+        check!("<form><div><b></form>x", "<form><div><b>x</b></div></form>", "<form><div><b>x</b></div></form>");
+        check!("<form><template></template></form>x", "<form><template></template></form>x", "<form><template></template></form>x");
+        check!("<form><div></div></form>x", "<form><div></div></form>x", "<form><div></div></form>x");
+        check!("<form><svg></form></div><textarea>a<b>c</textarea>", "<form><svg><textarea>a</textarea></svg></form><b>c</b>", "<form><svg><textarea>a</textarea></svg></form><b>c</b>");
+        check!("<form id=a><form id=b>x</form>y", "<form id=\"a\">x</form>y", "<form id=\"a\">x</form>y");
+        check!("<form><svg></form><div>d</div>", "<form><svg></svg></form><div>d</div>", "<form><svg></svg></form><div>d</div>");
+        check!("<form><table></form><td>x", "<form><table><tbody><tr><td>x</td></tr></tbody></table></form>", "<form><table><tbody><tr><td>x</td></tr></tbody></table></form>");
+        check!("<form><svg></form><p>p</p>", "<form><svg></svg></form><p>p</p>", "<form><svg></svg></form><p>p</p>");
+        check!("<div><form><svg></form><span>s</span>", "<div><form><svg></svg></form><span>s</span></div>", "<div><form><svg></svg></form><span>s</span></div>");
+        check!("<form><svg></form></form></form><textarea>a<b>c</textarea>", "<form><svg><textarea>a</textarea></svg></form><b>c</b>", "<form><svg><textarea>a</textarea></svg></form><b>c</b>");
+        check!("<template><form><svg></form><textarea>a<b>c</textarea>", "<template><form><svg></svg></form><textarea>a&lt;b&gt;c</textarea></template>", "<template><form><svg></svg></form><textarea>a&lt;b&gt;c</textarea></template>");
+        check!("<template><form><b></form><textarea>a<b>c</textarea>", "<template><form><b></b></form><textarea>a&lt;b&gt;c</textarea></template>", "<template><form><b></b></form><textarea>a&lt;b&gt;c</textarea></template>");
+        check!("<form><p><svg></form><textarea>a<b>c</textarea>", "<form><p><svg><textarea>a</textarea></svg><b>c</b></p></form>", "<form><p><svg><textarea>a</textarea></svg><b>c</b></p></form>");
+        check!("<form><p>x<form>y", "<form><p>xy</p></form>", "<form><p>xy</p></form>");
+        check!("<form id=a><template></form><form id=b>x", "<form id=\"a\"><template><form id=\"b\">x</form></template></form>", "<form id=\"a\"><template><form id=\"b\">x</form></template></form>");
+        check!("<form id=a><template></form></template></form>x", "<form id=\"a\"><template></template></form>x", "<form id=\"a\"><template></template></form>x");
+        check!("<form><p>x</form>y", "<form><p>x</p></form>y", "<form><p>x</p></form>y");
+        check!("<form><li>x</form>y", "<form><li>x</li></form>y", "<form><li>x</li></form>y");
+        check!("<form><option>x</form>y", "<form><option>x</option></form>y", "<form><option>x</option></form>y");
+        check!("<form><dl><dd>x</form>y", "<form><dl><dd>x</dd>y</dl></form>", "<form><dl><dd>x</dd>y</dl></form>");
+        check!("<form><ruby><rt>x</form>y", "<form><ruby><rt>x</rt>y</ruby></form>", "<form><ruby><rt>x</rt>y</ruby></form>");
+        check!("<form><table><caption>x</form>y", "<form><table><caption>xy</caption></table></form>", "<form><table><caption>xy</caption></table></form>");
+        check!("<form><table><tr><td>x</form>y", "<form><table><tbody><tr><td>xy</td></tr></tbody></table></form>", "<form><table><tbody><tr><td>xy</td></tr></tbody></table></form>");
+        check!("<form><b>x</form>y", "<form><b>xy</b></form>", "<form><b>xy</b></form>");
+        check!("<template></form><form>x", "<template><form>x</form></template>", "<template><form>x</form></template>");
+        check!("<form><svg><g></form><textarea>a<b>c</textarea>", "<form><svg><g><textarea>a</textarea></g></svg></form><b>c</b>", "<form><svg><g><textarea>a</textarea></g></svg></form><b>c</b>");
+        check!("<form><p><svg></form><b>c</b>", "<form><p><svg></svg><b>c</b></p></form>", "<form><p><svg></svg><b>c</b></p></form>");
+        check!("<form><p>a</p></form>b<form>c", "<form><p>a</p></form>b<form>c</form>", "<form><p>a</p></form>b<form>c</form>");
+        check!("<p><form>x</p></form>y", "<p></p><form>x<p></p></form>y", "<p></p><form>x<p></p></form>y");
+        check!("<form><div><form id=b>x</form>y", "<form><div>xy</div></form>", "<form><div>xy</div></form>");
+        check!("<form><template><form id=b>x</form></template></form>y", "<form><template><form id=\"b\">x</form></template></form>y", "<form><template><form id=\"b\">x</form></template></form>y");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn codex7_end_tags_follow_chrome_159() {
+        // Chrome 159 (codex7_159.py: a foreign end tag closes its element through integration points, address/div/p do not stop `<dt>`/`<dd>`, the form pointer survives `</form>` under a template, and "in template" is tracked per template).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr, $frag:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                let expected = [$doc.to_owned(), $frag.to_owned()];
+                if actual != expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], expected[0], actual[1], expected[1]
+                    ));
+                }
+            };
+        }
+        macro_rules! in_template {
+            ($markup:expr, $expected:expr) => {{
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: "template",
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} (template)
+  got: {}
+   vs: {}", $markup, actual, $expected));
+                }
+            }};
+        }
+        check!("<svg><desc>x</svg><p>y", "<svg><desc>x</desc></svg><p>y</p>", "<svg><desc>x</desc></svg><p>y</p>");
+        check!("<svg><desc><g></svg>", "<svg><desc><g></g></desc></svg>", "<svg><desc><g></g></desc></svg>");
+        check!("<svg><foreignObject><g></svg>", "<svg><foreignObject><g></g></foreignObject></svg>", "<svg><foreignObject><g></g></foreignObject></svg>");
+        check!("<svg><title>x</svg>", "<svg><title>x</title></svg>", "<svg><title>x</title></svg>");
+        check!("<math><mtext>x</math>", "<math><mtext>x</mtext></math>", "<math><mtext>x</mtext></math>");
+        check!("<math><annotation-xml encoding=text/html><g></math>", "<math><annotation-xml encoding=\"text/html\"><g></g></annotation-xml></math>", "<math><annotation-xml encoding=\"text/html\"><g></g></annotation-xml></math>");
+        check!("<math><annotation-xml encoding=application/xml><g></math>", "<math><annotation-xml encoding=\"application/xml\"><g></g></annotation-xml></math>", "<math><annotation-xml encoding=\"application/xml\"><g></g></annotation-xml></math>");
+        check!("<math><mi><g></math>", "<math><mi><g></g></mi></math>", "<math><mi><g></g></mi></math>");
+        check!("<svg><desc><b>x</svg>", "<svg><desc><b>x</b></desc></svg>", "<svg><desc><b>x</b></desc></svg>");
+        check!("<svg><desc>x</desc><g></svg>", "<svg><desc>x</desc><g></g></svg>", "<svg><desc>x</desc><g></g></svg>");
+        check!("<svg><desc>x</svg><textarea>a<b>c</textarea>", "<svg><desc>x</desc></svg><textarea>a&lt;b&gt;c</textarea>", "<svg><desc>x</desc></svg><textarea>a&lt;b&gt;c</textarea>");
+        check!("<svg><desc>x</svg><![CDATA[y]]><textarea>t</textarea>", "<svg><desc>x</desc></svg><!--[CDATA[y]]--><textarea>t</textarea>", "<svg><desc>x</desc></svg><!--[CDATA[y]]--><textarea>t</textarea>");
+        check!("<svg><desc>x</svg><script>a<b>c</script>", "<svg><desc>x</desc></svg><script>a<b>c</script>", "<svg><desc>x</desc></svg><script>a<b>c</script>");
+        check!("<div><svg><desc>x</svg></div><textarea>a<b>c</textarea>", "<div><svg><desc>x</desc></svg></div><textarea>a&lt;b&gt;c</textarea>", "<div><svg><desc>x</desc></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<svg><g><desc>x</g>", "<svg><g><desc>x</desc></g></svg>", "<svg><g><desc>x</desc></g></svg>");
+        check!("<svg><g><desc>x</desc></g><textarea>a<b>c</textarea>", "<svg><g><desc>x</desc></g><textarea>a</textarea></svg><b>c</b>", "<svg><g><desc>x</desc></g><textarea>a</textarea></svg><b>c</b>");
+        check!("<svg><foreignObject><p>x</foreignObject><g></svg>", "<svg><foreignObject><p>x<g></g></p></foreignObject></svg>", "<svg><foreignObject><p>x<g></g></p></foreignObject></svg>");
+        check!("<svg><desc><svg><desc>x</svg>", "<svg><desc><svg><desc>x</desc></svg></desc></svg>", "<svg><desc><svg><desc>x</desc></svg></desc></svg>");
+        check!("<svg><desc><svg><desc>x</desc></svg></svg><textarea>a<b>c</textarea>", "<svg><desc><svg><desc>x</desc></svg></desc></svg><textarea>a&lt;b&gt;c</textarea>", "<svg><desc><svg><desc>x</desc></svg></desc></svg><textarea>a&lt;b&gt;c</textarea>");
+        check!("<math><mtext><math><mtext>x</math>", "<math><mtext><math><mtext>x</mtext></math></mtext></math>", "<math><mtext><math><mtext>x</mtext></math></mtext></math>");
+        check!("<dl><dt><p>first<dd>second", "<dl><dt><p>first</p></dt><dd>second</dd></dl>", "<dl><dt><p>first</p></dt><dd>second</dd></dl>");
+        check!("<dl><dd><address>a<dt>b", "<dl><dd><address>a</address></dd><dt>b</dt></dl>", "<dl><dd><address>a</address></dd><dt>b</dt></dl>");
+        check!("<dl><dt><div>a<dd>b", "<dl><dt><div>a</div></dt><dd>b</dd></dl>", "<dl><dt><div>a</div></dt><dd>b</dd></dl>");
+        check!("<dl><dt><p>a<dt>b", "<dl><dt><p>a</p></dt><dt>b</dt></dl>", "<dl><dt><p>a</p></dt><dt>b</dt></dl>");
+        check!("<dl><dt><section>a<dd>b", "<dl><dt><section>a<dd>b</dd></section></dt></dl>", "<dl><dt><section>a<dd>b</dd></section></dt></dl>");
+        check!("<dl><dt><address>a<dd>b", "<dl><dt><address>a</address></dt><dd>b</dd></dl>", "<dl><dt><address>a</address></dt><dd>b</dd></dl>");
+        check!("<dl><dd><div>a<dt>b", "<dl><dd><div>a</div></dd><dt>b</dt></dl>", "<dl><dd><div>a</div></dd><dt>b</dt></dl>");
+        check!("<dl><dt><p>a<dd>b<dl>", "<dl><dt><p>a</p></dt><dd>b<dl></dl></dd></dl>", "<dl><dt><p>a</p></dt><dd>b<dl></dl></dd></dl>");
+        check!("<dl><dt><ul><li>a<dd>b", "<dl><dt><ul><li>a<dd>b</dd></li></ul></dt></dl>", "<dl><dt><ul><li>a<dd>b</dd></li></ul></dt></dl>");
+        check!("<form><template><form></form></template><svg><foreignObject><form></foreignObject><script><![CDATA[x]]></script></svg>", "<form><template><form></form></template><svg><foreignObject></foreignObject><script>x</script></svg></form>", "<form><template><form></form></template><svg><foreignObject></foreignObject><script>x</script></svg></form>");
+        check!("<form><template><form id=b></form></template></form>x", "<form><template><form id=\"b\"></form></template></form>x", "<form><template><form id=\"b\"></form></template></form>x");
+        check!("<form><template></form></template><form id=c>x", "<form><template></template>x</form>", "<form><template></template>x</form>");
+        check!("<form id=a><template></form><form id=b>x</form></template></form>y", "<form id=\"a\"><template><form id=\"b\">x</form></template></form>y", "<form id=\"a\"><template><form id=\"b\">x</form></template></form>y");
+        check!("<form><template><form id=b>x</form></template><form id=c>y", "<form><template><form id=\"b\">x</form></template>y</form>", "<form><template><form id=\"b\">x</form></template>y</form>");
+        check!("<form><template><div></div></form><form id=b>x</form></template></form>y", "<form><template><div></div><form id=\"b\">x</form></template></form>y", "<form><template><div></div><form id=\"b\">x</form></template></form>y");
+        check!("<form><template><form></form></template></form><form id=b>x", "<form><template><form></form></template></form><form id=\"b\">x</form>", "<form><template><form></form></template></form><form id=\"b\">x</form>");
+        check!("<template><template><div></div></template></p>x", "<template><template><div></div></template>x</template>", "<template><template><div></div></template>x</template>");
+        check!("<template><div><template><div></div></template></p>x", "<template><div><template><div></div></template><p></p>x</div></template>", "<template><div><template><div></div></template><p></p>x</div></template>");
+        check!("<template><template><div></div></template><br></p>x", "<template><template><div></div></template><br><p></p>x</template>", "<template><template><div></div></template><br><p></p>x</template>");
+        check!("<template><template><div></div></template></template></p>x", "<template><template><div></div></template></template><p></p>x", "<template><template><div></div></template></template><p></p>x");
+        in_template!("<template><template><div></div></template></template></p>x", "<template><template><div></div></template></template>x");
+        check!("<template><template><template><div></div></template></template></p>x", "<template><template><template><div></div></template></template>x</template>", "<template><template><template><div></div></template></template>x</template>");
+        check!("<template><template></template></p>x", "<template><template></template>x</template>", "<template><template></template>x</template>");
+        check!("<template><template><div></div></template></br>x", "<template><template><div></div></template>x</template>", "<template><template><div></div></template>x</template>");
+        check!("<template><div></div><template><div></div></template></p>x", "<template><div></div><template><div></div></template><p></p>x</template>", "<template><div></div><template><div></div></template><p></p>x</template>");
+        check!("<template><template><div></div></template></form><form>y", "<template><template><div></div></template><form>y</form></template>", "<template><template><div></div></template><form>y</form></template>");
+        check!("<template><template><table></table></template></p>x", "<template><template><table></table></template>x</template>", "<template><template><table></table></template>x</template>");
+        check!("<div><template><template><div></div></template></p>x", "<div><template><template><div></div></template>x</template></div>", "<div><template><template><div></div></template>x</template></div>");
+        check!("<template><template><div></div></template></template></div><textarea>a<b>c</textarea>", "<template><template><div></div></template></template><textarea>a&lt;b&gt;c</textarea>", "<template><template><div></div></template></template><textarea>a&lt;b&gt;c</textarea>");
+        check!("<form><template><template><form id=b></form></template></form></template></form>x", "<form><template><template><form id=\"b\"></form></template></template></form>x", "<form><template><template><form id=\"b\"></form></template></template></form>x");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn table_end_tags_follow_chrome_159() {
+        // Chrome 159 (endtag_table_159.py: `</tbody>`, `</thead>` and `</tfoot>` use the default scope, the other table end tags the table scope; a template context starts "in template").
+        // Left out: 8 cases that need foster parenting (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr, $frag:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                let expected = [$doc.to_owned(), $frag.to_owned()];
+                if actual != expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], expected[0], actual[1], expected[1]
+                    ));
+                }
+            };
+        }
+        check!("<table><tr><td>x</thead>y</table>", "<table><tbody><tr><td>xy</td></tr></tbody></table>", "<table><tbody><tr><td>xy</td></tr></tbody></table>");
+        check!("<table><tr><td>x</tfoot>y</table>", "<table><tbody><tr><td>xy</td></tr></tbody></table>", "<table><tbody><tr><td>xy</td></tr></tbody></table>");
+        check!("<table><tr><td>x</table>", "<table><tbody><tr><td>x</td></tr></tbody></table>", "<table><tbody><tr><td>x</td></tr></tbody></table>");
+        check!("<table><thead><tr><td>x</tbody>y</table>", "<table><thead><tr><td>xy</td></tr></thead></table>", "<table><thead><tr><td>xy</td></tr></thead></table>");
+        check!("<table><tr><td><svg><desc></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td><svg><desc></tbody></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td><svg><desc></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><caption><object></table>", "<table><caption><object></object></caption></table>", "<table><caption><object></object></caption></table>");
+        check!("<table><colgroup><template></colgroup><col>", "<table><colgroup><template><col></template></colgroup></table>", "<table><colgroup><template><col></template></colgroup></table>");
+        check!("<table><colgroup></caption><col>", "<table><colgroup></colgroup><colgroup><col></colgroup></table>", "<table><colgroup></colgroup><colgroup><col></colgroup></table>");
+        check!("<div><template></template><form><svg></form><textarea>a<b>c</textarea>", "<div><template></template><form><svg><textarea>a</textarea></svg></form><b>c</b></div>", "<div><template></template><form><svg><textarea>a</textarea></svg></form><b>c</b></div>");
+        check!("<template><form><svg></form><textarea>a<b>c</textarea>", "<template><form><svg></svg></form><textarea>a&lt;b&gt;c</textarea></template>", "<template><form><svg></svg></form><textarea>a&lt;b&gt;c</textarea></template>");
+        check!("<template><div></div></p>x", "<template><div></div><p></p>x</template>", "<template><div></div><p></p>x</template>");
+        check!("<template><table></table></p>x", "<template><table></table><p></p>x</template>", "<template><table></table><p></p>x</template>");
+        check!("<template></p>x", "<template>x</template>", "<template>x</template>");
+        check!("<template><b>x</p>y", "<template><b>x<p></p>y</b></template>", "<template><b>x<p></p>y</b></template>");
+        check!("<template><br></p>x", "<template><br><p></p>x</template>", "<template><br><p></p>x</template>");
+        check!("<div><template></p>x", "<div><template>x</template></div>", "<div><template>x</template></div>");
+        check!("<div><template><br></p>x", "<div><template><br><p></p>x</template></div>", "<div><template><br><p></p>x</template></div>");
+        check!("<table><tr><td><svg><desc></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><svg><desc></desc></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td><svg><foreignObject><p></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><svg><foreignObject><p></p></foreignObject></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><svg><foreignObject><p></p></foreignObject></svg></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td><math><annotation-xml encoding=application/xml></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><math><annotation-xml encoding=\"application/xml\"></annotation-xml></math></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><math><annotation-xml encoding=\"application/xml\"></annotation-xml></math></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td><math><annotation-xml encoding=text/html></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><math><annotation-xml encoding=\"text/html\"></annotation-xml></math></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><math><annotation-xml encoding=\"text/html\"></annotation-xml></math></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td><math><mtext></td></tr></table><textarea>a<b>c</textarea>", "<table><tbody><tr><td><math><mtext></mtext></math></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>", "<table><tbody><tr><td><math><mtext></mtext></math></td></tr></tbody></table><textarea>a&lt;b&gt;c</textarea>");
+        check!("<table><tr><td></table></td></table>", "<table><tbody><tr><td></td></tr></tbody></table>", "<table><tbody><tr><td></td></tr></tbody></table>");
+        check!("<select><option></optgroup>x", "<select><option>x</option></select>", "<select><option>x</option></select>");
+        check!("<select><optgroup><option><object></optgroup>x", "<select><optgroup><option><object>x</object></option></optgroup></select>", "<select><optgroup><option><object>x</object></option></optgroup></select>");
+        check!("<select><optgroup><option><template></optgroup>x", "<select><optgroup><option><template>x</template></option></optgroup></select>", "<select><optgroup><option><template>x</template></option></optgroup></select>");
+        check!("<select><optgroup><option><div><span>x</optgroup>y", "<select><optgroup><option><div><span>xy</span></div></option></optgroup></select>", "<select><optgroup><option><div><span>xy</span></div></option></optgroup></select>");
+        check!("<select><optgroup><option><span><div>x</optgroup>y", "<select><optgroup><option><span><div>xy</div></span></option></optgroup></select>", "<select><optgroup><option><span><div>xy</div></span></option></optgroup></select>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // END-TAG-TESTS-END
+    #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");
         let id = doc.get_elements_by_tag_name(doc.root(), "script")[0];
