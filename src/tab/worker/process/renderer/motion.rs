@@ -169,19 +169,26 @@ impl Scene {
             doc: Document::new(),
             ..Default::default()
         };
+        let layout_scroll = (tab.scroll_x / z, tab.scroll_y / z);
         for id in motion.targets() {
-            // Reserve the swept corners of a rotating box without also
-            // picking up unrelated thumbnails beside a small indicator.
-            let pad = tree.node_bounds.get(&id).map_or(0., |r| {
-                ((r.width.hypot(r.height) - r.width.min(r.height)) * 0.5).ceil()
-            });
-            let Some(r) = tree.node_viewport_rect_with_outset(
-                id,
-                tab.scroll_x / z,
-                tab.scroll_y / z,
-                None,
-                [pad; 4],
-            ) else {
+            // A rotation about the transform origin sweeps a stable disk in
+            // placement space. Uncovered transforms keep the conservative
+            // outset path and are skipped safely if it yields no rect.
+            let rect = tree
+                .node_rotation_viewport_rect(id, layout_scroll.0, layout_scroll.1, None)
+                .or_else(|| {
+                    let pad = tree.node_bounds.get(&id).map_or(0., |r| {
+                        ((r.width.hypot(r.height) - r.width.min(r.height)) * 0.5).ceil()
+                    });
+                    tree.node_viewport_rect_with_outset(
+                        id,
+                        layout_scroll.0,
+                        layout_scroll.1,
+                        None,
+                        [pad; 4],
+                    )
+                });
+            let Some(r) = rect else {
                 continue;
             };
             if r.width <= 0. || r.height <= 0. {
@@ -1072,6 +1079,134 @@ mod tests {
         assert!(scene.validate(&mut fonts));
         // At 45 degrees the child's far corner crosses the reserved area.
         assert!(!scene.advance(&mut fonts, Instant::now() + Duration::from_secs(6)));
+    }
+
+    fn find_layout_node<'a>(
+        node: &'a ferrum_layout::LayoutNode,
+        id: ferrum_html::NodeId,
+    ) -> Option<&'a ferrum_layout::LayoutNode> {
+        if node.dom_node == Some(id) {
+            return Some(node);
+        }
+        node.children().iter().find_map(|child| find_layout_node(child, id))
+    }
+
+    fn spinner_with_neighbor(angle: u32, left: u32, top: u32) -> (Tab, Frame) {
+        let mut storage = test_storage();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
+        tab.install_html_document(
+            url,
+            format!(
+                r#"<!doctype html><style>
+                  body {{ margin:0; background:white }}
+                  .spinner {{ position:absolute; left:50px; top:50px; width:36px; height:36px;
+                      border-radius:50%; border:5px solid transparent; border-top-color:#222;
+                      animation: spin 900ms linear infinite }}
+                  @keyframes spin {{
+                      from {{ transform:rotate({angle}deg) }}
+                      to {{ transform:rotate({angle}deg) }}
+                  }}
+                </style><div class="spinner" id="spinner"></div>
+                <button id="neighbor" style="position:absolute;left:{left}px;top:{top}px;width:80px;height:40px">Run</button>"#
+            ),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut painter = Painter::new(400, 240);
+        let mut fonts = FontSystem::new();
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 240.,
+        };
+        tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        (tab, Frame::from_owned(400, 240, painter.pixels, 3))
+    }
+
+    #[test]
+    fn rounded_rotating_spinner_fits_beside_neighbor_at_fixed_angles() {
+        for angle in [0u32, 45, 90] {
+            let (tab, frame) = spinner_with_neighbor(angle, 120, 100);
+            let doc = tab.doc().expect("document");
+            let spinner_id = doc.get_element_by_id("spinner").expect("spinner");
+            let button_id = doc.get_element_by_id("neighbor").expect("neighbor");
+            let tree = tab.layout.as_ref().expect("layout");
+            let spinner = find_layout_node(tree.root(), spinner_id).expect("spinner layout");
+            let button = find_layout_node(tree.root(), button_id).expect("neighbor layout");
+            let sb = spinner.dims.border_box();
+            assert!(
+                (sb.x - 50.).abs() < 1e-4
+                    && (sb.y - 50.).abs() < 1e-4
+                    && (sb.width - 46.).abs() < 1e-4
+                    && (sb.height - 46.).abs() < 1e-4,
+                "spinner border box: {sb:?}"
+            );
+            let bb = button.dims.border_box();
+            assert!(
+                (bb.x - 120.).abs() < 1e-4
+                    && (bb.y - 100.).abs() < 1e-4
+                    && (bb.width - 80.).abs() < 1e-4
+                    && (bb.height - 40.).abs() < 1e-4,
+                "neighbor border box: {bb:?}"
+            );
+            assert_eq!(
+                spinner.style.resolved_border_radius(46., 46.),
+                [23.0_f32; 4]
+            );
+            let m = spinner.style.transforms.resolve(46., 46.);
+            let (sin, cos) = (angle as f32).to_radians().sin_cos();
+            assert!(
+                (m.a - cos).abs() < 1e-3
+                    && (m.b - sin).abs() < 1e-3
+                    && (m.c + sin).abs() < 1e-3
+                    && (m.d - cos).abs() < 1e-3,
+                "expected fixed {angle} deg rotation, got {m:?}"
+            );
+            let rotated = tree
+                .node_border_box_in_viewport(spinner_id, 0., 0., None)
+                .expect("rotated spinner box");
+            let extent = 46. * (sin.abs() + cos.abs());
+            assert!(
+                (rotated.width - extent).abs() < 1e-3
+                    && (rotated.height - extent).abs() < 1e-3,
+                "spinner placement at {angle} deg: {rotated:?}"
+            );
+            let Some(scene) = Scene::capture(&tab, &frame, None) else {
+                panic!("rounded spinner capture rejected at {angle} deg with neighbor at 120,100");
+            };
+            assert_eq!(
+                scene.regions.len(),
+                1,
+                "regions at {angle} deg: {:?}",
+                scene.regions
+            );
+            let region = scene.regions[0];
+            // The inscribed circle spans 50..96 on both axes at every angle.
+            // With the 10 px rotation pad and 4 px AA pad it can reach 110,
+            // still clear of the neighbor button starting at x=120.
+            assert!(
+                region.x <= 50.
+                    && region.y <= 50.
+                    && region.right() >= 96.
+                    && region.bottom() >= 96.,
+                "region must cover the spinner at {angle} deg: {region:?}"
+            );
+            assert!(
+                region.right() <= 110. && region.bottom() <= 110.,
+                "rotated circle must stay clear of the neighbor at {angle} deg: {region:?}"
+            );
+        }
+        for angle in [0u32, 45, 90] {
+            let (tab, frame) = spinner_with_neighbor(angle, 80, 80);
+            assert!(
+                Scene::capture(&tab, &frame, None).is_none(),
+                "a neighbor truly overlapping the spinner must reject capture at {angle} deg"
+            );
+        }
     }
 
     #[test]
