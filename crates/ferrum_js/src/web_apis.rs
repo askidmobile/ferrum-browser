@@ -3507,7 +3507,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             // Activation and navigation belong to the child. An inactive
             // copy may notify local listeners but never activate a form or
             // link in the embedding page.
-            if !rt.doc.as_element(nid).is_some_and(|el| el.disabled) {
+            if !crate::forms::disabled(&rt.doc, nid) {
                 if let Some(result) = crate::frames::live::method(rt, nid, "click", &[]) {
                     return result;
                 }
@@ -3547,7 +3547,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 None
             } else {
                 std::iter::once(nid)
-                    .chain(rt.doc.ancestors(nid))
+                    .chain(crate::forms::composed_ancestors(&rt.doc, nid))
                     .find_map(|cand| {
                         if rt.doc.nodes[cand.0].owner_doc != owner_doc {
                             return None;

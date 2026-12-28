@@ -6046,12 +6046,23 @@ fn resolve_live_focus_target(js: &JsRuntime, start: NodeId) -> Option<NodeId> {
             }
             if el.tag_name == "label" {
                 let target = if let Some(for_id) = el.get_attr("for") {
-                    let root = doc.nodes[id.0].owner_doc;
-                    doc.descendant_ids(root).find(|&nid| {
-                        doc.as_element(nid)
-                            .and_then(|e| e.get_attr("id"))
-                            == Some(for_id)
-                    })
+                    let tree_root = doc.tree_root(id);
+                    if matches!(doc.nodes[tree_root.0].kind, ferrum_html::NodeKind::Document)
+                        || doc.shadow(tree_root).is_some()
+                    {
+                        let scope = if tree_root == doc.root() {
+                            doc.root()
+                        } else {
+                            tree_root
+                        };
+                        doc.descendant_ids(scope).find(|&nid| {
+                            doc.as_element(nid)
+                                .and_then(|e| e.get_attr("id"))
+                                == Some(for_id)
+                        })
+                    } else {
+                        None
+                    }
                 } else {
                     doc.descendant_ids(id).find(|&nid| {
                         doc.as_element(nid).is_some_and(|e| {
@@ -6066,7 +6077,12 @@ fn resolve_live_focus_target(js: &JsRuntime, start: NodeId) -> Option<NodeId> {
                 }
             }
         }
-        cur = doc.composed_parent(id);
+        // Activation/focus targets follow the composed tree: a slotted node
+        // reaches the shadow-tree wrapper, and a shadow node reaches its host.
+        cur = doc
+            .assigned_slot(id)
+            .or_else(|| doc.nodes.get(id.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(id).map(|s| s.host));
     }
     editing_host
 }
