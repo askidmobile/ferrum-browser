@@ -1103,7 +1103,7 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
             return;
         }
         let prefix = html[..p].to_owned();
-        if !final_close && !prefix_has_meaningful_content(&prefix) {
+        if !final_close && written_empty && !prefix_has_meaningful_content(&prefix) {
             // Keep the parser in its initial state for comment/whitespace-only
             // prefixes: no html/head/body skeleton is materialized yet.
             return;
@@ -1356,6 +1356,7 @@ fn dispatch_root_close_events(rt: &mut JsRuntime, doc_nid: NodeId) {
             rt.set_prop_raw(doc_obj, "readyState", crate::JsVal::str(state));
         }
     };
+    let reopened = |rt: &JsRuntime| rt.open_doc_buffers.contains_key(&doc_nid);
     set_state(rt, "interactive");
     let _ = dispatch_dom_event(
         rt,
@@ -1365,6 +1366,9 @@ fn dispatch_root_close_events(rt: &mut JsRuntime, doc_nid: NodeId) {
             ..Default::default()
         },
     );
+    if reopened(rt) {
+        return;
+    }
     let _ = dispatch_dom_event(
         rt,
         Some(doc_nid),
@@ -1374,6 +1378,9 @@ fn dispatch_root_close_events(rt: &mut JsRuntime, doc_nid: NodeId) {
             ..Default::default()
         },
     );
+    if reopened(rt) {
+        return;
+    }
     set_state(rt, "complete");
     let _ = dispatch_dom_event(
         rt,
@@ -1383,6 +1390,9 @@ fn dispatch_root_close_events(rt: &mut JsRuntime, doc_nid: NodeId) {
             ..Default::default()
         },
     );
+    if reopened(rt) {
+        return;
+    }
     // Chrome 159 fires window `load` synchronously from `document.close()`.
     let _ = dispatch_dom_event(
         rt,
