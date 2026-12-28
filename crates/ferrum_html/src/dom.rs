@@ -375,9 +375,14 @@ pub struct ElementFields {
     pub custom_validity: String,
     /// Anchor and active end in UTF-8 bytes. DOM accessors convert UTF-16 offsets.
     pub selection: Option<(usize, usize)>,
+    /// Direction of a collapsed selection; non-collapsed direction comes from
+    /// the anchor/caret order in `selection`.
+    pub selection_backward: bool,
     pub checked: bool,
     pub default_checked: bool,
     pub dirty_checked: bool,
+    /// Checkbox `indeterminate` state (not reflected to an attribute).
+    pub indeterminate: bool,
     pub disabled: bool,
     pub selected: bool,
     pub default_selected: bool,
@@ -553,9 +558,11 @@ impl ElementData {
             user_edited: false,
             custom_validity: String::new(),
             selection: None,
+            selection_backward: false,
             checked: false,
             default_checked: false,
             dirty_checked: false,
+            indeterminate: false,
             disabled: false,
             selected: false,
             default_selected: false,
@@ -592,9 +599,11 @@ impl ElementData {
             user_edited: false,
             custom_validity: String::new(),
             selection: None,
+            selection_backward: false,
             checked: false,
             default_checked: false,
             dirty_checked: false,
+            indeterminate: false,
             disabled: false,
             selected: false,
             default_selected: false,
@@ -730,7 +739,6 @@ impl ElementData {
                 && let Some(val) = attr("value")
             {
                 fields.input_value = val.to_owned();
-                fields.selection = None;
             }
             if !fields.dirty_checked {
                 fields.checked = fields.default_checked;
@@ -745,12 +753,14 @@ impl ElementData {
         // Preserve the form's value/checked state but not editing history,
         // custom validity or the source document's mutation counter.
         if self.attribute_generation != 0 || self.user_edited
-            || self.selection.is_some() || !self.custom_validity.is_empty()
+            || self.selection.is_some() || self.selection_backward
+            || !self.custom_validity.is_empty()
         {
             let fields = Arc::make_mut(&mut copy.0);
             fields.attribute_generation = 0;
             fields.user_edited = false;
             fields.selection = None;
+            fields.selection_backward = false;
             fields.custom_validity.clear();
         }
         copy
@@ -2786,7 +2796,6 @@ impl Document {
                 && !el.dirty_value
             {
                 el.input_value.clear();
-                el.selection = None;
             }
             el.sync_fast_fields(false);
         }
@@ -2974,7 +2983,6 @@ impl Document {
                 && !el.dirty_value
             {
                 el.input_value.clear();
-                el.selection = None;
             }
             el.sync_fast_fields(false);
         }
@@ -3064,6 +3072,7 @@ impl Document {
             if el.tag_name == "textarea" && !el.dirty_value {
                 el.input_value = text.to_owned();
                 el.selection = None;
+                el.selection_backward = false;
             }
         }
         self.mark_tree_mutated(node);
