@@ -117,6 +117,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     continue;
                 }
                 before_head = false;
+                // "in column group": anything but whitespace leaves it.
+                if !t.trim().is_empty() && top_is_colgroup(doc, &open_stack) {
+                    open_stack.pop();
+                }
                 if in_head && open_stack.last().copied() == Some(head_id) && !t.trim().is_empty() {
                     pop_if_top(&mut open_stack, head_id);
                     in_head = false;
@@ -362,6 +366,10 @@ pub(crate) fn fragment_roots(
                 append(doc, parent, cid);
             }
             HtmlToken::Text(t) => {
+                // "in column group": anything but whitespace leaves it.
+                if !t.trim().is_empty() && top_is_colgroup(doc, &open_stack) {
+                    open_stack.pop();
+                }
                 let tid = doc.alloc_node(NodeKind::Text(t));
                 let parent = *open_stack.last().unwrap();
                 append(doc, parent, tid);
@@ -491,6 +499,13 @@ fn open_tag<'d>(
     index: usize,
 ) -> Option<(Namespace, &'d str)> {
     doc.as_element(stack[index]).map(|el| (el.namespace, el.tag_name.as_str()))
+}
+
+fn top_is_colgroup(doc: &Document, stack: &[NodeId]) -> bool {
+    stack.last().is_some_and(|&id| {
+        doc.as_element(id)
+            .is_some_and(|el| el.namespace == Namespace::Html && el.tag_name == "colgroup")
+    })
 }
 
 /// `insert` places an implied table part; a fragment sends the parts implied

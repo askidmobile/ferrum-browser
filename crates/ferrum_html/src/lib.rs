@@ -350,6 +350,27 @@ mod tests {
                 "<table><tbody><tr><td>a</td></tr><tbody><tr><td>b",
                 "<table><tbody><tr><td>a</td></tr></tbody><tbody><tr><td>b</td></tr></tbody></table>",
             ),
+            // Chrome 159 (colgroup_span_159.py): a stray element leaves the
+            // column group; each later `col` clears back to the table and
+            // gets a column group of its own. Chrome fosters the `span`
+            // before the table; Ferrum keeps it inside the table.
+            (
+                "<table><colgroup><span style=\"display:contents\"><col style=\"width:50px\"></span><col></colgroup><tr><td id=\"a\">1</td><td id=\"b\">2</td></tr></table>",
+                "<table><colgroup></colgroup><span style=\"display:contents\"></span><colgroup><col style=\"width:50px\"></colgroup><colgroup><col></colgroup><tbody><tr><td id=\"a\">1</td><td id=\"b\">2</td></tr></tbody></table>",
+            ),
+            (
+                "<table><colgroup><div>d</div><col style=\"width:50px\"><col></colgroup><tr><td>1</td></tr></table>",
+                "<table><colgroup></colgroup><div>d</div><colgroup><col style=\"width:50px\"><col></colgroup><tbody><tr><td>1</td></tr></tbody></table>",
+            ),
+            (
+                "<table><colgroup><span></span><col style=\"width:50px\"><col></colgroup><tr><td>1</td></tr></table>",
+                "<table><colgroup></colgroup><span></span><colgroup><col style=\"width:50px\"><col></colgroup><tbody><tr><td>1</td></tr></tbody></table>",
+            ),
+            // Text and an unrelated end tag leave the column group as well;
+            // whitespace does not.
+            ("<table><colgroup>x<col></colgroup>", "<table><colgroup></colgroup>x<colgroup><col></colgroup></table>"),
+            ("<table><colgroup></span><col></colgroup>", "<table><colgroup></colgroup><colgroup><col></colgroup></table>"),
+            ("<table><colgroup> <col></colgroup>", "<table><colgroup> <col></colgroup></table>"),
         ] {
             let doc = parse_html(&format!("<!doctype html><body>{markup}"));
             let fragment = parse_fragment(markup, Namespace::Html);

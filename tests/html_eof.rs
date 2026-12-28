@@ -199,6 +199,8 @@ fn implicit_html_end_tags_restore_the_svg_script_context() {
         "<table><tr><td>a<td>b</table>",
         "<table><col><tbody><tr><td>a</table>",
         "<table><col><caption>c</caption></table>",
+        "<table><colgroup>x<col></colgroup></table>",
+        "<table><colgroup><span display:contents><col></span><col></colgroup><tr><td>a</table>",
         "<table><col><tr><td>a</table>",
         "<p>a<hr>",
         "<p>a</p>",
