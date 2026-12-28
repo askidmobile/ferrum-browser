@@ -1026,6 +1026,73 @@ fn is_active_or_ancestor(doc: &Document, node: NodeId, active: NodeId) -> bool {
     false
 }
 
+/// Returns whether `node` matches `:focus`: the focused node itself, or a
+/// shadow host whose shadow root delegates focus (`delegatesFocus`) while the
+/// focused node lies inside that shadow tree.
+pub(crate) fn node_is_focused(doc: &Document, node: NodeId, focused: Option<NodeId>) -> bool {
+    let Some(focused) = focused else {
+        return false;
+    };
+    if focused == node {
+        return true;
+    }
+    let Some(root) = doc.shadow_root(node) else {
+        return false;
+    };
+    doc.shadow(root).is_some_and(|shadow| shadow.delegates_focus)
+        && doc.inside_tree(focused, root)
+}
+
+/// Composed inclusive ancestor chain starting at `node`, crossing shadow-root →
+/// host boundaries and `<slot>` assignments (for `:focus-within` ancestry).
+pub(crate) fn composed_focus_chain(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let mut chain = vec![node];
+    let mut cur = node;
+    let limit = doc.nodes.len().saturating_add(8);
+    for _ in 0..limit {
+        let Some(next) = doc
+            .assigned_slot(cur)
+            .or_else(|| doc.nodes.get(cur.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(cur).map(|shadow| shadow.host))
+        else {
+            break;
+        };
+        if next == cur {
+            break;
+        }
+        chain.push(next);
+        cur = next;
+    }
+    chain
+}
+
+/// Returns whether `node` matches `:focus-within`: it is the focused node or
+/// one of its composed ancestors (through slots and shadow-root hosts).
+pub(crate) fn node_is_focus_within(doc: &Document, node: NodeId, focused: Option<NodeId>) -> bool {
+    let Some(focused) = focused else {
+        return false;
+    };
+    let mut cur = focused;
+    let limit = doc.nodes.len().saturating_add(8);
+    for _ in 0..limit {
+        if cur == node {
+            return true;
+        }
+        let Some(next) = doc
+            .assigned_slot(cur)
+            .or_else(|| doc.nodes.get(cur.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(cur).map(|shadow| shadow.host))
+        else {
+            return false;
+        };
+        if next == cur {
+            return false;
+        }
+        cur = next;
+    }
+    false
+}
+
 fn matches_pseudo(
     doc: &Document,
     node: NodeId,
@@ -1049,7 +1116,7 @@ fn matches_pseudo(
         PseudoClass::Active => state
             .active
             .is_some_and(|active| is_active_or_ancestor(doc, node, active)),
-        PseudoClass::Focus => state.focused == Some(node),
+        PseudoClass::Focus => node_is_focused(doc, node, state.focused),
         PseudoClass::Fullscreen => doc.fullscreen.contains(&node)
             || doc.shadow_root(node).is_some()
                 && doc
@@ -1084,9 +1151,7 @@ fn matches_pseudo(
             }
             is_rtl == *want_rtl
         }
-        PseudoClass::FocusWithin => state
-            .focused
-            .is_some_and(|f| f == node || doc.ancestors(f).into_iter().any(|a| a == node)),
+        PseudoClass::FocusWithin => node_is_focus_within(doc, node, state.focused),
         PseudoClass::Link => {
             el.tag_name == "a"
                 && el
