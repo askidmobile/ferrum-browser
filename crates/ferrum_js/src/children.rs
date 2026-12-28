@@ -2,7 +2,7 @@
 use crate::{
     JsRuntime, JsVal,
     dom_traversal_range::{notify_dom_post_insert, notify_dom_pre_remove},
-    web_apis::{process_connected_nodes, throw_dom_exception, unwrap_dom_node},
+    web_apis::{process_connected_batch, throw_dom_exception, unwrap_dom_node},
 };
 use ferrum_html::{NodeId, NodeKind};
 use std::collections::HashSet;
@@ -200,9 +200,7 @@ fn insert(
     }
     // Fragment children are now siblings in the target. Only run connection
     // steps once the entire list is present.
-    for id in nodes {
-        process_connected_nodes(rt, id);
-    }
+    process_connected_batch(rt, &nodes);
     Ok(())
 }
 
