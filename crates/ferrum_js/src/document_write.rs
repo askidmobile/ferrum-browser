@@ -1215,7 +1215,7 @@ fn append_to_stream(rt: &mut JsRuntime, doc_nid: NodeId, html: &str) {
             return;
         }
         if stream.merging {
-            if let Some(&pos) = stream.splice_stack.last() {
+            if let Some(pos) = stream.splice_stack.last().copied() {
                 let pos = pos.min(stream.html.len());
                 if stream.html.is_char_boundary(pos) {
                     stream.html.insert_str(pos, html);
@@ -1301,7 +1301,7 @@ pub(crate) fn write_markup(rt: &mut JsRuntime, doc_nid: NodeId, html: &str) {
             crate::web_apis::insert_main_write(rt, html);
             return;
         }
-        open_document(rt, doc_nid);
+        let _ = open_document(rt, doc_nid);
         append_to_stream(rt, doc_nid, html);
         rt.dom_mutated = true;
         return;
@@ -1317,7 +1317,7 @@ pub(crate) fn write_markup(rt: &mut JsRuntime, doc_nid: NodeId, html: &str) {
         crate::web_apis::insert_child_write(rt, doc_nid, sid, html);
         return;
     }
-    open_document(rt, doc_nid);
+    let _ = open_document(rt, doc_nid);
     append_to_stream(rt, doc_nid, html);
     rt.dom_mutated = true;
 }
