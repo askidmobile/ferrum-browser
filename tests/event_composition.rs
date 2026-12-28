@@ -104,11 +104,13 @@ fn shadow_crossing_events_are_composed_and_retarget_to_host() {
 fn submit_reset_select_and_invalid_flags_match_chrome_159() {
     let mut p = Page::new(
         r#"<!doctype html><body>
-        <form id="f"><input id="q" value="hello" required></form>
+        <form id="f"><input id="q" value="hello"></form>
+        <input id="bad" required>
         <script>
           window.rec = [];
           const f = document.getElementById('f');
           const q = document.getElementById('q');
+          const bad = document.getElementById('bad');
           const push = (e) => rec.push(e.type + ':' + e.bubbles + ':' + e.composed + ':' + e.cancelable + ':' + e.eventPhase);
           document.addEventListener('submit', e => { e.preventDefault(); push(e); }, true);
           document.addEventListener('reset', e => { e.preventDefault(); push(e); }, true);
@@ -117,7 +119,7 @@ fn submit_reset_select_and_invalid_flags_match_chrome_159() {
           q.addEventListener('select', push, false);
           f.requestSubmit();
           f.reset();
-          q.checkValidity();
+          bad.checkValidity();
           q.setSelectionRange(1, 3);
         </script></body>"#,
     );
