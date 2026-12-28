@@ -693,6 +693,22 @@ fn parse_valid_number(s: &str) -> Option<f64> {
     Some(if value == 0.0 { 0.0 } else { value })
 }
 
+/// User-typed number buffer: a trailing decimal separator is a valid in-progress
+/// input (`1.`), while the IDL value reports the parsed prefix (`1`) like Chrome.
+fn number_idl_source(raw: &str) -> &str {
+    if raw.ends_with('.') {
+        let prefix = &raw[..raw.len() - 1];
+        if parse_valid_number(prefix).is_some() {
+            return prefix;
+        }
+    }
+    raw
+}
+
+fn number_buffer_valid(raw: &str) -> bool {
+    raw.is_empty() || parse_valid_number(raw).is_some() || number_idl_source(raw) != raw
+}
+
 /// Number value sanitization: keep the raw string only if it is a valid finite number.
 pub fn sanitize_number_value(proposed: &str) -> String {
     if proposed.is_empty() {
@@ -705,7 +721,41 @@ pub fn sanitize_number_value(proposed: &str) -> String {
     }
 }
 
-/// ECMAScript Number::toString for f64 (used by number serialization).
+fn scientific_parts(abs: f64) -> (String, i32) {
+    let sci = format!("{abs:e}");
+    let (mantissa, exp_str) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let mut digits = String::new();
+    for c in mantissa.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        }
+    }
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    (digits, exp)
+}
+
+fn format_scientific(negative: bool, digits: &str, exp: i32) -> String {
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    out.push_str(&digits[..1]);
+    if digits.len() > 1 {
+        out.push('.');
+        out.push_str(&digits[1..]);
+    }
+    out.push('e');
+    if exp >= 0 {
+        out.push('+');
+    }
+    out.push_str(&exp.to_string());
+    out
+}
+
+/// ECMAScript Number::toString for f64 (used by valueAsNumber and number setting).
 pub fn format_js_number(n: f64) -> String {
     if n.is_nan() {
         return String::from("NaN");
@@ -721,54 +771,47 @@ pub fn format_js_number(n: f64) -> String {
     }
     let negative = n.is_sign_negative();
     let abs = n.abs();
-    let sci = format!("{abs:e}");
-    let (mantissa, exp_str) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
-    let exp: i32 = exp_str.parse().unwrap_or(0);
-    let mut digits = String::new();
-    for c in mantissa.chars() {
-        if c.is_ascii_digit() {
-            digits.push(c);
-        }
-    }
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
+    let (digits, exp) = scientific_parts(abs);
+    if abs < 1e-6 || abs >= 1e21 {
+        return format_scientific(negative, &digits, exp);
     }
     let count = digits.len() as i32;
+    let point = exp + 1;
     let mut out = String::new();
     if negative {
         out.push('-');
     }
-    if abs >= 1e-6 && abs < 1e21 {
-        let point = exp + 1;
-        if point >= count {
-            out.push_str(&digits);
-            for _ in 0..(point - count) {
-                out.push('0');
-            }
-        } else if point <= 0 {
-            out.push_str("0.");
-            for _ in 0..(-point) {
-                out.push('0');
-            }
-            out.push_str(&digits);
-        } else {
-            out.push_str(&digits[..point as usize]);
-            out.push('.');
-            out.push_str(&digits[point as usize..]);
+    if point >= count {
+        out.push_str(&digits);
+        for _ in 0..(point - count) {
+            out.push('0');
         }
+    } else if point <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-point) {
+            out.push('0');
+        }
+        out.push_str(&digits);
     } else {
-        out.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        out.push('e');
-        if exp >= 0 {
-            out.push('+');
-        }
-        out.push_str(&exp.to_string());
+        out.push_str(&digits[..point as usize]);
+        out.push('.');
+        out.push_str(&digits[point as usize..]);
     }
     out
+}
+
+/// Blink `Decimal::ToString` approximation used for number step results.
+/// Chrome serializes stepping results from its Decimal arithmetic, which
+/// switches to scientific notation above the 10^18 coefficient cap (for
+/// example stepUp on `1e20` yields `1e+20`, unlike JS Number::toString).
+pub fn format_decimal_number(n: f64) -> String {
+    if n.is_finite() && n != 0.0 && n.abs() > 1e18 {
+        let negative = n.is_sign_negative();
+        let (digits, exp) = scientific_parts(n.abs());
+        format_scientific(negative, &digits, exp)
+    } else {
+        format_js_number(n)
+    }
 }
 
 fn snap_number_decimal(value: f64, step: f64, decimals: u32) -> f64 {
@@ -1369,6 +1412,15 @@ impl ElementData {
         }
     }
 
+    /// `value` getter for `<input type=number>`, matching Chrome's handling of
+    /// empty/invalid buffers and a trailing typed decimal separator.
+    pub fn number_idl_value(&self) -> String {
+        if self.bad_input {
+            return String::new();
+        }
+        number_idl_source(&self.input_value).to_owned()
+    }
+
     /// `valueAsNumber` getter value (NaN when empty, invalid or not applicable).
     pub fn value_as_number(&self) -> f64 {
         match self.input_kind() {
@@ -1377,7 +1429,7 @@ impl ElementData {
                 if self.bad_input {
                     return f64::NAN;
                 }
-                parse_valid_number(&self.input_value).unwrap_or(f64::NAN)
+                parse_valid_number(number_idl_source(&self.input_value)).unwrap_or(f64::NAN)
             }
             InputKind::Temporal(kind) => {
                 temporal_parse_numeric(kind, &self.input_value).map_or(f64::NAN, |v| v as f64)
@@ -1607,7 +1659,7 @@ impl ElementData {
         let parsed = if self.bad_input {
             None
         } else {
-            parse_valid_number(&self.input_value)
+            parse_valid_number(number_idl_source(&self.input_value))
         };
         let current_was_invalid = parsed.is_none();
         let current = parsed.unwrap_or(0.0);
@@ -1644,7 +1696,7 @@ impl ElementData {
             return Ok(Some(String::new()));
         }
         let snapped = snap_number_decimal(new_value, step, spec.step_decimals);
-        Ok(Some(format_js_number(snapped)))
+        Ok(Some(format_decimal_number(snapped)))
     }
 
     fn temporal_step_apply(&self, kind: TemporalKind, n: i64) -> Result<Option<String>, StepError> {
@@ -1719,9 +1771,19 @@ impl ElementData {
     }
 
     /// User-typed character for `<input type=number>`.
-    pub fn number_insert_char(&mut self, ch: char) -> bool {
+    /// `decimal_comma` selects the locale decimal separator (`,` vs `.`); the
+    /// other separator is ignored, like Chrome's locale-aware number filter.
+    pub fn number_insert_char(&mut self, ch: char, decimal_comma: bool) -> bool {
         let mut raw = self.input_value.clone();
-        let normalized = if ch == ',' { '.' } else { ch };
+        let normalized = match ch {
+            '.' | ',' => {
+                if (ch == ',') != decimal_comma {
+                    return false;
+                }
+                '.'
+            }
+            c => c,
+        };
         if normalized.is_ascii_digit() {
             if raw == "+" {
                 raw.clear();
@@ -1749,7 +1811,13 @@ impl ElementData {
             }
             raw.push(normalized);
         } else if normalized == '.' {
-            if raw.is_empty() || raw == "-" || raw.contains('.') || raw.contains('e') || raw.contains('E') {
+            if raw.is_empty()
+                || raw == "-"
+                || raw == "+"
+                || raw.contains('.')
+                || raw.contains('e')
+                || raw.contains('E')
+            {
                 return false;
             }
             raw.push('.');
@@ -1757,8 +1825,7 @@ impl ElementData {
             return false;
         }
         self.input_value = raw;
-        self.bad_input = !self.input_value.is_empty()
-            && parse_valid_number(&self.input_value).is_none();
+        self.bad_input = !number_buffer_valid(&self.input_value);
         self.dirty_value = true;
         self.user_edited = true;
         self.selection = None;
@@ -1773,8 +1840,7 @@ impl ElementData {
         let mut raw = self.input_value.clone();
         raw.pop();
         self.input_value = raw;
-        self.bad_input = !self.input_value.is_empty()
-            && parse_valid_number(&self.input_value).is_none();
+        self.bad_input = !number_buffer_valid(&self.input_value);
         self.dirty_value = true;
         self.user_edited = true;
         self.selection = None;
@@ -2007,6 +2073,32 @@ impl ElementData {
         }
     }
 
+    /// Seconds field arrows follow the allowed-step grid used by Chrome's
+    /// time editor: with the default 60s step only second 0 is valid, so an
+    /// arrow on `10:20:30` snaps to `10:20:00`, while step<=1s moves by 1s.
+    fn temporal_second_arrow(&self, kind: TemporalKind, current: u32, up: bool) -> u32 {
+        let step_ms = self.temporal_step_spec(kind).step;
+        let step_seconds: i64 = match step_ms {
+            Some(ms) if ms % 1_000 == 0 => {
+                i64::try_from(ms / 1_000).unwrap_or(60).max(1)
+            }
+            _ => 1,
+        };
+        let current = i64::from(current);
+        if up {
+            let next = (current / step_seconds + 1) * step_seconds;
+            if next <= 59 { next as u32 } else { 0 }
+        } else if current % step_seconds == 0 {
+            if current == 0 {
+                ((59 / step_seconds) * step_seconds) as u32
+            } else {
+                (current - step_seconds) as u32
+            }
+        } else {
+            ((current / step_seconds) * step_seconds) as u32
+        }
+    }
+
     pub fn temporal_segment_step(&mut self, up: bool) -> SegmentOutcome {
         let Some(kind) = self.temporal_type() else {
             return SegmentOutcome::Unchanged;
@@ -2025,7 +2117,9 @@ impl ElementData {
         };
         let current = self.segment_fields[field];
         let next_value = if current == SEGMENT_NONE {
-            if up {
+            if field == F_SECOND {
+                self.temporal_second_arrow(kind, 0, up)
+            } else if up {
                 segment_min_value(field)
             } else {
                 segment_max_value(field)
@@ -2069,7 +2163,7 @@ impl ElementData {
                         v - 1
                     }
                 }
-                F_MINUTE | F_SECOND => {
+                F_MINUTE => {
                     if up {
                         if v >= 59 { 0 } else { v + 1 }
                     } else if v == 0 {
@@ -2078,6 +2172,7 @@ impl ElementData {
                         v - 1
                     }
                 }
+                F_SECOND => self.temporal_second_arrow(kind, v, up),
                 F_WEEK => {
                     if up {
                         if v >= 53 { 1 } else { v + 1 }
@@ -2090,6 +2185,11 @@ impl ElementData {
                 _ => v,
             }
         };
+        let subsecond_step =
+            matches!(self.temporal_step_spec(kind).step, Some(ms) if ms % 1_000 != 0);
+        if field == F_SECOND && self.segment_fields[F_MS] == SEGMENT_NONE && subsecond_step {
+            self.segment_fields[F_MS] = 0;
+        }
         self.segment_fields[field] = next_value;
         self.input_buffer.clear();
         let outcome = self.temporal_commit(kind, &old_value);
@@ -2561,5 +2661,94 @@ mod tests {
 
         let bad = doc.get_element_by_id("bad").unwrap();
         assert_eq!(doc.as_element(bad).unwrap().input_value, "");
+    }
+
+    #[test]
+    fn number_decimal_separator_large_step_and_time_seconds_follow_chrome() {
+        // Chrome 159 measurements: probe_segments.txt, chrome_step_mismatch.txt,
+        // probe_edge.py (1e+20 from stepUp) and the ru-RU keyboard probe.
+        assert_eq!(format_decimal_number(1e20), "1e+20");
+        assert_eq!(format_decimal_number(1.5e18), "1.5e+18");
+        assert_eq!(format_decimal_number(1e18), "1000000000000000000");
+        assert_eq!(format_decimal_number(1e21), "1e+21");
+        assert_eq!(format_decimal_number(-1e21), "-1e+21");
+        assert_eq!(format_decimal_number(0.1), "0.1");
+        assert_eq!(format_decimal_number(1e-7), "1e-7");
+        assert_eq!(format_js_number(1e20), "100000000000000000000");
+
+        let mut doc = parse_html(
+            r#"
+            <input id="ru" type="number">
+            <input id="en" type="number">
+            <input id="big1" type="number" step="1e20" value="0">
+            <input id="big2" type="number" value="1e20">
+            <input id="tdef" type="time" value="10:20:30">
+            <input id="t1" type="time" step="1" value="10:20:30">
+            <input id="tfrac" type="time" step="0.5" value="10:00">
+            "#,
+        );
+        let ru = doc.get_element_by_id("ru").unwrap();
+        {
+            let el = doc.as_element_mut(ru).unwrap();
+            assert!(el.number_insert_char('1', true));
+            assert!(!el.number_insert_char('.', true));
+            assert_eq!(el.input_value, "1");
+            assert!(el.number_insert_char(',', true));
+            assert_eq!(el.input_value, "1.");
+            assert_eq!(el.number_idl_value(), "1");
+            assert_eq!(el.value_as_number(), 1.0);
+            assert!(el.number_insert_char('5', true));
+            assert_eq!(el.input_value, "1.5");
+            assert_eq!(el.number_idl_value(), "1.5");
+        }
+        let en = doc.get_element_by_id("en").unwrap();
+        {
+            let el = doc.as_element_mut(en).unwrap();
+            assert!(el.number_insert_char('1', false));
+            assert!(!el.number_insert_char(',', false));
+            assert!(el.number_insert_char('.', false));
+            assert_eq!(el.number_idl_value(), "1");
+            assert!(el.number_insert_char('5', false));
+            assert_eq!(el.number_idl_value(), "1.5");
+        }
+        let big1 = doc.get_element_by_id("big1").unwrap();
+        assert_eq!(
+            doc.as_element(big1).unwrap().step_input_value(1, false),
+            Ok(true)
+        );
+        assert_eq!(doc.as_element(big1).unwrap().input_value, "1e+20");
+        let big2 = doc.get_element_by_id("big2").unwrap();
+        assert_eq!(
+            doc.as_element(big2).unwrap().step_input_value(1, false),
+            Ok(true)
+        );
+        assert_eq!(doc.as_element(big2).unwrap().input_value, "1e+20");
+
+        let tdef = doc.get_element_by_id("tdef").unwrap();
+        {
+            let el = doc.as_element_mut(tdef).unwrap();
+            assert!(el.temporal_segment_move(true));
+            assert!(el.temporal_segment_move(true));
+            assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
+            assert_eq!(el.input_value, "10:20:00");
+        }
+        let t1 = doc.get_element_by_id("t1").unwrap();
+        {
+            let el = doc.as_element_mut(t1).unwrap();
+            assert!(el.temporal_segment_move(true));
+            assert!(el.temporal_segment_move(true));
+            assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
+            assert_eq!(el.input_value, "10:20:31");
+            assert_eq!(el.temporal_segment_step(false), SegmentOutcome::ValueChanged);
+            assert_eq!(el.input_value, "10:20:30");
+        }
+        let tfrac = doc.get_element_by_id("tfrac").unwrap();
+        {
+            let el = doc.as_element_mut(tfrac).unwrap();
+            assert!(el.temporal_segment_move(true));
+            assert!(el.temporal_segment_move(true));
+            assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
+            assert_eq!(el.input_value, "10:00:01.000");
+        }
     }
 }

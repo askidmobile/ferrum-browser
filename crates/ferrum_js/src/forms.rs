@@ -207,7 +207,8 @@ pub fn value(doc: &Document, id: NodeId) -> String {
         }),
         "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
         "range" => e.range_value_string(),
-        "number" | "date" | "time" | "datetime-local" | "month" | "week" if e.bad_input => {
+        "number" => e.number_idl_value(),
+        "date" | "time" | "datetime-local" | "month" | "week" if e.bad_input => {
             String::new()
         }
         _ => e.input_value.clone(),

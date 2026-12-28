@@ -6,6 +6,7 @@
 //! `probe_misc.py` (chrome_misc.txt) and `probe_step_mismatch.py`
 //! (chrome_step_mismatch.txt).
 mod common;
+use common::{response, server};
 use ferrum_browser::app::BrowserApp;
 use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
 use std::time::{Duration, Instant};
@@ -19,15 +20,27 @@ impl Page {
     fn new(html: &str) -> Self {
         let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
         let url = format!("data:text/html;charset=utf-8,{encoded}");
+        Self::open(&url)
+    }
+
+    fn open(url: &str) -> Self {
         let window = PlatformWindow::new_headless(WindowConfig {
             width: 800,
             height: 600,
             ..Default::default()
         });
-        let app = BrowserApp::new_isolated(800, 600, Some(&url));
+        let app = BrowserApp::new_isolated(800, 600, Some(url));
         let mut page = Self { app, window };
         page.load();
         page
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..6 {
+            self.app.tick(&mut self.window);
+            self.app.render_and_present(&mut self.window);
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn load(&mut self) {
@@ -822,4 +835,185 @@ fn temporal_keyboard_segments_match_chrome_ru_locale_order() {
     p.type_char('5');
     p.type_char('3');
     assert_eq!(p.eval("JSON.stringify([w.value, w.validity.badInput])"), "[\"\",true]");
+}
+
+#[test]
+fn number_decimal_separator_follows_ui_language() {
+    let mut p = Page::new("<!doctype html><body></body>");
+    p.eval("window.n = document.createElement('input'); n.type = 'number'; document.body.appendChild(n); window.log = []; n.addEventListener('input', () => log.push(n.value)); n.focus()");
+
+    // Default UI language is English: '.' is the decimal separator, ',' is ignored.
+    p.type_char('1');
+    p.type_char(',');
+    assert_eq!(p.eval("n.value"), "1");
+    p.type_char('5');
+    assert_eq!(p.eval("n.value"), "15");
+    p.eval("n.value = ''; n.focus(); log.length = 0");
+    p.type_char('1');
+    p.type_char('.');
+    assert_eq!(p.eval("n.value"), "1");
+    assert_eq!(p.eval("log.join(',')"), "1,1");
+    p.type_char('5');
+    assert_eq!(p.eval("n.value"), "1.5");
+
+    // Russian locale: ',' is accepted and normalized to '.', '.' is ignored
+    // (Chrome 159 ru-RU probe_keyboard.txt: "1,5" -> 1.5, "1.2.3" -> 123).
+    p.app
+        .set_language(ferrum_browser::i18n::Language::Ru, &mut p.window);
+    p.eval("n.value = ''; n.focus(); log.length = 0");
+    p.type_char('1');
+    p.type_char(',');
+    assert_eq!(p.eval("n.value"), "1");
+    p.type_char('5');
+    assert_eq!(p.eval("n.value"), "1.5");
+    assert_eq!(p.eval("log.join(',')"), "1,1,1.5");
+
+    p.eval("n.value = ''; n.focus()");
+    p.type_char('1');
+    p.type_char('.');
+    assert_eq!(p.eval("n.value"), "1");
+    p.type_char('2');
+    assert_eq!(p.eval("n.value"), "12");
+}
+
+#[test]
+fn number_large_step_uses_decimal_serialization() {
+    let mut p = Page::new("<!doctype html><body></body>");
+    // Chrome 159 probe_edge.txt: stepUp on 1e20 yields "1e+20" through Blink
+    // Decimal serialization, while valueAsNumber keeps ECMAScript toString.
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('step', '1e20'); document.body.appendChild(i); i.value = '0'; i.stepUp(); return i.value; })()"),
+        "1e+20"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; document.body.appendChild(i); i.value = '1e20'; i.stepUp(); return i.value; })()"),
+        "1e+20"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; document.body.appendChild(i); i.valueAsNumber = 1e20; return i.value; })()"),
+        "100000000000000000000"
+    );
+    assert_eq!(
+        p.eval("(() => { const i = document.createElement('input'); i.type = 'number'; i.setAttribute('step', '1e308'); document.body.appendChild(i); i.value = '1e308'; i.stepUp(); return i.value; })()"),
+        "1e+308"
+    );
+}
+
+#[test]
+fn time_seconds_arrow_uses_chrome_default_and_explicit_step() {
+    let mut p = Page::new(&format!(
+        "<!doctype html><body><script>{MK}</script></body>"
+    ));
+    // Chrome 159 probe_segments.txt: default 60s step snaps the seconds field
+    // to 0; step=1 increments by one, step=0.5 formats milliseconds.
+    p.eval("window.t1 = mk('time', null, '10:20:30'); t1.focus()");
+    p.press(Key::Right, 39);
+    p.press(Key::Right, 39);
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("t1.value"), "10:20:00");
+
+    p.eval("window.t2 = mk('time', { step: '1' }, '10:20:30'); t2.focus()");
+    p.press(Key::Right, 39);
+    p.press(Key::Right, 39);
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("t2.value"), "10:20:31");
+    p.press(Key::Down, 40);
+    assert_eq!(p.eval("t2.value"), "10:20:30");
+
+    p.eval("window.t3 = mk('time', { step: '0.5' }, '10:00'); t3.focus()");
+    p.press(Key::Right, 39);
+    p.press(Key::Right, 39);
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("t3.value"), "10:00:01.000");
+}
+
+#[test]
+fn in_heap_iframe_keyboard_matches_main_document_model() {
+    let (base, srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+        <iframe id="f" style="display:block;width:420px;height:220px;border:0"
+          srcdoc="&lt;!doctype html&gt;&lt;body&gt;
+          &lt;input id=n type=number value=5&gt;
+          &lt;input id=d type=date value=2024-01-15&gt;
+          &lt;input id=t type=time value=10:20:30&gt;
+          &lt;script&gt;
+            window.log=[];
+            for (const id of ['n','d','t']) {
+              const i=document.getElementById(id);
+              i.addEventListener('input',()=>log.push(id+':i:'+i.value));
+              i.addEventListener('change',()=>log.push(id+':c:'+i.value));
+            }
+          &lt;/script&gt;&lt;/body&gt;">
+        </body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    p.settle();
+    srv.join().unwrap();
+    p.settle();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline
+        && p.eval("!!(document.getElementById('f').contentDocument && document.getElementById('f').contentDocument.getElementById('n'))")
+            != "true"
+    {
+        p.app.tick(&mut p.window);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // number: arrows change value and fire input+change through the mirror path.
+    p.eval("document.getElementById('f').contentDocument.getElementById('n').focus()");
+    p.press(Key::Up, 38);
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        "6"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.log.join(',')"),
+        "n:i:6,n:c:6"
+    );
+    p.press(Key::Down, 40);
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        "5"
+    );
+    // number typing and Backspace go through the shared char model.
+    p.eval("(() => { const n = document.getElementById('f').contentDocument.getElementById('n'); n.value = ''; n.focus(); })()");
+    p.type_text("1e3");
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        "1e3"
+    );
+    p.eval("(() => { const n = document.getElementById('f').contentDocument.getElementById('n'); n.value = ''; n.focus(); })()");
+    p.type_text("12");
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        "1"
+    );
+
+    // date: segment arrows and typing inside the in-heap iframe.
+    p.eval("document.getElementById('f').contentDocument.getElementById('d').focus()");
+    p.press(Key::Up, 38);
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('d').value"),
+        "2024-01-16"
+    );
+    p.type_char('3');
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('d').value"),
+        "2024-01-03"
+    );
+
+    // time: default step seconds field arrow (same as main document).
+    p.eval("document.getElementById('f').contentDocument.getElementById('t').focus()");
+    p.press(Key::Right, 39);
+    p.press(Key::Right, 39);
+    p.press(Key::Up, 38);
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('t').value"),
+        "10:20:00"
+    );
 }

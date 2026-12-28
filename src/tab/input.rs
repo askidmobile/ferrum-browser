@@ -36,6 +36,186 @@ fn event(js: &mut JsRuntime, id: NodeId, kind: &str, bubbles: bool) {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecialEvent {
+    None,
+    InputOnly(&'static str, Option<char>),
+    InputAndChange,
+}
+
+#[derive(Clone, Copy)]
+struct SpecialEdit {
+    event: SpecialEvent,
+    mutate: bool,
+    edited: bool,
+}
+
+impl SpecialEdit {
+    fn none() -> Self {
+        Self {
+            event: SpecialEvent::None,
+            mutate: false,
+            edited: false,
+        }
+    }
+}
+
+/// Shared keyboard model for `<input type=number>` and date/time inputs.
+/// Used by both the main document and in-heap iframe mirror paths so their
+/// value/event behavior cannot drift apart.
+fn special_key_edit(js: &mut JsRuntime, id: NodeId, key: Key) -> Option<SpecialEdit> {
+    let kind = js.doc.as_element(id)?.input_kind();
+    let is_number = matches!(kind, ferrum_html::InputKind::Number);
+    let is_temporal = matches!(kind, ferrum_html::InputKind::Temporal(_));
+    if !is_number && !is_temporal {
+        return None;
+    }
+    let relevant = if is_number {
+        matches!(key, Key::Up | Key::Down | Key::Backspace | Key::Delete)
+    } else {
+        matches!(
+            key,
+            Key::Up | Key::Down | Key::Left | Key::Right | Key::Backspace | Key::Delete
+        )
+    };
+    if !relevant {
+        return None;
+    }
+    if !js.doc.as_element(id).is_some_and(|el| el.can_edit()) {
+        return Some(SpecialEdit::none());
+    }
+    let el = js.doc.as_element_mut(id)?;
+    if is_number {
+        return Some(match key {
+            Key::Up | Key::Down => {
+                let delta = if key == Key::Up { 1 } else { -1 };
+                let changed = el.step_input_value(delta, true).unwrap_or(false);
+                SpecialEdit {
+                    event: if changed {
+                        SpecialEvent::InputAndChange
+                    } else {
+                        SpecialEvent::None
+                    },
+                    mutate: changed,
+                    edited: false,
+                }
+            }
+            Key::Backspace => {
+                let changed = el.number_backspace();
+                SpecialEdit {
+                    event: if changed {
+                        SpecialEvent::InputOnly("deleteContentBackward", None)
+                    } else {
+                        SpecialEvent::None
+                    },
+                    mutate: changed,
+                    edited: changed,
+                }
+            }
+            _ => SpecialEdit::none(),
+        });
+    }
+    Some(match key {
+        Key::Left | Key::Right => {
+            el.temporal_segment_move(key == Key::Right);
+            SpecialEdit::none()
+        }
+        Key::Up | Key::Down => match el.temporal_segment_step(key == Key::Up) {
+            ferrum_html::SegmentOutcome::ValueChanged => SpecialEdit {
+                event: SpecialEvent::InputAndChange,
+                mutate: true,
+                edited: false,
+            },
+            ferrum_html::SegmentOutcome::StateOnly => SpecialEdit {
+                event: SpecialEvent::None,
+                mutate: true,
+                edited: false,
+            },
+            ferrum_html::SegmentOutcome::Unchanged => SpecialEdit::none(),
+        },
+        Key::Backspace | Key::Delete => match el.temporal_segment_clear() {
+            ferrum_html::SegmentOutcome::ValueChanged => SpecialEdit {
+                event: SpecialEvent::InputAndChange,
+                mutate: true,
+                edited: false,
+            },
+            ferrum_html::SegmentOutcome::StateOnly => SpecialEdit {
+                event: SpecialEvent::None,
+                mutate: true,
+                edited: false,
+            },
+            ferrum_html::SegmentOutcome::Unchanged => SpecialEdit::none(),
+        },
+        _ => SpecialEdit::none(),
+    })
+}
+
+fn special_char_edit(
+    js: &mut JsRuntime,
+    id: NodeId,
+    ch: char,
+    decimal_comma: bool,
+) -> Option<SpecialEdit> {
+    let kind = js.doc.as_element(id)?.input_kind();
+    let is_number = matches!(kind, ferrum_html::InputKind::Number);
+    let is_temporal = matches!(kind, ferrum_html::InputKind::Temporal(_));
+    if !is_number && !is_temporal {
+        return None;
+    }
+    if !js.doc.as_element(id).is_some_and(|el| el.can_edit()) {
+        return Some(SpecialEdit::none());
+    }
+    let el = js.doc.as_element_mut(id)?;
+    if is_number {
+        let accepted = el.number_insert_char(ch, decimal_comma);
+        return Some(if accepted {
+            SpecialEdit {
+                event: SpecialEvent::InputOnly("insertText", Some(ch)),
+                mutate: true,
+                edited: true,
+            }
+        } else {
+            SpecialEdit::none()
+        });
+    }
+    Some(match el.temporal_segment_input(ch) {
+        ferrum_html::SegmentOutcome::ValueChanged => SpecialEdit {
+            event: SpecialEvent::InputAndChange,
+            mutate: true,
+            edited: false,
+        },
+        ferrum_html::SegmentOutcome::StateOnly => SpecialEdit {
+            event: SpecialEvent::None,
+            mutate: true,
+            edited: false,
+        },
+        ferrum_html::SegmentOutcome::Unchanged => SpecialEdit::none(),
+    })
+}
+
+fn dispatch_special_event(js: &mut JsRuntime, id: NodeId, edit: SpecialEdit) {
+    match edit.event {
+        SpecialEvent::None => {}
+        SpecialEvent::InputOnly(input_type, data) => {
+            dispatch_dom_event(
+                js,
+                Some(id),
+                DomEventInit {
+                    event_type: "input".into(),
+                    input_type: input_type.into(),
+                    data: data.map(|c| c.to_string()),
+                    bubbles: true,
+                    cancelable: false,
+                    ..Default::default()
+                },
+            );
+        }
+        SpecialEvent::InputAndChange => {
+            ferrum_js::forms::changed(js, id);
+        }
+    }
+}
+
 pub(super) fn move_focus(js: &mut JsRuntime, next: Option<NodeId>, edited: &mut Option<NodeId>) {
     if js.focused_node == next {
         return;
@@ -433,84 +613,25 @@ impl Tab {
         let Some(id) = self.interaction.focused else {
             return false;
         };
-        if let Some(kind) = self
-            .js
-            .as_ref()
-            .and_then(|js| js.doc.as_element(id))
-            .map(|el| el.input_kind())
-        {
-            match kind {
-                ferrum_html::InputKind::Number => {
-                    if let Some(js) = &mut self.js {
-                        if js
-                            .doc
-                            .as_element(id)
-                            .is_some_and(|el| !el.can_edit())
-                        {
-                            return true;
-                        }
-                        let accepted = js
-                            .doc
-                            .as_element_mut(id)
-                            .is_some_and(|el| el.number_insert_char(ch));
-                        if accepted {
-                            js.doc.mark_tree_mutated(id);
-                            self.edited_field = Some(id);
-                            let text = ch.to_string();
-                            self.frames.with_children(js, |js| {
-                                dispatch_dom_event(
-                                    js,
-                                    Some(id),
-                                    DomEventInit {
-                                        event_type: "input".into(),
-                                        input_type: "insertText".into(),
-                                        data: Some(text),
-                                        bubbles: true,
-                                        cancelable: false,
-                                        ..Default::default()
-                                    },
-                                );
-                            });
-                            self.sync_input();
-                            self.needs_repaint = true;
-                        }
-                        return true;
-                    }
-                    return false;
+        let decimal_comma = self.language.decimal_comma();
+        if let Some(js) = &mut self.js {
+            if let Some(edit) = special_char_edit(js, id, ch, decimal_comma) {
+                if edit.mutate {
+                    js.doc.mark_tree_mutated(id);
                 }
-                ferrum_html::InputKind::Temporal(_) => {
-                    if let Some(js) = &mut self.js {
-                        if js
-                            .doc
-                            .as_element(id)
-                            .is_some_and(|el| !el.can_edit())
-                        {
-                            return true;
-                        }
-                        let outcome = js.doc.as_element_mut(id).map_or(
-                            ferrum_html::SegmentOutcome::Unchanged,
-                            |el| el.temporal_segment_input(ch),
-                        );
-                        match outcome {
-                            ferrum_html::SegmentOutcome::ValueChanged => {
-                                js.doc.mark_tree_mutated(id);
-                                self.frames.with_children(js, |js| {
-                                    ferrum_js::forms::changed(js, id);
-                                });
-                                self.sync_input();
-                                self.needs_repaint = true;
-                            }
-                            ferrum_html::SegmentOutcome::StateOnly => {
-                                js.doc.mark_tree_mutated(id);
-                                self.sync_input();
-                            }
-                            ferrum_html::SegmentOutcome::Unchanged => {}
-                        }
-                        return true;
-                    }
-                    return false;
+                if edit.edited {
+                    self.edited_field = Some(id);
                 }
-                _ => {}
+                if edit.event != SpecialEvent::None {
+                    self.frames.with_children(js, |js| {
+                        dispatch_special_event(js, id, edit);
+                    });
+                    self.sync_input();
+                    self.needs_repaint = true;
+                } else if edit.mutate {
+                    self.sync_input();
+                }
+                return true;
             }
         }
         if let Some(host) = self
@@ -1032,115 +1153,34 @@ impl Tab {
                 self.needs_repaint = true;
                 return true;
             }
+            if let Some(edit) = special_key_edit(js, id, key) {
+                if edit.mutate {
+                    js.doc.mark_tree_mutated(id);
+                }
+                if edit.edited {
+                    self.edited_field = Some(id);
+                }
+                if edit.event != SpecialEvent::None {
+                    self.frames.with_children(js, |js| {
+                        dispatch_special_event(js, id, edit);
+                    });
+                    self.sync_input();
+                    if edit.event == SpecialEvent::InputAndChange {
+                        self.bump_paint_epoch();
+                    }
+                    self.needs_repaint = true;
+                } else if edit.mutate {
+                    self.sync_input();
+                    self.needs_repaint = true;
+                }
+                return true;
+            }
             if let Some(el) = js.doc.as_element_mut(id) {
             if key == Key::Escape {
                 self.frames.with_children(js, |js| {
                     move_focus(js, None, &mut self.edited_field);
                 });
                 self.sync_input();
-                return true;
-            }
-            if matches!(el.input_kind(), ferrum_html::InputKind::Number)
-                && matches!(key, Key::Up | Key::Down | Key::Backspace | Key::Delete)
-            {
-                if !el.can_edit() {
-                    return true;
-                }
-                match key {
-                    Key::Up | Key::Down => {
-                        let delta = if key == Key::Up { 1 } else { -1 };
-                        let changed = el.step_input_value(delta, true).unwrap_or(false);
-                        if changed {
-                            js.doc.mark_tree_mutated(id);
-                            self.frames.with_children(js, |js| {
-                                ferrum_js::forms::changed(js, id);
-                            });
-                            self.sync_input();
-                            self.bump_paint_epoch();
-                            self.needs_repaint = true;
-                        }
-                    }
-                    Key::Backspace => {
-                        if el.number_backspace() {
-                            js.doc.mark_tree_mutated(id);
-                            self.edited_field = Some(id);
-                            self.frames.with_children(js, |js| {
-                                dispatch_dom_event(
-                                    js,
-                                    Some(id),
-                                    DomEventInit {
-                                        event_type: "input".into(),
-                                        input_type: "deleteContentBackward".into(),
-                                        bubbles: true,
-                                        cancelable: false,
-                                        ..Default::default()
-                                    },
-                                );
-                            });
-                            self.sync_input();
-                            self.needs_repaint = true;
-                        }
-                    }
-                    _ => {}
-                }
-                return true;
-            }
-            if matches!(
-                el.input_kind(),
-                ferrum_html::InputKind::Temporal(_)
-            ) && matches!(
-                key,
-                Key::Up | Key::Down | Key::Left | Key::Right | Key::Backspace | Key::Delete
-            ) {
-                if !el.can_edit() {
-                    return true;
-                }
-                match key {
-                    Key::Left | Key::Right => {
-                        el.temporal_segment_move(key == Key::Right);
-                    }
-                    Key::Up | Key::Down => {
-                        let outcome = el.temporal_segment_step(key == Key::Up);
-                        match outcome {
-                            ferrum_html::SegmentOutcome::ValueChanged => {
-                                js.doc.mark_tree_mutated(id);
-                                self.frames.with_children(js, |js| {
-                                    ferrum_js::forms::changed(js, id);
-                                });
-                                self.sync_input();
-                                self.bump_paint_epoch();
-                                self.needs_repaint = true;
-                            }
-                            ferrum_html::SegmentOutcome::StateOnly => {
-                                js.doc.mark_tree_mutated(id);
-                                self.sync_input();
-                                self.needs_repaint = true;
-                            }
-                            ferrum_html::SegmentOutcome::Unchanged => {}
-                        }
-                    }
-                    Key::Backspace | Key::Delete => {
-                        let outcome = el.temporal_segment_clear();
-                        match outcome {
-                            ferrum_html::SegmentOutcome::ValueChanged => {
-                                js.doc.mark_tree_mutated(id);
-                                self.frames.with_children(js, |js| {
-                                    ferrum_js::forms::changed(js, id);
-                                });
-                                self.sync_input();
-                                self.bump_paint_epoch();
-                                self.needs_repaint = true;
-                            }
-                            ferrum_html::SegmentOutcome::StateOnly => {
-                                js.doc.mark_tree_mutated(id);
-                                self.sync_input();
-                                self.needs_repaint = true;
-                            }
-                            ferrum_html::SegmentOutcome::Unchanged => {}
-                        }
-                    }
-                    _ => {}
-                }
                 return true;
             }
             if el.is_text_control() {
@@ -1655,6 +1695,12 @@ impl Tab {
             }
             let was_empty = el.input_value.is_empty();
             el.replace_range(range, &text);
+            if matches!(
+                el.input_kind(),
+                ferrum_html::InputKind::Number | ferrum_html::InputKind::Temporal(_)
+            ) {
+                el.sanitize_after_paste();
+            }
             let placeholder_toggled =
                 was_empty != el.input_value.is_empty() && el.get_attr("placeholder").is_some();
             el.user_edited = true;
@@ -1696,13 +1742,33 @@ impl Tab {
         if std::mem::take(&mut self.suppress_char) || ch.is_control() {
             return false;
         }
-        let focused = self
-            .js
-            .as_ref()
-            .and_then(|js| Self::mirror_focused_node(js, realm));
-        let Some(id) = focused else {
+        let decimal_comma = self.language.decimal_comma();
+        let Some(js) = &mut self.js else {
             return false;
         };
+        let Some(id) = Self::mirror_focused_node(js, realm) else {
+            return false;
+        };
+        let Some(prev) = js.enter_active_realm(realm) else {
+            return false;
+        };
+        if let Some(edit) = special_char_edit(js, id, ch, decimal_comma) {
+            if edit.mutate {
+                js.doc.mark_tree_mutated(id);
+                js.doc.mark_dirty();
+            }
+            dispatch_special_event(js, id, edit);
+            js.leave_realm(prev);
+            if edit.edited {
+                self.edited_field = Some(id);
+            }
+            if edit.mutate || edit.event != SpecialEvent::None {
+                self.sync_input();
+                self.needs_repaint = true;
+            }
+            return true;
+        }
+        js.leave_realm(prev);
         self.mirror_edit(realm, id, "insertText", ch.encode_utf8(&mut [0; 4]), false)
     }
 
@@ -1806,6 +1872,25 @@ impl Tab {
                 self.needs_repaint = true;
                 return true;
             }
+        }
+        if let Some(edit) = special_key_edit(js, id, key) {
+            if edit.mutate {
+                js.doc.mark_tree_mutated(id);
+                js.doc.mark_dirty();
+            }
+            dispatch_special_event(js, id, edit);
+            js.leave_realm(prev);
+            if edit.edited {
+                self.edited_field = Some(id);
+            }
+            if edit.mutate || edit.event != SpecialEvent::None {
+                self.sync_input();
+                if edit.event == SpecialEvent::InputAndChange {
+                    self.bump_paint_epoch();
+                }
+                self.needs_repaint = true;
+            }
+            return true;
         }
         let control_info = js.doc.as_element(id).map(|el| {
             (
