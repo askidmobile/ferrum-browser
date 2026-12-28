@@ -5,6 +5,7 @@ pub use component::{Reaction, ShadowRoot, valid_custom_element_name};
 mod control;
 pub use control::RangeSpec;
 pub mod dom;
+mod foreign;
 pub mod mutation;
 pub mod entities;
 pub mod parser;
@@ -15,7 +16,7 @@ pub use dom::{
     is_void_element, CanvasSurface, CompatMode, DocNodeMeta, DocWrapperKind, DoctypeData, Document,
     ElementData, Namespace, Node, NodeId, NodeKind,
 };
-pub use parser::{parse_fragment, parse_html};
+pub use parser::{parse_fragment, parse_fragment_with_context, parse_html, FragmentContext};
 pub use xml::parse_xml_strict;
 
 #[cfg(test)]
@@ -318,6 +319,13 @@ mod tests {
             assert_eq!(doc.inner_html(id), "a &lt; b &amp; c", "{tag}");
             assert!(doc.outer_html(id).contains(">a &lt; b &amp; c</"), "{tag}");
         }
+    }
+
+    #[test]
+    fn svg_script_keeps_the_source_location_of_its_text() {
+        let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");
+        let id = doc.get_elements_by_tag_name(doc.root(), "script")[0];
+        assert_eq!(doc.script_positions.get(&id), Some(&(2, 9)));
     }
 
     #[test]

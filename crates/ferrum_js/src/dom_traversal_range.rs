@@ -1036,14 +1036,18 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         let idx = get_range_idx(rt, &this)?;
         let start = rt.ranges[idx].start_container;
         let owner = rt.doc.nodes[start.0].owner_doc;
-        let ns = rt.doc.as_element(start)
+        let context_el = rt.doc.as_element(start)
             .or_else(|| rt.doc.nodes[start.0].parent.and_then(|p| rt.doc.as_element(p)))
-            .map_or(ferrum_html::Namespace::Html, |e| e.namespace);
+            .cloned();
+        let context = match &context_el {
+            Some(el) => ferrum_html::FragmentContext::element(el),
+            None => ferrum_html::FragmentContext::new(ferrum_html::Namespace::Html),
+        };
         let Some(markup) = args.first() else {
             return Err(rt.throw_str("TypeError: createContextualFragment requires markup"));
         };
         let source = crate::trusted::html(rt,markup,"Range createContextualFragment")?;
-        let tree = ferrum_html::parse_fragment(&source, ns);
+        let tree = ferrum_html::parse_fragment_with_context(&source, context);
         let fragment = rt.doc.create_fragment();
         for child in tree.children(tree.root()) {
             let node = rt.doc.import_subtree(&tree, child);

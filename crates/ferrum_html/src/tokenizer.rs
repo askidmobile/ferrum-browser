@@ -3,6 +3,11 @@
 
 use crate::dom::Namespace;
 use crate::entities::decode_entities;
+use crate::foreign::{
+    html_start_tag_namespace, integration_point, is_leaf_element, start_tag_rule, IntegrationPoint,
+    StartTagRule, MAX_DOM_DEPTH,
+};
+use crate::parser::FragmentContext;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HtmlToken {
@@ -29,66 +34,30 @@ fn comment_data(raw: &str) -> String {
     }
 }
 
-/// HTML start tags that leave foreign content ("in foreign content" rules).
-fn breaks_out_of_foreign(name: &str, attrs: &[(String, String)]) -> bool {
-    matches!(
-        name,
-        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl"
-            | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr"
-            | "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre"
-            | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" | "table"
-            | "tt" | "u" | "ul" | "var"
-    ) || (name == "font"
-        && attrs.iter().any(|(key, _)| {
-            ["color", "face", "size"]
-                .iter()
-                .any(|flag| key.eq_ignore_ascii_case(flag))
-        }))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ForeignNs {
-    Svg,
-    Math,
-    /// An HTML element inside an integration point.
-    Html,
-}
-
 /// Open elements of the current `<svg>`/`<math>` subtree, innermost last.
-/// `html_children` marks an HTML integration point or a MathML text
-/// integration point, whose children follow the HTML rules.
+/// HTML elements below an integration point are tracked as well; ordinary
+/// HTML content keeps the stack empty.
 struct OpenForeign {
     name: String,
-    ns: ForeignNs,
-    html_children: bool,
+    ns: Namespace,
+    integration: IntegrationPoint,
 }
 
-fn is_integration_point(ns: ForeignNs, name: &str, attrs: &[(String, String)]) -> bool {
-    match ns {
-        ForeignNs::Svg => matches!(name, "foreignobject" | "desc" | "title"),
-        ForeignNs::Math => {
-            matches!(name, "mi" | "mo" | "mn" | "ms" | "mtext")
-                || (name == "annotation-xml"
-                    && attrs.iter().any(|(key, value)| {
-                        key.eq_ignore_ascii_case("encoding")
-                            && (value.eq_ignore_ascii_case("text/html")
-                                || value.eq_ignore_ascii_case("application/xhtml+xml"))
-                    }))
-        }
-        ForeignNs::Html => false,
+fn current_start_tag_rule(
+    stack: &[OpenForeign],
+    name: &str,
+    attrs: &[(String, String)],
+) -> StartTagRule {
+    match stack.last() {
+        Some(top) => start_tag_rule(top.ns, top.integration, name, attrs),
+        None => StartTagRule::Html,
     }
 }
 
 /// True when the adjusted current node is outside the HTML namespace: a
 /// `<![CDATA[` section is allowed only there.
 fn in_foreign_context(stack: &[OpenForeign]) -> bool {
-    stack.last().is_some_and(|top| top.ns != ForeignNs::Html)
-}
-
-/// True inside foreign content proper, where `script`/`style`/`title` are
-/// ordinary foreign elements and do not switch the tokenizer to raw text.
-fn in_raw_text_exempt_context(stack: &[OpenForeign]) -> bool {
-    stack.last().is_some_and(|top| top.ns != ForeignNs::Html && !top.html_children)
+    stack.last().is_some_and(|top| top.ns != Namespace::Html)
 }
 
 fn open_start_tag(
@@ -97,48 +66,37 @@ fn open_start_tag(
     attrs: &[(String, String)],
     self_closing: bool,
 ) {
-    if matches!(name, "svg" | "math") {
-        if !self_closing {
-            stack.push(OpenForeign {
-                name: name.to_owned(),
-                ns: if name == "svg" { ForeignNs::Svg } else { ForeignNs::Math },
-                html_children: false,
-            });
-        }
-        return;
-    }
-    let Some(top) = stack.last() else {
-        // HTML content: nothing to track.
-        return;
-    };
-    if top.ns == ForeignNs::Html || top.html_children {
-        // Children of an integration point follow the HTML rules.
-        if !crate::dom::is_void_element(name) {
-            stack.push(OpenForeign {
-                name: name.to_owned(),
-                ns: ForeignNs::Html,
-                html_children: false,
-            });
-        }
-        return;
-    }
-    if breaks_out_of_foreign(name, attrs) {
-        // Pops foreign elements back to the nearest integration point.
-        while let Some(top) = stack.last()
-            && top.ns != ForeignNs::Html
-            && !top.html_children
-        {
+    let mut rule = current_start_tag_rule(stack, name, attrs);
+    if rule == StartTagRule::Breakout {
+        while stack.last().is_some_and(|top| {
+            top.ns != Namespace::Html && top.integration == IntegrationPoint::None
+        }) {
             stack.pop();
         }
+        rule = StartTagRule::Html;
+    }
+    let ns = match rule {
+        StartTagRule::Html => html_start_tag_namespace(name),
+        StartTagRule::Foreign => match stack.last() {
+            Some(top) => top.ns,
+            None => return,
+        },
+        StartTagRule::Breakout => unreachable!(),
+    };
+    let was_empty = stack.is_empty();
+    if rule == StartTagRule::Html && was_empty && ns == Namespace::Html {
+        // Ordinary HTML content is not tracked; only foreign subtrees and
+        // HTML children of integration points need a stack.
         return;
     }
-    if !self_closing {
-        stack.push(OpenForeign {
-            name: name.to_owned(),
-            ns: top.ns,
-            html_children: is_integration_point(top.ns, name, attrs),
-        });
+    if is_leaf_element(ns, name, self_closing) || stack.len() >= MAX_DOM_DEPTH {
+        return;
     }
+    stack.push(OpenForeign {
+        name: name.to_owned(),
+        ns,
+        integration: integration_point(ns, name, attrs),
+    });
 }
 
 fn close_end_tag(stack: &mut Vec<OpenForeign>, name: &str) {
@@ -255,6 +213,14 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
 pub(crate) fn tokenize_with_script_offsets(
     input: &str,
     context_ns: Namespace,
+    script: impl FnMut(usize, usize),
+) -> (Vec<HtmlToken>, Option<usize>) {
+    tokenize_with_context(input, FragmentContext::new(context_ns), script)
+}
+
+pub(crate) fn tokenize_with_context(
+    input: &str,
+    context: FragmentContext<'_>,
     mut script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
     let mut tokens = Vec::new();
@@ -262,12 +228,12 @@ pub(crate) fn tokenize_with_script_offsets(
     let mut i = 0usize;
     let mut raw_text_end_tag: Option<(usize, String)> = None;
     let mut foreign = Vec::new();
-    if context_ns == Namespace::Svg {
+    if context.namespace != Namespace::Html {
         // The fragment's context node has no matching tag in the input.
         foreign.push(OpenForeign {
             name: String::new(),
-            ns: ForeignNs::Svg,
-            html_children: false,
+            ns: context.namespace,
+            integration: integration_point(context.namespace, context.tag_name, context.attrs),
         });
     }
 
@@ -417,13 +383,13 @@ pub(crate) fn tokenize_with_script_offsets(
             i = after;
             // In HTML, a trailing slash does not close non-void elements.
             let enters_raw = (raw_text_element(&name) || matches!(name.as_str(), "textarea" | "title"))
-                && !in_raw_text_exempt_context(&foreign);
+                && current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign;
             open_start_tag(&mut foreign, &name, &attrs, self_closing);
             if enters_raw {
                 raw_text_end_tag = Some((tokens.len(), name.clone()));
-                if name == "script" {
-                    script(tokens.len(), i);
-                }
+            }
+            if name == "script" {
+                script(tokens.len(), i);
             }
             tokens.push(HtmlToken::StartTag {
                 name,

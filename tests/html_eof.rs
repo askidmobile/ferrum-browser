@@ -148,6 +148,56 @@ fn child_document_only_executes_the_complete_script() {
 }
 
 #[test]
+fn mathml_script_is_inert_even_when_cdata_looks_like_javascript() {
+    for tail in ["", "</script></math>"] {
+        let mut p = Page::new(&format!(
+            "<!doctype html><body><math><script><![CDATA[window.x=1]]>{tail}"
+        ));
+        assert_eq!(
+            p.eval("String(window.x) + '|' + document.querySelector('script').namespaceURI"),
+            "undefined|http://www.w3.org/1998/Math/MathML",
+            "{tail}"
+        );
+    }
+}
+
+#[test]
+fn html_breakout_does_not_close_and_execute_an_svg_script() {
+    let mut p = Page::new("<!doctype html><body><svg><script>window.x=1;<b></b></script>");
+    assert_eq!(
+        p.eval("String(window.x) + '|' + document.body.innerHTML"),
+        "undefined|<svg><script>window.x=1;</script></svg><b></b>"
+    );
+}
+
+#[test]
+fn integration_points_switch_children_to_html() {
+    for html in [
+        "<svg><foreignObject><script>window.x=1;</script></foreignObject></svg>",
+        "<math><mtext><script>window.x=1;</script></mtext></math>",
+    ] {
+        let mut p = Page::new(&format!("<!doctype html><body>{html}"));
+        assert_eq!(
+            p.eval("String(window.x) + '|' + document.querySelector('script').namespaceURI"),
+            "1|http://www.w3.org/1999/xhtml",
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn foreign_fragment_context_is_not_just_a_namespace() {
+    for tag in ["foreignObject", "title", "desc"] {
+        let mut p = Page::new(&format!("<!doctype html><svg><{tag} id=a></{tag}></svg>"));
+        assert_eq!(
+            p.eval("const a=document.getElementById('a'); a.innerHTML='<textarea><b>x</b></textarea>'; a.textContent + '|' + a.firstChild.namespaceURI"),
+            "<b>x</b>|http://www.w3.org/1999/xhtml",
+            "{tag}"
+        );
+    }
+}
+
+#[test]
 fn document_truncated_inside_a_tag_has_no_trace_of_it() {
     // Chrome 159 (truncated_probe.py): a document that ends inside a tag
     // keeps the markup before it and nothing of the cut tag.

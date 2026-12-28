@@ -1,8 +1,12 @@
 //! Error-tolerant HTML5 Tree Builder supporting implicit `<html>`/`<head>`/`<body>`,
 //! optional auto-closing tags, void elements, `<svg>` foreign content, and fragment parsing.
 
-use crate::dom::{is_void_element, Document, Namespace, NodeId, NodeKind};
-use crate::tokenizer::{tokenize_with_script_offsets, HtmlToken};
+use crate::dom::{is_void_element, Document, ElementData, Namespace, NodeId, NodeKind};
+use crate::foreign::{
+    element_integration, html_start_tag_namespace, integration_point, is_leaf_element,
+    start_tag_rule, IntegrationPoint, StartTagRule, MAX_DOM_DEPTH,
+};
+use crate::tokenizer::{tokenize_with_context, tokenize_with_script_offsets, HtmlToken};
 
 const P_CLOSERS: &[&str] = &[
     "address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset",
@@ -10,9 +14,35 @@ const P_CLOSERS: &[&str] = &[
     "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul",
 ];
 
-const MAX_DOM_DEPTH: usize = 512;
-
 const HEAD_ONLY_TAGS: &[&str] = &["base", "link", "meta", "title"];
+
+/// Context element for HTML fragment parsing. The namespace alone cannot tell
+/// an integration point apart from a plain foreign element, so the tag and
+/// attributes travel with it.
+#[derive(Clone, Copy)]
+pub struct FragmentContext<'a> {
+    pub namespace: Namespace,
+    pub tag_name: &'a str,
+    pub attrs: &'a [(String, String)],
+}
+
+impl<'a> FragmentContext<'a> {
+    pub fn new(namespace: Namespace) -> Self {
+        Self {
+            namespace,
+            tag_name: "",
+            attrs: &[],
+        }
+    }
+
+    pub fn element(el: &'a ElementData) -> Self {
+        Self {
+            namespace: el.namespace,
+            tag_name: &el.tag_name,
+            attrs: &el.attributes,
+        }
+    }
+}
 
 pub fn parse_html(source: &str) -> Document {
     let mut doc=parse_inert_html(source);
@@ -139,21 +169,26 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     continue;
                 }
 
-                let current_ns = current_namespace(doc, &open_stack, Namespace::Html);
-
-                // "in body": a `frame` start tag outside a frameset is an
-                // ignored parse error (Chrome 159: `<body><frame>x</frame>y`
-                // gives `xy`).
-                if name == "frame"
-                    && current_ns == Namespace::Html
-                    && !open_stack.iter().rev().any(|&id| {
-                        doc.as_element(id).is_some_and(|e| e.tag_name == "frameset")
-                    })
-                {
-                    continue;
+                let (current_ns, current_integration) = current_adjusted(doc, &open_stack, None);
+                let mut rule =
+                    start_tag_rule(current_ns, current_integration, &name, &attrs);
+                if rule == StartTagRule::Breakout {
+                    pop_foreign_boundary(doc, &mut open_stack, 1);
+                    rule = StartTagRule::Html;
                 }
 
-                if current_ns == Namespace::Html {
+                if rule == StartTagRule::Html {
+                    // "in body": a `frame` start tag outside a frameset is an
+                    // ignored parse error (Chrome 159: `<body><frame>x</frame>y`
+                    // gives `xy`).
+                    if name == "frame"
+                        && !open_stack.iter().rev().any(|&id| {
+                            doc.as_element(id).is_some_and(|e| e.tag_name == "frameset")
+                        })
+                    {
+                        continue;
+                    }
+
                     if !in_template && in_head {
                         let allowed_in_head = HEAD_ONLY_TAGS.contains(&name.as_str())
                             || matches!(name.as_str(), "style" | "script" | "noscript" | "noframes" | "template");
@@ -190,10 +225,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     apply_auto_close_rules(doc, &mut open_stack, &name);
                 }
 
-                let elem_ns = if name == "svg" || current_ns == Namespace::Svg {
-                    Namespace::Svg
+                let elem_ns = if rule == StartTagRule::Html {
+                    html_start_tag_namespace(&name)
                 } else {
-                    Namespace::Html
+                    current_ns
                 };
 
                 let parent = *open_stack.last().unwrap_or(&body_id);
@@ -214,11 +249,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     textareas.push(el_id);
                 }
 
-                let is_leaf = if elem_ns == Namespace::Html {
-                    is_void_element(&name) || (self_closing && name == "svg")
-                } else {
-                    self_closing
-                };
+                let is_leaf = is_leaf_element(elem_ns, &name, self_closing);
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el_id);
                 }
@@ -240,15 +271,15 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     }
                     continue;
                 }
+                let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
                 if name == "script"
-                    && let Some(&current) = open_stack.last()
-                    && let Some(el) = doc.as_element_mut(current)
+                    && let Some(matched) = closed
+                    && let Some(el) = doc.as_element_mut(matched)
                     && el.namespace == Namespace::Svg
                     && el.tag_name == "script"
                 {
                     el.raw_text_unterminated = false;
                 }
-                close_matching_tag(doc, &mut open_stack, &name, 1);
             }
         }
     }
@@ -264,10 +295,16 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     }
 }
 
-/// Parses an HTML/SVG fragment (used by `element.innerHTML = "..."`).
+/// Parses an HTML/SVG/MathML fragment with a namespace-only context.
 pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
+    parse_fragment_with_context(source, FragmentContext::new(context_ns))
+}
+
+/// Parses a fragment with the full context element, so HTML integration
+/// points behave the same as during document parsing.
+pub fn parse_fragment_with_context(source: &str, context: FragmentContext<'_>) -> Document {
     let mut doc = Document::new();
-    for child in fragment_roots(&mut doc, source, context_ns) {
+    for child in fragment_roots(&mut doc, source, context) {
         doc.append_from_parser(doc.root(), child);
     }
     // Callers adopt these roots into another document, which re-queues their
@@ -283,9 +320,9 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
 pub(crate) fn fragment_roots(
     doc: &mut Document,
     source: &str,
-    context_ns: Namespace,
+    context: FragmentContext<'_>,
 ) -> Vec<NodeId> {
-    let (tokens, _) = tokenize_with_script_offsets(source, context_ns, |_, _| {});
+    let (tokens, _) = tokenize_with_context(source, context, |_, _| {});
     let mut roots = Vec::new();
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
     let mut append = |doc: &mut Document, parent, child| {
@@ -314,30 +351,31 @@ pub(crate) fn fragment_roots(
                 attrs,
                 self_closing,
             } => {
-                let current_ns = current_namespace(doc, &open_stack, context_ns);
-                if current_ns == Namespace::Html {
-                    apply_auto_close_rules(doc, &mut open_stack, &name);
+                let (adjusted_ns, adjusted_integration) =
+                    current_adjusted(doc, &open_stack, Some(context));
+                let mut rule =
+                    start_tag_rule(adjusted_ns, adjusted_integration, &name, &attrs);
+                if rule == StartTagRule::Breakout {
+                    pop_foreign_boundary(doc, &mut open_stack, 1);
+                    rule = StartTagRule::Html;
                 }
-                let elem_ns = if name == "svg" || current_ns == Namespace::Svg {
-                    Namespace::Svg
+                let elem_ns = if rule == StartTagRule::Html {
+                    apply_auto_close_rules(doc, &mut open_stack, &name);
+                    html_start_tag_namespace(&name)
                 } else {
-                    Namespace::Html
+                    adjusted_ns
                 };
                 let parent = *open_stack.last().unwrap();
                 let el = doc.parsed_element(&name, elem_ns, attrs);
                 append(doc, parent, el);
 
-                let is_leaf = if elem_ns == Namespace::Html {
-                    is_void_element(&name)
-                } else {
-                    self_closing
-                };
+                let is_leaf = is_leaf_element(elem_ns, &name, self_closing);
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el);
                 }
             }
             HtmlToken::EndTag(name) => {
-                close_matching_tag(doc, &mut open_stack, &name, 1);
+                let _ = close_matching_tag(doc, &mut open_stack, &name, 1);
             }
         }
     }
@@ -345,13 +383,33 @@ pub(crate) fn fragment_roots(
     roots
 }
 
-fn current_namespace(doc: &Document, stack: &[NodeId], default_ns: Namespace) -> Namespace {
-    for &id in stack.iter().rev() {
-        if let Some(el) = doc.as_element(id) {
-            return el.namespace;
-        }
+fn current_adjusted(
+    doc: &Document,
+    stack: &[NodeId],
+    context: Option<FragmentContext<'_>>,
+) -> (Namespace, IntegrationPoint) {
+    if let Some(el) = stack.last().and_then(|&id| doc.as_element(id)) {
+        return (el.namespace, element_integration(el));
     }
-    default_ns
+    if let Some(ctx) = context {
+        return (
+            ctx.namespace,
+            integration_point(ctx.namespace, ctx.tag_name, ctx.attrs),
+        );
+    }
+    (Namespace::Html, IntegrationPoint::None)
+}
+
+fn pop_foreign_boundary(doc: &Document, stack: &mut Vec<NodeId>, min_depth: usize) {
+    while stack.len() > min_depth {
+        let Some(el) = doc.as_element(stack[stack.len() - 1]) else {
+            break;
+        };
+        if el.namespace == Namespace::Html || element_integration(el) != IntegrationPoint::None {
+            break;
+        }
+        stack.pop();
+    }
 }
 
 fn copy_missing_attrs(doc: &mut Document, target: NodeId, attrs: Vec<(String, String)>) {
@@ -374,12 +432,18 @@ fn pop_to_node(stack: &mut Vec<NodeId>, target: NodeId) {
     }
 }
 
-fn close_matching_tag(doc: &Document, stack: &mut Vec<NodeId>, tag: &str, min_depth: usize) {
+fn close_matching_tag(
+    doc: &Document,
+    stack: &mut Vec<NodeId>,
+    tag: &str,
+    min_depth: usize,
+) -> Option<NodeId> {
     for idx in (min_depth..stack.len()).rev() {
         if let Some(el) = doc.as_element(stack[idx]) {
             if el.tag_name == tag {
+                let matched = stack[idx];
                 stack.truncate(idx);
-                return;
+                return Some(matched);
             }
             // Don't cross table / html boundaries accidentally
             if matches!(el.tag_name.as_str(), "template" | "table" | "body" | "html") && tag != "template" {
@@ -387,6 +451,7 @@ fn close_matching_tag(doc: &Document, stack: &mut Vec<NodeId>, tag: &str, min_de
             }
         }
     }
+    None
 }
 
 fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: &str) {
