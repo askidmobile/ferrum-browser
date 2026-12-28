@@ -5,6 +5,7 @@ pub use component::{Reaction, ShadowRoot, valid_custom_element_name};
 mod control;
 pub use control::RangeSpec;
 pub mod dom;
+mod foreign;
 pub mod mutation;
 pub mod entities;
 pub mod parser;
@@ -15,7 +16,7 @@ pub use dom::{
     is_void_element, CanvasSurface, DocNodeMeta, DocWrapperKind, DoctypeData, Document,
     ElementData, Namespace, Node, NodeId, NodeKind,
 };
-pub use parser::{parse_fragment, parse_html};
+pub use parser::{parse_fragment, parse_fragment_with_context, parse_html, FragmentContext};
 pub use xml::parse_xml_strict;
 
 #[cfg(test)]

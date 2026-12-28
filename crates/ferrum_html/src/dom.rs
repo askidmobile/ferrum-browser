@@ -293,6 +293,7 @@ impl<'a> IntoIterator for &'a NodeArena {
 pub enum Namespace {
     Html,
     Svg,
+    MathMl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,6 +494,7 @@ impl ElementData {
         let ns_uri = match namespace {
             Namespace::Html => Some(Cow::Borrowed(HTML_NAMESPACE_URI)),
             Namespace::Svg => Some(Cow::Borrowed(SVG_NAMESPACE_URI)),
+            Namespace::MathMl => Some(Cow::Borrowed(MATHML_NAMESPACE_URI)),
         };
         let canon_tag = if namespace == Namespace::Svg {
             canonical_svg_tag(tag_name)
@@ -500,7 +502,7 @@ impl ElementData {
             std::borrow::Cow::Borrowed(tag_name)
         };
         let mut attr_ns = Vec::new();
-        if namespace == Namespace::Html {
+        if namespace == Namespace::Html || namespace == Namespace::MathMl {
             for (k, _) in &mut attributes {
                 k.make_ascii_lowercase();
             }
@@ -1843,7 +1845,9 @@ impl Document {
         qualified_name: &str,
         attrs: Vec<(String, String)>,
     ) -> NodeId {
-        let ns = if ns_uri.is_some_and(|u| u.contains("svg")) {
+        let ns = if ns_uri.is_some_and(|u| u == MATHML_NAMESPACE_URI) {
+            Namespace::MathMl
+        } else if ns_uri.is_some_and(|u| u.contains("svg")) {
             Namespace::Svg
         } else {
             Namespace::Html
@@ -1858,7 +1862,9 @@ impl Document {
         local_name: &str,
         attrs: Vec<(String, String)>,
     ) -> NodeId {
-        let ns = if ns_uri.is_some_and(|u| u.contains("svg")) {
+        let ns = if ns_uri.is_some_and(|u| u == MATHML_NAMESPACE_URI) {
+            Namespace::MathMl
+        } else if ns_uri.is_some_and(|u| u.contains("svg")) {
             Namespace::Svg
         } else {
             Namespace::Html
@@ -3110,13 +3116,14 @@ impl Document {
                 return;
             }
         }
-        let ns = self
-            .as_element(node)
-            .map(|e| e.namespace)
-            .unwrap_or(Namespace::Html);
+        let context_el = self.as_element(node).cloned();
+        let context = match &context_el {
+            Some(el) => crate::parser::FragmentContext::element(el),
+            None => crate::parser::FragmentContext::new(Namespace::Html),
+        };
         self.mutations.begin_children(node);
         self.clear_children(node);
-        for child in crate::parser::fragment_roots(self, html, ns) {
+        for child in crate::parser::fragment_roots(self, html, context) {
             self.append_child(node, child);
         }
         self.end_children(node);
