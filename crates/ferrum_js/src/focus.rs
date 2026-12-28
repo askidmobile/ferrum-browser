@@ -175,9 +175,11 @@ impl<'a> FocusCtx<'a> {
         })
     }
 
-    /// True when the element takes part in the flat tree and its computed
-    /// style (when available) is neither `display: none` nor
-    /// `visibility: hidden`. Missing style entries are treated as rendered
+    /// True when the element takes part in the flat tree and is rendered:
+    /// neither it nor any flat-tree ancestor is `display: none`, and its own
+    /// computed `visibility` is not `hidden`. `visibility` is inherited, so a
+    /// hidden ancestor is overridable by the target (`visibility: visible`),
+    /// unlike `display: none`. Missing style entries are treated as rendered
     /// so programmatic focus before the first layout still works.
     fn is_rendered(&self, id: NodeId) -> bool {
         if !self.doc.is_in_flat_tree(id) {
@@ -195,7 +197,9 @@ impl<'a> FocusCtx<'a> {
                 break;
             }
             if let Some(style) = rt.view.styles.get(&node) {
-                if style.display == ferrum_css::Display::None || style.visibility_hidden {
+                if style.display == ferrum_css::Display::None
+                    || (node == id && style.visibility_hidden)
+                {
                     return false;
                 }
                 if node == id

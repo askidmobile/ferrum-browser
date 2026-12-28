@@ -7762,12 +7762,10 @@ pub fn set_dom_node_prop(
         return result;
     }
     if key == "tabIndex" && rt.doc.as_element(nid).is_some() {
+        // Web IDL `long`: ToNumber (errors propagate), then the ECMAScript
+        // modulo-2^32 conversion, so `el.tabIndex = 4294967295` stores `-1`.
         let number = rt.number_checked(&val)?;
-        let long = if number.is_finite() {
-            number.trunc().clamp(-2147483648.0, 2147483647.0) as i32
-        } else {
-            0
-        };
+        let long = JsVal::Number(number).to_i32();
         rt.doc.set_attribute(nid, "tabindex", &long.to_string());
         rt.dom_mutated = true;
         return Ok(true);

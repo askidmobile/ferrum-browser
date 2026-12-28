@@ -307,6 +307,9 @@ impl FocusNav {
         None
     }
 
+    /// Next stop after a node that is in a scope but is not a stop itself
+    /// (for example `tabindex="-1"`). When nothing follows it anywhere, the
+    /// search wraps to the first stop, like navigation from a regular stop.
     fn forward_from_order(&self, scope: usize, order: usize) -> Option<NodeId> {
         let mut scope = scope;
         let mut anchor = order;
@@ -315,7 +318,9 @@ impl FocusNav {
                 return Some(node);
             }
             let current = self.scopes.get(scope)?;
-            let parent = current.parent?;
+            let Some(parent) = current.parent else {
+                return self.first_stop_in_scope(self.root, 0);
+            };
             anchor = current.owner_order;
             scope = parent;
         }
@@ -329,7 +334,9 @@ impl FocusNav {
                 return Some(node);
             }
             let current = self.scopes.get(scope)?;
-            let parent = current.parent?;
+            let Some(parent) = current.parent else {
+                return self.last_stop_in_scope(self.root, 0);
+            };
             anchor = current.owner_order;
             scope = parent;
         }

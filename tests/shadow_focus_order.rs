@@ -664,3 +664,99 @@ fn tabindex_parsing_and_idl_getter_follow_html_integer_rules() {
     q.tab(false);
     assert_eq!(active_info(&mut q), "c/-");
 }
+
+#[test]
+fn non_sequential_target_keeps_navigation_wrapping() {
+    // w1/w2 (Chrome 159): Tab from `tabindex="-1"` placed after the last stop
+    // first leaves the document for the browser UI and then reaches the first
+    // stop; Shift+Tab from such an element before the first stop behaves the
+    // same towards the last stop. Ferrum keeps focus inside the page (a
+    // regular stop at the edge wraps straight away), so the step goes to the
+    // first or last stop directly instead of stranding focus.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <button id="a0" style="display:block">a</button><button id="b0" style="display:block">b</button>
+        <div id="neg" tabindex="-1" style="display:block">n</div>
+        </body>"#,
+    );
+    p.eval("document.getElementById('neg').focus()");
+    assert_eq!(active_info(&mut p), "neg/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "a0/-", "Tab after the last stop wraps");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "b0/-");
+    let mut q = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="neg" tabindex="-1" style="display:block">n</div>
+        <button id="a0" style="display:block">a</button><button id="b0" style="display:block">b</button>
+        </body>"#,
+    );
+    q.eval("document.getElementById('neg').focus()");
+    q.tab(true);
+    assert_eq!(
+        active_info(&mut q),
+        "b0/-",
+        "Shift+Tab before the first stop wraps"
+    );
+    q.tab(true);
+    assert_eq!(active_info(&mut q), "a0/-");
+}
+
+#[test]
+fn visibility_visible_child_of_hidden_ancestor_is_focusable() {
+    // v1 (Chrome 159): `visibility` is inherited, so the input restores it,
+    // takes focus and joins Tab order; the hidden button next to it and the
+    // input under `display: none` stay unfocusable.
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="hid" style="visibility:hidden">h<button id="vb" style="display:block">vb</button><input id="vi" style="visibility:visible;display:block"></div>
+        <div id="dn" style="display:none"><input id="di" style="visibility:visible"></div>
+        <button id="a0" style="display:block">a</button>
+        </body>"#,
+    );
+    for (id, expected) in [("vi", "vi"), ("vb", "BODY"), ("di", "BODY")] {
+        p.eval("document.activeElement.blur()");
+        p.eval(&format!("document.getElementById('{id}').focus()"));
+        assert_eq!(
+            p.eval("(document.activeElement.id || document.activeElement.tagName)"),
+            expected,
+            "focus() on #{id}"
+        );
+    }
+    p.eval("document.activeElement.blur()");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "vi/-");
+    p.tab(false);
+    assert_eq!(active_info(&mut p), "a0/-");
+}
+
+#[test]
+fn tabindex_idl_setter_converts_like_webidl_long() {
+    // t1 (Chrome 159): the setter converts the value through Web IDL `long`
+    // (ToNumber, then the ECMAScript modulo-2^32 conversion) and reflects the
+    // result into the attribute as a decimal string; a throwing `valueOf`
+    // propagates its exception.
+    let mut p = Page::new("<!doctype html><body></body>");
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+                const vals = [4294967295, 2147483648, -2147483649, 2147483647, -2147483648, 4294967296, 2.7, -2.7, "3", "abc", NaN, Infinity, undefined, null, true, [5], 1e21];
+                const out = vals.map(v => {
+                    const e = document.createElement('div');
+                    document.body.appendChild(e);
+                    e.tabIndex = v;
+                    return e.getAttribute('tabindex') + ':' + e.tabIndex;
+                });
+                const e = document.createElement('div');
+                let thrown = 'no-throw';
+                try { e.tabIndex = {valueOf(){ throw new RangeError('boom'); }}; } catch (err) { thrown = err.name; }
+                return out.join(' ') + '|' + thrown;
+            })()"#
+        ),
+        concat!(
+            "-1:-1 -2147483648:-2147483648 2147483647:2147483647 2147483647:2147483647 ",
+            "-2147483648:-2147483648 0:0 2:2 -2:-2 3:3 0:0 0:0 0:0 0:0 0:0 1:1 5:5 ",
+            "-559939584:-559939584|RangeError"
+        )
+    );
+}
