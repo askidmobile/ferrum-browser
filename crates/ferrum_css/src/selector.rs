@@ -1178,8 +1178,8 @@ fn matches_pseudo(
             "option" => el.selected,
             _ => false,
         },
-        PseudoClass::Disabled => is_form_enableable(el) && el.disabled,
-        PseudoClass::Enabled => is_form_enableable(el) && !el.disabled,
+        PseudoClass::Disabled => is_form_enableable(el) && is_actually_disabled(doc, node, el),
+        PseudoClass::Enabled => is_form_enableable(el) && !is_actually_disabled(doc, node, el),
         PseudoClass::Empty => doc.children(node).into_iter().all(|c| match &doc.nodes[c.0].kind {
             NodeKind::Comment(_) => true,
             NodeKind::Text(t) => t.is_empty(),
@@ -1321,13 +1321,77 @@ fn matches_pseudo(
 }
 
 fn is_form_enableable(el: &ElementData) -> bool {
+    // Every input type is enableable, including `hidden` (Chrome 159:
+    // `<input type=hidden disabled>` matches `:disabled`).
     match el.tag_name.as_str() {
-        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" => true,
-        "input" => !el
-            .get_attr("type")
-            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" | "input" => true,
         _ => false,
     }
+}
+
+/// HTML "actually disabled" (HTML Standard §4.10.18 "Disabled elements"),
+/// matched within the element's own tree (a shadow tree does not inherit a
+/// disabled fieldset/select state from across its host; Chrome 159
+/// measurement: a light `<fieldset disabled>` does not disable a shadow-tree
+/// input, while a fieldset inside the same shadow tree does).
+fn is_actually_disabled(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    if el.disabled {
+        return true;
+    }
+    // `option` is disabled by its own/optgroup attribute or the nearest
+    // ancestor select being disabled; `optgroup` by the same nearest select.
+    let select_disabled = matches!(el.tag_name.as_str(), "option" | "optgroup")
+        && doc.ancestors(node).into_iter().any(|anc| {
+            doc.as_element(anc).is_some_and(|e| {
+                if e.tag_name == "select" {
+                    e.disabled || is_disabled_by_fieldset(doc, anc)
+                } else {
+                    false
+                }
+            })
+        });
+    if select_disabled {
+        return true;
+    }
+    if el.tag_name == "option" {
+        let optgroup_disabled = doc.ancestors(node).into_iter().find_map(|anc| {
+            let e = doc.as_element(anc)?;
+            if e.tag_name == "optgroup" {
+                Some(e.disabled)
+            } else if e.tag_name == "select" {
+                None
+            } else {
+                None
+            }
+        });
+        if optgroup_disabled == Some(true) {
+            return true;
+        }
+    }
+    is_disabled_by_fieldset(doc, node)
+}
+
+/// True when `node` is a descendant of a disabled `<fieldset>` in its own
+/// tree and not inside that fieldset's first `<legend>` child. Applies to
+/// form controls and to nested fieldsets (HTML's "disabled fieldset").
+fn is_disabled_by_fieldset(doc: &Document, node: NodeId) -> bool {
+    let ancestors = doc.ancestors(node);
+    for &ancestor in &ancestors {
+        let Some(fs) = doc.as_element(ancestor) else {
+            continue;
+        };
+        if fs.tag_name != "fieldset" || !fs.disabled {
+            continue;
+        }
+        let legend = doc.children(ancestor).into_iter().find(|&child| {
+            doc.as_element(child)
+                .is_some_and(|e| e.tag_name == "legend")
+        });
+        if !legend.is_some_and(|child| ancestors.contains(&child)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
