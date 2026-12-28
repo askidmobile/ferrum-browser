@@ -197,6 +197,11 @@ fn implicit_html_end_tags_restore_the_svg_script_context() {
         "<dt>a<dd>b</dd>",
         "<option>a<option>b</option>",
         "<table><tr><td>a<td>b</table>",
+        "<table><col><tbody><tr><td>a</table>",
+        "<table><col><caption>c</caption></table>",
+        "<table><colgroup>x<col></colgroup></table>",
+        "<table><colgroup><span display:contents><col></span><col></colgroup><tr><td>a</table>",
+        "<table><col><tr><td>a</table>",
         "<p>a<hr>",
         "<p>a</p>",
         "<div>x</div>",
@@ -230,6 +235,9 @@ fn open_html_child_keeps_the_integration_point_in_html() {
         "<ul><li>a<li>b</li>",
         "<dl><dt>a<dd>b</dd>",
         "<table><tr><td>a<td>b</td></tr>",
+        // Chrome 159 (table_in_fo_159.py): the caption closes, the table
+        // stays open and keeps the following script inside itself.
+        "<table><col><caption>c</caption>",
     ] {
         let mut p = Page::new(&format!(
             "<!doctype html><svg><foreignObject>{inner}</foreignObject><script><![CDATA[window.x=1]]></script></svg>"

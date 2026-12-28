@@ -163,6 +163,20 @@ pub(crate) struct ImpliedTable {
     pub(crate) columns: Option<usize>,
 }
 
+/// Index of the innermost open HTML element named `tag`, or None when a
+/// boundary (a foreign element, `template`, the stack sentinel) comes first.
+fn innermost<'h>(
+    min_depth: usize,
+    len: usize,
+    html: impl Fn(usize) -> Option<&'h str>,
+    tag: &str,
+) -> Option<usize> {
+    (min_depth..len)
+        .rev()
+        .take_while(|&index| html(index).is_some())
+        .find(|&index| html(index) == Some(tag))
+}
+
 /// Close the elements an HTML start tag implies and report the table parts it
 /// implies. `entry` yields the namespace and tag name of the open element at
 /// an index, innermost last. Foreign elements and `template` end every
@@ -186,18 +200,43 @@ pub(crate) fn auto_close_html<'a>(
             (ns == Namespace::Html && tag != "template").then_some(tag)
         })
     };
+    // "in column group": anything but `col` leaves the column group, so a
+    // stray element inside one never keeps it as the insertion point.
+    if !TABLE_PARTS.contains(&new_tag) && len > min_depth && html(len - 1) == Some("colgroup") {
+        len -= 1;
+    }
     if new_tag == "col" {
-        // "in table": a `col` implies its `colgroup` unless one is open.
-        if matches!(context, TableContext::Table | TableContext::ContextTable) {
-            let open = (min_depth..len)
-                .rev()
-                .find(|&index| matches!(html(index), Some("table") | Some("colgroup")));
-            implied.columns = match open {
-                Some(index) => (html(index) == Some("table")).then_some(index),
-                None => min_depth.checked_sub(1),
-            };
+        // "in table": a `col` clears the stack back to the table and implies
+        // its `colgroup`; inside a column group it is inserted as it is.
+        let in_colgroup = len > min_depth && html(len - 1) == Some("colgroup");
+        if matches!(context, TableContext::Table | TableContext::ContextTable) && !in_colgroup {
+            match innermost(min_depth, len, &html, "table") {
+                Some(index) => {
+                    len = index + 1;
+                    implied.columns = Some(index);
+                }
+                None => {
+                    // The context table of a fragment sits below min_depth.
+                    len = min_depth;
+                    implied.columns = min_depth.checked_sub(1);
+                }
+            }
         }
         return (len, implied);
+    }
+    if TABLE_PARTS.contains(&new_tag) {
+        // "in column group": any other table part closes the column group.
+        if let Some(index) = innermost(min_depth, len, &html, "colgroup") {
+            len = index;
+        }
+        // "in cell", "in row" and "in table body": a caption, a column group
+        // and a table section clear the stack back to the table and go under
+        // it (Chrome 159: `<table><tr><td>a<caption>c` closes the whole row).
+        if matches!(new_tag, "caption" | "colgroup" | "tbody" | "thead" | "tfoot")
+            && let Some(index) = innermost(min_depth, len, &html, "table")
+        {
+            return (index + 1, implied);
+        }
     }
     // No boundary on the stack: the fragment context decides what is implied.
     let bottom = (min_depth..len).all(|index| html(index).is_some());
@@ -381,13 +420,18 @@ pub(crate) fn table_context<'a>(
 /// `</foreignObject>` while any HTML child of the integration point is still
 /// open, so the walk stops at the first foreign element below HTML content.
 /// The tokenizer must stop at exactly the same boundaries as the tree builder
-/// or it may parse subsequent HTML script data as CDATA.
+/// or it may parse subsequent HTML script data as CDATA. An unrelated end
+/// tag leaves an open column group ("in column group": anything else).
 pub(crate) fn matching_end_tag<'a>(
     open: impl Iterator<Item = (usize, Namespace, &'a str)>,
     tag: &str,
 ) -> Option<usize> {
     let mut in_html = false;
+    let mut innermost = None;
     for (index, namespace, name) in open {
+        if innermost.is_none() {
+            innermost = Some((index, namespace, name));
+        }
         if namespace == Namespace::Html {
             in_html = true;
         } else if in_html {
@@ -400,7 +444,10 @@ pub(crate) fn matching_end_tag<'a>(
             break;
         }
     }
-    None
+    match innermost {
+        Some((index, Namespace::Html, "colgroup")) if tag != "colgroup" => Some(index),
+        _ => None,
+    }
 }
 
 /// HTML void elements never take children; foreign elements are leaves only

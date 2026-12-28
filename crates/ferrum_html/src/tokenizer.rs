@@ -306,6 +306,15 @@ pub(crate) fn tokenize_with_context(
             }
             let decoded = decode_entities(&input[start..i]);
             if !decoded.is_empty() {
+                // "in column group": anything but whitespace leaves it, as in
+                // the tree builders.
+                if !decoded.trim().is_empty()
+                    && foreign.last().is_some_and(|top| {
+                        top.ns == Namespace::Html && top.name.as_deref() == Some("colgroup")
+                    })
+                {
+                    foreign.pop();
+                }
                 tokens.push(HtmlToken::Text(decoded));
             }
             continue;
