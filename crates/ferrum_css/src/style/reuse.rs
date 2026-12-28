@@ -7,6 +7,7 @@ use super::{
 };
 use crate::variables::{CustomProperties, name_hash};
 use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass};
+use crate::selector::{composed_focus_chain, node_is_focus_within, node_is_focused};
 use crate::{
     ComputedStyle, Display, FloatMode, InteractionState, LengthVal, MediaViewport, Stylesheet,
 };
@@ -2579,7 +2580,7 @@ impl Elements {
         let within: HashSet<_> = interaction
             .focused
             .into_iter()
-            .flat_map(|id| std::iter::once(id).chain(doc.ancestors(id)))
+            .flat_map(|id| composed_focus_chain(doc, id))
             .collect();
         let active_chain: HashSet<_> = interaction
             .active
@@ -2615,7 +2616,7 @@ impl Elements {
                     el.disabled,
                     empty,
                     doc.fullscreen.contains(&node),
-                    interaction.focused == Some(node),
+                    node_is_focused(doc, node, interaction.focused),
                     active_chain.contains(&node),
                     interaction.hovered.contains(&node),
                     within.contains(&node),
@@ -2698,7 +2699,7 @@ impl Elements {
         let within: HashSet<_> = interaction
             .focused
             .into_iter()
-            .flat_map(|id| std::iter::once(id).chain(doc.ancestors(id)))
+            .flat_map(|id| composed_focus_chain(doc, id))
             .collect();
         let active_chain: HashSet<_> = interaction
             .active
@@ -2735,7 +2736,7 @@ impl Elements {
                     el.disabled,
                     empty,
                     doc.fullscreen.contains(&node),
-                    interaction.focused == Some(node),
+                    node_is_focused(doc, node, interaction.focused),
                     active_chain.contains(&node),
                     interaction.hovered.contains(&node),
                     within.contains(&node),
@@ -3105,28 +3106,11 @@ impl<'a> InteractionLookup<'a> {
     }
 
     fn within(&self, node: NodeId) -> bool {
-        let Some(focused) = self.interaction.focused else {
-            return false;
-        };
-        if focused == node {
-            return true;
-        }
-        // Match `PseudoClass::FocusWithin`: walk the raw parent chain without
-        // an arbitrary 512-hop cutoff (bounded by the arena like the selector).
-        let mut cur = self.doc.nodes.get(focused.0).and_then(|n| n.parent);
-        let mut steps = 0usize;
-        let limit = self.doc.nodes.len();
-        while let Some(id) = cur {
-            if id == node {
-                return true;
-            }
-            steps += 1;
-            if steps > limit {
-                return false;
-            }
-            cur = self.doc.nodes.get(id.0).and_then(|n| n.parent);
-        }
-        false
+        node_is_focus_within(self.doc, node, self.interaction.focused)
+    }
+
+    fn focused(&self, node: NodeId) -> bool {
+        node_is_focused(self.doc, node, self.interaction.focused)
     }
 
     fn active(&self, node: NodeId) -> bool {
@@ -3178,7 +3162,7 @@ fn element_state(
             el.disabled,
             is_empty_element(doc, node),
             doc.fullscreen.contains(&node),
-            lookup.interaction.focused == Some(node),
+            lookup.focused(node),
             lookup.active(node),
             lookup.interaction.hovered.contains(&node),
             lookup.within(node),
