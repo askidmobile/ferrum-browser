@@ -1542,6 +1542,57 @@ mod tests {
     }
 
     #[test]
+    fn split_raw_text_keeps_its_node_and_waits_for_a_complete_end_tag() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(&mut rt, root, "<script id=s>window.count=1</sc");
+        let script = rt.doc.get_element_by_id("s").expect("script is visible");
+        assert_eq!(rt.doc.text_content(script), "window.count=1");
+        write_markup(&mut rt, root, "ript x = '>");
+        let before = rt.eval_script("String(window.count)").unwrap();
+        assert_eq!(rt.val_to_string(&before), "undefined");
+        write_markup(&mut rt, root, "'><p id=done>ok");
+        assert_eq!(rt.doc.get_element_by_id("s"), Some(script));
+        let after = rt.eval_script("String(window.count)").unwrap();
+        assert_eq!(rt.val_to_string(&after), "1");
+        assert!(rt.doc.get_element_by_id("done").is_some());
+        close_document(&mut rt, root);
+
+        open_document(&mut rt, root);
+        write_markup(&mut rt, root, "<textarea id=t>a &am");
+        let area = rt.doc.get_element_by_id("t").expect("textarea is visible");
+        assert_eq!(rt.doc.text_content(area), "a ");
+        write_markup(&mut rt, root, "p; b</text");
+        assert_eq!(rt.doc.text_content(area), "a ");
+        write_markup(&mut rt, root, "area>");
+        assert_eq!(rt.doc.get_element_by_id("t"), Some(area));
+        assert_eq!(rt.doc.text_content(area), "a & b");
+        close_document(&mut rt, root);
+    }
+
+    #[test]
+    fn closing_a_stream_at_eof_keeps_the_script_inert() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        for (tail, text) in [
+            ("", "window.cut=1"),
+            ("</script", "window.cut=1</script"),
+            ("</script ", "window.cut=1"),
+        ] {
+            open_document(&mut rt, root);
+            write_markup(&mut rt, root, &format!("<script id=s>window.cut=1{tail}"));
+            let id = rt.doc.get_element_by_id("s").expect("script is visible");
+            assert_eq!(rt.doc.text_content(id), "window.cut=1");
+            close_document(&mut rt, root);
+            assert_eq!(rt.doc.get_element_by_id("s"), Some(id));
+            assert_eq!(rt.doc.text_content(id), text);
+            let result = rt.eval_script("String(window.cut)").unwrap();
+            assert_eq!(rt.val_to_string(&result), "undefined");
+        }
+    }
+
+    #[test]
     fn split_script_runs_once_when_closed() {
         let mut rt = runtime("");
         let root = rt.doc.root();
