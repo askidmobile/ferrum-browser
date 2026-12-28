@@ -335,7 +335,7 @@ pub struct JsRuntime {
     pub current_script: Option<NodeId>,
     pub(crate) write_cursors: HashMap<NodeId, NodeId>,
     reporting_error: bool,
-    pub open_doc_buffers: HashMap<NodeId, crate::document_write::WriteStream>,
+    pub(crate) open_doc_buffers: HashMap<NodeId, crate::document_write::WriteStream>,
     pub(crate) next_write_stream_generation: u64,
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
