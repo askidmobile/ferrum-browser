@@ -18,6 +18,7 @@ pub(crate) enum Source {
     Name(String),
     Options,
     Selected,
+    Labels,
     Controls,
     NamedControls(String),
     Links,
@@ -56,6 +57,7 @@ impl Collection {
                     | Source::Snapshot(_)
                     | Source::Name(_)
                     | Source::NamedControls(_)
+                    | Source::Labels
             )
         {
             return false;
@@ -90,6 +92,7 @@ impl Collection {
                 .collect(),
             Source::Options => forms::options(doc, root),
             Source::Selected => forms::selected(doc, root),
+            Source::Labels => forms::labels(doc, root),
             Source::Controls => collect_form_controls(doc, root),
             Source::NamedControls(name) => collect_form_controls(doc, root)
                 .into_iter()
@@ -171,7 +174,11 @@ impl Collection {
         }
         if matches!(
             self.source,
-            Source::ChildNodes | Source::Snapshot(_) | Source::Name(_) | Source::NamedControls(_)
+            Source::ChildNodes
+                | Source::Snapshot(_)
+                | Source::Name(_)
+                | Source::NamedControls(_)
+                | Source::Labels
         ) || matches!(
             key,
             "@@iterator"
@@ -272,7 +279,7 @@ pub(crate) fn create(rt: &mut JsRuntime, root: NodeId, source: Source) -> JsVal 
         Source::Controls => "HTMLFormControlsCollection",
         Source::NamedControls(_) => "RadioNodeList",
         Source::Options => "HTMLOptionsCollection",
-        Source::Name(_) | Source::Snapshot(_) | Source::ChildNodes => "NodeList",
+        Source::Name(_) | Source::Snapshot(_) | Source::ChildNodes | Source::Labels => "NodeList",
         _ => "HTMLCollection",
     };
     let collection = Collection {

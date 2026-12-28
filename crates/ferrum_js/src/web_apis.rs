@@ -3120,20 +3120,6 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             rt.doc.has_attribute_ns(nid, ns_opt.as_deref(), &local),
         ))
     });
-    // HTMLInputElement / HTMLTextAreaElement selection methods
-    rt.set_native_method(dp, "setSelectionRange", |rt, this, args| {
-        let start = args.first().map_or(0, |v| v.to_number() as usize);
-        let end = args.get(1).map_or(start, |v| v.to_number() as usize);
-        let backward = args.get(2).is_some_and(|v| rt.val_to_string(v) == "backward");
-        if let Some(nid) = unwrap_dom_node(rt, &this)
-            && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
-        {
-            el.set_selection_utf16(start, end, backward);
-            rt.doc.mark_tree_mutated(nid);
-            rt.dom_mutated = true;
-        }
-        Ok(JsVal::Undefined)
-    });
     rt.set_native_method(dp, "stepUp", |rt, this, args| {
         let n = args.first().map(|v| v.to_i32()).unwrap_or(1) as f64;
         if let Some(nid) = unwrap_dom_node(rt, &this) {
@@ -3175,46 +3161,6 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
-        }
-        Ok(JsVal::Undefined)
-    });
-    rt.set_native_method(dp, "select", |rt, this, _| {
-        if let Some(nid) = unwrap_dom_node(rt, &this)
-            && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
-        {
-            el.selection = Some((0, el.input_value.len()));
-            rt.doc.mark_tree_mutated(nid);
-            rt.dom_mutated = true;
-        }
-        Ok(JsVal::Undefined)
-    });
-    rt.set_native_method(dp, "setRangeText", |rt, this, args| {
-        let repl = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let mode = args.get(3).map(|v| rt.val_to_string(v)).unwrap_or_default();
-        if let Some(nid) = unwrap_dom_node(rt, &this)
-            && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
-        {
-            let old = el.selection_range();
-            let start = args.get(1).map_or(old.start, |v| el.utf16_to_byte(v.to_number() as usize));
-            let end = args.get(2).map_or(old.end, |v| el.utf16_to_byte(v.to_number() as usize));
-            if start > end { return Err(rt.throw_str("IndexSizeError: invalid selection")); }
-            let was_empty = el.input_value.is_empty();
-            el.replace_range(start..end, &repl);
-            if was_empty != el.input_value.is_empty() && el.get_attr("placeholder").is_some() {
-                rt.view.invalidate();
-            }
-            let after = start + repl.len();
-            let adjust = |offset, inside| {
-                if offset > end { after + (offset - end) }
-                else if offset > start { inside }
-                else { offset }
-            };
-            el.selection = Some(match mode.as_str() {
-                "select" => (start, after), "start" => (start, start), "end" => (after, after),
-                _ => (adjust(old.start, start), adjust(old.end, after)),
-            });
-            rt.doc.mark_tree_mutated(nid);
-            rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
     });
@@ -6624,6 +6570,284 @@ fn reflected_attribute(rt:&JsRuntime,nid:NodeId,key:&str)->Option<&'static str>{
     }
 }
 
+// ---------------------------------------------------------------------------
+// Selection API for HTMLInputElement / HTMLTextAreaElement.
+// Measured in Chrome 159 (target/agent-tools/chrome-compare/form-idl-debt):
+// text/search/url/tel/password and textarea support selection; all other
+// input types return null from the getters and throw InvalidStateError from
+// setSelectionRange/setRangeText/selection* setters; select() is a no-op.
+// ---------------------------------------------------------------------------
+
+fn selection_info(rt: &JsRuntime, nid: NodeId) -> Option<(bool, bool, String)> {
+    let el = rt.doc.as_element(nid)?;
+    let is_textarea = el.tag_name == "textarea";
+    if !is_textarea && el.tag_name != "input" {
+        return None;
+    }
+    let ty = if is_textarea {
+        String::new()
+    } else {
+        crate::forms::sanitize_input_type(el.get_attr("type").as_deref())
+    };
+    let supported = is_textarea
+        || matches!(
+            ty.as_str(),
+            "text" | "search" | "url" | "tel" | "password"
+        );
+    Some((is_textarea, supported, ty))
+}
+
+fn selection_interface(is_textarea: bool) -> &'static str {
+    if is_textarea {
+        "HTMLTextAreaElement"
+    } else {
+        "HTMLInputElement"
+    }
+}
+
+fn unsupported_selection_error(
+    rt: &mut JsRuntime,
+    is_textarea: bool,
+    ty: &str,
+    action: &str,
+    property: bool,
+) -> JsVal {
+    let iface = selection_interface(is_textarea);
+    let what = if property {
+        format!("Failed to set the '{action}' property")
+    } else {
+        format!("Failed to execute '{action}'")
+    };
+    rt.throw_str(format!(
+        "InvalidStateError: {what} on '{iface}': The input element's type ('{ty}') does not support selection."
+    ))
+}
+
+fn dom_selection_utf16(el: &ferrum_html::ElementData) -> (usize, usize, bool) {
+    // Chrome 159: a value that came only from the content attribute starts
+    // with the selection at 0..0 and direction "forward"; the value property
+    // setter moves it to the end (selection stays None with dirty_value).
+    if el.selection.is_none() {
+        if !el.dirty_value {
+            return (0, 0, false);
+        }
+        let len = JsString::utf16_len_str(&el.input_value);
+        return (len, len, false);
+    }
+    let (start, end) = el.selection_utf16();
+    let (anchor, caret) = el.selection_ends();
+    let backward = anchor > caret || (anchor == caret && el.selection_backward);
+    (start, end, backward)
+}
+
+fn apply_selection(
+    el: &mut ferrum_html::ElementData,
+    start: usize,
+    end: usize,
+    backward: bool,
+) {
+    el.set_selection_utf16(start, end, backward);
+    el.selection_backward = backward;
+}
+
+pub(crate) fn selection_set_range(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let Some(nid) = unwrap_dom_node(rt, &this) else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    let Some((is_textarea, supported, ty)) = selection_info(rt, nid) else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    let iface = selection_interface(is_textarea);
+    if args.len() < 2 {
+        return Err(rt.throw_str(format!(
+            "TypeError: Failed to execute 'setSelectionRange' on '{iface}': 2 arguments required, but only {} present.",
+            args.len()
+        )));
+    }
+    if !supported {
+        return Err(unsupported_selection_error(
+            rt,
+            is_textarea,
+            &ty,
+            "setSelectionRange",
+            false,
+        ));
+    }
+    let start_num = rt.number_checked(&args[0])?;
+    let end_num = rt.number_checked(&args[1])?;
+    let start = JsVal::Number(start_num).to_u32() as usize;
+    let end = JsVal::Number(end_num).to_u32() as usize;
+    let backward = match args.get(2) {
+        None | Some(JsVal::Undefined) => false,
+        Some(v) => rt.val_to_string(v) == "backward",
+    };
+    let len = rt
+        .doc
+        .as_element(nid)
+        .map(|el| JsString::utf16_len_str(&el.input_value))
+        .unwrap_or(0);
+    let mut start = start.min(len);
+    let end = end.min(len);
+    if start > end {
+        start = end;
+    }
+    if let Some(el) = rt.doc.as_element_mut(nid) {
+        apply_selection(el, start, end, backward);
+    }
+    rt.doc.mark_tree_mutated(nid);
+    rt.dom_mutated = true;
+    Ok(JsVal::Undefined)
+}
+
+pub(crate) fn selection_select(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    _args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let Some(nid) = unwrap_dom_node(rt, &this) else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    let Some((_, supported, _)) = selection_info(rt, nid) else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    if supported {
+        let len = rt
+            .doc
+            .as_element(nid)
+            .map(|el| JsString::utf16_len_str(&el.input_value))
+            .unwrap_or(0);
+        if let Some(el) = rt.doc.as_element_mut(nid) {
+            apply_selection(el, 0, len, false);
+        }
+        rt.doc.mark_tree_mutated(nid);
+        rt.dom_mutated = true;
+    }
+    Ok(JsVal::Undefined)
+}
+
+pub(crate) fn selection_set_range_text(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let Some(nid) = unwrap_dom_node(rt, &this) else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    let Some((is_textarea, supported, ty)) = selection_info(rt, nid) else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    let iface = selection_interface(is_textarea);
+    if args.is_empty() {
+        return Err(rt.throw_str(format!(
+            "TypeError: Failed to execute 'setRangeText' on '{iface}': 1 argument required, but only 0 present."
+        )));
+    }
+    if args.len() == 2 {
+        return Err(rt.throw_str(format!(
+            "TypeError: Failed to execute 'setRangeText' on '{iface}': Overload resolution failed."
+        )));
+    }
+    let repl = rt.val_to_string(&args[0]);
+    let mode = if args.len() >= 4 {
+        let raw = match &args[3] {
+            JsVal::Undefined => String::from("preserve"),
+            v => rt.val_to_string(v),
+        };
+        if !matches!(raw.as_str(), "select" | "start" | "end" | "preserve") {
+            return Err(rt.throw_str(format!(
+                "TypeError: Failed to execute 'setRangeText' on '{iface}': The provided value '{raw}' is not a valid enum value of type SelectionMode."
+            )));
+        }
+        raw
+    } else {
+        String::from("preserve")
+    };
+    let explicit = if args.len() >= 3 {
+        let s = JsVal::Number(rt.number_checked(&args[1])?).to_u32();
+        let e = JsVal::Number(rt.number_checked(&args[2])?).to_u32();
+        Some((s, e))
+    } else {
+        None
+    };
+    if !supported {
+        return Err(unsupported_selection_error(
+            rt,
+            is_textarea,
+            &ty,
+            "setRangeText",
+            false,
+        ));
+    }
+    let (len, old_start, old_end) = {
+        let el = rt.doc.as_element(nid).unwrap();
+        let (s, e, _) = dom_selection_utf16(el);
+        (JsString::utf16_len_str(&el.input_value), s, e)
+    };
+    let (start_u16, end_u16) = match explicit {
+        Some((s, e)) => {
+            if s > e {
+                return Err(rt.throw_str(format!(
+                    "IndexSizeError: Failed to execute 'setRangeText' on '{iface}': The provided start value ({s}) is larger than the provided end value ({e})."
+                )));
+            }
+            (s as usize, e as usize)
+        }
+        None => (old_start, old_end),
+    };
+    let start = start_u16.min(len);
+    let end = end_u16.min(len);
+    let repl_len = JsString::utf16_len_str(&repl);
+    let after = start + repl_len;
+    let adjust = |offset: usize, inside: usize| -> usize {
+        if offset > end {
+            after + (offset - end)
+        } else if offset > start {
+            inside
+        } else {
+            offset
+        }
+    };
+    let (sel_start, sel_end) = match mode.as_str() {
+        "select" => (start, after),
+        "start" => (start, start),
+        "end" => (after, after),
+        _ => (adjust(old_start, start), adjust(old_end, after)),
+    };
+    let (start_byte, end_byte) = {
+        let el = rt.doc.as_element(nid).unwrap();
+        (el.utf16_to_byte(start), el.utf16_to_byte(end))
+    };
+    let was_empty = rt
+        .doc
+        .as_element(nid)
+        .map(|el| el.input_value.is_empty())
+        .unwrap_or(true);
+    if let Some(el) = rt.doc.as_element_mut(nid) {
+        el.replace_range(start_byte..end_byte, &repl);
+        apply_selection(el, sel_start, sel_end, false);
+    }
+    let now_empty = rt
+        .doc
+        .as_element(nid)
+        .map(|el| el.input_value.is_empty())
+        .unwrap_or(true);
+    if was_empty != now_empty
+        && rt
+            .doc
+            .as_element(nid)
+            .is_some_and(|el| el.get_attr("placeholder").is_some())
+    {
+        rt.view.invalidate();
+    }
+    rt.doc.mark_tree_mutated(nid);
+    rt.dom_mutated = true;
+    Ok(JsVal::Undefined)
+}
+
 fn element_rect(rt: &mut JsRuntime, node: NodeId) -> Option<(f32, f32, f32, f32)> {
     if let Some(rect) = crate::frames::live::rect(rt, node) {
         return Some(rect);
@@ -6686,15 +6910,24 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                     tag,
                     "input" | "textarea" | "select" | "option" | "button" | "li" | "meter" | "progress" | "param" | "data"
                 ),
-                "checked" | "files" | "valueAsNumber" => tag == "input",
+                "checked" | "files" | "valueAsNumber" | "defaultChecked" | "indeterminate" => {
+                    tag == "input"
+                }
+                "defaultValue" => matches!(tag, "input" | "textarea"),
+                "labels" => matches!(
+                    tag,
+                    "input" | "select" | "button" | "textarea" | "meter" | "output" | "progress"
+                ),
+                "control" => tag == "label",
                 "disabled" => matches!(
                     tag,
                     "button" | "fieldset" | "input" | "optgroup" | "option" | "select" | "textarea" | "link" | "style"
                 ),
                 "readOnly" | "required" | "placeholder" | "maxLength" | "minLength"
-                | "selectionStart" | "selectionEnd" | "selectionDirection" | "textLength" => {
+                | "selectionStart" | "selectionEnd" | "selectionDirection" => {
                     matches!(tag, "input" | "textarea")
                 }
+                "textLength" => tag == "textarea",
                 "multiple" => matches!(tag, "input" | "select"),
                 "options" => matches!(tag, "select" | "datalist"),
                 "selectedIndex" | "selectedOptions" => tag == "select",
@@ -7533,23 +7766,93 @@ pub fn get_dom_node_prop(
         }
         "innerHTML" => Some(Ok(JsVal::str(rt.doc.inner_html(nid)))),
         "outerHTML" => Some(Ok(JsVal::str(rt.doc.outer_html(nid)))),
-        "selectionStart" | "selectionEnd" | "selectionDirection" | "textLength" => {
+        "selectionStart" | "selectionEnd" | "selectionDirection" => {
             let el = rt.doc.as_element(nid)?;
-            if !el.is_text_control() { return Some(Ok(JsVal::Null)); }
-            let range = el.selection_utf16();
-            let (a, b) = el.selection_ends();
+            if !matches!(el.tag_name.as_str(), "input" | "textarea") {
+                return None;
+            }
+            if !selection_info(rt, nid).is_some_and(|(_, supported, _)| supported) {
+                return Some(Ok(JsVal::Null));
+            }
+            let (start, end, backward) = dom_selection_utf16(el);
             Some(Ok(match key {
-                "textLength" => JsVal::Number(JsString::utf16_len_str(&el.input_value) as f64),
-                "selectionStart" => JsVal::Number(range.0 as f64),
-                "selectionEnd" => JsVal::Number(range.1 as f64),
-                _ => JsVal::str(if a > b { "backward" } else if a < b { "forward" } else { "none" }),
+                "selectionStart" => JsVal::Number(start as f64),
+                "selectionEnd" => JsVal::Number(end as f64),
+                _ => JsVal::str(if backward { "backward" } else { "forward" }),
             }))
+        }
+        "textLength" => {
+            let el = rt.doc.as_element(nid)?;
+            if el.tag_name != "textarea" {
+                return None;
+            }
+            Some(Ok(JsVal::Number(
+                JsString::utf16_len_str(&el.input_value) as f64,
+            )))
+        }
+        "defaultValue" => {
+            let tag = rt.doc.as_element(nid)?.tag_name.clone();
+            match tag.as_str() {
+                "input" => Some(Ok(JsVal::str(
+                    rt.doc.get_attribute(nid, "value").unwrap_or_default(),
+                ))),
+                "textarea" => Some(Ok(JsVal::str(rt.doc.text_content(nid)))),
+                _ => None,
+            }
+        }
+        "defaultChecked" if rt
+            .doc
+            .as_element(nid)
+            .is_some_and(|e| e.tag_name == "input") =>
+        {
+            Some(Ok(JsVal::Bool(
+                rt.doc.get_attribute(nid, "checked").is_some(),
+            )))
+        }
+        "indeterminate" if rt
+            .doc
+            .as_element(nid)
+            .is_some_and(|e| e.tag_name == "input") =>
+        {
+            Some(Ok(JsVal::Bool(
+                rt.doc.as_element(nid).is_some_and(|e| e.indeterminate),
+            )))
+        }
+        "labels" if rt.doc.as_element(nid).is_some_and(|e| {
+            matches!(
+                e.tag_name.as_str(),
+                "input" | "select" | "button" | "textarea" | "meter" | "output" | "progress"
+            )
+        }) =>
+        {
+            let hidden_input = rt.doc.as_element(nid).is_some_and(|e| {
+                e.tag_name == "input" && crate::forms::control_kind(e) == "hidden"
+            });
+            if hidden_input {
+                Some(Ok(JsVal::Null))
+            } else {
+                Some(Ok(lists::cached(rt, nid, "labels", Source::Labels)))
+            }
+        }
+        "control" if rt
+            .doc
+            .as_element(nid)
+            .is_some_and(|e| e.tag_name == "label") =>
+        {
+            Some(Ok(crate::forms::labelled_control(&rt.doc, nid)
+                .map(|cid| wrap_dom_node(rt, cid))
+                .unwrap_or(JsVal::Null)))
         }
         "readOnly" | "required" | "multiple" | "noValidate" | "formNoValidate" => Some(Ok(JsVal::Bool(rt.doc.get_attribute(nid, key).is_some()))),
         "maxLength" | "minLength" => Some(Ok(JsVal::Number(
             rt.doc.get_attribute(nid, key).and_then(|s| s.parse::<u32>().ok()).map_or(-1.0, f64::from)
         ))),
-        "form" if rt.doc.as_element(nid).is_some_and(|e| matches!(e.tag_name.as_str(), "input" | "select" | "button" | "textarea" | "fieldset")) =>
+        "form" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "label") => {
+            let form = crate::forms::labelled_control(&rt.doc, nid)
+                .and_then(|cid| crate::forms::owner(&rt.doc, cid));
+            Some(Ok(form.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null)))
+        }
+        "form" if rt.doc.as_element(nid).is_some_and(|e| matches!(e.tag_name.as_str(), "input" | "select" | "button" | "textarea" | "fieldset" | "output")) =>
             Some(Ok(crate::forms::owner(&rt.doc, nid).map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null))),
         "value" => Some(Ok(JsVal::str(crate::forms::value(&rt.doc, nid)))),
         "valueAsNumber" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
@@ -7583,9 +7886,15 @@ pub fn get_dom_node_prop(
             let raw = rt.doc.get_attribute(nid, "type");
             let val = match (tag, raw) {
                 ("button", None) => String::from("submit"),
-                ("button", Some(s)) if s.is_empty() => String::from("submit"),
+                ("button", Some(s)) => {
+                    let low = s.to_ascii_lowercase();
+                    match low.as_str() {
+                        "button" | "reset" | "submit" => low,
+                        _ => String::from("submit"),
+                    }
+                }
                 ("input", None) => String::from("text"),
-                ("input" | "button", Some(s)) => s.to_ascii_lowercase(),
+                ("input", Some(s)) => crate::forms::sanitize_input_type(Some(s.as_str())),
                 (_, Some(s)) => s,
                 (_, None) => String::new(),
             };
@@ -8034,18 +8343,39 @@ pub fn set_dom_node_prop(
             Ok(true)
         }
         "selectionStart" | "selectionEnd" | "selectionDirection" => {
-            let pos = val.to_number() as usize;
-            let backward = key == "selectionDirection" && rt.val_to_string(&val) == "backward";
-            if let Some(el) = rt.doc.as_element_mut(nid).filter(|e| e.is_text_control()) {
-                let (start, end) = el.selection_utf16();
-                match key {
-                    "selectionStart" => el.set_selection_utf16(pos, pos.max(end), false),
-                    "selectionEnd" => el.set_selection_utf16(start.min(pos), pos, false),
-                    _ => el.set_selection_utf16(start, end, backward),
-                }
-                rt.doc.mark_tree_mutated(nid);
-                rt.dom_mutated = true;
+            let Some((is_textarea, supported, ty)) = selection_info(rt, nid) else {
+                return Ok(false);
+            };
+            if !supported {
+                let iface = selection_interface(is_textarea);
+                return Err(rt.throw_str(format!(
+                    "InvalidStateError: Failed to set the '{key}' property on '{iface}': The input element's type ('{ty}') does not support selection."
+                )));
             }
+            let pos = if key == "selectionDirection" {
+                0
+            } else {
+                JsVal::Number(rt.number_checked(&val)?).to_u32() as usize
+            };
+            let (start, end, backward) = rt
+                .doc
+                .as_element(nid)
+                .map(dom_selection_utf16)
+                .unwrap_or((0, 0, false));
+            let new_backward = if key == "selectionDirection" {
+                rt.val_to_string(&val) == "backward"
+            } else {
+                backward
+            };
+            if let Some(el) = rt.doc.as_element_mut(nid) {
+                match key {
+                    "selectionStart" => apply_selection(el, pos, pos.max(end), backward),
+                    "selectionEnd" => apply_selection(el, start.min(pos), pos, backward),
+                    _ => apply_selection(el, start, end, new_backward),
+                }
+            }
+            rt.doc.mark_tree_mutated(nid);
+            rt.dom_mutated = true;
             Ok(true)
         }
         "async" if is_html_script(rt, nid) => {
@@ -8087,6 +8417,86 @@ pub fn set_dom_node_prop(
             rt.doc.set_attribute(nid, &key.to_ascii_lowercase(), &val.to_i32().to_string());
             rt.dom_mutated = true;
             Ok(true)
+        }
+        "defaultValue" => {
+            let tag = rt
+                .doc
+                .as_element(nid)
+                .map(|e| e.tag_name.clone())
+                .unwrap_or_default();
+            match tag.as_str() {
+                "input" => {
+                    let s = rt.val_to_string(&val);
+                    rt.doc.set_attribute(nid, "value", &s);
+                    rt.doc.mark_tree_mutated(nid);
+                    rt.dom_mutated = true;
+                    Ok(true)
+                }
+                "textarea" => {
+                    let s = rt.val_to_string(&val);
+                    for c in rt.doc.children(nid) {
+                        crate::realms::detach_subtree(rt, c);
+                    }
+                    rt.doc.set_text_content(nid, &s);
+                    if let Some(el) = rt.doc.as_element_mut(nid)
+                        && !el.dirty_value
+                    {
+                        el.selection = None;
+                        el.selection_backward = false;
+                    }
+                    rt.doc.mark_tree_mutated(nid);
+                    rt.dom_mutated = true;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+        "defaultChecked" => {
+            let tag = rt
+                .doc
+                .as_element(nid)
+                .map(|e| e.tag_name.clone())
+                .unwrap_or_default();
+            if tag == "input" {
+                let b = val.to_bool();
+                if b {
+                    rt.doc.set_attribute(nid, "checked", "");
+                } else {
+                    rt.doc.remove_attribute(nid, "checked");
+                }
+                if let Some(el) = rt.doc.as_element_mut(nid) {
+                    el.default_checked = b;
+                    // Chrome 159: changing defaultChecked updates checkedness
+                    // only while the dirty checkedness flag is unset; reset()
+                    // restores checkedness from the (new) default.
+                    if !el.dirty_checked {
+                        el.checked = b;
+                    }
+                }
+                rt.doc.mark_tree_mutated(nid);
+                rt.dom_mutated = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        "indeterminate" => {
+            let tag = rt
+                .doc
+                .as_element(nid)
+                .map(|e| e.tag_name.clone())
+                .unwrap_or_default();
+            if tag == "input" {
+                let b = val.to_bool();
+                if let Some(el) = rt.doc.as_element_mut(nid) {
+                    el.indeterminate = b;
+                }
+                rt.doc.mark_tree_mutated(nid);
+                rt.dom_mutated = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         "value" => {
             let s = if matches!(val, JsVal::Null) { String::new() } else { rt.val_to_string(&val) };

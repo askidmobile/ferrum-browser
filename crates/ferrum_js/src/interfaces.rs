@@ -584,6 +584,45 @@ fn descriptors(rt: &mut JsRuntime) {
     mutable!(frame, "srcdoc", "allow", "allowFullscreen");
     mutable!(html, "innerText", "style", "hidden", "contentEditable");
     read!(html, "isContentEditable");
+    // HTML form control IDL: keeps descriptors on the interfaces that own
+    // them (Chrome 159: `'select' in Element.prototype === false`, selection
+    // accessors only on HTMLInputElement/HTMLTextAreaElement).
+    let input = rt.dom_interfaces["HTMLInputElement"];
+    let textarea = rt.dom_interfaces["HTMLTextAreaElement"];
+    let select = rt.dom_interfaces["HTMLSelectElement"];
+    let button = rt.dom_interfaces["HTMLButtonElement"];
+    let meter = rt.dom_interfaces["HTMLMeterElement"];
+    let output = rt.dom_interfaces["HTMLOutputElement"];
+    let progress = rt.dom_interfaces["HTMLProgressElement"];
+    let label = rt.dom_interfaces["HTMLLabelElement"];
+    mutable!(
+        input,
+        "defaultValue",
+        "defaultChecked",
+        "indeterminate",
+        "type",
+        "selectionStart",
+        "selectionEnd",
+        "selectionDirection"
+    );
+    read!(input, "labels", "form");
+    mutable!(
+        textarea,
+        "defaultValue",
+        "selectionStart",
+        "selectionEnd",
+        "selectionDirection"
+    );
+    read!(textarea, "labels", "textLength", "form");
+    mutable!(button, "type");
+    read!(button, "labels", "form");
+    read!(select, "labels", "form");
+    read!(meter, "labels");
+    read!(output, "labels", "form");
+    read!(progress, "labels");
+    read!(label, "control", "form");
+    let fieldset = rt.dom_interfaces["HTMLFieldSetElement"];
+    read!(fieldset, "form");
     read!(
         doc,
         "all",
