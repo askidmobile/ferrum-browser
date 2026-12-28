@@ -641,19 +641,6 @@ impl Document {
         }
         out
     }
-    /// Flat-tree parent of `node`: slotted light children are parented by
-    /// their assigned slot, a shadow root by its host. Returns `None` for
-    /// an unassigned light child of a shadow host (it has no flat tree
-    /// parent and is therefore not rendered).
-    pub fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
-        if let Some(parent) = self.nodes.get(node.0)?.parent {
-            if self.shadow_root(parent).is_some() {
-                return self.assigned_slot(node);
-            }
-            return Some(parent);
-        }
-        self.shadow(node).map(|shadow| shadow.host)
-    }
     /// True when `node` takes part in the flat tree: every light child of a
     /// shadow host is assigned to a slot, and fallback content of a slot is
     /// ignored while that slot receives assigned nodes.
