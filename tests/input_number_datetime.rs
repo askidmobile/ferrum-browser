@@ -192,6 +192,7 @@ fn number_step_up_down_matches_chrome_and_rejects_non_steppable() {
     let got = p.eval(&format!(
         r#"(() => {{
             {MK}
+            const out = [];
             const run = (attrs, init, m, args) => {{
                 const i = mk('number', attrs, init);
                 try {{ i[m](...(args || [])); return i.value; }}
@@ -390,9 +391,21 @@ fn number_validation_and_keyboard_arrows_bad_input() {
         "[\"-5\",false,true]"
     );
     p.press(Key::Backspace, 8);
+    // Chrome probe_keyboard.txt: typing "-" has IDL value "" with badInput=true;
+    // the UI buffer keeps "-" so a following digit forms "-5".
     assert_eq!(
         p.eval("JSON.stringify([cur.value, cur.validity.badInput, cur.validity.valid])"),
-        "[\"-\",true,false]"
+        "[\"\",true,false]"
+    );
+    p.type_char('5');
+    assert_eq!(
+        p.eval("JSON.stringify([cur.value, cur.validity.badInput, cur.validity.valid])"),
+        "[\"-5\",false,true]"
+    );
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([cur.value, cur.validity.badInput, cur.validity.valid])"),
+        "[\"\",true,false]"
     );
     p.press(Key::Backspace, 8);
     assert_eq!(
@@ -611,7 +624,7 @@ fn temporal_step_up_down_and_validation() {
             const flags = (t, attrs, init) => {{
                 const i = mk(t, attrs, init);
                 const v = i.validity;
-                return [i.value, v.valueMissing, v.typeMismatch, v.rangeUnderflow, v.rangeOverflow, v.stepMismatch, v.valid, v.willValidate].join(',');
+                return [i.value, v.valueMissing, v.typeMismatch, v.rangeUnderflow, v.rangeOverflow, v.stepMismatch, v.valid, i.willValidate].join(',');
             }};
             const out = [];
             out.push(flags('date', {{}}, ''));
@@ -972,20 +985,25 @@ fn in_heap_iframe_keyboard_matches_main_document_model() {
         if req.starts_with("GET /favicon.ico ") {
             return response("204 No Content", "", "");
         }
+        // Keep the iframe parser-inserted and blank so connect_initial_blank_iframes
+        // creates an in-heap realm; assigning srcdoc from script then navigates that
+        // realm instead of falling back to a host-managed child Tab.
         let html = r#"<!doctype html><body style="margin:0">
-        <iframe id="f" style="display:block;width:420px;height:220px;border:0"
-          srcdoc="&lt;!doctype html&gt;&lt;body&gt;
-          &lt;input id=n type=number value=5&gt;
-          &lt;input id=d type=date value=2024-01-15&gt;
-          &lt;input id=t type=time value=10:20:30&gt;
-          &lt;script&gt;
+        <iframe id="f" style="display:block;width:420px;height:220px;border:0"></iframe>
+        <script>
+          document.getElementById('f').srcdoc = `<!doctype html><body>
+          <input id=n type=number value=5>
+          <input id=d type=date value=2024-01-15>
+          <input id=t type=time value=10:20:30>
+          <script>
             window.log=[];
             for (const id of ['n','d','t']) {
               const i=document.getElementById(id);
               i.addEventListener('input',()=>log.push(id+':i:'+i.value));
               i.addEventListener('change',()=>log.push(id+':c:'+i.value));
             }
-          &lt;/script&gt;&lt;/body&gt;">
+          <\/script></body>`;
+        </script>
         </body>"#;
         response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
     });
@@ -995,7 +1013,7 @@ fn in_heap_iframe_keyboard_matches_main_document_model() {
     p.settle();
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline
-        && p.eval("!!(document.getElementById('f').contentDocument && document.getElementById('f').contentDocument.getElementById('n'))")
+        && p.eval("!!(document.getElementById('f').contentDocument && document.getElementById('f').contentDocument.getElementById('n') && document.getElementById('f').contentWindow && document.getElementById('f').contentWindow.log)")
             != "true"
     {
         p.app.tick(&mut p.window);
