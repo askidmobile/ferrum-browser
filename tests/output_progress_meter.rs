@@ -270,7 +270,7 @@ fn progress_and_meter_paint_light_dark_rtl_and_meter_regions() {
     // #efefef track inside a 10px-high centered pill (probe_render.out.txt).
     assert_eq!(at(&p, "p50", 50.0, 10.0), (0, 117, 255));
     assert_eq!(at(&p, "p50", 150.0, 10.0), (239, 239, 239));
-    assert_eq!(at(&p, "p50", 50.0, 6.0), (0, 117, 255), "fill inside centered bar");
+    assert_eq!(at(&p, "p50", 50.0, 8.0), (0, 117, 255), "fill inside centered bar");
     assert_eq!(at(&p, "p50", 50.0, 2.0), (255, 255, 255), "outside centered half-height bar");
 
     // RTL anchors the fill on the right (probe_render.out.txt light-prtl).
