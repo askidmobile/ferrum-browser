@@ -1588,6 +1588,106 @@ impl LayoutTree {
         })
     }
 
+    /// Returns the viewport CSS-pixel rect covering `node_id` through every
+    /// angle of a pure rotation about its transform origin (including the
+    /// identity transform), evaluated in the actual placement plane with
+    /// parent transforms applied. Returns `None` for non-rotational
+    /// transforms or filtered ancestors, so motion capture keeps its
+    /// conservative outset fallback and can safely skip or reject the node.
+    pub fn node_rotation_viewport_rect(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&dyn ElementScroll>,
+    ) -> Option<Rect> {
+        let &index = self.dom_to_index.get(&node_id)?;
+        let mut cur = Some(index);
+        while let Some(i) = cur {
+            let sn = self.static_nodes.get(i)?;
+            if sn.has_filter {
+                return None;
+            }
+            cur = sn.parent;
+        }
+        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        let node = placed.node(index);
+        let item = placed.item(index);
+        let sn = self.static_nodes.get(index)?;
+        let mut border = sn.border_box;
+        if border.width <= 0.0 && border.height <= 0.0 {
+            return Some(Rect::default());
+        }
+        border.x -= item.x_scroll;
+        border.y -= item.y_scroll;
+        border.width = border.width.max(0.0);
+        border.height = border.height.max(0.0);
+        let transform = node
+            .style
+            .transforms
+            .resolve(sn.border_box.width, sn.border_box.height);
+        let rotation_only = transform.finite()
+            && transform.e.abs() <= 1e-4
+            && transform.f.abs() <= 1e-4
+            && (transform.a * transform.a + transform.b * transform.b - 1.0).abs() <= 1e-4
+            && (transform.c * transform.c + transform.d * transform.d - 1.0).abs() <= 1e-4
+            && (transform.a * transform.c + transform.b * transform.d).abs() <= 1e-4
+            && (transform.a * transform.d - transform.b * transform.c - 1.0).abs() <= 1e-4;
+        if !rotation_only {
+            return None;
+        }
+        let parent_world = item
+            .plane_parent
+            .map_or(Affine::IDENTITY, |parent| placed.item(parent).world);
+        if !parent_world.finite() {
+            return None;
+        }
+        let (origin_x, origin_y) = node
+            .style
+            .transforms
+            .pivot(sn.border_box.width, sn.border_box.height);
+        let pivot_x = border.x + origin_x;
+        let pivot_y = border.y + origin_y;
+        let reach_x = (pivot_x - border.x)
+            .abs()
+            .max((border.right() - pivot_x).abs());
+        let reach_y = (pivot_y - border.y)
+            .abs()
+            .max((border.bottom() - pivot_y).abs());
+        let radius = reach_x.hypot(reach_y);
+        if !radius.is_finite() {
+            return None;
+        }
+        // Parent zoom/rotation/scale is already linear in placement space.
+        // Map the pivot and scale the swept disk conservatively through its
+        // linear part; a non-uniform parent scale becomes an ellipse whose
+        // axis-aligned bounds follow from the row norms.
+        let (center_x, center_y) = parent_world.point(pivot_x, pivot_y);
+        let half_w = radius * parent_world.a.hypot(parent_world.c);
+        let half_h = radius * parent_world.b.hypot(parent_world.d);
+        if !center_x.is_finite()
+            || !center_y.is_finite()
+            || !half_w.is_finite()
+            || !half_h.is_finite()
+        {
+            return None;
+        }
+        let pad = 4.0f32;
+        let x0 = (center_x - half_w - pad).max(0.0);
+        let y0 = (center_y - half_h - pad).max(0.0);
+        let x1 = (center_x + half_w + pad).min(self.viewport_width);
+        let y1 = (center_y + half_h + pad).min(self.viewport_height);
+        if x1 <= x0 || y1 <= y0 {
+            return Some(Rect::default());
+        }
+        Some(Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+
     /// Exact viewport CSS-pixel border box of `node_id` (no padding expansion,
     /// works even under CSS `filter` and transforms) for control popups and dragging.
     pub fn node_border_box_in_viewport(
