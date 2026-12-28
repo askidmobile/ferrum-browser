@@ -32,7 +32,7 @@
 - `crates/ferrum_css/src/selector.rs`, `crates/ferrum_css/src/style/reuse.rs`: `:focus` и `:focus-within` считаются по composed-цепочке (slot → shadow root → host); хост матчит `:focus`/`:host(:focus)`, когда сфокусирован сам или когда его shadow root имеет `delegatesFocus` и фокус внутри; инкрементальная проверка состояния (`element_state`/`InteractionLookup`) использует те же правила.
 - `crates/ferrum_html/src/component.rs`, `src/tab.rs`, `src/tab/frames.rs`: `Document::composed_parent`/`composed_ancestors` (переход shadow root → host без `<slot>`); по ним идут разрешение цели клика для фокуса, target зеркального pointer и цепочка hover в зеркале.
 - Тесты: `tests/shadow_focus.rs` — ретаргетинг `keydown`/`keyup` на input и host (с отменой скролла), отрисовка выделения/каретки внутри shadow-input без focus-ring вокруг host, `:focus`/`:focus-within`/`:host(:focus)` и `delegatesFocus`, drag-выделение мышью в shadow-input, scroll-into-view при Tab на shadow-input в высоком host.
-- Прогон: координатор дополнит.
+- Прогон (114d71e, дерево с `main` `8d677be`): `cargo check --workspace --examples --locked` — чисто; `cargo test --workspace --locked` — 123 набора, 2784 прошло, 0 упало, 110 игнорируется; `tools/css_reftests.py` — 60/60.
 
 ### Каретка и редактирование contenteditable в shadow DOM, `text-transform` (T-021, #148a)
 
