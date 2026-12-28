@@ -573,6 +573,35 @@ impl Document {
         }
         Some(parent)
     }
+    /// Parent in the composed tree: the DOM parent, and for the root of a
+    /// shadow tree its host. Unlike `flat_parent` this does not follow
+    /// `<slot>` distribution, so a slotted node stays under its light-DOM
+    /// parent. Used for focus and hover ancestry that crosses shadow
+    /// boundaries without entering slot projection.
+    pub fn composed_parent(&self, node: NodeId) -> Option<NodeId> {
+        self.nodes
+            .get(node.0)
+            .and_then(|n| n.parent)
+            .or_else(|| self.shadow(node).map(|shadow| shadow.host))
+    }
+    /// Ancestors of `node` in the composed tree (nearest first), crossing
+    /// shadow-root → host boundaries without following `<slot>` assignment.
+    pub fn composed_ancestors(&self, node: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut cur = node;
+        let limit = self.nodes.len().saturating_add(8);
+        for _ in 0..limit {
+            let Some(next) = self.composed_parent(cur) else {
+                break;
+            };
+            if next == cur {
+                break;
+            }
+            out.push(next);
+            cur = next;
+        }
+        out
+    }
     pub fn flat_elements(&self, parent: NodeId) -> Vec<NodeId> {
         self.flat_children(parent)
             .into_iter()

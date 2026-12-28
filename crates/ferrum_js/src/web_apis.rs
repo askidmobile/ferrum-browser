@@ -3416,7 +3416,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Undefined);
         };
-        if rt.doc.as_element(nid).is_some_and(|el| el.disabled) { return Ok(JsVal::Undefined); }
+        if crate::forms::disabled(&rt.doc, nid) { return Ok(JsVal::Undefined); }
         if let Some(result) = crate::frames::live::method(rt, nid, "focus", &[]) {
             return result;
         }
@@ -3453,7 +3453,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             // Activation and navigation belong to the child. An inactive
             // copy may notify local listeners but never activate a form or
             // link in the embedding page.
-            if !rt.doc.as_element(nid).is_some_and(|el| el.disabled) {
+            if !crate::forms::disabled(&rt.doc, nid) {
                 if let Some(result) = crate::frames::live::method(rt, nid, "click", &[]) {
                     return result;
                 }
@@ -3493,7 +3493,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 None
             } else {
                 std::iter::once(nid)
-                    .chain(rt.doc.ancestors(nid))
+                    .chain(crate::forms::composed_ancestors(&rt.doc, nid))
                     .find_map(|cand| {
                         if rt.doc.nodes[cand.0].owner_doc != owner_doc {
                             return None;
@@ -5227,7 +5227,7 @@ pub(crate) fn compute_element_style_for_js(
         if rt.doc.composed_root(nid) != rt.doc.root() {
             return None;
         }
-        let focused = rt.focused_node_in_main_doc();
+        let focused = rt.focused_node_in_main_realm();
         rt.view.sources.interaction.focused = focused;
         if !rt.pending_layout() && rt.view.cascade.has_viewport() {
             let key = (rt.doc.visual_generation, focused);
@@ -5839,7 +5839,7 @@ pub fn parsed_template_scripts(doc: &ferrum_html::Document, template: NodeId) ->
         if let Some(content) = doc.template_contents(host) {
             for id in doc.descendant_ids(content) {
                 let Some(el) = doc.as_element(id) else { continue };
-                if is_script_tag(el) {
+                if is_script_tag(el) && !el.raw_text_unterminated {
                     scripts.push(id);
                 } else if el.tag_name == "template" {
                     templates.push(id);

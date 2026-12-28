@@ -1,6 +1,7 @@
 //! HTML5 streaming tokenizer handling start/end tags, attributes, comments, doctypes,
 //! CDATA, and raw text elements (`<script>`, `<style>`, `<textarea>`, `<title>`).
 
+use crate::dom::Namespace;
 use crate::entities::decode_entities;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,36 +29,226 @@ fn comment_data(raw: &str) -> String {
     }
 }
 
-pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
-    tokenize_with_script_offsets(input, |_, _| {})
+/// HTML start tags that leave foreign content ("in foreign content" rules).
+fn breaks_out_of_foreign(name: &str, attrs: &[(String, String)]) -> bool {
+    matches!(
+        name,
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl"
+            | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr"
+            | "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre"
+            | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" | "table"
+            | "tt" | "u" | "ul" | "var"
+    ) || (name == "font"
+        && attrs.iter().any(|(key, _)| {
+            ["color", "face", "size"]
+                .iter()
+                .any(|flag| key.eq_ignore_ascii_case(flag))
+        }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForeignNs {
+    Svg,
+    Math,
+    /// An HTML element inside an integration point.
+    Html,
+}
+
+/// Open elements of the current `<svg>`/`<math>` subtree, innermost last.
+/// `html_children` marks an HTML integration point or a MathML text
+/// integration point, whose children follow the HTML rules.
+struct OpenForeign {
+    name: String,
+    ns: ForeignNs,
+    html_children: bool,
+}
+
+fn is_integration_point(ns: ForeignNs, name: &str, attrs: &[(String, String)]) -> bool {
+    match ns {
+        ForeignNs::Svg => matches!(name, "foreignobject" | "desc" | "title"),
+        ForeignNs::Math => {
+            matches!(name, "mi" | "mo" | "mn" | "ms" | "mtext")
+                || (name == "annotation-xml"
+                    && attrs.iter().any(|(key, value)| {
+                        key.eq_ignore_ascii_case("encoding")
+                            && (value.eq_ignore_ascii_case("text/html")
+                                || value.eq_ignore_ascii_case("application/xhtml+xml"))
+                    }))
+        }
+        ForeignNs::Html => false,
+    }
+}
+
+/// True when the adjusted current node is outside the HTML namespace: a
+/// `<![CDATA[` section is allowed only there.
+fn in_foreign_context(stack: &[OpenForeign]) -> bool {
+    stack.last().is_some_and(|top| top.ns != ForeignNs::Html)
+}
+
+/// True inside foreign content proper, where `script`/`style`/`title` are
+/// ordinary foreign elements and do not switch the tokenizer to raw text.
+fn in_raw_text_exempt_context(stack: &[OpenForeign]) -> bool {
+    stack.last().is_some_and(|top| top.ns != ForeignNs::Html && !top.html_children)
+}
+
+fn open_start_tag(
+    stack: &mut Vec<OpenForeign>,
+    name: &str,
+    attrs: &[(String, String)],
+    self_closing: bool,
+) {
+    if matches!(name, "svg" | "math") {
+        if !self_closing {
+            stack.push(OpenForeign {
+                name: name.to_owned(),
+                ns: if name == "svg" { ForeignNs::Svg } else { ForeignNs::Math },
+                html_children: false,
+            });
+        }
+        return;
+    }
+    let Some(top) = stack.last() else {
+        // HTML content: nothing to track.
+        return;
+    };
+    if top.ns == ForeignNs::Html || top.html_children {
+        // Children of an integration point follow the HTML rules.
+        if !crate::dom::is_void_element(name) {
+            stack.push(OpenForeign {
+                name: name.to_owned(),
+                ns: ForeignNs::Html,
+                html_children: false,
+            });
+        }
+        return;
+    }
+    if breaks_out_of_foreign(name, attrs) {
+        // Pops foreign elements back to the nearest integration point.
+        while let Some(top) = stack.last()
+            && top.ns != ForeignNs::Html
+            && !top.html_children
+        {
+            stack.pop();
+        }
+        return;
+    }
+    if !self_closing {
+        stack.push(OpenForeign {
+            name: name.to_owned(),
+            ns: top.ns,
+            html_children: is_integration_point(top.ns, name, attrs),
+        });
+    }
+}
+
+fn close_end_tag(stack: &mut Vec<OpenForeign>, name: &str) {
+    if let Some(pos) = stack.iter().rposition(|entry| entry.name == name) {
+        stack.truncate(pos);
+    }
+}
+
+/// Start and end tags share the attribute states. End tags discard attributes
+/// without decoding them, but quoted `>` still cannot end the tag. EOF in any
+/// state discards the whole tag. Return the next offset and the `/>` flag.
+fn scan_tag_rest(
+    input: &str,
+    mut i: usize,
+    mut attribute: impl FnMut(&str, &str),
+) -> Option<(usize, bool)> {
+    let bytes = input.as_bytes();
+    loop {
+        while bytes.get(i)?.is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes[i] {
+            b'>' => return Some((i + 1, false)),
+            b'/' => {
+                i += 1;
+                if *bytes.get(i)? == b'>' {
+                    return Some((i + 1, true));
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let start = i;
+        i += 1; // An initial `=` belongs to the attribute name.
+        while !bytes.get(i)?.is_ascii_whitespace() && !matches!(bytes[i], b'=' | b'/' | b'>') {
+            i += 1;
+        }
+        let name = &input[start..i];
+        while bytes.get(i)?.is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes[i] != b'=' {
+            attribute(name, "");
+            continue;
+        }
+        i += 1;
+        while bytes.get(i)?.is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if let quote @ (b'"' | b'\'') = bytes[i] {
+            i += 1;
+            let start = i;
+            i += bytes[i..].iter().position(|&b| b == quote)?;
+            i += 1;
+            &input[start..i - 1]
+        } else {
+            let start = i;
+            while !bytes.get(i)?.is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            &input[start..i]
+        };
+        attribute(name, value);
+    }
+}
+
+pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
+    tokenize_with_script_offsets(input, Namespace::Html, |_, _| {}).0
+}
+
+/// Only the last raw text element can be open at EOF. Return its start token
+/// index directly instead of inferring it from the shape of the token stream.
 pub(crate) fn tokenize_with_script_offsets(
     input: &str,
+    context_ns: Namespace,
     mut script: impl FnMut(usize, usize),
-) -> Vec<HtmlToken> {
+) -> (Vec<HtmlToken>, Option<usize>) {
     let mut tokens = Vec::new();
     let bytes = input.as_bytes();
     let mut i = 0usize;
-    let mut raw_text_end_tag: Option<String> = None;
+    let mut raw_text_end_tag: Option<(usize, String)> = None;
+    let mut foreign = Vec::new();
+    if context_ns == Namespace::Svg {
+        // The fragment's context node has no matching tag in the input.
+        foreign.push(OpenForeign {
+            name: String::new(),
+            ns: ForeignNs::Svg,
+            html_children: false,
+        });
+    }
 
     while i < bytes.len() {
         // Handle `<script>`, `<style>`, `<textarea>`, `<title>` raw text mode
-        if let Some(raw_tag) = &raw_text_end_tag {
+        if let Some((_, raw_tag)) = &raw_text_end_tag {
             let start = i;
             // Skip whole runs of script/style text with the standard
             // library's byte search. Only '<' can start a matching end tag.
             let close_pos = loop {
                 let Some(offset) = input[i..].find('<') else {
-                    i = bytes.len();
                     break None;
                 };
                 i += offset;
                 let end = i + 2 + raw_tag.len();
-                if end <= bytes.len() && bytes[i + 1] == b'/'
+                // A missing delimiter leaves the buffered name in the text,
+                // preserving its case (e.g. `</SCRIPT` followed by EOF).
+                if end < bytes.len() && bytes[i + 1] == b'/'
                     && bytes[i + 2..end].eq_ignore_ascii_case(raw_tag.as_bytes())
                 {
-                    let after = bytes.get(end).copied().unwrap_or(b'>');
+                    let after = bytes[end];
                     if after == b'>' || after == b'/' || after.is_ascii_whitespace() {
                         break Some(i);
                     }
@@ -74,16 +265,13 @@ pub(crate) fn tokenize_with_script_offsets(
                 };
                 tokens.push(HtmlToken::Text(content));
             }
-            if let Some(cp) = close_pos {
-                i = cp + 2 + raw_tag.len();
-                while i < bytes.len() && bytes[i] != b'>' {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-                tokens.push(HtmlToken::EndTag(raw_tag.clone()));
-            }
+            let Some(cp) = close_pos else { break };
+            let Some((after, _)) = scan_tag_rest(input, cp + 2 + raw_tag.len(), |_, _| {}) else {
+                break;
+            };
+            i = after;
+            close_end_tag(&mut foreign, raw_tag);
+            tokens.push(HtmlToken::EndTag(raw_tag.clone()));
             raw_text_end_tag = None;
             continue;
         }
@@ -119,8 +307,10 @@ pub(crate) fn tokenize_with_script_offsets(
             continue;
         }
 
-        // CDATA `<![CDATA[ ... ]]>`
-        if input[i..].starts_with("<![CDATA[") {
+        // CDATA `<![CDATA[ ... ]]>`, only when the adjusted current node is
+        // outside the HTML namespace. In HTML content the declaration is a
+        // bogus comment whose data keeps the `[CDATA[` prefix (Chrome 159).
+        if input[i..].starts_with("<![CDATA[") && in_foreign_context(&foreign) {
             i += 9;
             if let Some(end) = input[i..].find("]]>") {
                 tokens.push(HtmlToken::Text(input[i..i + end].to_owned()));
@@ -169,25 +359,25 @@ pub(crate) fn tokenize_with_script_offsets(
             continue;
         }
 
-        // Closing tag `</tag>`
-        if i + 2 < bytes.len() && bytes[i + 1] == b'/' {
-            let next_ch = bytes[i + 2];
-            if next_ch.is_ascii_alphabetic() {
-                i += 2;
-                let start = i;
-                while i < bytes.len() && bytes[i] != b'>' && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                let tag = input[start..i].to_ascii_lowercase();
-                while i < bytes.len() && bytes[i] != b'>' {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-                tokens.push(HtmlToken::EndTag(tag));
-                continue;
+        // Closing tag `</tag>`: its attributes are allowed and dropped.
+        if i + 2 < bytes.len() && bytes[i + 1] == b'/' && bytes[i + 2].is_ascii_alphabetic() {
+            i += 2;
+            let start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'/' | b'>')
+            {
+                i += 1;
             }
+            let tag = input[start..i].to_ascii_lowercase();
+            let Some((after, _)) = scan_tag_rest(input, i, |_, _| {}) else {
+                // eof-in-tag: an end tag that never reaches `>` is dropped.
+                break;
+            };
+            i = after;
+            close_end_tag(&mut foreign, &tag);
+            tokens.push(HtmlToken::EndTag(tag));
+            continue;
         }
 
         // Start tag `<tag attr="val">`
@@ -203,85 +393,18 @@ pub(crate) fn tokenize_with_script_offsets(
             }
             let name = input[name_start..i].to_ascii_lowercase();
             let mut attrs = Vec::new();
-            let mut self_closing = false;
-
-            while i < bytes.len() {
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    break;
-                }
-                if bytes[i] == b'>' {
-                    i += 1;
-                    break;
-                }
-                if bytes[i] == b'/' {
-                    self_closing = true;
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'>' {
-                        i += 1;
-                        break;
-                    }
-                    continue;
-                }
-
-                let attr_start = i;
-                while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && bytes[i] != b'='
-                    && bytes[i] != b'>'
-                    && (bytes[i] != b'/' || i == attr_start)
-                {
-                    i += 1;
-                }
-                if i == attr_start {
-                    i += 1;
-                    continue;
-                }
-                let attr_name = input[attr_start..i].to_owned();
-
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                let attr_val = if i < bytes.len() && bytes[i] == b'=' {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                        let q = bytes[i];
-                        i += 1;
-                        let val_start = i;
-                        while i < bytes.len() && bytes[i] != q {
-                            i += 1;
-                        }
-                        let v = decode_entities(&input[val_start..i]);
-                        if i < bytes.len() {
-                            i += 1;
-                        }
-                        v
-                    } else {
-                        let val_start = i;
-                        while i < bytes.len()
-                            && !bytes[i].is_ascii_whitespace()
-                            && bytes[i] != b'>'
-                        {
-                            i += 1;
-                        }
-                        decode_entities(&input[val_start..i])
-                    }
-                } else {
-                    String::new()
-                };
-
-                attrs.push((attr_name, attr_val));
-            }
-
-            let enters_raw = !self_closing && (raw_text_element(&name)
-                || matches!(name.as_str(), "textarea" | "title"));
+            let Some((after, self_closing)) = scan_tag_rest(input, i, |key, value| {
+                attrs.push((key.to_owned(), decode_entities(value)));
+            }) else {
+                break;
+            };
+            i = after;
+            // In HTML, a trailing slash does not close non-void elements.
+            let enters_raw = (raw_text_element(&name) || matches!(name.as_str(), "textarea" | "title"))
+                && !in_raw_text_exempt_context(&foreign);
+            open_start_tag(&mut foreign, &name, &attrs, self_closing);
             if enters_raw {
-                raw_text_end_tag = Some(name.clone());
+                raw_text_end_tag = Some((tokens.len(), name.clone()));
                 if name == "script" {
                     script(tokens.len(), i);
                 }
@@ -299,7 +422,7 @@ pub(crate) fn tokenize_with_script_offsets(
         i += 1;
     }
 
-    tokens
+    (tokens, raw_text_end_tag.map(|(index, _)| index))
 }
 
 #[cfg(test)]
@@ -310,7 +433,9 @@ mod tests {
     fn raw_text_search_preserves_utf8_script_offsets_and_false_end_tags() {
         let input = "ю<script>π<η</scripture><</sCrIpT ><textarea>&amp;≤</textarea><script>終<";
         let mut offsets = Vec::new();
-        let tokens = tokenize_with_script_offsets(input, |token, byte| offsets.push((token, byte)));
+        let (tokens, unterminated) =
+            tokenize_with_script_offsets(input, Namespace::Html, |token, byte| offsets.push((token, byte)));
+        assert_eq!(unterminated, Some(7));
         assert_eq!(offsets, [(1, input.find('π').unwrap()), (7, input.find('終').unwrap())]);
         assert_eq!(tokens[2], HtmlToken::Text("π<η</scripture><".into()));
         assert_eq!(tokens[3], HtmlToken::EndTag("script".into()));
@@ -424,5 +549,249 @@ mod tests {
                 HtmlToken::EndTag("script".into()),
             ]
         );
+    }
+
+    #[test]
+    fn tags_unterminated_at_eof_are_dropped() {
+        // Chrome 159 (truncated_probe.py): a start or end tag that never
+        // reaches `>` is dropped from every tokenizer state, while text and
+        // complete tags before it are kept.
+        for input in [
+            "<div class=\"x",
+            "<div class=\"x\"",
+            "<div class=x",
+            "<div class",
+            "<div ",
+            "<div",
+            "<div class=",
+            "<div class=\"x\"/",
+            "<div class=\"x\" x",
+            "<div a=b=c",
+            "<div a=\"b\"c=\"d\"",
+            "<div a='b",
+            "<div a=\"b\" ",
+            "<div a=\"b\"/",
+            "<div a=\"b\"/x",
+            "<div a=\"&#x",
+            "<div a=\"x\" b=",
+            "<div\n",
+            "<div/",
+            "<div a=\"",
+            "<div a='",
+            "</div",
+        ] {
+            assert_eq!(tokenize_html(input), Vec::<HtmlToken>::new(), "{input:?}");
+        }
+        assert_eq!(
+            tokenize_html("a<div class=\"x"),
+            vec![HtmlToken::Text("a".into())]
+        );
+        assert_eq!(
+            tokenize_html("<p>a</p"),
+            vec![start("p", &[], false), HtmlToken::Text("a".into())]
+        );
+        assert_eq!(tokenize_html("<"), vec![HtmlToken::Text("<".into())]);
+        assert_eq!(
+            tokenize_html("</"),
+            vec![HtmlToken::Text("<".into()), HtmlToken::Text("/".into())]
+        );
+        // An unterminated raw text element keeps its text and gets no end tag.
+        assert_eq!(
+            tokenize_html("<script>a<b"),
+            vec![start("script", &[], false), HtmlToken::Text("a<b".into())]
+        );
+    }
+
+    #[test]
+    fn self_closing_flag_is_set_only_by_slash_gt() {
+        // Chrome 159 (cdata_probe.py): `<div a='b'/x>` is a div with the
+        // attributes `a` and `x`, `<div / class=a>` a div with `class`,
+        // `<br/ >` a plain `br`; only `/>` sets the flag.
+        assert_eq!(
+            tokenize_html("<div a='b'/x>"),
+            vec![start("div", &[("a", "b"), ("x", "")], false)]
+        );
+        assert_eq!(
+            tokenize_html("<div / class=a>"),
+            vec![start("div", &[("class", "a")], false)]
+        );
+        assert_eq!(tokenize_html("<br/ >"), vec![start("br", &[], false)]);
+        assert_eq!(tokenize_html("<div/>"), vec![start("div", &[], true)]);
+        assert_eq!(
+            tokenize_html("<a href=/foo/>"),
+            vec![start("a", &[("href", "/foo/")], false)]
+        );
+    }
+
+    #[test]
+    fn cdata_is_a_section_only_outside_the_html_namespace() {
+        // Chrome 159 (cdata_probe.py): in HTML content `<![CDATA[` opens a
+        // bogus comment whose data keeps the prefix; inside `<svg>`/`<math>`
+        // it is a CDATA section, except below an HTML integration point.
+        let comment = |data: &str| HtmlToken::Comment(data.into());
+        let text = |data: &str| HtmlToken::Text(data.into());
+        let end = |name: &str| HtmlToken::EndTag(name.into());
+        assert_eq!(tokenize_html("<![CDATA[x]]>"), vec![comment("[CDATA[x]]")]);
+        assert_eq!(tokenize_html("<![CDATA[x"), vec![comment("[CDATA[x")]);
+        assert_eq!(
+            tokenize_html("a<![CDATA[a < b]]>b"),
+            vec![text("a"), comment("[CDATA[a < b]]"), text("b")]
+        );
+        assert_eq!(
+            tokenize_html("<svg><![CDATA[a < b]]></svg>"),
+            vec![start("svg", &[], false), text("a < b"), end("svg")]
+        );
+        assert_eq!(
+            tokenize_html("<svg><![CDATA[<div>]]>"),
+            vec![start("svg", &[], false), text("<div>")]
+        );
+        assert_eq!(
+            tokenize_html("<svg><title><![CDATA[x]]></title></svg>"),
+            vec![
+                start("svg", &[], false),
+                start("title", &[], false),
+                text("x"),
+                end("title"),
+                end("svg"),
+            ]
+        );
+        assert_eq!(
+            tokenize_html("<math><mtext><![CDATA[x]]></mtext></math>"),
+            vec![
+                start("math", &[], false),
+                start("mtext", &[], false),
+                text("x"),
+                end("mtext"),
+                end("math"),
+            ]
+        );
+        assert_eq!(
+            tokenize_html("<math><annotation-xml encoding=text/html><div><![CDATA[x]]>"),
+            vec![
+                start("math", &[], false),
+                start("annotation-xml", &[("encoding", "text/html")], false),
+                start("div", &[], false),
+                comment("[CDATA[x]]"),
+            ]
+        );
+        assert_eq!(
+            tokenize_html("<math><annotation-xml encoding=application/xml><x><![CDATA[x]]>"),
+            vec![
+                start("math", &[], false),
+                start("annotation-xml", &[("encoding", "application/xml")], false),
+                start("x", &[], false),
+                text("x"),
+            ]
+        );
+        // Breakout tags leave foreign content.
+        assert_eq!(
+            tokenize_html("<svg><g><div><![CDATA[x]]>"),
+            vec![
+                start("svg", &[], false),
+                start("g", &[], false),
+                start("div", &[], false),
+                comment("[CDATA[x]]"),
+            ]
+        );
+        // In HTML content `title` is still RCDATA.
+        assert_eq!(
+            tokenize_html("<title><![CDATA[x]]></title>"),
+            vec![
+                start("title", &[], false),
+                text("<![CDATA[x]]>"),
+                end("title")
+            ]
+        );
+    }
+
+    #[test]
+    fn end_tag_rest_is_scanned_like_a_start_tag() {
+        // Chrome 159 (raw_end_probe.py): the attributes of an end tag are
+        // dropped, `>` inside a quoted value does not close it, `/` ends the
+        // tag name, and an end tag cut before `>` is dropped — for raw text
+        // elements too, which then never get their end tag.
+        let end = |name: &str| HtmlToken::EndTag(name.into());
+        let text = |data: &str| HtmlToken::Text(data.into());
+        let div = vec![start("div", &[], false), text("x")];
+        let cut = |tail: &str, rest: &str| {
+            let mut expected = div.clone();
+            expected.push(end("div"));
+            if !rest.is_empty() {
+                expected.push(text(rest));
+            }
+            assert_eq!(tokenize_html(&format!("<div>x{tail}")), expected, "{tail:?}");
+        };
+        cut("</div foo=bar>y", "y");
+        cut("</div foo=\">\">y", "y");
+        cut("</div foo='>'>y", "y");
+        cut("</div foo=b>c>y", "c>y");
+        cut("</div/>y", "y");
+        cut("</div/ foo=\"b\">y", "y");
+        cut("</div foo>", "");
+        cut("</div a=\"x\"b=\"y\">z", "z");
+        for tail in [
+            "</div",
+            "</div ",
+            "</div a=",
+            "</div a=\"b",
+            "</div/",
+            "</div a=\"b>",
+            "</div a=\"b\"/",
+        ] {
+            assert_eq!(tokenize_html(&format!("<div>x{tail}")), div, "{tail:?}");
+        }
+        assert_eq!(
+            tokenize_html("<p>a<b>c</b"),
+            vec![start("p", &[], false), text("a"), start("b", &[], false), text("c")]
+        );
+
+        for tail in [
+            "</script foo=\">\">",
+            "</script foo = '>'>",
+            "</script foo>",
+            "</script foo=bar>",
+            "</script/>",
+        ] {
+            assert_eq!(
+                tokenize_html(&format!("<script>a{tail}b")),
+                vec![start("script", &[], false), text("a"), end("script"), text("b")],
+                "{tail:?}"
+            );
+        }
+        for (tail, expected) in [
+            ("", "a"),
+            ("</scrip", "a</scrip"),
+            ("</script", "a</script"),
+            ("</SCRIPT", "a</SCRIPT"),
+            ("</scriptx", "a</scriptx"),
+            ("</script ", "a"),
+            ("</script/", "a"),
+            ("</script foo=\"bar\"", "a"),
+            ("</script foo=\"bar\"/", "a"),
+            ("</script foo = '>", "a"),
+        ] {
+            assert_eq!(
+                tokenize_html(&format!("<script>a{tail}")),
+                vec![start("script", &[], false), text(expected)],
+                "{tail:?}"
+            );
+        }
+        for tag in ["title", "textarea", "style"] {
+            assert_eq!(
+                tokenize_html(&format!("<{tag}>a</{tag}")),
+                vec![start(tag, &[], false), text(&format!("a</{tag}"))]
+            );
+        }
+    }
+
+    fn start(name: &str, attrs: &[(&str, &str)], self_closing: bool) -> HtmlToken {
+        HtmlToken::StartTag {
+            name: name.into(),
+            attrs: attrs
+                .iter()
+                .map(|(key, value)| ((*key).into(), (*value).into()))
+                .collect(),
+            self_closing,
+        }
     }
 }

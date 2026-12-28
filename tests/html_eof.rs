@@ -1,0 +1,158 @@
+//! Documents truncated inside a tag or a script: the tokenizer at EOF.
+use ferrum_browser::app::BrowserApp;
+use ferrum_platform::{PlatformWindow, WindowConfig};
+use std::time::{Duration, Instant};
+
+struct Page {
+    app: BrowserApp,
+    window: PlatformWindow,
+}
+
+impl Page {
+    fn new(html: &str) -> Self {
+        let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+        let url = format!("data:text/html;charset=utf-8,{encoded}");
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(&url));
+        let mut page = Self { app, window };
+        page.load();
+        page
+    }
+    fn load(&mut self) {
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "navigation did not settle"
+            );
+            self.app.tick(&mut self.window);
+            if self.app.needs_redraw {
+                self.app.render_and_present(&mut self.window);
+            }
+            if !self.app.cur_tab().is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn eval(&mut self, expression: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().unwrap();
+        let value = js.eval_script(expression).unwrap();
+        let result = js.val_to_string(&value);
+        self.app.tick(&mut self.window);
+        result
+    }
+}
+
+#[test]
+fn script_without_end_tag_at_eof_is_not_executed() {
+    // Chrome 159 (cdata_probe.py, truncated_doc_probe.py): a script whose
+    // `</script>` never comes is never prepared or executed; its text stays in
+    // the DOM, while a script closed before the cut has run.
+    for tag in ["<script>", "<script/>"] {
+        let mut p = Page::new(&format!("<!doctype html><body><p>1{tag}window.__s=1"));
+        assert_eq!(
+            p.eval(
+                "String(window.__s === undefined) + '|' + document.getElementsByTagName('script')[0].textContent"
+            ),
+            "true|window.__s=1",
+            "{tag}"
+        );
+    }
+    let mut p = Page::new(
+        "<!doctype html><body><p>1<script>window.__s=2</script><p>2<script>window.__t=3",
+    );
+    assert_eq!(
+        p.eval("String(window.__s) + '|' + String(window.__t === undefined)"),
+        "2|true"
+    );
+    assert_eq!(
+        p.eval(
+            "document.getElementsByTagName('script').length + '|' + document.getElementsByTagName('script')[1].textContent"
+        ),
+        "2|window.__t=3"
+    );
+}
+
+#[test]
+fn script_end_tag_needs_a_delimiter_and_a_closing_bracket() {
+    for (tail, expected) in [
+        ("</script", "-|window.__v=1</script"),
+        ("</SCRIPT", "-|window.__v=1</SCRIPT"),
+        ("</script ", "-|window.__v=1"),
+        ("</script/", "-|window.__v=1"),
+        ("</script foo = '>", "-|window.__v=1"),
+        ("</script foo = '>'>", "1|window.__v=1"),
+        ("</script>", "1|window.__v=1"),
+    ] {
+        let mut p = Page::new(&format!("<!doctype html><body><script>window.__v=1{tail}"));
+        assert_eq!(
+            p.eval("(window.__v || '-') + '|' + document.querySelector('script').textContent"),
+            expected,
+            "{tail:?}"
+        );
+    }
+}
+
+#[test]
+fn eof_script_is_not_armed_by_reinsertion() {
+    let mut p = Page::new("<!doctype html><body><script>window.__moved=1");
+    assert_eq!(
+        p.eval("const s = document.querySelector('script'); s.remove(); document.body.appendChild(s); String(window.__moved)"),
+        "undefined"
+    );
+}
+
+#[test]
+fn moving_template_content_does_not_run_an_eof_script() {
+    let mut p = Page::new("<!doctype html><body><template><script>window.cut=1");
+    assert_eq!(
+        p.eval("document.body.appendChild(document.querySelector('template').content); String(window.cut)"),
+        "undefined"
+    );
+}
+
+#[test]
+fn svg_fragment_recognizes_cdata_without_an_explicit_svg_start_tag() {
+    let mut p = Page::new("<!doctype html><body><svg id=sv></svg>");
+    assert_eq!(
+        p.eval("const s = document.getElementById('sv'); s.innerHTML = '<![CDATA[x]]>'; s.firstChild.nodeType + '|' + s.textContent"),
+        "3|x"
+    );
+}
+
+#[test]
+fn child_document_only_executes_the_complete_script() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><script>
+            const f = document.body.appendChild(document.createElement('iframe'));
+            f.srcdoc = "<!doctype html><body><script>document.body.id='ok'<\/script><script>document.body.id='cut'";
+        </script>"#,
+    );
+    assert_eq!(
+        p.eval("document.querySelector('iframe').contentDocument.body.id"),
+        "ok"
+    );
+}
+
+#[test]
+fn document_truncated_inside_a_tag_has_no_trace_of_it() {
+    // Chrome 159 (truncated_probe.py): a document that ends inside a tag
+    // keeps the markup before it and nothing of the cut tag.
+    let mut p = Page::new("<!doctype html><body><a href=\"#f\">link</a><div class=\"x");
+    assert_eq!(
+        p.eval("document.body.innerHTML + '|' + document.getElementsByTagName('div').length"),
+        "<a href=\"#f\">link</a>|0"
+    );
+    let mut p = Page::new("<!doctype html><body>a<![CDATA[x]]><p>1");
+    assert_eq!(
+        p.eval(
+            "document.body.childNodes.length + '|' + document.body.firstChild.nodeValue + '|' + document.body.childNodes[1].nodeType"
+        ),
+        "3|a|8"
+    );
+}

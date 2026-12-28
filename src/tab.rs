@@ -4227,6 +4227,11 @@ impl Tab {
                     el.namespace_uri.as_deref(),
                     Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
                 ) => {
+                    if el.raw_text_unterminated {
+                        // EOF in the text insertion mode marks the script as
+                        // already started: reinsertion must not execute it.
+                        continue;
+                    }
                     let src_opt = ferrum_js::script_source_attr(el);
                     if src_opt.is_none() && doc.child_text_content(nid).is_empty() {
                         // HTML §4.12.1.1 Step 5: empty inline `<script></script>` returns
@@ -4964,7 +4969,7 @@ impl Tab {
 
         let initial_focus_changed = if rt.focus_changed {
             rt.focus_changed = false;
-            self.interaction.focused = rt.focused_node_in_main_doc();
+            self.interaction.focused = rt.focused_node_in_main_realm();
             true
         } else if let Some(af) = autofocus_node {
             self.interaction.focused = Some(af);
@@ -5640,7 +5645,7 @@ impl Tab {
                             let mut script_visual = false;
                             if js.focus_changed {
                                 js.focus_changed = false;
-                                self.interaction.focused = js.focused_node_in_main_doc();
+                                self.interaction.focused = js.focused_node_in_main_realm();
                                 script_visual = true;
                             }
                             if js.dom_mutated {
@@ -9585,7 +9590,7 @@ impl Tab {
         if ran_any {
             if js.focus_changed {
                 js.focus_changed = false;
-                self.interaction.focused = js.focused_node_in_main_doc();
+                self.interaction.focused = js.focused_node_in_main_realm();
             }
             self.video_only_nodes.clear();
             self.needs_style_and_layout = true;
@@ -11447,10 +11452,6 @@ impl Tab {
             }
 
             let paint_rect = effective_dirty.unwrap_or(vp_rect);
-            // The real focused node: an editor inside a shadow root is
-            // retargeted to its host in `interaction.focused`, while the
-            // caret colour is resolved from the editing host.
-            let paint_focused = input::editing_focus_in(js, self.interaction.focused);
             paint_webpage_rects_fast(
                 Some(&self.svg_sprites),
                 painter,
@@ -11466,7 +11467,7 @@ impl Tab {
                     scroll_x: self.scroll_x,
                     scroll_y: self.scroll_y,
                     zoom: self.zoom,
-                    focused_node: paint_focused,
+                    focused_node: self.interaction.focused,
                     caret_visible,
                     caret_rect: content_editable_caret,
                     search_matches: &self.search_matches,
@@ -11837,7 +11838,7 @@ impl Tab {
         }
         if js.focus_changed {
             js.focus_changed = false;
-            let main_focused = js.focused_node_in_main_doc();
+            let main_focused = js.focused_node_in_main_realm();
             if self.interaction.focused != main_focused {
                 self.interaction.focused = main_focused;
                 self.layout_deferrable = false;
@@ -12056,7 +12057,7 @@ impl Tab {
         }
         if js.focus_changed {
             js.focus_changed = false;
-            let main_focused = js.focused_node_in_main_doc();
+            let main_focused = js.focused_node_in_main_realm();
             if self.interaction.focused != main_focused {
                 self.interaction.focused = main_focused;
                 self.layout_deferrable = false;
@@ -12465,7 +12466,7 @@ impl Tab {
             self.frames.pressed = Some(id);
             if let Some(js) = &mut self.js {
                 input::move_focus(js, Some(id), &mut self.edited_field);
-                self.interaction.focused = js.focused_node;
+                self.interaction.focused = js.focused_node_in_main_realm();
             }
             self.in_frame(id, |child| child.handle_mouse_down(vp, button, x, y, mods, fonts));
             self.needs_repaint = true;
@@ -12618,7 +12619,7 @@ impl Tab {
                     };
                     let next = if let Some(cap) = captured {
                         std::iter::once(cap)
-                            .chain(js.doc.ancestors(cap))
+                            .chain(ferrum_js::forms::composed_ancestors(&js.doc, cap))
                             .find(|&n| {
                                 js.doc.as_element(n).is_some_and(|e| {
                                     matches!(e.tag_name.as_str(), "input" | "button" | "select" | "textarea")
@@ -12634,7 +12635,7 @@ impl Tab {
                                     // host may win, but an ancestor wrapper's
                                     // tabindex must not steal focus from it.
                                     return std::iter::once(h.node)
-                                        .chain(js.doc.ancestors(h.node))
+                                        .chain(ferrum_js::forms::composed_ancestors(&js.doc, h.node))
                                         .take_while(|&n| n != host)
                                         .find(|&n| {
                                             js.doc.as_element(n).is_some_and(|e| {
@@ -12646,7 +12647,7 @@ impl Tab {
                                         .or(Some(host));
                                 }
                                 std::iter::once(h.node)
-                                    .chain(js.doc.ancestors(h.node))
+                                    .chain(ferrum_js::forms::composed_ancestors(&js.doc, h.node))
                                     .find(|&n| {
                                         js.doc.as_element(n).is_some_and(|e| {
                                             e.get_attr("tabindex").is_some()
@@ -12657,7 +12658,11 @@ impl Tab {
                             })
                         })
                     }
-                    .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                    .filter(|&n| {
+                        js.doc.as_element(n).is_some_and(|_| {
+                            !ferrum_js::forms::disabled(&js.doc, n)
+                        })
+                    });
                     if editable_host.is_some() {
                         ferrum_js::content_editable::reset_composition(js);
                     }
@@ -13370,15 +13375,18 @@ impl Tab {
             start_node
                 .and_then(|cid| {
                     let doc = self.doc()?;
-                    std::iter::once(cid).chain(doc.ancestors(cid)).find_map(|nid| {
-                        let el = doc.as_element(nid)?;
-                        if el.tag_name == "a" {
-                            let href = el.get_attr("href").or_else(|| el.get_attr("xlink:href"))?;
-                            Some((nid, href.to_owned()))
-                        } else {
-                            None
-                        }
-                    })
+                    std::iter::once(cid)
+                        .chain(ferrum_js::forms::composed_ancestors(doc, cid))
+                        .find_map(|nid| {
+                            let el = doc.as_element(nid)?;
+                            if el.tag_name == "a" {
+                                let href =
+                                    el.get_attr("href").or_else(|| el.get_attr("xlink:href"))?;
+                                Some((nid, href.to_owned()))
+                            } else {
+                                None
+                            }
+                        })
                 })
                 .map_or((None, None), |(n, h)| (Some(n), Some(h)))
         };

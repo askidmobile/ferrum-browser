@@ -9160,9 +9160,8 @@ fn target_blank_rel_opener_preserves_opener_for_click_programmatic_and_iframe() 
 
 #[test]
 fn shadow_tree_form_control_receives_typing_and_keys() {
-    // The tab keeps the focused node retargeted to the light tree (the host),
-    // but typing and keys must reach the real focused control inside the
-    // shadow root (Chrome).
+    // The tab tracks the real focused control inside the shadow root while
+    // document.activeElement stays retargeted to the host (Chrome).
     let mut p = Page::new(
         r#"<!doctype html><body><div id="host"></div><script>
         const r = document.getElementById('host').attachShadow({mode:'open'});

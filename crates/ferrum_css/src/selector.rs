@@ -1026,6 +1026,73 @@ fn is_active_or_ancestor(doc: &Document, node: NodeId, active: NodeId) -> bool {
     false
 }
 
+/// Returns whether `node` matches `:focus`: the focused node itself, or a
+/// shadow host whose shadow root delegates focus (`delegatesFocus`) while the
+/// focused node lies inside that shadow tree.
+pub(crate) fn node_is_focused(doc: &Document, node: NodeId, focused: Option<NodeId>) -> bool {
+    let Some(focused) = focused else {
+        return false;
+    };
+    if focused == node {
+        return true;
+    }
+    let Some(root) = doc.shadow_root(node) else {
+        return false;
+    };
+    doc.shadow(root).is_some_and(|shadow| shadow.delegates_focus)
+        && doc.inside_tree(focused, root)
+}
+
+/// Composed inclusive ancestor chain starting at `node`, crossing shadow-root →
+/// host boundaries and `<slot>` assignments (for `:focus-within` ancestry).
+pub(crate) fn composed_focus_chain(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let mut chain = vec![node];
+    let mut cur = node;
+    let limit = doc.nodes.len().saturating_add(8);
+    for _ in 0..limit {
+        let Some(next) = doc
+            .assigned_slot(cur)
+            .or_else(|| doc.nodes.get(cur.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(cur).map(|shadow| shadow.host))
+        else {
+            break;
+        };
+        if next == cur {
+            break;
+        }
+        chain.push(next);
+        cur = next;
+    }
+    chain
+}
+
+/// Returns whether `node` matches `:focus-within`: it is the focused node or
+/// one of its composed ancestors (through slots and shadow-root hosts).
+pub(crate) fn node_is_focus_within(doc: &Document, node: NodeId, focused: Option<NodeId>) -> bool {
+    let Some(focused) = focused else {
+        return false;
+    };
+    let mut cur = focused;
+    let limit = doc.nodes.len().saturating_add(8);
+    for _ in 0..limit {
+        if cur == node {
+            return true;
+        }
+        let Some(next) = doc
+            .assigned_slot(cur)
+            .or_else(|| doc.nodes.get(cur.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(cur).map(|shadow| shadow.host))
+        else {
+            return false;
+        };
+        if next == cur {
+            return false;
+        }
+        cur = next;
+    }
+    false
+}
+
 fn matches_pseudo(
     doc: &Document,
     node: NodeId,
@@ -1049,7 +1116,7 @@ fn matches_pseudo(
         PseudoClass::Active => state
             .active
             .is_some_and(|active| is_active_or_ancestor(doc, node, active)),
-        PseudoClass::Focus => state.focused == Some(node),
+        PseudoClass::Focus => node_is_focused(doc, node, state.focused),
         PseudoClass::Fullscreen => doc.fullscreen.contains(&node)
             || doc.shadow_root(node).is_some()
                 && doc
@@ -1084,9 +1151,7 @@ fn matches_pseudo(
             }
             is_rtl == *want_rtl
         }
-        PseudoClass::FocusWithin => state
-            .focused
-            .is_some_and(|f| f == node || doc.ancestors(f).into_iter().any(|a| a == node)),
+        PseudoClass::FocusWithin => node_is_focus_within(doc, node, state.focused),
         PseudoClass::Link => {
             el.tag_name == "a"
                 && el
@@ -1113,8 +1178,8 @@ fn matches_pseudo(
             "option" => el.selected,
             _ => false,
         },
-        PseudoClass::Disabled => is_form_enableable(el) && el.disabled,
-        PseudoClass::Enabled => is_form_enableable(el) && !el.disabled,
+        PseudoClass::Disabled => is_form_enableable(el) && is_actually_disabled(doc, node, el),
+        PseudoClass::Enabled => is_form_enableable(el) && !is_actually_disabled(doc, node, el),
         PseudoClass::Empty => doc.children(node).into_iter().all(|c| match &doc.nodes[c.0].kind {
             NodeKind::Comment(_) => true,
             NodeKind::Text(t) => t.is_empty(),
@@ -1256,13 +1321,77 @@ fn matches_pseudo(
 }
 
 fn is_form_enableable(el: &ElementData) -> bool {
+    // Every input type is enableable, including `hidden` (Chrome 159:
+    // `<input type=hidden disabled>` matches `:disabled`).
     match el.tag_name.as_str() {
-        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" => true,
-        "input" => !el
-            .get_attr("type")
-            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" | "input" => true,
         _ => false,
     }
+}
+
+/// HTML "actually disabled" (HTML Standard §4.10.18 "Disabled elements"),
+/// matched within the element's own tree (a shadow tree does not inherit a
+/// disabled fieldset/select state from across its host; Chrome 159
+/// measurement: a light `<fieldset disabled>` does not disable a shadow-tree
+/// input, while a fieldset inside the same shadow tree does).
+fn is_actually_disabled(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    if el.disabled {
+        return true;
+    }
+    // `option` is disabled by its own/optgroup attribute or the nearest
+    // ancestor select being disabled; `optgroup` by the same nearest select.
+    let select_disabled = matches!(el.tag_name.as_str(), "option" | "optgroup")
+        && doc.ancestors(node).into_iter().any(|anc| {
+            doc.as_element(anc).is_some_and(|e| {
+                if e.tag_name == "select" {
+                    e.disabled || is_disabled_by_fieldset(doc, anc)
+                } else {
+                    false
+                }
+            })
+        });
+    if select_disabled {
+        return true;
+    }
+    if el.tag_name == "option" {
+        let optgroup_disabled = doc.ancestors(node).into_iter().find_map(|anc| {
+            let e = doc.as_element(anc)?;
+            if e.tag_name == "optgroup" {
+                Some(e.disabled)
+            } else if e.tag_name == "select" {
+                None
+            } else {
+                None
+            }
+        });
+        if optgroup_disabled == Some(true) {
+            return true;
+        }
+    }
+    is_disabled_by_fieldset(doc, node)
+}
+
+/// True when `node` is a descendant of a disabled `<fieldset>` in its own
+/// tree and not inside that fieldset's first `<legend>` child. Applies to
+/// form controls and to nested fieldsets (HTML's "disabled fieldset").
+fn is_disabled_by_fieldset(doc: &Document, node: NodeId) -> bool {
+    let ancestors = doc.ancestors(node);
+    for &ancestor in &ancestors {
+        let Some(fs) = doc.as_element(ancestor) else {
+            continue;
+        };
+        if fs.tag_name != "fieldset" || !fs.disabled {
+            continue;
+        }
+        let legend = doc.children(ancestor).into_iter().find(|&child| {
+            doc.as_element(child)
+                .is_some_and(|e| e.tag_name == "legend")
+        });
+        if !legend.is_some_and(|child| ancestors.contains(&child)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {

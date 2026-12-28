@@ -422,6 +422,10 @@ pub struct ElementFields {
     pub selected: bool,
     pub default_selected: bool,
     pub has_prefix: bool,
+    /// Parser mark: the input ended inside this raw text element before
+    /// its end tag came. The content stays in the DOM, but such a
+    /// `<script>` is never prepared or executed (Chrome 159).
+    pub raw_text_unterminated: bool,
     /// Internal CSSOM inline declaration list (`(property, value, important)`) when pending
     /// `var()` shorthand substitutions were partially overridden or partially removed via `el.style`.
     pub cssom_style: Option<Vec<(String, String, bool)>>,
@@ -601,6 +605,7 @@ impl ElementData {
             default_selected: false,
             has_prefix: false,
             cssom_style: None,
+            raw_text_unterminated: false,
         }));
         elem.sync_fast_fields(true);
         elem
@@ -640,6 +645,7 @@ impl ElementData {
             default_selected: false,
             has_prefix,
             cssom_style: None,
+            raw_text_unterminated: false,
         }));
         elem.sync_fast_fields(true);
         elem
@@ -3788,17 +3794,23 @@ impl Document {
     }
 }
 
+/// HTML void elements, the obsolete `basefont`, `bgsound`, `frame` and
+/// `keygen` included: they never hold content.
 pub fn is_void_element(tag: &str) -> bool {
     matches!(
         tag,
         "area"
             | "base"
+            | "basefont"
+            | "bgsound"
             | "br"
             | "col"
             | "embed"
+            | "frame"
             | "hr"
             | "img"
             | "input"
+            | "keygen"
             | "link"
             | "meta"
             | "param"
