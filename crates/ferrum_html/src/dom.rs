@@ -3081,7 +3081,9 @@ impl Document {
 
     pub fn get_html(&self,node:NodeId,serializable:bool,roots:&[NodeId])->String{
         let node=self.content_target(node);
-        if self.as_element(node).is_some_and(|e| crate::tokenizer::raw_text_element(&e.tag_name)) {
+        if self.as_element(node).is_some_and(|e| {
+            e.namespace == Namespace::Html && crate::tokenizer::raw_text_element(&e.tag_name)
+        }) {
             return self.text_content(node);
         }
         let mut out = String::new();
@@ -3097,7 +3099,9 @@ impl Document {
 
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
         let node=self.content_target(node);
-        if let Some(e) = self.as_element(node) {
+        if let Some(e) = self.as_element(node)
+            && e.namespace == Namespace::Html
+        {
             if crate::tokenizer::raw_text_element(&e.tag_name) {
                 self.set_text_content(node, html);
                 return;
@@ -3522,7 +3526,7 @@ impl Document {
                     return;
                 }
                 out.push('>');
-                if crate::tokenizer::raw_text_element(&el.tag_name) {
+                if el.namespace == Namespace::Html && crate::tokenizer::raw_text_element(&el.tag_name) {
                     out.push_str(&self.text_content(node));
                 } else {
                     self.serialize_children(node,out,depth,serializable,roots);
