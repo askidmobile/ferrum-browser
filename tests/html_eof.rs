@@ -186,6 +186,105 @@ fn integration_points_switch_children_to_html() {
 }
 
 #[test]
+fn implicit_html_end_tags_restore_the_svg_script_context() {
+    // Chrome 159 (foreign_stack_159.py, foreign_implied_159.py): once the
+    // last HTML child of the integration point is closed, `</foreignObject>`
+    // pops it however the child was closed.
+    for inner in [
+        "<p>a<div>b</div>",
+        "<p>a<p>b</p>",
+        "<li>a<li>b</li>",
+        "<dt>a<dd>b</dd>",
+        "<option>a<option>b</option>",
+        "<table><tr><td>a<td>b</table>",
+        "<p>a<hr>",
+        "<p>a</p>",
+        "<div>x</div>",
+        "<span>a</span>",
+        "<style>a</style>",
+    ] {
+        let mut p = Page::new(&format!(
+            "<!doctype html><svg><foreignObject>{inner}</foreignObject><script><![CDATA[window.x=1]]></script></svg>"
+        ));
+        assert_eq!(
+            p.eval("const s=document.querySelector('script'); [s.namespaceURI,s.textContent,String(window.x)].join('|')"),
+            "http://www.w3.org/2000/svg|window.x=1|1",
+            "{inner}"
+        );
+    }
+}
+
+#[test]
+fn open_html_child_keeps_the_integration_point_in_html() {
+    // Chrome 159 (foreign_implied_159.py): with any HTML child still open,
+    // even a non-special one, `</foreignObject>` is a parse error and the
+    // following script stays an HTML script.
+    for inner in [
+        "<p>a<br>",
+        "<span>a",
+        "<b>a",
+        "<label>a",
+        "<custom-el>a",
+        "<em><i>a",
+        "<select><option>a<option>b",
+        "<ul><li>a<li>b</li>",
+        "<dl><dt>a<dd>b</dd>",
+        "<table><tr><td>a<td>b</td></tr>",
+    ] {
+        let mut p = Page::new(&format!(
+            "<!doctype html><svg><foreignObject>{inner}</foreignObject><script><![CDATA[window.x=1]]></script></svg>"
+        ));
+        assert_eq!(
+            p.eval("const s=document.querySelector('script'); [s.namespaceURI,s.textContent,String(window.x)].join('|')"),
+            "http://www.w3.org/1999/xhtml|<![CDATA[window.x=1]]>|undefined",
+            "{inner}"
+        );
+    }
+}
+
+#[test]
+fn root_tags_and_table_parts_do_not_open_elements_in_an_integration_point() {
+    // Chrome 159 (root_tags_159.py): a table part without a table, `head`
+    // and `frame` are dropped, `<body>` and `<html>` only pass attributes on
+    // to the real elements, and none of them leaves the foreign subtree.
+    for (inner, body_class, html_x, text) in [
+        ("<td>x", "", "false", "x"),
+        ("<tr>x", "", "false", "x"),
+        ("<tbody>x", "", "false", "x"),
+        ("<caption>x", "", "false", "x"),
+        ("<body class=added>x</body>", "added", "false", "x"),
+        ("<head>x</head>", "", "false", "x"),
+        ("<html x=1>y</html>", "", "true", "y"),
+        ("<frame>", "", "false", ""),
+    ] {
+        let mut p = Page::new(&format!(
+            "<!doctype html><body><svg><foreignObject>{inner}</foreignObject><script><![CDATA[window.x=1]]></script></svg>"
+        ));
+        assert_eq!(
+            p.eval(
+                "const s=document.querySelector('script'); [s.namespaceURI,String(window.x),document.body.className,document.documentElement.hasAttribute('x'),document.querySelectorAll('td,tr,tbody,caption,frame').length,document.querySelector('foreignObject').textContent].join('|')"
+            ),
+            format!("http://www.w3.org/2000/svg|1|{body_class}|{html_x}|0|{text}"),
+            "{inner}"
+        );
+    }
+}
+
+#[test]
+fn malformed_foreign_end_tag_does_not_change_html_script_data() {
+    for child in ["table", "div"] {
+        let mut p = Page::new(&format!(
+            "<!doctype html><body><svg><foreignObject><{child}></foreignObject><script><![CDATA[window.x=1]]></script>"
+        ));
+        assert_eq!(
+            p.eval("const s=document.querySelector('script'); [s.namespaceURI,s.textContent,String(window.x)].join('|')"),
+            "http://www.w3.org/1999/xhtml|<![CDATA[window.x=1]]>|undefined",
+            "{child}"
+        );
+    }
+}
+
+#[test]
 fn annotation_xml_svg_child_keeps_svg_script_semantics() {
     for (prefix, suffix, expected) in [
         ("", "", "1|http://www.w3.org/2000/svg"),

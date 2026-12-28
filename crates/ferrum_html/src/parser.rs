@@ -3,16 +3,11 @@
 
 use crate::dom::{is_void_element, Document, ElementData, Namespace, NodeId, NodeKind};
 use crate::foreign::{
-    element_integration, html_start_tag_namespace, integration_point, is_leaf_element,
-    start_tag_rule, IntegrationPoint, StartTagRule, MAX_DOM_DEPTH,
+    auto_close_html, element_integration, html_start_tag_namespace, integration_point,
+    is_leaf_element, start_tag_rule, table_context, IntegrationPoint, StartTagRule,
+    TableContext, TABLE_PARTS, MAX_DOM_DEPTH,
 };
 use crate::tokenizer::{tokenize_with_context, tokenize_with_script_offsets, HtmlToken};
-
-const P_CLOSERS: &[&str] = &[
-    "address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset",
-    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
-    "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul",
-];
 
 const HEAD_ONLY_TAGS: &[&str] = &["base", "link", "meta", "title"];
 
@@ -96,8 +91,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut open_stack: Vec<NodeId> = vec![html_id];
     let mut textareas = Vec::new();
     let mut in_head = true;
-    let mut body_opened = false;
     let mut initial = true;
+    // Chrome leaves "before head" at the first element or non-space text.
+    let mut before_head = true;
 
     for (index, tok) in tokens.into_iter().enumerate() {
         // Only a leading declaration can set the document mode. Whitespace
@@ -127,13 +123,13 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 if t.trim().is_empty() && open_stack.len() <= 1 {
                     continue;
                 }
+                before_head = false;
                 if in_head && open_stack.last().copied() == Some(head_id) && !t.trim().is_empty() {
                     pop_if_top(&mut open_stack, head_id);
                     in_head = false;
                 }
                 if !in_head && open_stack.len() == 1 {
                     open_stack.push(body_id);
-                    body_opened = true;
                 }
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let tid = doc.alloc_node(NodeKind::Text(t));
@@ -146,28 +142,44 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
             } => {
                 let in_template = open_stack.iter().rev().any(|&id| doc.template_contents(id).is_some());
                 if in_template && matches!(name.as_str(),"html" | "head" | "body"){continue;}
+                if matches!(name.as_str(), "head" | "body") {
+                    // Both break out of foreign content before "in body"
+                    // ignores the one and merges the other (Chrome 159).
+                    let (current_ns, current_integration) = current_adjusted(doc, &open_stack, None);
+                    if current_ns != Namespace::Html && !current_integration.stops_breakout() {
+                        pop_foreign_boundary(doc, &mut open_stack, 1);
+                    }
+                }
                 if name == "html" {
                     copy_missing_attrs(doc, html_id, attrs);
                     continue;
                 }
                 if name == "head" {
-                    copy_missing_attrs(doc, head_id, attrs);
-                    if !body_opened && !open_stack.contains(&head_id) {
-                        open_stack.push(head_id);
-                        in_head = true;
+                    // "before head": only the first content creates the head.
+                    if before_head {
+                        copy_missing_attrs(doc, head_id, attrs);
+                        if !open_stack.contains(&head_id) {
+                            open_stack.push(head_id);
+                            in_head = true;
+                        }
+                        before_head = false;
                     }
                     continue;
                 }
                 if name == "body" {
+                    // A later `<body>` only adds its missing attributes and
+                    // never moves the current node (Chrome 159).
                     copy_missing_attrs(doc, body_id, attrs);
-                    while open_stack.len() > 1 {
-                        open_stack.pop();
+                    if !open_stack.contains(&body_id) {
+                        while open_stack.len() > 1 {
+                            open_stack.pop();
+                        }
+                        open_stack.push(body_id);
+                        in_head = false;
                     }
-                    open_stack.push(body_id);
-                    in_head = false;
-                    body_opened = true;
                     continue;
                 }
+                before_head = false;
 
                 let (current_ns, current_integration) = current_adjusted(doc, &open_stack, None);
                 let mut rule =
@@ -188,6 +200,15 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     {
                         continue;
                     }
+                    let table = table_context(
+                        1,
+                        open_stack.len(),
+                        |index| open_tag(doc, &open_stack, index),
+                        None,
+                    );
+                    if TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name) {
+                        continue;
+                    }
 
                     if !in_template && in_head {
                         let allowed_in_head = HEAD_ONLY_TAGS.contains(&name.as_str())
@@ -202,7 +223,6 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                             if !open_stack.contains(&body_id) {
                                 open_stack.push(body_id);
                             }
-                            body_opened = true;
                         }
                     } else if !in_template && !open_stack.contains(&body_id) {
                         if HEAD_ONLY_TAGS.contains(&name.as_str()) {
@@ -219,10 +239,15 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                             continue;
                         }
                         open_stack.push(body_id);
-                        body_opened = true;
                     }
 
-                    apply_auto_close_rules(doc, &mut open_stack, &name);
+                    apply_auto_close_rules(
+                        doc,
+                        &mut open_stack,
+                        &name,
+                        table,
+                        |doc, parent, el| doc.append_child(parent, el),
+                    );
                 }
 
                 let elem_ns = if rule == StartTagRule::Html {
@@ -360,7 +385,24 @@ pub(crate) fn fragment_roots(
                     rule = StartTagRule::Html;
                 }
                 let elem_ns = if rule == StartTagRule::Html {
-                    apply_auto_close_rules(doc, &mut open_stack, &name);
+                    // Chrome 159 ignores these in a fragment; a table part
+                    // needs a table context above it or as the context element.
+                    let html_context =
+                        (context.namespace == Namespace::Html).then_some(context.tag_name);
+                    let table = table_context(
+                        1,
+                        open_stack.len(),
+                        |index| open_tag(doc, &open_stack, index),
+                        html_context,
+                    );
+                    if matches!(name.as_str(), "html" | "head" | "body" | "frame")
+                        || (TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name))
+                    {
+                        continue;
+                    }
+                    apply_auto_close_rules(doc, &mut open_stack, &name, table, |doc, parent, el| {
+                        append(doc, parent, el)
+                    });
                     html_start_tag_namespace(&name)
                 } else {
                     adjusted_ns
@@ -438,160 +480,49 @@ fn close_matching_tag(
     tag: &str,
     min_depth: usize,
 ) -> Option<NodeId> {
-    for idx in (min_depth..stack.len()).rev() {
-        if let Some(el) = doc.as_element(stack[idx]) {
-            if el.tag_name == tag {
-                let matched = stack[idx];
-                stack.truncate(idx);
-                return Some(matched);
-            }
-            // Don't cross table / html boundaries accidentally
-            if matches!(el.tag_name.as_str(), "template" | "table" | "body" | "html") && tag != "template" {
-                break;
-            }
-        }
-    }
-    None
+    let open = (min_depth..stack.len()).rev().filter_map(|index| {
+        let el = doc.as_element(stack[index])?;
+        Some((index, el.namespace, el.tag_name.as_str()))
+    });
+    let index = crate::foreign::matching_end_tag(open, tag)?;
+    let matched = stack[index];
+    stack.truncate(index);
+    Some(matched)
 }
 
-// HTML children at an integration point have their own scope: an implied
-// end tag must not remove an ancestor outside the foreign subtree.
-fn auto_close_boundary(doc: &Document, id: NodeId) -> bool {
-    doc.as_element(id).is_none_or(|el| {
-        el.namespace != Namespace::Html || el.tag_name == "template"
-    })
+fn open_tag<'d>(
+    doc: &'d Document,
+    stack: &[NodeId],
+    index: usize,
+) -> Option<(Namespace, &'d str)> {
+    doc.as_element(stack[index]).map(|el| (el.namespace, el.tag_name.as_str()))
 }
 
-fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: &str) {
-    if P_CLOSERS.contains(&new_tag) {
-        for idx in (1..stack.len()).rev() {
-            if auto_close_boundary(doc, stack[idx]) {
-                break;
-            }
-            if let Some(el) = doc.as_element(stack[idx]) {
-                if el.tag_name == "p" {
-                    stack.truncate(idx);
-                    break;
-                }
-                if matches!(
-                    el.tag_name.as_str(),
-                    "div" | "section" | "article" | "td" | "th" | "li" | "blockquote" | "body"
-                ) {
-                    break;
-                }
-            }
+/// `insert` places an implied table part; a fragment sends the parts implied
+/// by its context to the fragment roots.
+fn apply_auto_close_rules(
+    doc: &mut Document,
+    stack: &mut Vec<NodeId>,
+    new_tag: &str,
+    table: TableContext,
+    mut insert: impl FnMut(&mut Document, NodeId, NodeId),
+) {
+    let (len, implied) =
+        auto_close_html(new_tag, 1, stack.len(), |index| open_tag(doc, stack, index), table);
+    stack.truncate(len);
+    for (index, tag) in [
+        (implied.columns, "colgroup"),
+        (implied.section, "tbody"),
+    ] {
+        if let Some(index) = index {
+            let el = doc.create_element(tag, Namespace::Html, Vec::new());
+            insert(doc, stack[index], el);
+            stack.push(el);
         }
     }
-
-    match new_tag {
-        "li" => {
-            for idx in (1..stack.len()).rev() {
-                if auto_close_boundary(doc, stack[idx]) {
-                    break;
-                }
-                if let Some(el) = doc.as_element(stack[idx]) {
-                    if el.tag_name == "li" {
-                        stack.truncate(idx);
-                        break;
-                    }
-                    if matches!(el.tag_name.as_str(), "ul" | "ol" | "menu") {
-                        break;
-                    }
-                }
-            }
-        }
-        "dt" | "dd" => {
-            for idx in (1..stack.len()).rev() {
-                if auto_close_boundary(doc, stack[idx]) {
-                    break;
-                }
-                if let Some(el) = doc.as_element(stack[idx]) {
-                    if el.tag_name == "dt" || el.tag_name == "dd" {
-                        stack.truncate(idx);
-                        break;
-                    }
-                    if el.tag_name == "dl" {
-                        break;
-                    }
-                }
-            }
-        }
-        "option" => {
-            if let Some(&top) = stack.last() {
-                if doc.as_element(top).map(|e| e.tag_name.as_str()) == Some("option") {
-                    stack.pop();
-                }
-            }
-        }
-        "tr" => {
-            for idx in (1..stack.len()).rev() {
-                if auto_close_boundary(doc, stack[idx]) {
-                    break;
-                }
-                if let Some(el) = doc.as_element(stack[idx]) {
-                    if matches!(el.tag_name.as_str(), "tr" | "td" | "th") {
-                        stack.truncate(idx);
-                    } else if matches!(
-                        el.tag_name.as_str(),
-                        "tbody" | "thead" | "tfoot" | "table"
-                    ) {
-                        if el.tag_name == "table" {
-                            let tbody = doc.create_element("tbody", Namespace::Html, Vec::new());
-                            doc.append_child(stack[idx], tbody);
-                            stack.push(tbody);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        "td" | "th" => {
-            for idx in (1..stack.len()).rev() {
-                if auto_close_boundary(doc, stack[idx]) {
-                    break;
-                }
-                if let Some(el) = doc.as_element(stack[idx]) {
-                    if el.tag_name == "td" || el.tag_name == "th" {
-                        stack.truncate(idx);
-                    } else if el.tag_name == "tr" {
-                        break;
-                    } else if matches!(
-                        el.tag_name.as_str(),
-                        "tbody" | "thead" | "tfoot" | "table"
-                    ) {
-                        let parent_id = if el.tag_name == "table" {
-                            let tb = doc.create_element("tbody", Namespace::Html, Vec::new());
-                            doc.append_child(stack[idx], tb);
-                            stack.push(tb);
-                            tb
-                        } else {
-                            stack[idx]
-                        };
-                        let tr = doc.create_element("tr", Namespace::Html, Vec::new());
-                        doc.append_child(parent_id, tr);
-                        stack.push(tr);
-                        break;
-                    }
-                }
-            }
-        }
-        "thead" | "tbody" | "tfoot" => {
-            for idx in (1..stack.len()).rev() {
-                if auto_close_boundary(doc, stack[idx]) {
-                    break;
-                }
-                if let Some(el) = doc.as_element(stack[idx]) {
-                    if matches!(
-                        el.tag_name.as_str(),
-                        "tr" | "td" | "th" | "thead" | "tbody" | "tfoot"
-                    ) {
-                        stack.truncate(idx);
-                    } else if el.tag_name == "table" {
-                        break;
-                    }
-                }
-            }
-        }
-        _ => {}
+    if implied.row {
+        let tr = doc.create_element("tr", Namespace::Html, Vec::new());
+        insert(doc, *stack.last().unwrap(), tr);
+        stack.push(tr);
     }
 }

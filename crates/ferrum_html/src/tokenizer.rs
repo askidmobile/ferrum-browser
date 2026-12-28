@@ -38,7 +38,8 @@ fn comment_data(raw: &str) -> String {
 /// HTML elements below an integration point are tracked as well; ordinary
 /// HTML content keeps the stack empty.
 struct OpenForeign {
-    name: String,
+    /// A fragment context is not an open tag and cannot be popped by input.
+    name: Option<String>,
     ns: Namespace,
     integration: IntegrationPoint,
 }
@@ -69,7 +70,7 @@ fn open_start_tag(
     let mut rule = current_start_tag_rule(stack, name, attrs);
     if rule == StartTagRule::Breakout {
         while stack.last().is_some_and(|top| {
-            top.ns != Namespace::Html && !top.integration.stops_breakout()
+            top.name.is_some() && top.ns != Namespace::Html && !top.integration.stops_breakout()
         }) {
             stack.pop();
         }
@@ -89,18 +90,58 @@ fn open_start_tag(
         // HTML children of integration points need a stack.
         return;
     }
+    let entry = |index: usize| {
+        stack
+            .get(index)
+            .and_then(|open| open.name.as_deref().map(|name| (open.ns, name)))
+    };
+    if rule == StartTagRule::Html {
+        // A tracked stack is always rooted in foreign content, never in a
+        // table context.
+        let table = crate::foreign::table_context(0, stack.len(), entry, None);
+        // Mirror the tree builder: Chrome ignores these in HTML content
+        // (`frame` unless a frameset is open) and a table part without a
+        // table, and they never open an element.
+        if matches!(name, "html" | "head" | "body")
+            || (name == "frame" && !stack.iter().any(|open| open.name.as_deref() == Some("frameset")))
+            || (crate::foreign::TABLE_PARTS.contains(&name) && !table.takes(name))
+        {
+            return;
+        }
+        // Implied end tags and table parts of the tree builder: a stale open
+        // `<p>` would make a later `</foreignObject>` look like it came from
+        // HTML content.
+        let (len, implied) = crate::foreign::auto_close_html(name, 0, stack.len(), entry, table);
+        stack.truncate(len);
+        for part in [
+            (implied.columns.is_some(), "colgroup"),
+            (implied.section.is_some(), "tbody"),
+            (implied.row, "tr"),
+        ] {
+            if part.0 {
+                stack.push(OpenForeign {
+                    name: Some(part.1.to_owned()),
+                    ns: Namespace::Html,
+                    integration: IntegrationPoint::None,
+                });
+            }
+        }
+    }
     if is_leaf_element(ns, name, self_closing) || stack.len() >= MAX_DOM_DEPTH {
         return;
     }
     stack.push(OpenForeign {
-        name: name.to_owned(),
+        name: Some(name.to_owned()),
         ns,
         integration: integration_point(ns, name, attrs),
     });
 }
 
 fn close_end_tag(stack: &mut Vec<OpenForeign>, name: &str) {
-    if let Some(pos) = stack.iter().rposition(|entry| entry.name == name) {
+    let open = stack.iter().enumerate().rev().map_while(|(index, entry)| {
+        Some((index, entry.ns, entry.name.as_deref()?))
+    });
+    if let Some(pos) = crate::foreign::matching_end_tag(open, name) {
         stack.truncate(pos);
     }
 }
@@ -231,7 +272,7 @@ pub(crate) fn tokenize_with_context(
     if context.namespace != Namespace::Html {
         // The fragment's context node has no matching tag in the input.
         foreign.push(OpenForeign {
-            name: String::new(),
+            name: None,
             ns: context.namespace,
             integration: integration_point(context.namespace, context.tag_name, context.attrs),
         });

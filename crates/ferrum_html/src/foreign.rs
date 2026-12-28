@@ -144,6 +144,265 @@ fn is_mathml_text_exception(name: &str) -> bool {
     name.eq_ignore_ascii_case("mglyph") || name.eq_ignore_ascii_case("malignmark")
 }
 
+/// HTML start tags that imply `</p>` ("in body", before `address` … `ul`).
+pub(crate) const P_CLOSERS: &[&str] = &[
+    "address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset",
+    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+    "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul",
+];
+
+/// Table parts an HTML start tag implies. The tree builder creates them; the
+/// tokenizer only tracks their place among the open elements.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct ImpliedTable {
+    /// Index of the `table` that receives an implied `tbody`.
+    pub(crate) section: Option<usize>,
+    /// The current node also receives an implied `tr`.
+    pub(crate) row: bool,
+    /// Index of the `table` that receives an implied `colgroup`.
+    pub(crate) columns: Option<usize>,
+}
+
+/// Close the elements an HTML start tag implies and report the table parts it
+/// implies. `entry` yields the namespace and tag name of the open element at
+/// an index, innermost last. Foreign elements and `template` end every
+/// search, so HTML children of an integration point never close an ancestor
+/// of the foreign subtree. A fragment `table` context supplies the parts it
+/// cannot close; it sits below `min_depth`, so `section`/`columns` then name
+/// that index. The caller truncates the stack to the returned length, then
+/// pushes the implied `colgroup` under `stack[columns]`, the implied `tbody`
+/// under `stack[section]` and the implied `tr` under the current node.
+pub(crate) fn auto_close_html<'a>(
+    new_tag: &str,
+    min_depth: usize,
+    mut len: usize,
+    entry: impl Fn(usize) -> Option<(Namespace, &'a str)>,
+    context: TableContext,
+) -> (usize, ImpliedTable) {
+    let mut implied = ImpliedTable::default();
+    // The tag of an open HTML element, or None at a boundary.
+    let html = |index: usize| {
+        entry(index).and_then(|(ns, tag)| {
+            (ns == Namespace::Html && tag != "template").then_some(tag)
+        })
+    };
+    if new_tag == "col" {
+        // "in table": a `col` implies its `colgroup` unless one is open.
+        if matches!(context, TableContext::Table | TableContext::ContextTable) {
+            let open = (min_depth..len)
+                .rev()
+                .find(|&index| matches!(html(index), Some("table") | Some("colgroup")));
+            implied.columns = match open {
+                Some(index) => (html(index) == Some("table")).then_some(index),
+                None => min_depth.checked_sub(1),
+            };
+        }
+        return (len, implied);
+    }
+    // No boundary on the stack: the fragment context decides what is implied.
+    let bottom = (min_depth..len).all(|index| html(index).is_some());
+    if P_CLOSERS.contains(&new_tag) {
+        for index in (min_depth..len).rev() {
+            match html(index) {
+                None => break,
+                Some("p") => {
+                    len = index;
+                    break;
+                }
+                Some("div" | "section" | "article" | "td" | "th" | "li" | "blockquote" | "body") => {
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    match new_tag {
+        "li" => {
+            for index in (min_depth..len).rev() {
+                match html(index) {
+                    None => break,
+                    Some("li") => {
+                        len = index;
+                        break;
+                    }
+                    Some("ul" | "ol" | "menu") => break,
+                    Some(_) => {}
+                }
+            }
+        }
+        "dt" | "dd" => {
+            for index in (min_depth..len).rev() {
+                match html(index) {
+                    None => break,
+                    Some("dt" | "dd") => {
+                        len = index;
+                        break;
+                    }
+                    Some("dl") => break,
+                    Some(_) => {}
+                }
+            }
+        }
+        "option" => {
+            if len > min_depth && html(len - 1) == Some("option") {
+                len -= 1;
+            }
+        }
+        "tr" => {
+            for index in (min_depth..len).rev() {
+                match html(index) {
+                    None => break,
+                    Some("tr" | "td" | "th") => len = index,
+                    Some("tbody" | "thead" | "tfoot") => break,
+                    Some("table") => {
+                        implied.section = Some(index);
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        "td" | "th" => {
+            for index in (min_depth..len).rev() {
+                match html(index) {
+                    None => break,
+                    Some("td" | "th") => len = index,
+                    Some("tr") => break,
+                    Some("table") => {
+                        implied.section = Some(index);
+                        implied.row = true;
+                        break;
+                    }
+                    Some("tbody" | "thead" | "tfoot") => {
+                        implied.row = true;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        "thead" | "tbody" | "tfoot" => {
+            for index in (min_depth..len).rev() {
+                match html(index) {
+                    None => break,
+                    Some("tr" | "td" | "th" | "thead" | "tbody" | "tfoot") => len = index,
+                    Some("table") => break,
+                    Some(_) => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if bottom {
+        match (context, new_tag) {
+            (TableContext::ContextTable, "tr") => implied.section = min_depth.checked_sub(1),
+            (TableContext::ContextTable, "td" | "th") => {
+                implied.section = min_depth.checked_sub(1);
+                implied.row = true;
+            }
+            (TableContext::ContextSection, "td" | "th") => implied.row = true,
+            _ => {}
+        }
+    }
+    (len, implied)
+}
+
+/// HTML start tags that only a table may take. Chrome 159 ignores them in
+/// body content (`<body><td>x` keeps the text `x` alone).
+pub(crate) const TABLE_PARTS: &[&str] =
+    &["caption", "col", "colgroup", "tbody", "tfoot", "thead", "td", "th", "tr"];
+
+/// Where a table part may be inserted. Elements found on the stack are
+/// closed by the token; a fragment context cannot be closed and so takes
+/// fewer parts (Chrome 159, `table_fragment_159.py`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TableContext {
+    None,
+    /// Below an open `table`.
+    Table,
+    /// Inside a `template`.
+    Template,
+    /// Below an open `tbody`/`thead`/`tfoot`, `tr` or `td`/`th`.
+    Inside,
+    ContextTable,
+    ContextSection,
+    ContextRow,
+    ContextColgroup,
+}
+
+impl TableContext {
+    /// Whether the start tag creates an element at all.
+    pub(crate) fn takes(self, tag: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::ContextColgroup => tag == "col",
+            Self::ContextRow => matches!(tag, "td" | "th"),
+            Self::ContextSection => matches!(tag, "td" | "th" | "tr"),
+            _ => true,
+        }
+    }
+}
+
+/// Resolve the table context for a table part. `context` is the tag name of
+/// an HTML fragment context, consulted when the stack holds nothing that
+/// decides. `caption`, `colgroup` and other HTML elements are transparent;
+/// a foreign element or an open `select` refuses every part.
+pub(crate) fn table_context<'a>(
+    min_depth: usize,
+    len: usize,
+    entry: impl Fn(usize) -> Option<(Namespace, &'a str)>,
+    context: Option<&str>,
+) -> TableContext {
+    for index in (min_depth..len).rev() {
+        match entry(index) {
+            None => break,
+            Some((ns, _)) if ns != Namespace::Html => return TableContext::None,
+            Some((_, "select")) => return TableContext::None,
+            Some((_, "template")) => return TableContext::Template,
+            Some((_, "table")) => return TableContext::Table,
+            Some((_, "tbody" | "thead" | "tfoot" | "tr" | "td" | "th")) => {
+                return TableContext::Inside;
+            }
+            Some(_) => {}
+        }
+    }
+    match context {
+        Some("table") => TableContext::ContextTable,
+        Some("tbody" | "thead" | "tfoot") => TableContext::ContextSection,
+        Some("tr") => TableContext::ContextRow,
+        Some("template") => TableContext::Template,
+        Some("colgroup") => TableContext::ContextColgroup,
+        _ => TableContext::None,
+    }
+}
+
+/// Find the matching open element, innermost first. An end tag processed
+/// inside an HTML child cannot consume a foreign ancestor: Chrome ignores
+/// `</foreignObject>` while any HTML child of the integration point is still
+/// open, so the walk stops at the first foreign element below HTML content.
+/// The tokenizer must stop at exactly the same boundaries as the tree builder
+/// or it may parse subsequent HTML script data as CDATA.
+pub(crate) fn matching_end_tag<'a>(
+    open: impl Iterator<Item = (usize, Namespace, &'a str)>,
+    tag: &str,
+) -> Option<usize> {
+    let mut in_html = false;
+    for (index, namespace, name) in open {
+        if namespace == Namespace::Html {
+            in_html = true;
+        } else if in_html {
+            break;
+        }
+        if name == tag {
+            return Some(index);
+        }
+        if in_html && matches!(name, "template" | "table" | "body" | "html") && tag != "template" {
+            break;
+        }
+    }
+    None
+}
+
 /// HTML void elements never take children; foreign elements are leaves only
 /// when their start tag carries the self-closing flag.
 pub(crate) fn is_leaf_element(namespace: Namespace, name: &str, self_closing: bool) -> bool {

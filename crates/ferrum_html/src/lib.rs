@@ -322,6 +322,43 @@ mod tests {
     }
 
     #[test]
+    fn foreign_fragment_resumes_its_context_after_html_breakout() {
+        for ns in [Namespace::Svg, Namespace::MathMl] {
+            for (html, expected) in [
+                ("<div></div><![CDATA[x]]>", "<div></div>x"),
+                ("<br><![CDATA[x]]>", "<br>x"),
+                ("<g><div></div><![CDATA[x]]>", "<g></g><div></div>x"),
+                ("<div><![CDATA[x]]></div><![CDATA[y]]>", "<div><!--[CDATA[x]]--></div>y"),
+                ("<b></b><script><![CDATA[x]]></script>", "<b></b><script>x</script>"),
+            ] {
+                let doc = parse_fragment(html, ns);
+                assert_eq!(doc.inner_html(doc.root()), expected, "{ns:?} {html}");
+            }
+        }
+        let doc = parse_fragment("<div></div><![CDATA[x]]>", Namespace::Html);
+        assert_eq!(doc.inner_html(doc.root()), "<div></div><!--[CDATA[x]]-->");
+    }
+
+    #[test]
+    fn malformed_end_tags_do_not_escape_an_integration_point_from_html() {
+        for child in ["table", "template", "div", "span", "p", "table><tbody><tr><td"] {
+            for end in ["</foreignObject>", "</svg>", "</template>", "</table>"] {
+                let html = format!("<svg><foreignObject><{child}>{end}<script><![CDATA[x]]></script>");
+                let doc = parse_html(&format!("<!doctype html><body>{html}"));
+                let fragment = parse_fragment(&html, Namespace::Html);
+                for serialized in [doc.inner_html(doc.body().unwrap()), fragment.inner_html(fragment.root())] {
+                    assert!(serialized.contains("<script><![CDATA[x]]></script>"), "{html} => {serialized}");
+                }
+            }
+        }
+        let closed = parse_fragment(
+            "<svg><foreignObject><div></div></foreignObject><script><![CDATA[x]]></script></svg>",
+            Namespace::Html,
+        );
+        assert!(closed.inner_html(closed.root()).contains("<script>x</script>"));
+    }
+
+    #[test]
     fn html_auto_closing_stays_inside_foreign_integration_points() {
         let check = |markup: &str, expected: &str| {
             let doc = parse_html(&format!("<!doctype html><body>{markup}"));
@@ -365,6 +402,153 @@ mod tests {
         let doc = parse_html("<math><annotation-xml><x><svg><circle/></svg></x></annotation-xml></math>");
         let circle = doc.get_elements_by_tag_name(doc.root(), "circle")[0];
         assert_eq!(doc.as_element(circle).unwrap().namespace, Namespace::MathMl);
+    }
+
+    #[test]
+    fn table_parts_need_a_table_context() {
+        // Chrome 159 (root_tags_159.py): a table part outside a table is an
+        // ignored parse error; its content stays where it was.
+        for (markup, expected) in [
+            ("<td>x", "x"),
+            ("<tr>x", "x"),
+            ("<th>x", "x"),
+            ("<tbody>x", "x"),
+            ("<thead>x", "x"),
+            ("<tfoot>x", "x"),
+            ("<caption>x", "x"),
+            ("<col>", ""),
+            ("<colgroup>x", "x"),
+            ("<div><td>x</div>", "<div>x</div>"),
+            ("<table></table><tr>a", "<table></table>a"),
+            ("<table><td>a</table><td>b", "<table><tbody><tr><td>a</td></tr></tbody></table>b"),
+            (
+                "<table><tr><td>a</td></tr></table><td>b",
+                "<table><tbody><tr><td>a</td></tr></tbody></table>b",
+            ),
+            (
+                "<td>a<table><tr><td>b</td></tr></table><td>c",
+                "a<table><tbody><tr><td>b</td></tr></tbody></table>c",
+            ),
+            ("<table><col><tr><td>a</td></tr></table>", "<table><colgroup><col></colgroup><tbody><tr><td>a</td></tr></tbody></table>"),
+            (
+                "<table><colgroup><col></colgroup><tr><td>a</td></tr></table>",
+                "<table><colgroup><col></colgroup><tbody><tr><td>a</td></tr></tbody></table>",
+            ),
+            (
+                "<table><colgroup></colgroup><col><tr><td>a</td></tr></table>",
+                "<table><colgroup></colgroup><colgroup><col></colgroup><tbody><tr><td>a</td></tr></tbody></table>",
+            ),
+        ] {
+            let doc = parse_html(&format!("<!doctype html><body>{markup}"));
+            let fragment = parse_fragment(markup, Namespace::Html);
+            assert_eq!(
+                [doc.inner_html(doc.body().unwrap()), fragment.inner_html(fragment.root())],
+                [expected.to_owned(), expected.to_owned()],
+                "{markup}"
+            );
+        }
+        // Chrome 159 (table_fragment_159.py): a table-ish context element
+        // supplies the parts it implies and drops the ones it cannot take.
+        let mut doc = parse_html("<!doctype html><body>");
+        for (tag, source, expected) in [
+            ("table", "<tr><td>a</td></tr>", "<tbody><tr><td>a</td></tr></tbody>"),
+            ("table", "<td>x", "<tbody><tr><td>x</td></tr></tbody>"),
+            ("table", "<tbody><tr><td>a</td></tr></tbody>", "<tbody><tr><td>a</td></tr></tbody>"),
+            ("table", "<caption>c", "<caption>c</caption>"),
+            ("table", "<col>", "<colgroup><col></colgroup>"),
+            ("table", "<colgroup><col></colgroup>", "<colgroup><col></colgroup>"),
+            ("table", "<div>d</div>", "<div>d</div>"),
+            ("tbody", "<tr><td>a</td></tr>", "<tr><td>a</td></tr>"),
+            ("tbody", "<td>x", "<tr><td>x</td></tr>"),
+            ("tbody", "<caption>c", "c"),
+            ("tbody", "<col>", ""),
+            ("tr", "<tr><td>a</td></tr>", "<td>a</td>"),
+            ("tr", "<td>x", "<td>x</td>"),
+            ("tr", "<tbody><tr><td>a</td></tr></tbody>", "<td>a</td>"),
+            ("td", "<tr><td>a</td></tr>", "a"),
+            ("td", "<td>x", "x"),
+            ("caption", "<tr><td>a</td></tr>", "a"),
+            ("colgroup", "<col>", "<col>"),
+            ("select", "<tr><td>a</td></tr>", "a"),
+            ("select", "<td>x", "x"),
+        ] {
+            let el = doc.create_element(tag, Namespace::Html, vec![]);
+            doc.set_inner_html(el, source);
+            assert_eq!(doc.inner_html(el), expected, "{tag} <- {source}");
+        }
+    }
+
+    #[test]
+    fn root_tags_never_open_an_element() {
+        // Chrome 159 (root_tags_159.py): a second `<body>` only adds its
+        // missing attributes, `<head>` is dropped once content exists, a
+        // later `<html>` adds its attributes, and the current node stays.
+        let body = |doc: &Document| doc.body().unwrap();
+        let doc = parse_html("<!doctype html><body class=orig><div><p>x<body class=added id=b2>y");
+        assert_eq!(doc.get_attribute(body(&doc), "class").as_deref(), Some("orig"));
+        assert_eq!(doc.get_attribute(body(&doc), "id").as_deref(), Some("b2"));
+        assert_eq!(doc.inner_html(body(&doc)), "<div><p>xy</p></div>");
+        let doc = parse_html("<!doctype html><body class=orig><p>x<body class=added>y");
+        assert_eq!(doc.get_attribute(body(&doc), "class").as_deref(), Some("orig"));
+        assert_eq!(doc.inner_html(body(&doc)), "<p>xy</p>");
+
+        let doc = parse_html("<!doctype html><!--c-->  <head x=1><title>t</title>");
+        assert_eq!(doc.get_attribute(doc.head().unwrap(), "x").as_deref(), Some("1"));
+        let doc = parse_html("<!doctype html><body><div>d</div><head x=1><title>t</title>");
+        assert_eq!(doc.get_attribute(doc.head().unwrap(), "x"), None);
+        assert_eq!(doc.inner_html(body(&doc)), "<div>d</div><title>t</title>");
+
+        let html = |doc: &Document| doc.document_element().unwrap();
+        let doc = parse_html("<!doctype html><html lang=en><body class=orig><p>x<html x=1>y");
+        assert_eq!(doc.get_attribute(html(&doc), "lang").as_deref(), Some("en"));
+        assert_eq!(doc.get_attribute(html(&doc), "x").as_deref(), Some("1"));
+        assert_eq!(doc.inner_html(body(&doc)), "<p>xy</p>");
+
+        // Inside an integration point they keep the foreign subtree; `head`
+        // and `body` also break out of plain foreign content first.
+        let doc = parse_html(
+            "<!doctype html><body><svg><foreignObject><body class=b>x</body></foreignObject><script>1</script></svg>",
+        );
+        assert_eq!(doc.get_attribute(body(&doc), "class").as_deref(), Some("b"));
+        assert_eq!(doc.inner_html(body(&doc)), "<svg><foreignObject>x</foreignObject><script>1</script></svg>");
+        let doc = parse_html("<!doctype html><body><svg><foreignObject><head x=1>y</head></foreignObject></svg>");
+        assert_eq!(doc.get_attribute(doc.head().unwrap(), "x"), None);
+        let doc = parse_html("<!doctype html><body><svg><g><head></head><body class=b>x");
+        assert_eq!(doc.get_attribute(body(&doc), "class").as_deref(), Some("b"));
+        assert_eq!(doc.inner_html(body(&doc)), "<svg><g></g></svg>x");
+
+        // Chrome 159 ignores `html`/`head`/`body`/`frame` in a fragment and
+        // keeps their content.
+        let mut doc = parse_html("<!doctype html><body>");
+        for context in ["div", "body", "li", "p", "span", "td", "template"] {
+            for (source, expected) in [
+                ("<body class=b>x", "x"),
+                ("<head x=1>y", "y"),
+                ("<html x=1>y", "y"),
+                ("<frame>x", "x"),
+                ("<body>x</body>y", "xy"),
+            ] {
+                let el = doc.create_element(context, Namespace::Html, vec![]);
+                doc.set_inner_html(el, source);
+                assert_eq!(doc.inner_html(el), expected, "{context} <- {source}");
+                assert_eq!(doc.get_attribute(el, "class"), None, "{context} <- {source}");
+                assert_eq!(doc.get_attribute(el, "x"), None, "{context} <- {source}");
+            }
+        }
+        for context in ["foreignObject", "desc", "title"] {
+            for (source, expected) in [
+                ("<body class=b>x", "x"),
+                ("<head>x", "x"),
+                ("<html x=1>y", "y"),
+                ("<td>x<![CDATA[y]]>", "xy"),
+                ("<p>a<br><![CDATA[y]]>", "<p>a<br><!--[CDATA[y]]--></p>"),
+                ("<p>a<div>b</div><![CDATA[y]]>", "<p>a</p><div>b</div>y"),
+            ] {
+                let el = doc.create_element(context, Namespace::Svg, vec![]);
+                doc.set_inner_html(el, source);
+                assert_eq!(doc.inner_html(el), expected, "{context} <- {source}");
+            }
+        }
     }
 
     #[test]
