@@ -78,6 +78,7 @@ pub enum PseudoClass {
     Visited,
     PlaceholderShown,
     Checked,
+    Indeterminate,
     Disabled,
     Enabled,
     Empty,
@@ -522,6 +523,7 @@ fn parse_compound(
                     ("visited", None) => PseudoClass::Visited,
                     ("placeholder-shown", None) => PseudoClass::PlaceholderShown,
                     ("checked", None) => PseudoClass::Checked,
+                    ("indeterminate", None) => PseudoClass::Indeterminate,
                     ("disabled", None) => PseudoClass::Disabled,
                     ("enabled", None) => PseudoClass::Enabled,
                     ("empty", None) => PseudoClass::Empty,
@@ -1178,6 +1180,9 @@ fn matches_pseudo(
             "option" => el.selected,
             _ => false,
         },
+        PseudoClass::Indeterminate => {
+            el.tag_name == "progress" && el.get_attr("value").is_none()
+        }
         PseudoClass::Disabled => is_form_enableable(el) && is_actually_disabled(doc, node, el),
         PseudoClass::Enabled => is_form_enableable(el) && !is_actually_disabled(doc, node, el),
         PseudoClass::Empty => doc.children(node).into_iter().all(|c| match &doc.nodes[c.0].kind {

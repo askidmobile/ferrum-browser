@@ -3456,6 +3456,8 @@ fn is_replaced_or_atomic_inline(
             | "textarea"
             | "select"
             | "iframe"
+            | "progress"
+            | "meter"
     ) {
         return true;
     }
@@ -3656,6 +3658,8 @@ fn intrinsic_replaced_size_ex(
                 }
             }
         }
+        "progress" => (style.font_size * 10.0, style.font_size),
+        "meter" => (style.font_size * 5.0, style.font_size),
         "textarea" => {
             let cols = el
                 .get_attr("cols")

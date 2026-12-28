@@ -1479,6 +1479,24 @@ fn paint_replaced_element(
                     Rect { x: cx, y: cy, width: cw, height: ch }, opacity),
             }
         }
+        "progress" => crate::controls::paint_progress(
+            painter,
+            params,
+            dom_id,
+            ln,
+            el,
+            Rect { x: cx, y: cy, width: cw, height: ch },
+            opacity,
+        ),
+        "meter" => crate::controls::paint_meter(
+            painter,
+            params,
+            dom_id,
+            ln,
+            el,
+            Rect { x: cx, y: cy, width: cw, height: ch },
+            opacity,
+        ),
         "textarea" => crate::controls::paint(painter, fonts, params, dom_id, ln,
             Rect { x: cx, y: cy, width: cw, height: ch }, opacity),
         "select" => {

@@ -484,6 +484,178 @@ pub(crate) fn paint_range(
     );
 }
 
+fn bar_geometry(rect: Rect) -> (f32, f32, [f32; 4]) {
+    // Chrome 159 paints the native bar centered at half the content height.
+    let bar_h = (rect.height * 0.5).max(1.0);
+    let bar_y = rect.y + (rect.height - bar_h) * 0.5;
+    (bar_y, bar_h, [bar_h * 0.5; 4])
+}
+
+/// Paints the native `<progress>` pill measured in Chrome 159 (light/dark
+/// color-scheme, LTR/RTL, 20% indeterminate segment).
+pub(crate) fn paint_progress(
+    painter: &mut Painter,
+    params: &PaintWebpageParams<'_>,
+    _id: NodeId,
+    node: &LayoutNode,
+    el: &ElementData,
+    rect: Rect,
+    opacity: f32,
+) {
+    if node.style.appearance_none {
+        return;
+    }
+    let z = params.zoom.max(0.1);
+    if rect.width <= 0.5 || rect.height <= 0.5 {
+        return;
+    }
+    let dark = node.style.dark_color_scheme;
+    let a = (255.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let (bar_y, bar_h, radii) = bar_geometry(rect);
+    let track = if dark {
+        [59, 59, 59, a]
+    } else {
+        [239, 239, 239, a]
+    };
+    let fill = node
+        .style
+        .accent_color
+        .map(|c| c.with_opacity(opacity).to_rgba_array())
+        .unwrap_or_else(|| {
+            if dark {
+                [153, 200, 255, a]
+            } else {
+                [0, 117, 255, a]
+            }
+        });
+    painter.fill_rounded_rect(rect.x, bar_y, rect.width, bar_h, radii, track);
+    let rtl = node.style.direction_rtl;
+    if el.is_indeterminate_progress() {
+        // Static frame of the indeterminate sweep: Chrome 159 uses a 20%
+        // segment that slides across the pill.
+        let seg_w = rect.width * 0.2;
+        let seg_x = if rtl {
+            rect.x + rect.width * (1.0 - 0.525 - 0.2)
+        } else {
+            rect.x + rect.width * 0.525
+        };
+        let seg_w = seg_w.min(rect.x + rect.width - seg_x).max(0.0);
+        if seg_w > 0.0 {
+            painter.push_rounded_clip(rect.x, bar_y, rect.width, bar_h, radii);
+            painter.fill_rect(seg_x, bar_y, seg_w, bar_h, fill);
+            painter.pop_clip();
+        }
+    } else {
+        let frac = (el.progress_value() / el.progress_max()).clamp(0.0, 1.0) as f32;
+        let fill_w = rect.width * frac;
+        if fill_w > 0.0 {
+            let fill_x = if rtl {
+                rect.x + rect.width - fill_w
+            } else {
+                rect.x
+            };
+            painter.push_rounded_clip(rect.x, bar_y, rect.width, bar_h, radii);
+            painter.fill_rect(fill_x, bar_y, fill_w, bar_h, fill);
+            painter.pop_clip();
+        }
+    }
+    let bw = z.min(bar_h * 0.5);
+    let border = if dark {
+        [133, 133, 133, a]
+    } else {
+        [118, 118, 118, (128.0 * opacity).round().clamp(0.0, 255.0) as u8]
+    };
+    painter.stroke_rounded_border(
+        rect.x,
+        bar_y,
+        rect.width,
+        bar_h,
+        radii,
+        [bw; 4],
+        [border; 4],
+    );
+}
+
+/// Paints the native `<meter>` pill measured in Chrome 159: a 1px border,
+/// inner fill clipped to the pill, and optimum/suboptimum/even-less-good
+/// palette. `accent-color` does not affect `<meter>` in Chrome.
+pub(crate) fn paint_meter(
+    painter: &mut Painter,
+    params: &PaintWebpageParams<'_>,
+    _id: NodeId,
+    node: &LayoutNode,
+    el: &ElementData,
+    rect: Rect,
+    opacity: f32,
+) {
+    if node.style.appearance_none {
+        return;
+    }
+    let z = params.zoom.max(0.1);
+    if rect.width <= 0.5 || rect.height <= 0.5 {
+        return;
+    }
+    let dark = node.style.dark_color_scheme;
+    let a = (255.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let (bar_y, bar_h, radii) = bar_geometry(rect);
+    let track = if dark {
+        [59, 59, 59, a]
+    } else {
+        [239, 239, 239, a]
+    };
+    painter.fill_rounded_rect(rect.x, bar_y, rect.width, bar_h, radii, track);
+    let bw = z.min(bar_h * 0.5);
+    let inner_x = rect.x + bw;
+    let inner_w = (rect.width - 2.0 * bw).max(0.0);
+    let inner_y = bar_y + bw;
+    let inner_h = (bar_h - 2.0 * bw).max(0.0);
+    let inner_r = (bar_h * 0.5 - bw).max(0.0);
+    let spec = el.meter_spec();
+    let fill_w = inner_w * spec.fraction();
+    if fill_w > 0.0 && inner_w > 0.0 && inner_h > 0.0 {
+        use ferrum_html::MeterQuality::{EvenLessGood, Optimum};
+        let color = match spec.quality() {
+            Optimum => {
+                if dark { [116, 179, 116, a] } else { [16, 124, 16, a] }
+            }
+            EvenLessGood => {
+                if dark { [233, 143, 109, a] } else { [216, 59, 1, a] }
+            }
+            _ => {
+                if dark { [242, 200, 18, a] } else { [255, 185, 0, a] }
+            }
+        };
+        let fill_x = if node.style.direction_rtl {
+            inner_x + inner_w - fill_w
+        } else {
+            inner_x
+        };
+        painter.push_rounded_clip(
+            inner_x,
+            inner_y,
+            inner_w,
+            inner_h,
+            [inner_r; 4],
+        );
+        painter.fill_rect(fill_x, inner_y, fill_w, inner_h, color);
+        painter.pop_clip();
+    }
+    let border = if dark {
+        [133, 133, 133, a]
+    } else {
+        [203, 203, 203, a]
+    };
+    painter.stroke_rounded_border(
+        rect.x,
+        bar_y,
+        rect.width,
+        bar_h,
+        radii,
+        [bw; 4],
+        [border; 4],
+    );
+}
+
 /// Maps a screen coordinate `(screen_x, screen_y)` onto the slider's unclamped
 /// normalized fraction and reports whether the point landed inside the current
 /// painted thumb (using the exact track/thumb geometry painted by `paint_range`).

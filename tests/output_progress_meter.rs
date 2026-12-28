@@ -1,0 +1,306 @@
+//! Chrome 159 (159.0.8154.113) measurements for `<output>`, `<progress>` and
+//! `<meter>`: IDL/forms, UA styles, intrinsic sizes, `:indeterminate` and
+//! native painting. Probes live in
+//! `target/agent-tools/chrome-compare/output-progress-meter/`.
+use ferrum_browser::app::BrowserApp;
+use ferrum_platform::{PlatformWindow, WindowConfig};
+use std::time::{Duration, Instant};
+
+struct Page {
+    app: BrowserApp,
+    window: PlatformWindow,
+}
+
+impl Page {
+    fn new(html: &str) -> Self {
+        let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+        let url = format!("data:text/html;charset=utf-8,{encoded}");
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(&url));
+        let mut page = Self { app, window };
+        page.load();
+        page
+    }
+
+    fn load(&mut self) {
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "navigation did not settle"
+            );
+            self.app.tick(&mut self.window);
+            if self.app.needs_redraw {
+                self.app.render_and_present(&mut self.window);
+            }
+            if !self.app.cur_tab().is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.app.render_and_present(&mut self.window);
+    }
+
+    fn eval(&mut self, expression: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().unwrap();
+        let value = js.eval_script(expression).unwrap();
+        let result = js.val_to_string(&value);
+        self.app.tick(&mut self.window);
+        result
+    }
+
+    fn vp(&self) -> ferrum_layout::Rect {
+        self.app.chrome_layout.webpage_viewport
+    }
+
+    fn elem_rect(&self, id: &str) -> ferrum_layout::Rect {
+        let tab = self.app.cur_tab();
+        let nid = tab.doc().unwrap().get_element_by_id(id).unwrap();
+        tab.layout.as_ref().unwrap().node_bounds[&nid]
+    }
+
+    fn pixel_rgb(&self, screen_x: f32, screen_y: f32) -> (u8, u8, u8) {
+        let pw = self.app.painter.width as usize;
+        let px = screen_x.round() as usize;
+        let py = screen_y.round() as usize;
+        let v = self.app.painter.pixels[py * pw + px];
+        (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)
+    }
+}
+
+#[test]
+fn output_progress_meter_idl_forms_labels_and_computed_styles() {
+    let mut p = Page::new(
+        r#"<!doctype html><html><head><style>
+          progress:indeterminate { color: rgb(1, 2, 3); }
+          progress { color: rgb(4, 5, 6); }
+          #fs10 { font-size: 10px; }
+          #mfs20 { font-size: 20px; }
+        </style></head><body style="margin:0">
+        <label id="outer" for="so">outer</label>
+        <form id="f">
+          <output id="o" name="out" for="a b">hello</output>
+          <label id="lo" for="o">L</label>
+          <progress id="pi"></progress>
+          <label id="lp" for="pi">P</label>
+          <meter id="m" value="0.5" low="0.25" high="0.75" optimum="0.5"></meter>
+          <label id="lm" for="m">M</label>
+          <input id="inp" name="inp" value="orig">
+        </form>
+        <progress id="pdef"></progress>
+        <meter id="mdef"></meter>
+        <progress id="fs10"></progress>
+        <meter id="mfs20"></meter>
+        <progress id="size" value="0.5" style="width:200px;height:20px"></progress>
+        <meter id="msize" value="0.5" style="width:200px;height:20px"></meter>
+        <div id="host"></div>
+        </body></html>"#,
+    );
+    p.eval(r#"(function(){
+window.results = {};
+const f = document.getElementById('f'), o = document.getElementById('o');
+const out = [];
+out.push([o.value, o.defaultValue, o.type, o.form === f,
+  o.htmlFor instanceof DOMTokenList, String(o.htmlFor), o.htmlFor.length,
+  Array.from(o.labels).map(l => l.id).join('+')].join(','));
+o.value = 'X';
+out.push([o.value, o.defaultValue, o.textContent].join(','));
+o.defaultValue = 'D';
+out.push([o.value, o.defaultValue, o.textContent].join(','));
+f.reset();
+out.push([o.value, o.defaultValue, o.textContent].join(','));
+o.appendChild(document.createTextNode('Y'));
+out.push([o.value, o.defaultValue, o.textContent].join(','));
+out.push(Array.from(new FormData(f).entries()).map(e => e.join('=')).join('&'));
+o.htmlFor.add('c');
+out.push([o.getAttribute('for'), String(o.htmlFor), o.htmlFor.contains('c')].join(','));
+results.out = out.join('|');
+
+const pg = [];
+function mk(h) { const d = document.createElement('div'); d.innerHTML = h; document.body.appendChild(d); return d.firstElementChild; }
+function pp(e) { return [e.value, e.max, e.position, e.matches(':indeterminate')].join(','); }
+pg.push(pp(mk('<progress></progress>')));
+pg.push(pp(mk('<progress value="-1"></progress>')));
+pg.push(pp(mk('<progress value="5"></progress>')));
+pg.push(pp(mk('<progress max="0" value="0.5"></progress>')));
+pg.push(pp(mk('<progress max="10" value="5"></progress>')));
+pg.push(pp(mk('<progress max="0.5" value="0.5"></progress>')));
+const pv = mk('<progress></progress>');
+pv.value = -1; pg.push([pv.value, pv.getAttribute('value'), pv.position].join(','));
+pv.max = 0; pg.push([pv.max, String(pv.getAttribute('max'))].join(','));
+pv.max = 5; pg.push([pv.max, pv.getAttribute('max')].join(','));
+try { pv.value = NaN; pg.push('noerr'); } catch (e) { pg.push(e.name + ':' + e.message); }
+results.progress = pg.join('|');
+
+const mt = [];
+function mmm(e) { return [e.value, e.min, e.max, e.low, e.high, e.optimum].join(','); }
+const md = mk('<meter></meter>');
+mt.push([md.value, md.min, md.max, md.low, md.high, md.optimum,
+  'form' in md, 'position' in md].join(','));
+mt.push(mmm(mk('<meter min="2" max="1" value="5"></meter>')));
+mt.push(mmm(mk('<meter low="0.8" high="0.2" value="0.5"></meter>')));
+mt.push(mmm(mk('<meter optimum="5" value="0.5"></meter>')));
+const mv = mk('<meter></meter>');
+mv.value = 0.8; mv.min = 0.2; mv.max = 0.6;
+mt.push([mv.value, mv.min, mv.max, mv.getAttribute('value')].join(','));
+try { mv.min = NaN; mt.push('noerr'); } catch (e) { mt.push(e.name + ':' + e.message); }
+results.meter = mt.join('|');
+
+// :indeterminate restyles when the value attribute changes.
+const pi = document.getElementById('pi');
+const ind = [];
+ind.push(getComputedStyle(pi).color);
+pi.setAttribute('value', '0.5');
+ind.push(getComputedStyle(pi).color + '/' + pi.matches(':indeterminate'));
+pi.removeAttribute('value');
+ind.push(getComputedStyle(pi).color + '/' + pi.matches(':indeterminate'));
+results.indeterminate = ind.join('|');
+
+// Labels resolve inside the element's own tree only.
+const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+sr.innerHTML = '<output id="so">x</output><label id="sl" for="so">s</label>' +
+  '<progress id="sp"></progress><label id="spl" for="sp">p</label>';
+results.shadowLabels = ['so', 'sp'].map(id =>
+  Array.from(sr.getElementById(id).labels).map(l => l.id).join('+')).join(',') +
+  '|' + (Array.from(sr.getElementById('so').labels)[0].id === 'sl');
+results.lightLabels = Array.from(mk('<output>z</output>').labels).length;
+
+const cs = id => {
+  const e = document.getElementById(id), s = getComputedStyle(e), r = e.getBoundingClientRect();
+  return [s.display, s.width, s.height, s.appearance, s.boxSizing,
+    s.backgroundColor, r.width.toFixed(2), r.height.toFixed(2)].join(',');
+};
+results.csOutput = [getComputedStyle(o).display, getComputedStyle(o).appearance,
+  getComputedStyle(o).boxSizing].join(',');
+results.csPdef = cs('pdef');
+results.csMdef = cs('mdef');
+results.csFs10 = cs('fs10');
+results.csMfs20 = cs('mfs20');
+results.csSize = cs('size');
+results.csMsize = cs('msize');
+    })(); 0"#);
+
+    assert_eq!(
+        p.eval("results.out"),
+        "hello,hello,output,true,true,a b,2,lo|X,hello,X|X,D,X|D,D,D|DY,DY,DY|inp=orig|a b c,a b c,true"
+    );
+    assert_eq!(
+        p.eval("results.progress"),
+        "0,1,-1,true|0,1,0,false|1,1,1,false|0.5,1,0.5,false|5,10,0.5,false|0.5,0.5,1,false|\
+0,0,0|1,null|5,5|TypeError:Failed to set the 'value' property on 'HTMLProgressElement': The provided double value is non-finite."
+    );
+    assert_eq!(
+        p.eval("results.meter"),
+        "0,0,1,0,1,0.5,false,false|2,2,2,2,2,2|0.5,0,1,0.8,0.8,0.5|0.5,0,1,0,1,1|0.6,0.2,0.6,0.8|\
+TypeError:Failed to set the 'min' property on 'HTMLMeterElement': The provided double value is non-finite."
+    );
+    assert_eq!(
+        p.eval("results.indeterminate"),
+        "rgb(1, 2, 3)|rgb(4, 5, 6)/false|rgb(1, 2, 3)/true"
+    );
+    assert_eq!(p.eval("results.shadowLabels"), "sl,spl|true");
+    assert_eq!(p.eval("results.lightLabels"), "0");
+
+    // Chrome 159 getComputedStyle/rect measurements (probe_styles.out.txt,
+    // probe_extra.out.txt, probe_misc2.out.txt).
+    assert_eq!(p.eval("results.csOutput"), "inline,none,content-box");
+    assert_eq!(
+        p.eval("results.csPdef"),
+        "inline-block,160px,16px,auto,border-box,rgba(0, 0, 0, 0),160.00,16.00"
+    );
+    assert_eq!(
+        p.eval("results.csMdef"),
+        "inline-block,80px,16px,auto,border-box,rgba(0, 0, 0, 0),80.00,16.00"
+    );
+    assert_eq!(
+        p.eval("results.csFs10"),
+        "inline-block,100px,10px,auto,border-box,rgba(0, 0, 0, 0),100.00,10.00"
+    );
+    assert_eq!(
+        p.eval("results.csMfs20"),
+        "inline-block,100px,20px,auto,border-box,rgba(0, 0, 0, 0),100.00,20.00"
+    );
+    assert_eq!(
+        p.eval("results.csSize"),
+        "inline-block,200px,20px,auto,border-box,rgba(0, 0, 0, 0),200.00,20.00"
+    );
+    assert_eq!(
+        p.eval("results.csMsize"),
+        "inline-block,200px,20px,auto,border-box,rgba(0, 0, 0, 0),200.00,20.00"
+    );
+}
+
+#[test]
+fn progress_and_meter_paint_light_dark_rtl_and_meter_regions() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#ffffff">
+        <progress id="p50" value="0.5" style="position:absolute;left:20px;top:20px;width:200px;height:20px"></progress>
+        <progress id="prtl" value="0.25" style="position:absolute;left:20px;top:60px;width:200px;height:16px;direction:rtl"></progress>
+        <progress id="pind" style="position:absolute;left:20px;top:100px;width:200px;height:20px"></progress>
+        <progress id="pacc" value="0.5" style="position:absolute;left:20px;top:140px;width:200px;height:20px;accent-color:rgb(255,0,0)"></progress>
+        <meter id="m50" min="0" max="1" low="0.25" high="0.75" optimum="0.5" value="0.5"
+               style="position:absolute;left:20px;top:180px;width:200px;height:20px"></meter>
+        <meter id="myel" min="0" max="1" low="0.25" high="0.75" optimum="0.5" value="0.2"
+               style="position:absolute;left:20px;top:220px;width:200px;height:20px"></meter>
+        <meter id="mred" min="0" max="1" low="0.25" high="0.75" optimum="0.9" value="0.2"
+               style="position:absolute;left:20px;top:260px;width:200px;height:20px"></meter>
+        <meter id="mgreen" min="0" max="1" low="0.25" high="0.75" optimum="0.9" value="0.9"
+               style="position:absolute;left:20px;top:300px;width:200px;height:20px"></meter>
+        <meter id="mrtl" value="0.25" style="position:absolute;left:20px;top:340px;width:200px;height:16px;direction:rtl"></meter>
+        <meter id="macc" value="0.5" style="position:absolute;left:20px;top:380px;width:200px;height:20px;accent-color:rgb(255,0,0)"></meter>
+        <div style="color-scheme:dark">
+          <progress id="dp50" value="0.5" style="position:absolute;left:300px;top:20px;width:200px;height:20px;background:#202124"></progress>
+          <meter id="dm50" min="0" max="1" low="0.25" high="0.75" optimum="0.5" value="0.5"
+                 style="position:absolute;left:300px;top:60px;width:200px;height:20px;background:#202124"></meter>
+        </div>
+        </body>"#,
+    );
+
+    let at = |p: &Page, id: &str, dx: f32, dy: f32| -> (u8, u8, u8) {
+        let vp = p.vp();
+        let r = p.elem_rect(id);
+        p.pixel_rgb(vp.x + r.x + dx, vp.y + r.y + dy)
+    };
+
+    // Light progress 200x20, 50%: Chrome 159 measured #0075ff fill and
+    // #efefef track inside a 10px-high centered pill (probe_render.out.txt).
+    assert_eq!(at(&p, "p50", 50.0, 10.0), (0, 117, 255));
+    assert_eq!(at(&p, "p50", 150.0, 10.0), (239, 239, 239));
+    assert_eq!(at(&p, "p50", 50.0, 6.0), (0, 117, 255), "fill inside centered bar");
+    assert_eq!(at(&p, "p50", 50.0, 2.0), (255, 255, 255), "outside centered half-height bar");
+
+    // RTL anchors the fill on the right (probe_render.out.txt light-prtl).
+    assert_eq!(at(&p, "prtl", 175.0, 8.0), (0, 117, 255));
+    assert_eq!(at(&p, "prtl", 100.0, 8.0), (239, 239, 239));
+
+    // Indeterminate uses Chrome's 20%-wide blue segment (static frame).
+    assert_eq!(at(&p, "pind", 125.0, 10.0), (0, 117, 255));
+    assert_eq!(at(&p, "pind", 20.0, 10.0), (239, 239, 239));
+    assert_eq!(at(&p, "pind", 185.0, 10.0), (239, 239, 239));
+
+    // accent-color overrides only the progress fill.
+    assert_eq!(at(&p, "pacc", 50.0, 10.0), (255, 0, 0));
+    assert_eq!(at(&p, "pacc", 150.0, 10.0), (239, 239, 239));
+
+    // Meter palette and regions (probe_render.out.txt / probe_misc.py).
+    assert_eq!(at(&p, "m50", 50.0, 10.0), (16, 124, 16));
+    assert_eq!(at(&p, "m50", 150.0, 10.0), (239, 239, 239));
+    assert_eq!(at(&p, "myel", 20.0, 10.0), (255, 185, 0));
+    assert_eq!(at(&p, "mred", 20.0, 10.0), (216, 59, 1));
+    assert_eq!(at(&p, "mgreen", 20.0, 10.0), (16, 124, 16));
+    // RTL meter fill starts from the right edge.
+    assert_eq!(at(&p, "mrtl", 175.0, 8.0), (16, 124, 16));
+    assert_eq!(at(&p, "mrtl", 100.0, 8.0), (239, 239, 239));
+    // accent-color does not affect meter.
+    assert_eq!(at(&p, "macc", 50.0, 10.0), (16, 124, 16));
+
+    // Dark color-scheme palette: progress #99c8ff/#3b3b3b, meter #74b374/#3b3b3b.
+    assert_eq!(at(&p, "dp50", 50.0, 10.0), (153, 200, 255));
+    assert_eq!(at(&p, "dp50", 150.0, 10.0), (59, 59, 59));
+    assert_eq!(at(&p, "dm50", 50.0, 10.0), (116, 179, 116));
+    assert_eq!(at(&p, "dm50", 150.0, 10.0), (59, 59, 59));
+}
