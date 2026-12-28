@@ -906,10 +906,10 @@ fn temporal_parse_numeric(kind: TemporalKind, s: &str) -> Option<i128> {
         TemporalKind::Time => {
             let t = parse_time_parts(s)?;
             Some(
-                (i128::from(t.hour) * 3_600_000
+                i128::from(t.hour) * 3_600_000
                     + i128::from(t.minute) * 60_000
                     + i128::from(t.second) * 1_000
-                    + i128::from(t.ms)),
+                    + i128::from(t.ms),
             )
         }
         TemporalKind::DateTimeLocal => {
@@ -1286,10 +1286,6 @@ impl ElementData {
             }
             self.clear_edit_state();
         }
-    }
-
-    fn parse_number_attr(&self, name: &str) -> Option<f64> {
-        self.get_attr(name).and_then(|s| parse_valid_number(&s))
     }
 
     fn number_spec(&self) -> NumberSpec {
