@@ -2406,6 +2406,10 @@ impl ElementData {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        SegmentOutcome, format_decimal_number, format_js_number, parse_valid_number,
+        sanitize_number_value,
+    };
     use crate::parse_html;
 
     #[test]
@@ -2624,21 +2628,21 @@ mod tests {
             "#,
         );
         let nid = doc.get_element_by_id("n").unwrap();
-        assert_eq!(doc.as_element(nid).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element_mut(nid).unwrap().step_input_value(1, false), Ok(true));
         assert_eq!(doc.as_element(nid).unwrap().input_value, "9");
         doc.as_element_mut(nid).unwrap().assign_value("10".to_owned());
         assert_eq!(doc.as_element(nid).unwrap().input_value, "10");
-        assert_eq!(doc.as_element(nid).unwrap().step_input_value(2, false), Ok(false));
+        assert_eq!(doc.as_element_mut(nid).unwrap().step_input_value(2, false), Ok(false));
         assert_eq!(doc.as_element(nid).unwrap().input_value, "10");
 
         let did = doc.get_element_by_id("d").unwrap();
-        assert_eq!(doc.as_element(did).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element_mut(did).unwrap().step_input_value(1, false), Ok(true));
         assert_eq!(doc.as_element(did).unwrap().input_value, "2024-01-16");
         assert_eq!(doc.as_element(did).unwrap().value_as_number(), 1705363200000.0);
 
         let tid = doc.get_element_by_id("t").unwrap();
         assert_eq!(doc.as_element(tid).unwrap().input_value, "10:00:00.5");
-        assert_eq!(doc.as_element(tid).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element_mut(tid).unwrap().step_input_value(1, false), Ok(true));
         assert_eq!(doc.as_element(tid).unwrap().input_value, "10:00:01.000");
         assert_eq!(doc.as_element(tid).unwrap().value_as_number(), 36001000.0);
 
@@ -2646,12 +2650,12 @@ mod tests {
         assert_eq!(doc.as_element(dtid).unwrap().input_value, "2024-01-15T10:00:00.5");
 
         let mid = doc.get_element_by_id("m").unwrap();
-        assert_eq!(doc.as_element(mid).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element_mut(mid).unwrap().step_input_value(1, false), Ok(true));
         assert_eq!(doc.as_element(mid).unwrap().input_value, "2025-01");
         assert_eq!(doc.as_element(mid).unwrap().value_as_number(), 660.0);
 
         let wid = doc.get_element_by_id("w").unwrap();
-        assert_eq!(doc.as_element(wid).unwrap().step_input_value(1, false), Ok(true));
+        assert_eq!(doc.as_element_mut(wid).unwrap().step_input_value(1, false), Ok(true));
         assert_eq!(doc.as_element(wid).unwrap().input_value, "2024-W02");
         assert_eq!(doc.as_element(wid).unwrap().value_as_number(), 1704672000000.0);
 
@@ -2709,13 +2713,13 @@ mod tests {
         }
         let big1 = doc.get_element_by_id("big1").unwrap();
         assert_eq!(
-            doc.as_element(big1).unwrap().step_input_value(1, false),
+            doc.as_element_mut(big1).unwrap().step_input_value(1, false),
             Ok(true)
         );
         assert_eq!(doc.as_element(big1).unwrap().input_value, "1e+20");
         let big2 = doc.get_element_by_id("big2").unwrap();
         assert_eq!(
-            doc.as_element(big2).unwrap().step_input_value(1, false),
+            doc.as_element_mut(big2).unwrap().step_input_value(1, false),
             Ok(true)
         );
         assert_eq!(doc.as_element(big2).unwrap().input_value, "1e+20");
