@@ -3636,6 +3636,27 @@ fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
     assert!(page.app.cur_tab().js.as_ref().unwrap().raf_queue.is_empty());
     assert_eq!(bounds(&page, "logo"), logo);
     assert_eq!(bounds(&page, "background"), bounds(&page, "scene"));
+
+    // Reproduce Auto on a Windows session requesting reduced motion, even
+    // when the test host has system animations enabled. Only artwork opts in.
+    page.app.storage.settings.allow_home_motion = true;
+    page.app.set_reduced_motion(ReducedMotionPreference::Auto);
+    page.load();
+    page.app.cur_tab_mut().set_reduced_motion(true);
+    page.load();
+    assert_eq!(page.eval("matchMedia('(prefers-reduced-motion: reduce)').matches"), "true");
+    pointer(&mut page, vp.x + 1., vp.y + 1.);
+    settle(&mut page);
+    assert!(bounds(&page, "logo").x < logo.x);
+    assert!(bounds(&page, "background").x > background.x);
+
+    // An explicit Reduce must take precedence over the Auto exception.
+    page.app.set_reduced_motion(ReducedMotionPreference::Reduce);
+    page.load();
+    pointer(&mut page, vp.x + logo.x + 120., vp.y + logo.y + 35.);
+    page.load();
+    assert_eq!(bounds(&page, "logo"), logo);
+    assert!(page.app.cur_tab().js.as_ref().unwrap().raf_queue.is_empty());
 }
 
 #[test]
