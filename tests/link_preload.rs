@@ -325,6 +325,64 @@ fn preload_invalid_as_empty_href_and_nonmatching_media_skip_fetch_and_events() {
     assert_eq!(srv.hits("/match.css"), 1);
 }
 
+// WPT loading/preloader-link-media.html: a stylesheet whose media does not
+// match is not preloaded while the parser is blocked by a script, so the
+// matching sheet starts loading first and the print sheet loads later.
+#[test]
+fn non_matching_link_media_is_not_preloaded_before_matching_sheet() {
+    let start = Instant::now();
+    let log: Arc<Mutex<Vec<(String, u128)>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_srv = log.clone();
+    let srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html>
+<script src="/slow.js"></script>
+<link rel="stylesheet" media="print" href="/print.css">
+<link rel="stylesheet" href="/non-print.css">
+<script>
+window.__order = '';
+window.addEventListener('load', () => {
+    const entries = performance.getEntriesByType('resource');
+    const print = entries.find(e => e.name.endsWith('/print.css'));
+    const non = entries.find(e => e.name.endsWith('/non-print.css'));
+    window.__order = !print ? 'no-print' : !non ? 'no-non'
+        : (print.startTime > non.startTime ? 'ok'
+            : 'wrong:' + print.startTime + ':' + non.startTime);
+});
+</script>"#,
+        ),
+        "/slow.js" => {
+            thread::sleep(Duration::from_millis(500));
+            log_srv.lock().unwrap().push((path.to_owned(), start.elapsed().as_millis()));
+            http_response("200 OK", "Content-Type: application/javascript\r\n", "")
+        }
+        "/print.css" | "/non-print.css" => {
+            log_srv.lock().unwrap().push((path.to_owned(), start.elapsed().as_millis()));
+            http_response("200 OK", "Content-Type: text/css\r\n", "body{}")
+        }
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "missing"),
+    });
+    let mut page = TestPage::open(&format!("{}/", srv.base));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        page.tick_n(10);
+        if page.eval("window.__order") == "ok" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "order={:?} log={:?}",
+            page.eval("window.__order"),
+            log.lock().unwrap()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(srv.hits("/print.css"), 1);
+    assert_eq!(srv.hits("/non-print.css"), 1);
+}
+
 #[test]
 fn preload_dynamic_insertion_mutation_sri_and_dedup() {
     // SHA-256 of `body { margin: 7px; }` is checked dynamically via SRI.

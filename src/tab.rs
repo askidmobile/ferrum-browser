@@ -1040,6 +1040,9 @@ pub struct Tab {
     cached_ram_bytes: (u64, u64),
 
     pub external_stylesheets: Vec<(usize, Rc<Stylesheet>)>,
+    /// `<link rel=stylesheet>` with a non-matching media query: fetched
+    /// when the parser would reach it, after parser-blocking scripts.
+    deferred_media_css: Vec<(usize, Url, Option<NodeId>, (NodeId, String))>,
     pub(super) preserved_mirror_css: HashMap<String, Rc<Stylesheet>>,
     pub stylesheets: Vec<(usize, Rc<Stylesheet>)>,
     has_hover_rules: bool,
@@ -1763,6 +1766,7 @@ impl Tab {
             last_ram_poll: None,
             cached_ram_bytes: (0, 0),
             external_stylesheets: Vec::new(),
+            deferred_media_css: Vec::new(),
             preserved_mirror_css: HashMap::new(),
             stylesheets: Vec::new(),
             has_hover_rules: false,
@@ -3117,6 +3121,7 @@ impl Tab {
         self.font_set = fonts::FontSet::default();
         self.reset_or_preserve_net_logs_on_nav();
         self.external_stylesheets.clear();
+        self.deferred_media_css.clear();
         self.stylesheets.clear();
         self.preloaded_resources.clear();
         self.in_flight_preloads.clear();
@@ -4052,6 +4057,7 @@ impl Tab {
         self.csp = csp.clone();
         self.raw_html = html.clone();
         self.external_stylesheets.clear();
+        self.deferred_media_css.clear();
         self.stylesheets.clear();
         self.preloaded_resources.clear();
         self.in_flight_preloads.clear();
@@ -4133,6 +4139,7 @@ impl Tab {
             Vec::new();
         let mut style_order = 0usize;
         let mut external_css = Vec::new();
+        let mut deferred_media_css: Vec<(usize, Url, Option<NodeId>, (NodeId, String))> = Vec::new();
         let mut preloads: Vec<(NodeId, Url, PreloadAs)> = Vec::new();
         let mut scripts = Vec::new();
         let mut unstarted_scripts: Vec<NodeId> = Vec::new();
@@ -4174,7 +4181,12 @@ impl Tab {
                                 if allowed {
                                     style_order += 1024;
                                     self.fetched_css_urls.insert((nid, u.to_string()));
-                                    external_css.push((style_order, u, Some(nid), (nid, href.to_owned())));
+                                    let entry = (style_order, u, Some(nid), (nid, href.to_owned()));
+                                    if self.link_media_matches(el) {
+                                        external_css.push(entry);
+                                    } else {
+                                        deferred_media_css.push(entry);
+                                    }
                                 } else {
                                     self.pending_link_events.push_back((nid, "error", None));
                                 }
@@ -4705,6 +4717,7 @@ impl Tab {
             self.spawn_net_task(request, NetResourceKind::Stylesheet { order_idx, link_nid, owner });
         }
         self.preserved_mirror_css.clear();
+        self.deferred_media_css = deferred_media_css;
 
         let pre_paint_script_deadline = self
             .net_waker
@@ -5017,6 +5030,7 @@ impl Tab {
             defer_after_install |= self.deferred_tick_work || !self.ordered_scripts.is_empty();
             self.spawn_pending_dynamic_scripts();
         }
+        self.spawn_deferred_media_css();
         if self.frames.context.is_none() {
             if let Some(renderer)=&self.http.renderer{
                 let title:String=self.title.chars().take(4096).collect();
@@ -9038,6 +9052,29 @@ impl Tab {
         })
     }
 
+    /// Starts stylesheet requests whose media query does not match once no
+    /// parser-blocking script is pending, like the parser reaching the link
+    /// after a blocking script (Chrome 159, WPT preloader-link-media).
+    fn spawn_deferred_media_css(&mut self) {
+        if self.deferred_media_css.is_empty() || !self.ordered_scripts.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.deferred_media_css);
+        for (order_idx, css_url, link_nid, owner) in pending {
+            let request = if let Some(link) = link_nid
+                && let Some(js) = &self.js
+            {
+                js.element_request(link, css_url.clone(), ferrum_net::ResourceKind::Style, false)
+            } else {
+                HttpRequest::subresource_get(css_url.clone(), &self.url)
+            };
+            self.spawn_net_task(
+                request,
+                NetResourceKind::Stylesheet { order_idx, link_nid, owner },
+            );
+        }
+    }
+
     fn spawn_pending_dynamic_scripts(&mut self) {
         if !self.js_enabled {
             return;
@@ -9320,6 +9357,7 @@ impl Tab {
         for (req, kind) in written_net {
             self.spawn_net_task(req, kind);
         }
+        self.spawn_deferred_media_css();
         let Some(js) = &mut self.js else {
             return;
         };
