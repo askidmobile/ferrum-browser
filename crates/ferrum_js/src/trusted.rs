@@ -496,6 +496,7 @@ pub(crate) fn attribute(
         let ns = match el.namespace {
             Namespace::Html => HTML,
             Namespace::Svg => SVG,
+            Namespace::MathMl => MATH,
         };
         if let Some((ty, interface)) = attr_type(ns, &el.tag_name, &key, "") {
             return Ok(input(rt, value, ty, &format!("{interface} {key}"))?.to_string());

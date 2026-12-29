@@ -4596,6 +4596,9 @@ pub(crate) fn run_parsed_subdoc_scripts(
             let Some(el) = rt.doc.as_element(sid) else {
                 continue;
             };
+            if el.raw_text_unterminated {
+                continue;
+            }
             (
                 crate::web_apis::classify_script_element(el),
                 el.get_attr("nomodule").is_some(),

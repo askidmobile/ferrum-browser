@@ -1219,17 +1219,26 @@ mod tests {
 
     #[test]
     fn colgroup_with_display_contents_and_root_anonymous_table_do_not_panic() {
+        // Chrome 159 (colgroup_span_159.py): the stray `span` leaves the
+        // column group, so the empty group counts as one auto column and the
+        // fixed 200px table splits into [75, 50, 75]; the `col` inside the
+        // span sets the second column. Chrome fosters the `span` before the
+        // table, Ferrum keeps it inside as an empty `display:contents` box.
         check(
             r#"<!doctype html><body style="margin:0">
-            <table style="table-layout:fixed;width:200px;border-spacing:0">
+            <table id="t" style="table-layout:fixed;width:200px;border-spacing:0">
                 <colgroup><span style="display:contents"><col style="width:50px"></span><col></colgroup>
                 <tr><td id="a" style="padding:0">1</td><td id="b" style="padding:0">2</td></tr>
             </table>
             <div style="display:contents">raw text<div id="cell" style="display:table-cell;width:40px">cell</div></div>
             </body>"#,
             |b| {
-                assert!((b("a").width - 50.).abs() < 0.5);
-                assert!((b("b").width - 150.).abs() < 0.5);
+                assert!(b("a").x.abs() < 0.5);
+                assert!((b("a").width - 75.).abs() < 0.5);
+                assert!((b("b").x - 75.).abs() < 0.5);
+                assert!((b("b").width - 50.).abs() < 0.5);
+                // One row only: the empty `span` adds no anonymous row.
+                assert!((b("t").height - b("a").height).abs() < 0.5);
                 assert!((b("cell").width - 40.).abs() < 0.5);
             },
         );
