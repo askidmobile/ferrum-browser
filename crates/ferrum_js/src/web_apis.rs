@@ -2841,11 +2841,24 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
     let xs_ctor = rt.alloc_native_fn("XMLSerializer", |rt, _, _| {
         let o = rt.alloc_plain_obj();
         rt.set_native_method(o, "serializeToString", |rt, _, args| {
-            let s = args
-                .first()
-                .and_then(|v| unwrap_dom_node(rt, v))
-                .map(|nid| rt.doc.outer_html(nid))
-                .unwrap_or_default();
+            let Some(nid) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+                return Ok(JsVal::str(String::new()));
+            };
+            let mut s = rt.doc.outer_html(nid);
+            // Chrome 159: XML serialization declares the default namespace
+            // of a root element that has one and no explicit `xmlns`.
+            if let Some(el) = rt.doc.as_element(nid)
+                && let Some(uri) = el.namespace_uri.as_deref()
+                && el.get_attr("xmlns").is_none()
+                && s.starts_with('<')
+                && !s.starts_with("<?")
+                && !s.starts_with("<!")
+            {
+                let name_end = s[1..]
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .map_or(s.len(), |i| i + 1);
+                s.insert_str(name_end, &format!(" xmlns=\"{uri}\""));
+            }
             Ok(JsVal::str(s))
         });
         Ok(JsVal::Object(o))
@@ -10703,6 +10716,151 @@ mod script_idl_tests {
         );
     }
     // CODEX14-TESTS-END
+
+
+
+    // CODEX15-TESTS-START
+    #[test]
+    fn processing_instruction_dom_and_serialization_follow_chrome_159() {
+        // Chrome 159 (codex15e_159.py): createProcessingInstruction nodes
+        // serialize as `<?target data?>` with a space before empty data, in
+        // HTML and XML serialization alike; target, data, nodeName, prefix and
+        // localName are as measured.
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        let result = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const c = document.createElement('div');
+      const pi = document.createProcessingInstruction('a', '');
+      const pi2 = document.createProcessingInstruction('b', 'x');
+      c.appendChild(pi); c.appendChild(pi2);
+      const xml = new DOMParser().parseFromString('<r/>', 'application/xml');
+      const xpi = xml.createProcessingInstruction('a', '');
+      const xpi2 = xml.createProcessingInstruction('b', 'x');
+      xml.documentElement.appendChild(xpi); xml.documentElement.appendChild(xpi2);
+      return [c.innerHTML, pi.nodeType, pi.target, pi.data, new XMLSerializer().serializeToString(xml),
+              new XMLSerializer().serializeToString(pi), new XMLSerializer().serializeToString(c),
+              pi.nodeName, pi.prefix, pi.localName, Object.prototype.toString.call(pi)].join(' || ');
+    })()
+            "#,
+        );
+        assert_eq!(result, "<?a ?><?b x?> || 7 || a ||  || <r><?a ?><?b x?></r> || <?a ?> || <div xmlns=\"http://www.w3.org/1999/xhtml\"><?a ?><?b x?></div> || a ||  ||  || [object ProcessingInstruction]");
+    }
+    // CODEX15-TESTS-END
+
+    // CODEX15F-TESTS-START
+    #[test]
+    fn raw_text_inner_html_domparser_and_contextual_fragment_follow_chrome_159() {
+        // Chrome 159 (codex15f_159.py): `innerHTML` of raw-text elements,
+        // their `DOMParser` documents and `Range.createContextualFragment`
+        // in a `textarea` follow the same RCDATA/RAWTEXT rules as the parser.
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        let result = eval_str(
+            &mut rt,
+            r#"
+(() => {
+  const out = [];
+  const show = (ctx, m, c) => out.push(ctx + '|' + m + '|' + [c.childNodes.length, c.firstChild ? c.firstChild.nodeType : 'none', c.textContent, c.innerHTML].join('|'));
+  for (const ctx of [
+                    'textarea',
+                    'title',
+                    'style',
+                    'xmp',
+                    'script',
+                    'plaintext',
+                    'noscript',
+  ]) {
+    for (const m of [
+                    '<?pi x>z',
+                    '<b>x</b>',
+                    'a&amp;b&lt;c&gt;d',
+                    'a\x00b',
+                    'a</textarea>b',
+    ]) {
+      const c = document.createElement(ctx);
+      c.innerHTML = m;
+      show(ctx, m, c);
+    }
+  }
+  for (const m of [
+                    '<?pi x>z',
+                    'a\x00b',
+                    'a&amp;b',
+                    '</textarea>a',
+                    '\na',
+  ]) {
+    const d = new DOMParser().parseFromString('<!doctype html>', 'text/html');
+    const c = d.createElement('textarea');
+    c.innerHTML = m;
+    show('domparser', m, c);
+  }
+  for (const m of [
+                    '<?pi x>z',
+                    '<b>x</b>',
+                    'a&amp;b',
+  ]) {
+    const c = document.createElement('textarea');
+    const r = document.createRange();
+    r.selectNodeContents(c);
+    const f = r.createContextualFragment(m);
+    out.push('ccf|' + m + '|' + [f.childNodes.length, f.firstChild ? f.firstChild.nodeType : 'none', f.textContent].join('|'));
+  }
+  return out.join('\n');
+})()
+            "#,
+        );
+        assert_eq!(
+            result,
+            [
+            "textarea|<?pi x>z|1|3|<?pi x>z|&lt;?pi x&gt;z",
+            "textarea|<b>x</b>|1|3|<b>x</b>|&lt;b&gt;x&lt;/b&gt;",
+            "textarea|a&amp;b&lt;c&gt;d|1|3|a&b<c>d|a&amp;b&lt;c&gt;d",
+            "textarea|a\u{0}b|1|3|ab|ab",
+            "textarea|a</textarea>b|1|3|a</textarea>b|a&lt;/textarea&gt;b",
+            "title|<?pi x>z|1|3|<?pi x>z|&lt;?pi x&gt;z",
+            "title|<b>x</b>|1|3|<b>x</b>|&lt;b&gt;x&lt;/b&gt;",
+            "title|a&amp;b&lt;c&gt;d|1|3|a&b<c>d|a&amp;b&lt;c&gt;d",
+            "title|a\u{0}b|1|3|ab|ab",
+            "title|a</textarea>b|1|3|a</textarea>b|a&lt;/textarea&gt;b",
+            "style|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "style|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "style|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "style|a\u{0}b|1|3|a�b|a�b",
+            "style|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "xmp|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "xmp|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "xmp|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "xmp|a\u{0}b|1|3|a�b|a�b",
+            "xmp|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "script|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "script|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "script|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "script|a\u{0}b|1|3|a�b|a�b",
+            "script|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "plaintext|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "plaintext|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "plaintext|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "plaintext|a\u{0}b|1|3|a�b|a�b",
+            "plaintext|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "noscript|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "noscript|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "noscript|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "noscript|a\u{0}b|1|3|a�b|a�b",
+            "noscript|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "domparser|<?pi x>z|1|3|<?pi x>z|&lt;?pi x&gt;z",
+            "domparser|a\u{0}b|1|3|ab|ab",
+            "domparser|a&amp;b|1|3|a&b|a&amp;b",
+            "domparser|</textarea>a|1|3|</textarea>a|&lt;/textarea&gt;a",
+            "domparser|\na|1|3|\na|\na",
+            "ccf|<?pi x>z|1|3|<?pi x>z",
+            "ccf|<b>x</b>|1|3|<b>x</b>",
+            "ccf|a&amp;b|1|3|a&b",
+            ]
+            .join("\n")
+        );
+    }
+    // CODEX15F-TESTS-END
 
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {

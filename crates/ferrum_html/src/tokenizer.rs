@@ -22,10 +22,20 @@ pub enum HtmlToken {
     EndTag(String),
     Text(String),
     Comment(String),
+    /// `<?target data>`: Chrome 159 creates a ProcessingInstruction node for
+    /// a target of ASCII letters, digits, `-` and `_` (starting with a letter
+    /// or `_`), except the reserved `xml` and `xml-stylesheet`; anything else
+    /// and an unfinished tag at EOF stay a bogus comment or are dropped.
+    ProcessingInstruction { target: String, data: String },
 }
 
 pub(crate) fn raw_text_element(name: &str) -> bool {
     matches!(name, "script" | "style" | "xmp" | "noembed" | "noframes" | "iframe")
+}
+
+/// HTML whitespace of the tokenizer: space, tab, LF, FF, CR.
+fn is_html_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
 }
 
 fn comment_data(raw: &str) -> String {
@@ -398,16 +408,20 @@ fn close_end_tag(
             return;
         }
     }
+    let mut closed_frameset = false;
     if let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name) {
         // "Close the template": the insertion mode of that template goes with it.
         if stack[pos].ns == Namespace::Html && stack[pos].name.as_deref() == Some("template") {
             template_modes.pop();
             template_tables.pop();
         }
+        closed_frameset =
+            stack[pos].ns == Namespace::Html && stack[pos].name.as_deref() == Some("frameset");
         stack.truncate(pos);
     }
-    // The frameset that replaced the body is closed: "after frameset".
-    if document && name == "frameset" && stack.len() == 1 {
+    // The frameset that replaced the body is closed: "after frameset". An
+    // unmatched `</frameset>` is ignored, as the builders ignore it (Chrome 159).
+    if document && closed_frameset && stack.len() == 1 {
         *after_frameset = true;
     }
 }
@@ -685,10 +699,93 @@ pub(crate) fn tokenize_with_context<'a>(
             continue;
         }
 
-        // Bogus comment `<?...>` (WHATWG HTML5 §13.2.5.6 -> §13.2.5.42; reconsumes `?`)
+        // Processing instruction `<?target data>`: Chrome 159 creates a
+        // ProcessingInstruction node for a target of ASCII letters, digits,
+        // `-` and `_` that starts with a letter or `_`, and turns everything
+        // else into a bogus comment or drops an unfinished tag at EOF
+        // (`kProcessingInstructionOpenState` … of the HTML tokenizer).
         if bytes[i..].starts_with(b"<?") {
-            i += 1;
-            let start = i;
+            let open = i + 2;
+            let first = bytes.get(open).copied();
+            let target_start = first.is_some_and(|b| b == b'_' || b.is_ascii_alphabetic());
+            if !target_start && first.is_none() {
+                // EOF right after `<?`: the tag is dropped (Chrome 159).
+                break;
+            }
+            if target_start {
+                let mut j = open;
+                while j < bytes.len()
+                    && (bytes[j] == b'-' || bytes[j] == b'_' || bytes[j].is_ascii_alphanumeric())
+                {
+                    j += 1;
+                }
+                let target = &input[open..j];
+                let reserved = target.eq_ignore_ascii_case("xml")
+                    || target.eq_ignore_ascii_case("xml-stylesheet");
+                let next = bytes.get(j).copied();
+                let valid_next = next.is_some_and(|b| {
+                    is_html_space(b) || b == b'>' || b == b'?'
+                });
+                if next.is_none() {
+                    // EOF inside the target: the unfinished tag is dropped.
+                    break;
+                }
+                if !reserved && valid_next {
+                    let mut k = j;
+                    while k < bytes.len() && is_html_space(bytes[k]) {
+                        k += 1;
+                    }
+                    let mut data = String::new();
+                    let mut end = None;
+                    while k < bytes.len() {
+                        let ch = input[k..].chars().next().unwrap();
+                        if ch == '?' {
+                            let after = k + 1;
+                            if bytes.get(after) == Some(&b'>') {
+                                end = Some(after + 1);
+                                break;
+                            }
+                            data.push('?');
+                            k = after;
+                            continue;
+                        }
+                        if ch == '>' {
+                            end = Some(k + 1);
+                            break;
+                        }
+                        if ch == '\0' {
+                            data.push('\u{FFFD}');
+                        } else {
+                            data.push(ch);
+                        }
+                        k += ch.len_utf8();
+                    }
+                    // EOF inside the instruction drops the unfinished tag.
+                    let Some(end) = end else { break };
+                    i = end;
+                    tokens.push(HtmlToken::ProcessingInstruction {
+                        target: target.to_owned(),
+                        data,
+                    });
+                    continue;
+                }
+                if !reserved {
+                    // An invalid character after the target: bogus comment.
+                    let start = i + 1;
+                    i = j;
+                    while i < bytes.len() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    tokens.push(HtmlToken::Comment(comment_data(&input[start..i])));
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            // Bogus comment `?…` from the `?` to the next `>` (Chrome 159).
+            let start = i + 1;
+            i = open;
             while i < bytes.len() && bytes[i] != b'>' {
                 i += 1;
             }
@@ -917,12 +1014,27 @@ mod tests {
             ]
         );
 
-        // Unclosed bogus comments at EOF.
+        // Unclosed bogus comments at EOF; an unfinished processing
+        // instruction is dropped, as Chrome 159 does.
+        assert_eq!(tokenize_html("<?abc"), Vec::<HtmlToken>::new());
+        assert_eq!(tokenize_html("<?"), Vec::<HtmlToken>::new());
         assert_eq!(
-            tokenize_html("<?abc"),
-            vec![HtmlToken::Comment("?abc".into())]
+            tokenize_html("<?a x>"),
+            vec![HtmlToken::ProcessingInstruction {
+                target: "a".into(),
+                data: "x".into(),
+            }]
         );
-        assert_eq!(tokenize_html("<?"), vec![HtmlToken::Comment("?".into())]);
+        assert_eq!(
+            tokenize_html("<?pi?><??>"),
+            vec![
+                HtmlToken::ProcessingInstruction {
+                    target: "pi".into(),
+                    data: String::new(),
+                },
+                HtmlToken::Comment("??".into()),
+            ]
+        );
         assert_eq!(
             tokenize_html("<!abc"),
             vec![HtmlToken::Comment("abc".into())]

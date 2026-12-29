@@ -3115,26 +3115,12 @@ impl Document {
 
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
         // The children of a template go into its content, but the fragment
-        // context is the template itself (Chrome 159). A `noscript` takes
-        // its markup as text where scripting is on, and `plaintext` never
-        // parses.
-        let host=node;
-        let node=self.content_target(node);
+        // context is the template itself (Chrome 159). Raw-text elements are
+        // handled by the fragment parser: their context starts the tokenizer
+        // in RCDATA/RAWTEXT/PLAINTEXT.
+        let host = node;
+        let node = self.content_target(node);
         let scripting = self.scripting_enabled(host);
-        if let Some(e) = self.as_element(host)
-            && e.namespace == Namespace::Html
-        {
-            if crate::tokenizer::raw_text_element(&e.tag_name)
-                || e.tag_name == "plaintext"
-                || (e.tag_name == "noscript" && scripting)
-            {
-                self.set_text_content(host, html);
-                return;
-            } else if matches!(e.tag_name.as_str(), "title" | "textarea") {
-                self.set_text_content(host, &crate::entities::decode_entities(html));
-                return;
-            }
-        }
         let context_el = self.as_element(host).cloned();
         let context = match &context_el {
             Some(el) => crate::parser::FragmentContext::element(el),
@@ -3504,10 +3490,10 @@ impl Document {
                 if let Some(target) = self.pi_target(node) {
                     out.push_str("<?");
                     out.push_str(target);
-                    if !c.is_empty() {
-                        out.push(' ');
-                        out.push_str(c);
-                    }
+                    // Chrome 159 serializes even an empty instruction with a
+                    // space before the data (`<?a ?>`).
+                    out.push(' ');
+                    out.push_str(c);
                     out.push_str("?>");
                 } else {
                     out.push_str("<!--");
