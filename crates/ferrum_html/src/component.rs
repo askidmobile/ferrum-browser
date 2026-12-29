@@ -18,6 +18,9 @@ pub(crate) struct Components {
     changes: Vec<Reaction>,
     observed: HashMap<NodeId, std::collections::HashSet<String>>,
     adopted_sheets: HashMap<NodeId, Vec<NodeId>>,
+    /// Documents whose scripting is off: `DOMParser` and `createHTMLDocument`
+    /// make them, and a `noscript` there keeps its markup (Chrome 159).
+    unscripted: std::collections::HashSet<NodeId>,
 }
 impl Components {
     pub(crate) fn forget_nodes(&mut self, freed: &std::collections::HashSet<NodeId>) {
@@ -35,6 +38,7 @@ impl Components {
         });
         self.slots.retain(|node| !freed.contains(node));
         self.inert = self.inert.filter(|node| !freed.contains(node));
+        self.unscripted.retain(|node| !freed.contains(node));
         self.registered_by_doc.retain(|root, _| !freed.contains(root));
         self.defined_nodes.retain(|node| !freed.contains(node));
         self.observed.retain(|node, _| !freed.contains(node));
@@ -74,8 +78,9 @@ impl Document {
         self.template_contents(id).unwrap_or(id)
     }
     /// True when `node` lies inside the contents of a template. The serializer
-    /// writes the text of a `plaintext`, and of a `noscript` outside template
-    /// contents, as it is (Chrome 159).
+    /// writes the text of a `plaintext` as it is, and the text of a `noscript`
+    /// as it is only where scripting is on and the noscript is outside
+    /// template contents (Chrome 159).
     pub(crate) fn literal_text_parent(&self, node: NodeId) -> bool {
         let Some(parent) = self.nodes.get(node.0).and_then(|n| n.parent) else {
             return false;
@@ -89,19 +94,37 @@ impl Document {
         if el.tag_name == "plaintext" {
             return true;
         }
-        el.tag_name == "noscript" && !self.in_template_contents(parent)
+        // Without scripting a `noscript` holds ordinary markup, escaped like any text.
+        el.tag_name == "noscript"
+            && self.scripting_enabled(parent)
+            && !self.in_template_contents(parent)
     }
-    /// True when `node` is inside the contents of a template, whose document
-    /// has scripting off: a `noscript` there keeps its markup (Chrome 159).
+    /// True when `node` is inside the contents of a template. A `noscript`
+    /// there is not raw text: a fragment whose context is a template parses
+    /// its markup, and the text is serialized escaped (Chrome 159).
+    /// A shadow root is hosted too, but follows its document's scripting.
     fn in_template_contents(&self, node: NodeId) -> bool {
         let mut current = Some(node);
         while let Some(id) = current {
-            if self.components.hosts.contains_key(&id) {
+            if let Some(&host) = self.components.hosts.get(&id)
+                && self.components.templates.get(&host) == Some(&id)
+            {
                 return true;
             }
             current = self.nodes[id.0].parent;
         }
         false
+    }
+    /// True when scripts may run in the document that owns `node`: false in a
+    /// document made by `DOMParser` or `createHTMLDocument`, where a `noscript`
+    /// keeps its markup (Chrome 159).
+    pub fn scripting_enabled(&self, node: NodeId) -> bool {
+        let owner = self.nodes[node.0].owner_doc;
+        !self.components.unscripted.contains(&owner)
+    }
+    /// Marks the document `doc` as one whose scripting is off.
+    pub fn set_scripting_off(&mut self, doc: NodeId) {
+        self.components.unscripted.insert(doc);
     }
     /// Validity of insertions additionally accounts for host links (DOM
     /// 'host-including inclusive ancestor'). A normal parent walk must not

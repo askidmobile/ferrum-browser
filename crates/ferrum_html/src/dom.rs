@@ -3112,14 +3112,17 @@ impl Document {
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
         // The children of a template go into its content, but the fragment
         // context is the template itself (Chrome 159). A `noscript` takes
-        // its markup as text: scripting is on, and `plaintext` never parses.
+        // its markup as text where scripting is on, and `plaintext` never
+        // parses.
         let host=node;
         let node=self.content_target(node);
+        let scripting = self.scripting_enabled(host);
         if let Some(e) = self.as_element(host)
             && e.namespace == Namespace::Html
         {
             if crate::tokenizer::raw_text_element(&e.tag_name)
-                || matches!(e.tag_name.as_str(), "noscript" | "plaintext")
+                || e.tag_name == "plaintext"
+                || (e.tag_name == "noscript" && scripting)
             {
                 self.set_text_content(host, html);
                 return;
@@ -3135,7 +3138,7 @@ impl Document {
         };
         self.mutations.begin_children(node);
         self.clear_children(node);
-        for child in crate::parser::fragment_roots(self, html, context) {
+        for child in crate::parser::fragment_roots(self, html, context, scripting) {
             self.append_child(node, child);
         }
         self.end_children(node);

@@ -16,7 +16,10 @@ pub use dom::{
     is_void_element, CanvasSurface, DocNodeMeta, DocWrapperKind, DoctypeData, Document,
     ElementData, Namespace, Node, NodeId, NodeKind,
 };
-pub use parser::{parse_fragment, parse_fragment_with_context, parse_html, FragmentContext};
+pub use parser::{
+    parse_fragment, parse_fragment_with_context, parse_fragment_with_scripting, parse_html,
+    FragmentContext,
+};
 pub use xml::parse_xml_strict;
 
 #[cfg(test)]
@@ -4013,6 +4016,638 @@ mod tests {
     }
 
     // CODEX12-TESTS-END
+    // CODEX13-TESTS-START
+    #[test]
+    fn codex13_nested_templates_follow_chrome_159() {
+        // Chrome 159 (codex13_159.py): a template inside the contents of a
+        // template runs the "in template" mode again, so it takes table parts
+        // (`td`, `tr`, `col`, `caption`, `tbody`) and a `td` in it keeps the
+        // "in cell" rules above an HTML integration point.
+        // Left out: 3 case(s) that need foster parenting (not modeled yet).
+        // Left out: 3 case(s) that need the table insertion modes (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! inner_html_of {
+            ($ctx:expr, $markup:expr, $expected:expr) => {
+                let mut doc = Document::new();
+                let el = doc.create_element($ctx, Namespace::Html, Vec::new());
+                doc.set_inner_html(el, $markup);
+                let actual = doc.inner_html(el);
+                if actual != $expected {
+                    failures.push(format!("{} [innerHTML of {}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! check {
+            ($markup:expr, $doc:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let actual = doc.inner_html(doc.body().unwrap());
+                if actual != $doc {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}", $markup, actual, $doc
+                    ));
+                }
+            };
+        }
+        inner_html_of!("template", "<div></div><template><td><svg></td><textarea>a<b>c</textarea>", "<div></div><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template>");
+        in_context!("<div></div><template><td><svg></td><textarea>a<b>c</textarea>", "div", "<div></div><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template>");
+        inner_html_of!("template", "<div></div><template><td>x</template>", "<div></div><template><td>x</td></template>");
+        in_context!("<div></div><template><td>x</template>", "div", "<div></div><template><td>x</td></template>");
+        inner_html_of!("template", "<p>q</p><template><tr><td>x</template>y", "<p>q</p><template><tr><td>x</td></tr></template>y");
+        in_context!("<p>q</p><template><tr><td>x</template>y", "div", "<p>q</p><template><tr><td>x</td></tr></template>y");
+        inner_html_of!("template", "<div></div><template><tr><td>x</template>y", "<div></div><template><tr><td>x</td></tr></template>y");
+        in_context!("<div></div><template><tr><td>x</template>y", "div", "<div></div><template><tr><td>x</td></tr></template>y");
+        inner_html_of!("template", "<div></div><template><tbody><tr><td>x</template>y", "<div></div><template><tbody><tr><td>x</td></tr></tbody></template>y");
+        in_context!("<div></div><template><tbody><tr><td>x</template>y", "div", "<div></div><template><tbody><tr><td>x</td></tr></tbody></template>y");
+        inner_html_of!("template", "<div></div><template><caption>x</template>y", "<div></div><template><caption>x</caption></template>y");
+        in_context!("<div></div><template><caption>x</template>y", "div", "<div></div><template><caption>x</caption></template>y");
+        inner_html_of!("template", "<div></div><template></template><td>x", "<div></div><template></template>x");
+        in_context!("<div></div><template></template><td>x", "div", "<div></div><template></template>x");
+        inner_html_of!("template", "<div></div><template><div></div><td>x</template>", "<div></div><template><div></div>x</template>");
+        in_context!("<div></div><template><div></div><td>x</template>", "div", "<div></div><template><div></div>x</template>");
+        inner_html_of!("template", "<div></div><template><template><td>x</template></template>", "<div></div><template><template><td>x</td></template></template>");
+        in_context!("<div></div><template><template><td>x</template></template>", "div", "<div></div><template><template><td>x</td></template></template>");
+        inner_html_of!("template", "<div></div><template><table><td>x</table></template>", "<div></div><template><table><tbody><tr><td>x</td></tr></tbody></table></template>");
+        in_context!("<div></div><template><table><td>x</table></template>", "div", "<div></div><template><table><tbody><tr><td>x</td></tr></tbody></table></template>");
+        inner_html_of!("template", "<div></div><template><script>1</script><td>x</template>", "<div></div><template><script>1</script><td>x</td></template>");
+        in_context!("<div></div><template><script>1</script><td>x</template>", "div", "<div></div><template><script>1</script><td>x</td></template>");
+        inner_html_of!("template", "<div></div><template><td><template><td><svg></td><textarea>a<b>c</textarea>", "<div></div><template><td><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template></td></template>");
+        in_context!("<div></div><template><td><template><td><svg></td><textarea>a<b>c</textarea>", "div", "<div></div><template><td><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template></td></template>");
+        inner_html_of!("template", "<table><tr><td><template><div></div><template><td><svg></td><textarea>a<b>c</textarea>", "<table><tbody><tr><td><template><div></div><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template></template></td></tr></tbody></table>");
+        in_context!("<table><tr><td><template><div></div><template><td><svg></td><textarea>a<b>c</textarea>", "div", "<table><tbody><tr><td><template><div></div><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template></template></td></tr></tbody></table>");
+        inner_html_of!("template", "<div></div><template><td><svg></div><textarea>a<b>c</textarea>", "<div></div><template><td><svg><textarea>a</textarea></svg><b>c</b></td></template>");
+        in_context!("<div></div><template><td><svg></div><textarea>a<b>c</textarea>", "div", "<div></div><template><td><svg><textarea>a</textarea></svg><b>c</b></td></template>");
+        check!("<div></div><template><td><svg></td><textarea>a<b>c</textarea>", "<div></div><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template>");
+        check!("<div></div><template><td>x</template>", "<div></div><template><td>x</td></template>");
+        check!("<p>q</p><template><tr><td>x</template>y", "<p>q</p><template><tr><td>x</td></tr></template>y");
+        check!("<div></div><template><tr><td>x</template>y", "<div></div><template><tr><td>x</td></tr></template>y");
+        check!("<div></div><template><tbody><tr><td>x</template>y", "<div></div><template><tbody><tr><td>x</td></tr></tbody></template>y");
+        check!("<div></div><template><caption>x</template>y", "<div></div><template><caption>x</caption></template>y");
+        check!("<div></div><template></template><td>x", "<div></div><template></template>x");
+        check!("<div></div><template><div></div><td>x</template>", "<div></div><template><div></div>x</template>");
+        check!("<div></div><template><template><td>x</template></template>", "<div></div><template><template><td>x</td></template></template>");
+        check!("<div></div><template><table><td>x</table></template>", "<div></div><template><table><tbody><tr><td>x</td></tr></tbody></table></template>");
+        check!("<div></div><template><script>1</script><td>x</template>", "<div></div><template><script>1</script><td>x</td></template>");
+        check!("<div></div><template><td><template><td><svg></td><textarea>a<b>c</textarea>", "<div></div><template><td><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template></td></template>");
+        check!("<table><tr><td><template><div></div><template><td><svg></td><textarea>a<b>c</textarea>", "<table><tbody><tr><td><template><div></div><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template></template></td></tr></tbody></table>");
+        check!("<div></div><template><td><svg></div><textarea>a<b>c</textarea>", "<div></div><template><td><svg><textarea>a</textarea></svg><b>c</b></td></template>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn codex13_noscript_with_scripting_follows_chrome_159() {
+        // Chrome 159 (codex13_159.py, codex13c_159.py): with scripting on, a
+        // `noscript` is raw text in a document, in a fragment and in a shadow
+        // root, serialized as it is; in a fragment whose context is a template
+        // its markup is parsed, and inside template contents its text is
+        // serialized escaped.
+        let mut failures = Vec::new();
+        macro_rules! shadow_html {
+            ($markup:expr, $expected:expr) => {{
+                let mut doc = Document::new();
+                let host = doc.create_element("div", Namespace::Html, Vec::new());
+                let root = doc
+                    .attach_shadow(ShadowRoot {
+                        host,
+                        closed: false,
+                        delegates_focus: false,
+                        manual: false,
+                        clonable: false,
+                        serializable: false,
+                        declarative: false,
+                    })
+                    .expect("attach_shadow");
+                doc.set_inner_html(root, $markup);
+                let actual = doc.inner_html(root);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} [shadow root]\n  got: {}\n   vs: {}", $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! inner_html_of {
+            ($ctx:expr, $markup:expr, $expected:expr) => {
+                let mut doc = Document::new();
+                let el = doc.create_element($ctx, Namespace::Html, Vec::new());
+                doc.set_inner_html(el, $markup);
+                let actual = doc.inner_html(el);
+                if actual != $expected {
+                    failures.push(format!("{} [innerHTML of {}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! check {
+            ($markup:expr, $doc:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let actual = doc.inner_html(doc.body().unwrap());
+                if actual != $doc {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}", $markup, actual, $doc
+                    ));
+                }
+            };
+        }
+        shadow_html!("<noscript><b>x</b></noscript>", "<noscript><b>x</b></noscript>");
+        in_context!("<noscript><b>x</b></noscript>", "div", "<noscript><b>x</b></noscript>");
+        inner_html_of!("template", "<noscript><b>x</b></noscript>", "<noscript><b>x</b></noscript>");
+        shadow_html!("<noscript><p>x</noscript>y", "<noscript><p>x</noscript>y");
+        in_context!("<noscript><p>x</noscript>y", "div", "<noscript><p>x</noscript>y");
+        inner_html_of!("template", "<noscript><p>x</noscript>y", "<noscript><p>xy</p></noscript>");
+        shadow_html!("<noscript>&amp;</noscript>", "<noscript>&amp;</noscript>");
+        in_context!("<noscript>&amp;</noscript>", "div", "<noscript>&amp;</noscript>");
+        inner_html_of!("template", "<noscript>&amp;</noscript>", "<noscript>&amp;</noscript>");
+        shadow_html!("<template><noscript><b>x</b></noscript></template>", "<template><noscript>&lt;b&gt;x&lt;/b&gt;</noscript></template>");
+        in_context!("<template><noscript><b>x</b></noscript></template>", "div", "<template><noscript>&lt;b&gt;x&lt;/b&gt;</noscript></template>");
+        inner_html_of!("template", "<template><noscript><b>x</b></noscript></template>", "<template><noscript><b>x</b></noscript></template>");
+        shadow_html!("<div><noscript><p>x</p></noscript></div>", "<div><noscript><p>x</p></noscript></div>");
+        in_context!("<div><noscript><p>x</p></noscript></div>", "div", "<div><noscript><p>x</p></noscript></div>");
+        inner_html_of!("template", "<div><noscript><p>x</p></noscript></div>", "<div><noscript><p>x</p></noscript></div>");
+        shadow_html!("<noscript></noscript>", "<noscript></noscript>");
+        in_context!("<noscript></noscript>", "div", "<noscript></noscript>");
+        inner_html_of!("template", "<noscript></noscript>", "<noscript></noscript>");
+        in_context!("<body><noscript><p id=fallback>fallback</p></noscript>", "div", "<noscript><p id=fallback>fallback</p></noscript>");
+        inner_html_of!("template", "<body><noscript><p id=fallback>fallback</p></noscript>", "<noscript><p id=\"fallback\">fallback</p></noscript>");
+        in_context!("<noscript><p>x</noscript>", "div", "<noscript><p>x</noscript>");
+        inner_html_of!("template", "<noscript><p>x</noscript>", "<noscript><p>x</p></noscript>");
+        in_context!("<head><noscript><link rel=stylesheet></noscript></head><p>y", "div", "<noscript><link rel=stylesheet></noscript><p>y</p>");
+        inner_html_of!("template", "<head><noscript><link rel=stylesheet></noscript></head><p>y", "<noscript><link rel=\"stylesheet\"></noscript><p>y</p>");
+        in_context!("<head><noscript><link rel=stylesheet><p>x</noscript>y", "div", "<noscript><link rel=stylesheet><p>x</noscript>y");
+        inner_html_of!("template", "<head><noscript><link rel=stylesheet><p>x</noscript>y", "<noscript><link rel=\"stylesheet\"><p>xy</p></noscript>");
+        in_context!("<head></head><noscript><p>x</noscript>", "div", "<noscript><p>x</noscript>");
+        inner_html_of!("template", "<head></head><noscript><p>x</noscript>", "<noscript><p>x</p></noscript>");
+        in_context!("<noscript><style>a</noscript>b", "div", "<noscript><style>a</noscript>b");
+        inner_html_of!("template", "<noscript><style>a</noscript>b", "<noscript><style>a</noscript>b</style></noscript>");
+        in_context!("<noscript>&amp;</noscript>", "div", "<noscript>&amp;</noscript>");
+        inner_html_of!("template", "<noscript>&amp;</noscript>", "<noscript>&amp;</noscript>");
+        in_context!("<noscript><b>x</b></noscript>y", "div", "<noscript><b>x</b></noscript>y");
+        inner_html_of!("template", "<noscript><b>x</b></noscript>y", "<noscript><b>x</b></noscript>y");
+        in_context!("<noscript>a</noscript", "div", "<noscript>a</noscript</noscript>");
+        inner_html_of!("template", "<noscript>a</noscript", "<noscript>a</noscript>");
+        in_context!("<noscript", "div", "");
+        inner_html_of!("template", "<noscript", "");
+        in_context!("<noscript><textarea>a</noscript>b", "div", "<noscript><textarea>a</noscript>b");
+        inner_html_of!("template", "<noscript><textarea>a</noscript>b", "<noscript><textarea>a&lt;/noscript&gt;b</textarea></noscript>");
+        in_context!("<template><noscript><p>x</noscript></template>", "div", "<template><noscript>&lt;p&gt;x</noscript></template>");
+        inner_html_of!("template", "<template><noscript><p>x</noscript></template>", "<template><noscript><p>x</p></noscript></template>");
+        in_context!("<body><noscript>\0a</noscript>b", "div", "<noscript>�a</noscript>b");
+        inner_html_of!("template", "<body><noscript>\0a</noscript>b", "<noscript>a</noscript>b");
+        in_context!("<body><noscript><link><div>x</div></noscript>y", "div", "<noscript><link><div>x</div></noscript>y");
+        inner_html_of!("template", "<body><noscript><link><div>x</div></noscript>y", "<noscript><link><div>x</div></noscript>y");
+        in_context!("<head><noscript><title>t</title></noscript><title>u</title>", "div", "<noscript><title>t</title></noscript><title>u</title>");
+        inner_html_of!("template", "<head><noscript><title>t</title></noscript><title>u</title>", "<noscript><title>t</title></noscript><title>u</title>");
+        in_context!("<head><noscript><noscript><p>x</noscript></noscript>", "div", "<noscript><noscript><p>x</noscript>");
+        inner_html_of!("template", "<head><noscript><noscript><p>x</noscript></noscript>", "<noscript><noscript><p>x</p></noscript></noscript>");
+        in_context!("<body><noscript><script>1</script><p>x</noscript>", "div", "<noscript><script>1</script><p>x</noscript>");
+        inner_html_of!("template", "<body><noscript><script>1</script><p>x</noscript>", "<noscript><script>1</script><p>x</p></noscript>");
+        in_context!("<body><noscript><plaintext>a</noscript>b", "div", "<noscript><plaintext>a</noscript>b");
+        inner_html_of!("template", "<body><noscript><plaintext>a</noscript>b", "<noscript><plaintext>a</noscript>b</plaintext></noscript>");
+        in_context!("<body><noscript><svg><p>x</noscript>y", "div", "<noscript><svg><p>x</noscript>y");
+        inner_html_of!("template", "<body><noscript><svg><p>x</noscript>y", "<noscript><svg></svg><p>xy</p></noscript>");
+        in_context!("<frameset><noscript><p>x</noscript>", "div", "<noscript><p>x</noscript>");
+        inner_html_of!("template", "<frameset><noscript><p>x</noscript>", "<noscript><p>x</p></noscript>");
+        in_context!("<head></head><noscript><p>x</noscript><frameset><frame src=a>", "div", "<noscript><p>x</noscript>");
+        inner_html_of!("template", "<head></head><noscript><p>x</noscript><frameset><frame src=a>", "<noscript><p>x</p></noscript>");
+        in_context!("<body><noscript></noscript><p>x", "div", "<noscript></noscript><p>x</p>");
+        inner_html_of!("template", "<body><noscript></noscript><p>x", "<noscript></noscript><p>x</p>");
+        in_context!("<body><noscript> <p>x</noscript>", "div", "<noscript> <p>x</noscript>");
+        inner_html_of!("template", "<body><noscript> <p>x</noscript>", "<noscript> <p>x</p></noscript>");
+        in_context!("<body><noscript><div><p>x</p></div></noscript>y", "div", "<noscript><div><p>x</p></div></noscript>y");
+        inner_html_of!("template", "<body><noscript><div><p>x</p></div></noscript>y", "<noscript><div><p>x</p></div></noscript>y");
+        in_context!("<body><noscript><li>a</li></noscript>", "div", "<noscript><li>a</li></noscript>");
+        inner_html_of!("template", "<body><noscript><li>a</li></noscript>", "<noscript><li>a</li></noscript>");
+        in_context!("<body><noscript><!--c--><p>x</noscript>", "div", "<noscript><!--c--><p>x</noscript>");
+        inner_html_of!("template", "<body><noscript><!--c--><p>x</noscript>", "<noscript><!--c--><p>x</p></noscript>");
+        in_context!("<body><noscript><table><tr><td>x</table></noscript>", "div", "<noscript><table><tr><td>x</table></noscript>");
+        inner_html_of!("template", "<body><noscript><table><tr><td>x</table></noscript>", "<noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript>");
+        check!("<body><noscript><p id=fallback>fallback</p></noscript>", "<noscript><p id=fallback>fallback</p></noscript>");
+        check!("<noscript><p>x</noscript>", "<noscript><p>x</noscript>");
+        check!("<head><noscript><link rel=stylesheet></noscript></head><p>y", "<noscript><link rel=stylesheet></noscript><p>y</p>");
+        check!("<head><noscript><link rel=stylesheet><p>x</noscript>y", "<noscript><link rel=stylesheet><p>x</noscript>y");
+        check!("<head></head><noscript><p>x</noscript>", "<noscript><p>x</noscript>");
+        check!("<noscript><style>a</noscript>b", "<noscript><style>a</noscript>b");
+        check!("<noscript>&amp;</noscript>", "<noscript>&amp;</noscript>");
+        check!("<noscript><b>x</b></noscript>y", "<noscript><b>x</b></noscript>y");
+        check!("<noscript>a</noscript", "<noscript>a</noscript</noscript>");
+        check!("<noscript", "");
+        check!("<noscript><textarea>a</noscript>b", "<noscript><textarea>a</noscript>b");
+        check!("<template><noscript><p>x</noscript></template>", "<template><noscript>&lt;p&gt;x</noscript></template>");
+        check!("<body><noscript>\0a</noscript>b", "<noscript>�a</noscript>b");
+        check!("<body><noscript><link><div>x</div></noscript>y", "<noscript><link><div>x</div></noscript>y");
+        check!("<head><noscript><title>t</title></noscript><title>u</title>", "<noscript><title>t</title></noscript><title>u</title>");
+        check!("<head><noscript><noscript><p>x</noscript></noscript>", "<noscript><noscript><p>x</noscript>");
+        in_context!("<noscript> <p>x</noscript>", "div", "<noscript> <p>x</noscript>");
+        inner_html_of!("template", "<noscript> <p>x</noscript>", "<noscript> <p>x</p></noscript>");
+        in_context!("<noscript>a <p>x</noscript>", "div", "<noscript>a <p>x</noscript>");
+        inner_html_of!("template", "<noscript>a <p>x</noscript>", "<noscript>a <p>x</p></noscript>");
+        in_context!("<noscript><meta charset=x><p>x</noscript>", "div", "<noscript><meta charset=x><p>x</noscript>");
+        inner_html_of!("template", "<noscript><meta charset=x><p>x</noscript>", "<noscript><meta charset=\"x\"><p>x</p></noscript>");
+        in_context!("<noscript><noframes><p>x</noframes></noscript>", "div", "<noscript><noframes><p>x</noframes></noscript>");
+        inner_html_of!("template", "<noscript><noframes><p>x</noframes></noscript>", "<noscript><noframes><p>x</noframes></noscript>");
+        in_context!("<noscript><br>x</noscript>", "div", "<noscript><br>x</noscript>");
+        inner_html_of!("template", "<noscript><br>x</noscript>", "<noscript><br>x</noscript>");
+        in_context!("<noscript><body>x", "div", "<noscript><body>x</noscript>");
+        inner_html_of!("template", "<noscript><body>x", "<noscript>x</noscript>");
+        in_context!("<noscript><input><p>x</noscript>", "div", "<noscript><input><p>x</noscript>");
+        inner_html_of!("template", "<noscript><input><p>x</noscript>", "<noscript><input><p>x</p></noscript>");
+        in_context!("<noscript><image src=a>", "div", "<noscript><image src=a></noscript>");
+        inner_html_of!("template", "<noscript><image src=a>", "<noscript><img src=\"a\"></noscript>");
+        in_context!("<noscript><template><td>x</template></noscript>", "div", "<noscript><template><td>x</template></noscript>");
+        inner_html_of!("template", "<noscript><template><td>x</template></noscript>", "<noscript><template><td>x</td></template></noscript>");
+        in_context!("<noscript><frameset><frame src=a>", "div", "<noscript><frameset><frame src=a></noscript>");
+        inner_html_of!("template", "<noscript><frameset><frame src=a>", "<noscript></noscript>");
+        in_context!("<noscript><html><p>x</noscript>", "div", "<noscript><html><p>x</noscript>");
+        inner_html_of!("template", "<noscript><html><p>x</noscript>", "<noscript><p>x</p></noscript>");
+        in_context!("<noscript><div></noscript><p>x", "div", "<noscript><div></noscript><p>x</p>");
+        inner_html_of!("template", "<noscript><div></noscript><p>x", "<noscript><div><p>x</p></div></noscript>");
+        in_context!("<noscript></head><p>x", "div", "<noscript></head><p>x</noscript>");
+        inner_html_of!("template", "<noscript></head><p>x", "<noscript><p>x</p></noscript>");
+        in_context!("<noscript></br><p>x", "div", "<noscript></br><p>x</noscript>");
+        inner_html_of!("template", "<noscript></br><p>x", "<noscript><br><p>x</p></noscript>");
+        in_context!("<noscript><style></noscript>x</style><p>y", "div", "<noscript><style></noscript>x<p>y</p>");
+        inner_html_of!("template", "<noscript><style></noscript>x</style><p>y", "<noscript><style></noscript>x</style><p>y</p></noscript>");
+        in_context!("<noscript><link><p>x</noscript><p>z", "div", "<noscript><link><p>x</noscript><p>z</p>");
+        inner_html_of!("template", "<noscript><link><p>x</noscript><p>z", "<noscript><link><p>x</p><p>z</p></noscript>");
+        in_context!("<head><noscript><p>x</noscript></head><p>y", "div", "<noscript><p>x</noscript><p>y</p>");
+        inner_html_of!("template", "<head><noscript><p>x</noscript></head><p>y", "<noscript><p>x</p><p>y</p></noscript>");
+        in_context!("<head><noscript> <link> </noscript></head>", "div", "<noscript> <link> </noscript>");
+        inner_html_of!("template", "<head><noscript> <link> </noscript></head>", "<noscript> <link> </noscript>");
+        in_context!("<noscript><textarea>a</noscript>b</textarea><p>c", "div", "<noscript><textarea>a</noscript>b<p>c</p>");
+        inner_html_of!("template", "<noscript><textarea>a</noscript>b</textarea><p>c", "<noscript><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></noscript>");
+        in_context!("<noscript><script></noscript><p>x", "div", "<noscript><script></noscript><p>x</p>");
+        inner_html_of!("template", "<noscript><script></noscript><p>x", "<noscript><script></noscript><p>x</script></noscript>");
+        in_context!("<noscript><svg><p>x</svg></noscript>y", "div", "<noscript><svg><p>x</svg></noscript>y");
+        inner_html_of!("template", "<noscript><svg><p>x</svg></noscript>y", "<noscript><svg></svg><p>xy</p></noscript>");
+        check!("<noscript> <p>x</noscript>", "<noscript> <p>x</noscript>");
+        check!("<noscript>a <p>x</noscript>", "<noscript>a <p>x</noscript>");
+        check!("<noscript><meta charset=x><p>x</noscript>", "<noscript><meta charset=x><p>x</noscript>");
+        check!("<noscript><noframes><p>x</noframes></noscript>", "<noscript><noframes><p>x</noframes></noscript>");
+        check!("<noscript><br>x</noscript>", "<noscript><br>x</noscript>");
+        check!("<noscript><body>x", "<noscript><body>x</noscript>");
+        check!("<noscript><input><p>x</noscript>", "<noscript><input><p>x</noscript>");
+        check!("<noscript><image src=a>", "<noscript><image src=a></noscript>");
+        check!("<noscript><template><td>x</template></noscript>", "<noscript><template><td>x</template></noscript>");
+        check!("<noscript><frameset><frame src=a>", "<noscript><frameset><frame src=a></noscript>");
+        check!("<noscript><html><p>x</noscript>", "<noscript><html><p>x</noscript>");
+        check!("<noscript><div></noscript><p>x", "<noscript><div></noscript><p>x</p>");
+        check!("<noscript></head><p>x", "<noscript></head><p>x</noscript>");
+        check!("<noscript></br><p>x", "<noscript></br><p>x</noscript>");
+        check!("<noscript><style></noscript>x</style><p>y", "<noscript><style></noscript>x<p>y</p>");
+        check!("<noscript><link><p>x</noscript><p>z", "<noscript><link><p>x</noscript><p>z</p>");
+        check!("<head><noscript><p>x</noscript></head><p>y", "<noscript><p>x</noscript><p>y</p>");
+        check!("<head><noscript> <link> </noscript></head>", "<noscript> <link> </noscript>");
+        check!("<noscript><textarea>a</noscript>b</textarea><p>c", "<noscript><textarea>a</noscript>b<p>c</p>");
+        check!("<noscript><script></noscript><p>x", "<noscript><script></noscript><p>x</p>");
+        check!("<noscript><svg><p>x</svg></noscript>y", "<noscript><svg><p>x</svg></noscript>y");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn codex13_noscript_without_scripting_follows_chrome_159() {
+        // Chrome 159 (codex13_159.py, codex13c_159.py): in a document made by
+        // `DOMParser` a `noscript` is an ordinary element; "in head" opens
+        // "in head noscript": whitespace and the head tags stay in it, anything
+        // else closes it and goes on "in head". Its text serializes escaped,
+        // and `innerHTML` of its body parses the same way.
+        let mut failures = Vec::new();
+        fn child_element(doc: &Document, parent: NodeId, tag: &str) -> Option<NodeId> {
+            doc.children(parent).into_iter().find(|&id| {
+                doc.as_element(id)
+                    .is_some_and(|el| el.namespace == Namespace::Html && el.tag_name == tag)
+            })
+        }
+        macro_rules! inert_document {
+            ($markup:expr, $html:expr, $body:expr) => {{
+                let mut doc = Document::new();
+                let d = crate::parser::parse_inert_subdocument(&mut doc, $markup);
+                let html = child_element(&doc, d, "html").expect("html");
+                let actual = doc.outer_html(html);
+                if actual != $html {
+                    failures.push(format!(
+                        "{} (DOMParser document)\n  got: {}\n   vs: {}", $markup, actual, $html
+                    ));
+                }
+                // `document.body` is the `frameset` when there is no `body`.
+                let body = child_element(&doc, html, "body")
+                    .or_else(|| child_element(&doc, html, "frameset"))
+                    .map(|body| doc.outer_html(body));
+                if body.as_deref() != $body {
+                    failures.push(format!(
+                        "{} (DOMParser body)\n  got: {:?}\n   vs: {:?}", $markup, body, $body
+                    ));
+                }
+            }};
+        }
+        macro_rules! inert_inner_html {
+            ($markup:expr, $expected:expr) => {{
+                let mut doc = Document::new();
+                let d = crate::parser::parse_inert_subdocument(&mut doc, "<!doctype html>");
+                let html = child_element(&doc, d, "html").expect("html");
+                let body = child_element(&doc, html, "body").expect("body");
+                doc.set_inner_html(body, $markup);
+                let actual = doc.inner_html(body);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} [innerHTML of a DOMParser body]\n  got: {}\n   vs: {}", $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        inert_document!("<body><noscript><p id=fallback>fallback</p></noscript>", "<html><head></head><body><noscript><p id=\"fallback\">fallback</p></noscript></body></html>", Some("<body><noscript><p id=\"fallback\">fallback</p></noscript></body>"));
+        inert_inner_html!("<body><noscript><p id=fallback>fallback</p></noscript>", "<noscript><p id=\"fallback\">fallback</p></noscript>");
+        inert_document!("<noscript><p>x</noscript>", "<html><head><noscript></noscript></head><body><p>x</p></body></html>", Some("<body><p>x</p></body>"));
+        inert_inner_html!("<noscript><p>x</noscript>", "<noscript><p>x</p></noscript>");
+        inert_document!("<head><noscript><link rel=stylesheet></noscript></head><p>y", "<html><head><noscript><link rel=\"stylesheet\"></noscript></head><body><p>y</p></body></html>", Some("<body><p>y</p></body>"));
+        inert_inner_html!("<head><noscript><link rel=stylesheet></noscript></head><p>y", "<noscript><link rel=\"stylesheet\"></noscript><p>y</p>");
+        inert_document!("<head><noscript><link rel=stylesheet><p>x</noscript>y", "<html><head><noscript><link rel=\"stylesheet\"></noscript></head><body><p>xy</p></body></html>", Some("<body><p>xy</p></body>"));
+        inert_inner_html!("<head><noscript><link rel=stylesheet><p>x</noscript>y", "<noscript><link rel=\"stylesheet\"><p>xy</p></noscript>");
+        inert_document!("<head></head><noscript><p>x</noscript>", "<html><head></head><body><noscript><p>x</p></noscript></body></html>", Some("<body><noscript><p>x</p></noscript></body>"));
+        inert_inner_html!("<head></head><noscript><p>x</noscript>", "<noscript><p>x</p></noscript>");
+        inert_document!("<noscript><style>a</noscript>b", "<html><head><noscript><style>a</noscript>b</style></noscript></head><body></body></html>", Some("<body></body>"));
+        inert_inner_html!("<noscript><style>a</noscript>b", "<noscript><style>a</noscript>b</style></noscript>");
+        inert_document!("<noscript>&amp;</noscript>", "<html><head><noscript></noscript></head><body>&amp;</body></html>", Some("<body>&amp;</body>"));
+        inert_inner_html!("<noscript>&amp;</noscript>", "<noscript>&amp;</noscript>");
+        inert_document!("<noscript><b>x</b></noscript>y", "<html><head><noscript></noscript></head><body><b>x</b>y</body></html>", Some("<body><b>x</b>y</body>"));
+        inert_inner_html!("<noscript><b>x</b></noscript>y", "<noscript><b>x</b></noscript>y");
+        inert_document!("<noscript>a</noscript", "<html><head><noscript></noscript></head><body>a</body></html>", Some("<body>a</body>"));
+        inert_inner_html!("<noscript>a</noscript", "<noscript>a</noscript>");
+        inert_document!("<noscript", "<html><head></head><body></body></html>", Some("<body></body>"));
+        inert_inner_html!("<noscript", "");
+        inert_document!("<noscript><textarea>a</noscript>b", "<html><head><noscript></noscript></head><body><textarea>a&lt;/noscript&gt;b</textarea></body></html>", Some("<body><textarea>a&lt;/noscript&gt;b</textarea></body>"));
+        inert_inner_html!("<noscript><textarea>a</noscript>b", "<noscript><textarea>a&lt;/noscript&gt;b</textarea></noscript>");
+        inert_document!("<template><noscript><p>x</noscript></template>", "<html><head><template><noscript><p>x</p></noscript></template></head><body></body></html>", Some("<body></body>"));
+        inert_inner_html!("<template><noscript><p>x</noscript></template>", "<template><noscript><p>x</p></noscript></template>");
+        inert_document!("<body><noscript>\0a</noscript>b", "<html><head></head><body><noscript>a</noscript>b</body></html>", Some("<body><noscript>a</noscript>b</body>"));
+        inert_inner_html!("<body><noscript>\0a</noscript>b", "<noscript>a</noscript>b");
+        inert_document!("<body><noscript><link><div>x</div></noscript>y", "<html><head></head><body><noscript><link><div>x</div></noscript>y</body></html>", Some("<body><noscript><link><div>x</div></noscript>y</body>"));
+        inert_inner_html!("<body><noscript><link><div>x</div></noscript>y", "<noscript><link><div>x</div></noscript>y");
+        inert_document!("<head><noscript><title>t</title></noscript><title>u</title>", "<html><head><noscript></noscript><title>t</title><title>u</title></head><body></body></html>", Some("<body></body>"));
+        inert_inner_html!("<head><noscript><title>t</title></noscript><title>u</title>", "<noscript><title>t</title></noscript><title>u</title>");
+        inert_document!("<head><noscript><noscript><p>x</noscript></noscript>", "<html><head><noscript></noscript></head><body><p>x</p></body></html>", Some("<body><p>x</p></body>"));
+        inert_inner_html!("<head><noscript><noscript><p>x</noscript></noscript>", "<noscript><noscript><p>x</p></noscript></noscript>");
+        inert_document!("<body><noscript><script>1</script><p>x</noscript>", "<html><head></head><body><noscript><script>1</script><p>x</p></noscript></body></html>", Some("<body><noscript><script>1</script><p>x</p></noscript></body>"));
+        inert_inner_html!("<body><noscript><script>1</script><p>x</noscript>", "<noscript><script>1</script><p>x</p></noscript>");
+        inert_document!("<body><noscript><plaintext>a</noscript>b", "<html><head></head><body><noscript><plaintext>a</noscript>b</plaintext></noscript></body></html>", Some("<body><noscript><plaintext>a</noscript>b</plaintext></noscript></body>"));
+        inert_inner_html!("<body><noscript><plaintext>a</noscript>b", "<noscript><plaintext>a</noscript>b</plaintext></noscript>");
+        inert_document!("<body><noscript><svg><p>x</noscript>y", "<html><head></head><body><noscript><svg></svg><p>xy</p></noscript></body></html>", Some("<body><noscript><svg></svg><p>xy</p></noscript></body>"));
+        inert_inner_html!("<body><noscript><svg><p>x</noscript>y", "<noscript><svg></svg><p>xy</p></noscript>");
+        inert_document!("<frameset><noscript><p>x</noscript>", "<html><head></head><frameset></frameset></html>", Some("<frameset></frameset>"));
+        inert_inner_html!("<frameset><noscript><p>x</noscript>", "<noscript><p>x</p></noscript>");
+        inert_document!("<head></head><noscript><p>x</noscript><frameset><frame src=a>", "<html><head></head><body><noscript><p>x</p></noscript></body></html>", Some("<body><noscript><p>x</p></noscript></body>"));
+        inert_inner_html!("<head></head><noscript><p>x</noscript><frameset><frame src=a>", "<noscript><p>x</p></noscript>");
+        inert_document!("<body><noscript></noscript><p>x", "<html><head></head><body><noscript></noscript><p>x</p></body></html>", Some("<body><noscript></noscript><p>x</p></body>"));
+        inert_inner_html!("<body><noscript></noscript><p>x", "<noscript></noscript><p>x</p>");
+        inert_document!("<body><noscript> <p>x</noscript>", "<html><head></head><body><noscript> <p>x</p></noscript></body></html>", Some("<body><noscript> <p>x</p></noscript></body>"));
+        inert_inner_html!("<body><noscript> <p>x</noscript>", "<noscript> <p>x</p></noscript>");
+        inert_document!("<body><noscript><div><p>x</p></div></noscript>y", "<html><head></head><body><noscript><div><p>x</p></div></noscript>y</body></html>", Some("<body><noscript><div><p>x</p></div></noscript>y</body>"));
+        inert_inner_html!("<body><noscript><div><p>x</p></div></noscript>y", "<noscript><div><p>x</p></div></noscript>y");
+        inert_document!("<body><noscript><li>a</li></noscript>", "<html><head></head><body><noscript><li>a</li></noscript></body></html>", Some("<body><noscript><li>a</li></noscript></body>"));
+        inert_inner_html!("<body><noscript><li>a</li></noscript>", "<noscript><li>a</li></noscript>");
+        inert_document!("<body><noscript><!--c--><p>x</noscript>", "<html><head></head><body><noscript><!--c--><p>x</p></noscript></body></html>", Some("<body><noscript><!--c--><p>x</p></noscript></body>"));
+        inert_inner_html!("<body><noscript><!--c--><p>x</noscript>", "<noscript><!--c--><p>x</p></noscript>");
+        inert_document!("<body><noscript><table><tr><td>x</table></noscript>", "<html><head></head><body><noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript></body></html>", Some("<body><noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript></body>"));
+        inert_inner_html!("<body><noscript><table><tr><td>x</table></noscript>", "<noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript>");
+        inert_document!("<noscript> <p>x</noscript>", "<html><head><noscript> </noscript></head><body><p>x</p></body></html>", Some("<body><p>x</p></body>"));
+        inert_inner_html!("<noscript> <p>x</noscript>", "<noscript> <p>x</p></noscript>");
+        inert_document!("<noscript>a <p>x</noscript>", "<html><head><noscript></noscript></head><body>a <p>x</p></body></html>", Some("<body>a <p>x</p></body>"));
+        inert_inner_html!("<noscript>a <p>x</noscript>", "<noscript>a <p>x</p></noscript>");
+        inert_document!("<noscript><meta charset=x><p>x</noscript>", "<html><head><noscript><meta charset=\"x\"></noscript></head><body><p>x</p></body></html>", Some("<body><p>x</p></body>"));
+        inert_inner_html!("<noscript><meta charset=x><p>x</noscript>", "<noscript><meta charset=\"x\"><p>x</p></noscript>");
+        inert_document!("<noscript><noframes><p>x</noframes></noscript>", "<html><head><noscript><noframes><p>x</noframes></noscript></head><body></body></html>", Some("<body></body>"));
+        inert_inner_html!("<noscript><noframes><p>x</noframes></noscript>", "<noscript><noframes><p>x</noframes></noscript>");
+        inert_document!("<noscript><br>x</noscript>", "<html><head><noscript></noscript></head><body><br>x</body></html>", Some("<body><br>x</body>"));
+        inert_inner_html!("<noscript><br>x</noscript>", "<noscript><br>x</noscript>");
+        inert_document!("<noscript><body>x", "<html><head><noscript></noscript></head><body>x</body></html>", Some("<body>x</body>"));
+        inert_inner_html!("<noscript><body>x", "<noscript>x</noscript>");
+        inert_document!("<noscript><input><p>x</noscript>", "<html><head><noscript></noscript></head><body><input><p>x</p></body></html>", Some("<body><input><p>x</p></body>"));
+        inert_inner_html!("<noscript><input><p>x</noscript>", "<noscript><input><p>x</p></noscript>");
+        inert_document!("<noscript><image src=a>", "<html><head><noscript></noscript></head><body><img src=\"a\"></body></html>", Some("<body><img src=\"a\"></body>"));
+        inert_inner_html!("<noscript><image src=a>", "<noscript><img src=\"a\"></noscript>");
+        inert_document!("<noscript><template><td>x</template></noscript>", "<html><head><noscript></noscript><template><td>x</td></template></head><body></body></html>", Some("<body></body>"));
+        inert_inner_html!("<noscript><template><td>x</template></noscript>", "<noscript><template><td>x</td></template></noscript>");
+        inert_document!("<noscript><frameset><frame src=a>", "<html><head><noscript></noscript></head><frameset><frame src=\"a\"></frameset></html>", Some("<frameset><frame src=\"a\"></frameset>"));
+        inert_inner_html!("<noscript><frameset><frame src=a>", "<noscript></noscript>");
+        inert_document!("<noscript><html><p>x</noscript>", "<html><head><noscript></noscript></head><body><p>x</p></body></html>", Some("<body><p>x</p></body>"));
+        inert_inner_html!("<noscript><html><p>x</noscript>", "<noscript><p>x</p></noscript>");
+        inert_document!("<noscript><div></noscript><p>x", "<html><head><noscript></noscript></head><body><div><p>x</p></div></body></html>", Some("<body><div><p>x</p></div></body>"));
+        inert_inner_html!("<noscript><div></noscript><p>x", "<noscript><div><p>x</p></div></noscript>");
+        inert_document!("<noscript></head><p>x", "<html><head><noscript></noscript></head><body><p>x</p></body></html>", Some("<body><p>x</p></body>"));
+        inert_inner_html!("<noscript></head><p>x", "<noscript><p>x</p></noscript>");
+        inert_document!("<noscript></br><p>x", "<html><head><noscript></noscript></head><body><br><p>x</p></body></html>", Some("<body><br><p>x</p></body>"));
+        inert_inner_html!("<noscript></br><p>x", "<noscript><br><p>x</p></noscript>");
+        inert_document!("<noscript><style></noscript>x</style><p>y", "<html><head><noscript><style></noscript>x</style></noscript></head><body><p>y</p></body></html>", Some("<body><p>y</p></body>"));
+        inert_inner_html!("<noscript><style></noscript>x</style><p>y", "<noscript><style></noscript>x</style><p>y</p></noscript>");
+        inert_document!("<noscript><link><p>x</noscript><p>z", "<html><head><noscript><link></noscript></head><body><p>x</p><p>z</p></body></html>", Some("<body><p>x</p><p>z</p></body>"));
+        inert_inner_html!("<noscript><link><p>x</noscript><p>z", "<noscript><link><p>x</p><p>z</p></noscript>");
+        inert_document!("<head><noscript><p>x</noscript></head><p>y", "<html><head><noscript></noscript></head><body><p>x</p><p>y</p></body></html>", Some("<body><p>x</p><p>y</p></body>"));
+        inert_inner_html!("<head><noscript><p>x</noscript></head><p>y", "<noscript><p>x</p><p>y</p></noscript>");
+        inert_document!("<head><noscript> <link> </noscript></head>", "<html><head><noscript> <link> </noscript></head><body></body></html>", Some("<body></body>"));
+        inert_inner_html!("<head><noscript> <link> </noscript></head>", "<noscript> <link> </noscript>");
+        inert_document!("<noscript><textarea>a</noscript>b</textarea><p>c", "<html><head><noscript></noscript></head><body><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></body></html>", Some("<body><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></body>"));
+        inert_inner_html!("<noscript><textarea>a</noscript>b</textarea><p>c", "<noscript><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></noscript>");
+        inert_document!("<noscript><script></noscript><p>x", "<html><head><noscript></noscript><script></noscript><p>x</script></head><body></body></html>", Some("<body></body>"));
+        inert_inner_html!("<noscript><script></noscript><p>x", "<noscript><script></noscript><p>x</script></noscript>");
+        inert_document!("<noscript><svg><p>x</svg></noscript>y", "<html><head><noscript></noscript></head><body><svg></svg><p>xy</p></body></html>", Some("<body><svg></svg><p>xy</p></body>"));
+        inert_inner_html!("<noscript><svg><p>x</svg></noscript>y", "<noscript><svg></svg><p>xy</p></noscript>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn codex13_image_start_tag_and_br_end_tag_follow_chrome_159() {
+        // Chrome 159 (codex13d_159.py): an `image` start tag handled by the
+        // HTML rules is an `img` with the same attributes, and stays an
+        // `image` in SVG and MathML; `</br>` acts as a `<br>` start tag, and
+        // before the body it leaves the head and creates the body first.
+        // Left out: 9 case(s) that need foster parenting (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let actual = doc.inner_html(doc.body().unwrap());
+                if actual != $doc {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}", $markup, actual, $doc
+                    ));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! inner_html_of {
+            ($ctx:expr, $markup:expr, $expected:expr) => {
+                let mut doc = Document::new();
+                let el = doc.create_element($ctx, Namespace::Html, Vec::new());
+                doc.set_inner_html(el, $markup);
+                let actual = doc.inner_html(el);
+                if actual != $expected {
+                    failures.push(format!("{} [innerHTML of {}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        check!("<image src=a>", "<img src=\"a\">");
+        check!("<head><image src=a></head>", "<img src=\"a\">");
+        check!("<p>q<image src=a>", "<p>q<img src=\"a\"></p>");
+        check!("<image src=a></image>x", "<img src=\"a\">x");
+        check!("<IMAGE SRC=A>", "<img src=\"A\">");
+        check!("<image/>x", "<img>x");
+        check!("<image\n src=a	alt=b>", "<img src=\"a\" alt=\"b\">");
+        check!("<template><image src=a></template>", "<template><img src=\"a\"></template>");
+        check!("<svg><image src=a></svg>", "<svg><image src=\"a\"></image></svg>");
+        check!("<svg><image src=a></image></svg>", "<svg><image src=\"a\"></image></svg>");
+        check!("<math><image src=a></math>", "<math><image src=\"a\"></image></math>");
+        check!("<svg><foreignObject><image src=a></foreignObject></svg>", "<svg><foreignObject><img src=\"a\"></foreignObject></svg>");
+        check!("<svg><desc><image src=a></desc></svg>", "<svg><desc><img src=\"a\"></desc></svg>");
+        check!("<math><mtext><image src=a></mtext></math>", "<math><mtext><img src=\"a\"></mtext></math>");
+        check!("<math><annotation-xml encoding=\"text/html\"><image src=a></annotation-xml></math>", "<math><annotation-xml encoding=\"text/html\"><img src=\"a\"></annotation-xml></math>");
+        check!("<select><image src=a></select>", "<select><img src=\"a\"></select>");
+        check!("<select><option><image src=a></select>", "<select><option><img src=\"a\"></option></select>");
+        check!("<frameset><image src=a></frameset>", "<img src=\"a\">");
+        check!("<textarea><image src=a></textarea>", "<textarea>&lt;image src=a&gt;</textarea>");
+        check!("<title><image src=a></title>", "<title>&lt;image src=a&gt;</title>");
+        check!("<xmp><image src=a></xmp>", "<xmp><image src=a></xmp>");
+        check!("<button><image src=a></button>", "<button><img src=\"a\"></button>");
+        check!("<table><tr><td><image src=a></table>", "<table><tbody><tr><td><img src=\"a\"></td></tr></tbody></table>");
+        check!("<colgroup><image src=a>", "<img src=\"a\">");
+        in_context!("<image src=a>", "div", "<img src=\"a\">");
+        inner_html_of!("template", "<image src=a>", "<img src=\"a\">");
+        in_context!("<image src=a>", "svg", "<img src=\"a\">");
+        in_context!("<image src=a>", "select", "<img src=\"a\">");
+        in_context!("<head><image src=a></head>", "div", "<img src=\"a\">");
+        inner_html_of!("template", "<head><image src=a></head>", "<img src=\"a\">");
+        in_context!("<head><image src=a></head>", "svg", "<img src=\"a\">");
+        in_context!("<head><image src=a></head>", "select", "<img src=\"a\">");
+        in_context!("<p>q<image src=a>", "div", "<p>q<img src=\"a\"></p>");
+        inner_html_of!("template", "<p>q<image src=a>", "<p>q<img src=\"a\"></p>");
+        in_context!("<p>q<image src=a>", "svg", "<p>q<img src=\"a\"></p>");
+        in_context!("<p>q<image src=a>", "select", "<p>q<img src=\"a\"></p>");
+        in_context!("<image src=a></image>x", "div", "<img src=\"a\">x");
+        inner_html_of!("template", "<image src=a></image>x", "<img src=\"a\">x");
+        in_context!("<image src=a></image>x", "svg", "<img src=\"a\">x");
+        in_context!("<image src=a></image>x", "select", "<img src=\"a\">x");
+        in_context!("<IMAGE SRC=A>", "div", "<img src=\"A\">");
+        inner_html_of!("template", "<IMAGE SRC=A>", "<img src=\"A\">");
+        in_context!("<IMAGE SRC=A>", "svg", "<img src=\"A\">");
+        in_context!("<IMAGE SRC=A>", "select", "<img src=\"A\">");
+        in_context!("<image/>x", "div", "<img>x");
+        inner_html_of!("template", "<image/>x", "<img>x");
+        in_context!("<image/>x", "svg", "<img>x");
+        in_context!("<image/>x", "select", "<img>x");
+        in_context!("<image\n src=a	alt=b>", "div", "<img src=\"a\" alt=\"b\">");
+        inner_html_of!("template", "<image\n src=a	alt=b>", "<img src=\"a\" alt=\"b\">");
+        in_context!("<image\n src=a	alt=b>", "svg", "<img src=\"a\" alt=\"b\">");
+        in_context!("<image\n src=a	alt=b>", "select", "<img src=\"a\" alt=\"b\">");
+        in_context!("<template><image src=a></template>", "div", "<template><img src=\"a\"></template>");
+        inner_html_of!("template", "<template><image src=a></template>", "<template><img src=\"a\"></template>");
+        in_context!("<template><image src=a></template>", "svg", "<template><img src=\"a\"></template>");
+        in_context!("<template><image src=a></template>", "select", "<template><img src=\"a\"></template>");
+        in_context!("<svg><image src=a></svg>", "div", "<svg><image src=\"a\"></image></svg>");
+        inner_html_of!("template", "<svg><image src=a></svg>", "<svg><image src=\"a\"></image></svg>");
+        in_context!("<svg><image src=a></svg>", "svg", "<svg><image src=\"a\"></image></svg>");
+        in_context!("<svg><image src=a></svg>", "select", "<svg><image src=\"a\"></image></svg>");
+        in_context!("<math><image src=a></math>", "div", "<math><image src=\"a\"></image></math>");
+        inner_html_of!("template", "<math><image src=a></math>", "<math><image src=\"a\"></image></math>");
+        in_context!("<math><image src=a></math>", "svg", "<math><image src=\"a\"></image></math>");
+        in_context!("<math><image src=a></math>", "select", "<math><image src=\"a\"></image></math>");
+        in_context!("<svg><foreignObject><image src=a></foreignObject></svg>", "div", "<svg><foreignObject><img src=\"a\"></foreignObject></svg>");
+        inner_html_of!("template", "<svg><foreignObject><image src=a></foreignObject></svg>", "<svg><foreignObject><img src=\"a\"></foreignObject></svg>");
+        in_context!("<svg><foreignObject><image src=a></foreignObject></svg>", "svg", "<svg><foreignObject><img src=\"a\"></foreignObject></svg>");
+        in_context!("<svg><foreignObject><image src=a></foreignObject></svg>", "select", "<svg><foreignObject><img src=\"a\"></foreignObject></svg>");
+        in_context!("<select><image src=a></select>", "div", "<select><img src=\"a\"></select>");
+        inner_html_of!("template", "<select><image src=a></select>", "<select><img src=\"a\"></select>");
+        in_context!("<select><image src=a></select>", "svg", "<select><img src=\"a\"></select>");
+        in_context!("<select><image src=a></select>", "select", "<img src=\"a\">");
+        in_context!("<title><image src=a></title>", "div", "<title>&lt;image src=a&gt;</title>");
+        inner_html_of!("template", "<title><image src=a></title>", "<title>&lt;image src=a&gt;</title>");
+        in_context!("<title><image src=a></title>", "svg", "<title>&lt;image src=a&gt;</title>");
+        in_context!("<title><image src=a></title>", "select", "<title>&lt;image src=a&gt;</title>");
+        in_context!("<table><tr><td><image src=a></table>", "div", "<table><tbody><tr><td><img src=\"a\"></td></tr></tbody></table>");
+        inner_html_of!("template", "<table><tr><td><image src=a></table>", "<table><tbody><tr><td><img src=\"a\"></td></tr></tbody></table>");
+        in_context!("<table><tr><td><image src=a></table>", "svg", "<table><tbody><tr><td><img src=\"a\"></td></tr></tbody></table>");
+        in_context!("<table><tr><td><image src=a></table>", "select", "<table><tbody><tr><td><img src=\"a\"></td></tr></tbody></table>");
+        document!("<head><image src=a></head><p>x", "<html><head></head><body><img src=\"a\"><p>x</p></body></html>");
+        check!("</br>x", "<br>x");
+        check!("<head></br>x", "<br>x");
+        check!("<head></head></br>x", "<br>x");
+        check!("<head></head></br>x</head>y", "<br>xy");
+        check!("<html></br>x", "<br>x");
+        check!("<frameset></br>x</frameset>", "<br>x");
+        check!("<frameset><frame src=a></frameset></br>x", "<br>x");
+        check!("<head></head><html></br>x", "<br>x");
+        check!("</br>", "<br>");
+        check!(" </br>x", " <br>x");
+        check!("<!--c--></br>x", "<!--c--><br>x");
+        check!("<table><tr><td></br>", "<table><tbody><tr><td><br></td></tr></tbody></table>");
+        check!("<select></br>x", "<select><br>x</select>");
+        check!("<template></br></template>", "<template></template>");
+        check!("<svg></br>x", "<svg></svg><br>x");
+        in_context!("<head></head><html></br>x", "div", "<br>x");
+        inner_html_of!("template", "<head></head><html></br>x", "<br>x");
+        in_context!("<head></head><html></br>x", "select", "<br>x");
+        in_context!("<table><tr><td></br>", "div", "<table><tbody><tr><td><br></td></tr></tbody></table>");
+        inner_html_of!("template", "<table><tr><td></br>", "<table><tbody><tr><td><br></td></tr></tbody></table>");
+        in_context!("<table><tr><td></br>", "select", "<table><tbody><tr><td><br></td></tr></tbody></table>");
+        in_context!("<select></br>x", "div", "<select><br>x</select>");
+        inner_html_of!("template", "<select></br>x", "<select><br>x</select>");
+        in_context!("<select></br>x", "select", "<br>x");
+        in_context!("<template></br></template>", "div", "<template></template>");
+        inner_html_of!("template", "<template></br></template>", "<template></template>");
+        in_context!("<template></br></template>", "select", "<template></template>");
+        in_context!("<svg></br>x", "div", "<svg></svg><br>x");
+        inner_html_of!("template", "<svg></br>x", "<svg></svg><br>x");
+        in_context!("<svg></br>x", "select", "<svg></svg><br>x");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX13-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

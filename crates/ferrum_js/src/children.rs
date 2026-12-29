@@ -224,7 +224,7 @@ fn markup_fragment(rt: &mut JsRuntime, parent: NodeId, html: &str) -> NodeId {
         Some(el) => ferrum_html::FragmentContext::element(el),
         None => ferrum_html::FragmentContext::new(ferrum_html::Namespace::Html),
     };
-    let parsed = ferrum_html::parse_fragment_with_context(html, context);
+    let parsed = ferrum_html::parse_fragment_with_scripting(html, context, rt.doc.scripting_enabled(parent));
     // Scripts parsed as markup stay inert, including after moving.
     let fragment = rt.doc.create_fragment();
     for id in parsed.children(parsed.root()) {

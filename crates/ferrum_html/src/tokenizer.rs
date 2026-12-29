@@ -69,12 +69,19 @@ fn in_foreign_context(stack: &[OpenElement]) -> bool {
 
 /// Whether the template at `index` still takes table parts: "in template"
 /// turns into "in body" at its first start tag that neither "in head" nor a
-/// table part handles (Chrome 159).
-fn template_takes_parts(stack: &[OpenElement], index: usize, template_tables: &[bool]) -> bool {
-    let ordinal = stack[..=index]
-        .iter()
-        .filter(|open| open.ns == Namespace::Html && open.name.as_deref() == Some("template"))
-        .count();
+/// table part handles (Chrome 159). The context template of a fragment has
+/// the first slot of `template_tables`, like in the tree builders.
+fn template_takes_parts(
+    stack: &[OpenElement],
+    index: usize,
+    template_tables: &[bool],
+    context_template: bool,
+) -> bool {
+    let ordinal = usize::from(context_template)
+        + stack[..=index]
+            .iter()
+            .filter(|open| open.ns == Namespace::Html && open.name.as_deref() == Some("template"))
+            .count();
     template_tables.get(ordinal.wrapping_sub(1)).copied().unwrap_or(true)
 }
 
@@ -209,7 +216,7 @@ fn open_start_tag<'a>(
                 // A template whose mode turned into "in body" is no table context.
                 let name = if name == "template"
                     && open.ns == Namespace::Html
-                    && !template_takes_parts(stack, index, template_tables)
+                    && !template_takes_parts(stack, index, template_tables, context_tag == "template")
                 {
                     crate::foreign::TEMPLATE_IN_BODY
                 } else {
@@ -462,7 +469,7 @@ fn scan_tag_rest(
 }
 
 pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
-    tokenize_with_script_offsets(input, Namespace::Html, |_, _| {}).0
+    tokenize_with_script_offsets(input, Namespace::Html, true, |_, _| {}).0
 }
 
 /// Only the last raw text element can be open at EOF. Return its start token
@@ -470,17 +477,21 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
 pub(crate) fn tokenize_with_script_offsets(
     input: &str,
     context_ns: Namespace,
+    scripting: bool,
     script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
-    tokenize_with_context(input, FragmentContext::new(context_ns), true, script)
+    tokenize_with_context(input, FragmentContext::new(context_ns), true, scripting, script)
 }
 
 /// `document` tells a document from a fragment: only a document has the
-/// frameset-ok flag, and only a fragment has a context element.
+/// frameset-ok flag, and only a fragment has a context element. `scripting`
+/// is the parser's scripting flag: off in a `DOMParser` document, where a
+/// `noscript` keeps its markup.
 pub(crate) fn tokenize_with_context<'a>(
     input: &'a str,
     context: FragmentContext<'_>,
     document: bool,
+    scripting: bool,
     mut script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
     let mut tokens = Vec::new();
@@ -733,7 +744,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 i += 1;
             }
             let raw = &input[name_start..i];
-            let name = raw.to_ascii_lowercase();
+            let mut name = raw.to_ascii_lowercase();
             let mut attrs = Vec::new();
             let Some((after, self_closing)) = scan_tag_rest(input, i, |key, value| {
                 // A NUL of an attribute value is the replacement character.
@@ -742,6 +753,16 @@ pub(crate) fn tokenize_with_context<'a>(
                 break;
             };
             i = after;
+            // "In body": an `image` start tag is an `img` with the same
+            // attributes; foreign content keeps its own `image` (Chrome 159).
+            let raw = if name == "image"
+                && current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign
+            {
+                name = "img".to_owned();
+                "img"
+            } else {
+                raw
+            };
             // In HTML, a trailing slash does not close non-void elements.
             // "In frameset" ignores `script`, `style`, `title`, `textarea`,
             // `noscript` and `plaintext` like any other tag, so they never
@@ -754,7 +775,7 @@ pub(crate) fn tokenize_with_context<'a>(
             let enters_raw = html_text
                 && (raw_text_element(&name)
                     || matches!(name.as_str(), "textarea" | "title")
-                    || (name == "noscript" && (document || context_tag != "template")));
+                    || (name == "noscript" && scripting && (document || context_tag != "template")));
             open_start_tag(
                 &mut foreign,
                 &name,
@@ -810,7 +831,9 @@ mod tests {
         let input = "ю<script>π<η</scripture><</sCrIpT ><textarea>&amp;≤</textarea><script>終<";
         let mut offsets = Vec::new();
         let (tokens, unterminated) =
-            tokenize_with_script_offsets(input, Namespace::Html, |token, byte| offsets.push((token, byte)));
+            tokenize_with_script_offsets(input, Namespace::Html, true, |token, byte| {
+                offsets.push((token, byte))
+            });
         assert_eq!(unterminated, Some(7));
         assert_eq!(offsets, [(1, input.find('π').unwrap()), (7, input.find('終').unwrap())]);
         assert_eq!(tokens[2], HtmlToken::Text("π<η</scripture><".into()));

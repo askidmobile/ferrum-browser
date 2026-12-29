@@ -1047,7 +1047,11 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
             return Err(rt.throw_str("TypeError: createContextualFragment requires markup"));
         };
         let source = crate::trusted::html(rt,markup,"Range createContextualFragment")?;
-        let tree = ferrum_html::parse_fragment_with_context(&source, context);
+        let tree = ferrum_html::parse_fragment_with_scripting(
+            &source,
+            context,
+            rt.doc.scripting_enabled(start),
+        );
         let fragment = rt.doc.create_fragment();
         for child in tree.children(tree.root()) {
             let node = rt.doc.import_subtree(&tree, child);

@@ -5070,6 +5070,8 @@ fn create_html_implementation_doc(rt: &mut JsRuntime, title: Option<&str>) -> No
     rt.doc.append_child(sub_doc, dt);
     rt.doc.append_child(sub_doc, html);
     rt.doc.set_subtree_owner_doc(sub_doc, sub_doc);
+    // No browsing context: scripting is off, as in Chrome.
+    rt.doc.set_scripting_off(sub_doc);
     sub_doc
 }
 
@@ -10324,6 +10326,285 @@ mod script_idl_tests {
             "true,true,false,true,true,true,false"
         );
     }
+
+    // CODEX13-TESTS-START
+    #[test]
+    fn noscript_in_documents_without_scripting_follows_chrome_159() {
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const out = [];
+                // createHTMLDocument() and DOMParser parse a `noscript` as markup.
+                const made = document.implementation.createHTMLDocument('');
+                for (const markup of [
+                    '<body><noscript>\x00a</noscript>b',
+                    '<body><noscript> <p>x</noscript>',
+                    '<body><noscript><!--c--><p>x</noscript>',
+                    '<body><noscript></noscript><p>x',
+                    '<body><noscript><div><p>x</p></div></noscript>y',
+                    '<body><noscript><li>a</li></noscript>',
+                    '<body><noscript><link><div>x</div></noscript>y',
+                    '<body><noscript><p id=fallback>fallback</p></noscript>',
+                    '<body><noscript><plaintext>a</noscript>b',
+                    '<body><noscript><script>1</script><p>x</noscript>',
+                    '<body><noscript><svg><p>x</noscript>y',
+                    '<body><noscript><table><tr><td>x</table></noscript>',
+                    '<frameset><noscript><p>x</noscript>',
+                    '<head></head><noscript><p>x</noscript>',
+                    '<head></head><noscript><p>x</noscript><frameset><frame src=a>',
+                    '<head><noscript> <link> </noscript></head>',
+                    '<head><noscript><link rel=stylesheet></noscript></head><p>y',
+                    '<head><noscript><link rel=stylesheet><p>x</noscript>y',
+                    '<head><noscript><noscript><p>x</noscript></noscript>',
+                    '<head><noscript><p>x</noscript></head><p>y',
+                    '<head><noscript><title>t</title></noscript><title>u</title>',
+                    '<noscript',
+                    '<noscript> <p>x</noscript>',
+                    '<noscript>&amp;</noscript>',
+                    '<noscript></br><p>x',
+                    '<noscript></head><p>x',
+                    '<noscript><b>x</b></noscript>y',
+                    '<noscript><body>x',
+                    '<noscript><br>x</noscript>',
+                    '<noscript><div></noscript><p>x',
+                    '<noscript><frameset><frame src=a>',
+                    '<noscript><html><p>x</noscript>',
+                    '<noscript><image src=a>',
+                    '<noscript><input><p>x</noscript>',
+                    '<noscript><link><p>x</noscript><p>z',
+                    '<noscript><meta charset=x><p>x</noscript>',
+                    '<noscript><noframes><p>x</noframes></noscript>',
+                    '<noscript><p>x</noscript>',
+                    '<noscript><script></noscript><p>x',
+                    '<noscript><style></noscript>x</style><p>y',
+                    '<noscript><style>a</noscript>b',
+                    '<noscript><svg><p>x</svg></noscript>y',
+                    '<noscript><template><td>x</template></noscript>',
+                    '<noscript><textarea>a</noscript>b',
+                    '<noscript><textarea>a</noscript>b</textarea><p>c',
+                    '<noscript>a <p>x</noscript>',
+                    '<noscript>a</noscript',
+                    '<template><noscript><p>x</noscript></template>',
+                ]) {
+                    made.body.innerHTML = markup;
+                    out.push(made.body.innerHTML);
+                }
+                for (const markup of [
+                    '<body><noscript><p id=fallback>fallback</p></noscript>',
+                    '<noscript><p>x</noscript>',
+                    '<head><noscript><link rel=stylesheet></noscript></head><p>y',
+                    '<head><noscript><link rel=stylesheet><p>x</noscript>y',
+                    '<head></head><noscript><p>x</noscript>',
+                    '<noscript><style>a</noscript>b',
+                    '<noscript>&amp;</noscript>',
+                    '<noscript><b>x</b></noscript>y',
+                    '<noscript>a</noscript',
+                    '<noscript',
+                    '<noscript><textarea>a</noscript>b',
+                    '<template><noscript><p>x</noscript></template>',
+                    '<body><noscript>\x00a</noscript>b',
+                    '<body><noscript><link><div>x</div></noscript>y',
+                    '<head><noscript><title>t</title></noscript><title>u</title>',
+                    '<head><noscript><noscript><p>x</noscript></noscript>',
+                    '<body><noscript><script>1</script><p>x</noscript>',
+                    '<body><noscript><plaintext>a</noscript>b',
+                    '<body><noscript><svg><p>x</noscript>y',
+                    '<frameset><noscript><p>x</noscript>',
+                    '<head></head><noscript><p>x</noscript><frameset><frame src=a>',
+                    '<body><noscript></noscript><p>x',
+                    '<body><noscript> <p>x</noscript>',
+                    '<body><noscript><div><p>x</p></div></noscript>y',
+                    '<body><noscript><li>a</li></noscript>',
+                    '<body><noscript><!--c--><p>x</noscript>',
+                    '<body><noscript><table><tr><td>x</table></noscript>',
+                    '<noscript> <p>x</noscript>',
+                    '<noscript>a <p>x</noscript>',
+                    '<noscript><meta charset=x><p>x</noscript>',
+                    '<noscript><noframes><p>x</noframes></noscript>',
+                    '<noscript><br>x</noscript>',
+                    '<noscript><body>x',
+                    '<noscript><input><p>x</noscript>',
+                    '<noscript><image src=a>',
+                    '<noscript><template><td>x</template></noscript>',
+                    '<noscript><frameset><frame src=a>',
+                    '<noscript><html><p>x</noscript>',
+                    '<noscript><div></noscript><p>x',
+                    '<noscript></head><p>x',
+                    '<noscript></br><p>x',
+                    '<noscript><style></noscript>x</style><p>y',
+                    '<noscript><link><p>x</noscript><p>z',
+                    '<head><noscript><p>x</noscript></head><p>y',
+                    '<head><noscript> <link> </noscript></head>',
+                    '<noscript><textarea>a</noscript>b</textarea><p>c',
+                    '<noscript><script></noscript><p>x',
+                    '<noscript><svg><p>x</svg></noscript>y',
+                ]) {
+                    const parsed = new DOMParser().parseFromString(markup, 'text/html');
+                    out.push(parsed.documentElement.outerHTML + '|' + (parsed.body ? parsed.body.outerHTML : 'NOBODY'));
+                }
+                const mark = '<noscript><p>x</noscript>y';
+                const run = (name, d, setBody) => {
+                    if (setBody) d.body.innerHTML = '<div id="a"><p>start</p><i>end</i></div>';
+                    const body = d.body;
+                    body.insertAdjacentHTML('beforeend', mark);
+                    out.push(name + ' adj=' + body.innerHTML);
+                    body.innerHTML = '<div id="a"><p>start</p><i>end</i></div>';
+                    const a = d.getElementById('a');
+                    const r = d.createRange();
+                    r.selectNodeContents(a);
+                    const f = r.createContextualFragment(mark);
+                    out.push(name + ' ccf=' + f.firstChild.outerHTML + '|' + a.innerHTML);
+                    a.insertAdjacentHTML('beforeend', mark);
+                    out.push(name + ' adjdiv=' + a.innerHTML);
+                    const t = d.createElement('template');
+                    t.innerHTML = mark;
+                    out.push(name + ' tpl=' + t.innerHTML);
+                    const n = d.createElement('noscript');
+                    n.innerHTML = '<b>x</b>';
+                    out.push(name + ' ns=' + n.innerHTML + '|' + n.childNodes.length + '|' + n.firstChild.nodeType);
+                    const o = d.createElement('div');
+                    body.appendChild(o);
+                    o.outerHTML = mark;
+                    out.push(name + ' outer=' + body.innerHTML);
+                    const h = d.createElement('div');
+                    body.appendChild(h);
+                    const s = h.attachShadow({mode: 'open'});
+                    s.innerHTML = mark;
+                    out.push(name + ' shadow=' + s.innerHTML);
+                };
+                run('inert', new DOMParser().parseFromString('<!doctype html><body><div id="a"><p>start</p><i>end</i></div>', 'text/html'), false);
+                run('made', document.implementation.createHTMLDocument(''), true);
+                run('live', document, true);
+                out.push(document.body.innerHTML);
+                out.join('\n');
+                "#,
+            ),
+            [
+            "<noscript>a</noscript>b",
+            "<noscript> <p>x</p></noscript>",
+            "<noscript><!--c--><p>x</p></noscript>",
+            "<noscript></noscript><p>x</p>",
+            "<noscript><div><p>x</p></div></noscript>y",
+            "<noscript><li>a</li></noscript>",
+            "<noscript><link><div>x</div></noscript>y",
+            "<noscript><p id=\"fallback\">fallback</p></noscript>",
+            "<noscript><plaintext>a</noscript>b</plaintext></noscript>",
+            "<noscript><script>1</script><p>x</p></noscript>",
+            "<noscript><svg></svg><p>xy</p></noscript>",
+            "<noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript> <link> </noscript>",
+            "<noscript><link rel=\"stylesheet\"></noscript><p>y</p>",
+            "<noscript><link rel=\"stylesheet\"><p>xy</p></noscript>",
+            "<noscript><noscript><p>x</p></noscript></noscript>",
+            "<noscript><p>x</p><p>y</p></noscript>",
+            "<noscript><title>t</title></noscript><title>u</title>",
+            "",
+            "<noscript> <p>x</p></noscript>",
+            "<noscript>&amp;</noscript>",
+            "<noscript><br><p>x</p></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><b>x</b></noscript>y",
+            "<noscript>x</noscript>",
+            "<noscript><br>x</noscript>",
+            "<noscript><div><p>x</p></div></noscript>",
+            "<noscript></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><img src=\"a\"></noscript>",
+            "<noscript><input><p>x</p></noscript>",
+            "<noscript><link><p>x</p><p>z</p></noscript>",
+            "<noscript><meta charset=\"x\"><p>x</p></noscript>",
+            "<noscript><noframes><p>x</noframes></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><script></noscript><p>x</script></noscript>",
+            "<noscript><style></noscript>x</style><p>y</p></noscript>",
+            "<noscript><style>a</noscript>b</style></noscript>",
+            "<noscript><svg></svg><p>xy</p></noscript>",
+            "<noscript><template><td>x</td></template></noscript>",
+            "<noscript><textarea>a&lt;/noscript&gt;b</textarea></noscript>",
+            "<noscript><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></noscript>",
+            "<noscript>a <p>x</p></noscript>",
+            "<noscript>a</noscript>",
+            "<template><noscript><p>x</p></noscript></template>",
+            "<html><head></head><body><noscript><p id=\"fallback\">fallback</p></noscript></body></html>|<body><noscript><p id=\"fallback\">fallback</p></noscript></body>",
+            "<html><head><noscript></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript><link rel=\"stylesheet\"></noscript></head><body><p>y</p></body></html>|<body><p>y</p></body>",
+            "<html><head><noscript><link rel=\"stylesheet\"></noscript></head><body><p>xy</p></body></html>|<body><p>xy</p></body>",
+            "<html><head></head><body><noscript><p>x</p></noscript></body></html>|<body><noscript><p>x</p></noscript></body>",
+            "<html><head><noscript><style>a</noscript>b</style></noscript></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body>&amp;</body></html>|<body>&amp;</body>",
+            "<html><head><noscript></noscript></head><body><b>x</b>y</body></html>|<body><b>x</b>y</body>",
+            "<html><head><noscript></noscript></head><body>a</body></html>|<body>a</body>",
+            "<html><head></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><textarea>a&lt;/noscript&gt;b</textarea></body></html>|<body><textarea>a&lt;/noscript&gt;b</textarea></body>",
+            "<html><head><template><noscript><p>x</p></noscript></template></head><body></body></html>|<body></body>",
+            "<html><head></head><body><noscript>a</noscript>b</body></html>|<body><noscript>a</noscript>b</body>",
+            "<html><head></head><body><noscript><link><div>x</div></noscript>y</body></html>|<body><noscript><link><div>x</div></noscript>y</body>",
+            "<html><head><noscript></noscript><title>t</title><title>u</title></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head></head><body><noscript><script>1</script><p>x</p></noscript></body></html>|<body><noscript><script>1</script><p>x</p></noscript></body>",
+            "<html><head></head><body><noscript><plaintext>a</noscript>b</plaintext></noscript></body></html>|<body><noscript><plaintext>a</noscript>b</plaintext></noscript></body>",
+            "<html><head></head><body><noscript><svg></svg><p>xy</p></noscript></body></html>|<body><noscript><svg></svg><p>xy</p></noscript></body>",
+            "<html><head></head><frameset></frameset></html>|<frameset></frameset>",
+            "<html><head></head><body><noscript><p>x</p></noscript></body></html>|<body><noscript><p>x</p></noscript></body>",
+            "<html><head></head><body><noscript></noscript><p>x</p></body></html>|<body><noscript></noscript><p>x</p></body>",
+            "<html><head></head><body><noscript> <p>x</p></noscript></body></html>|<body><noscript> <p>x</p></noscript></body>",
+            "<html><head></head><body><noscript><div><p>x</p></div></noscript>y</body></html>|<body><noscript><div><p>x</p></div></noscript>y</body>",
+            "<html><head></head><body><noscript><li>a</li></noscript></body></html>|<body><noscript><li>a</li></noscript></body>",
+            "<html><head></head><body><noscript><!--c--><p>x</p></noscript></body></html>|<body><noscript><!--c--><p>x</p></noscript></body>",
+            "<html><head></head><body><noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript></body></html>|<body><noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript></body>",
+            "<html><head><noscript> </noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript></noscript></head><body>a <p>x</p></body></html>|<body>a <p>x</p></body>",
+            "<html><head><noscript><meta charset=\"x\"></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript><noframes><p>x</noframes></noscript></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><br>x</body></html>|<body><br>x</body>",
+            "<html><head><noscript></noscript></head><body>x</body></html>|<body>x</body>",
+            "<html><head><noscript></noscript></head><body><input><p>x</p></body></html>|<body><input><p>x</p></body>",
+            "<html><head><noscript></noscript></head><body><img src=\"a\"></body></html>|<body><img src=\"a\"></body>",
+            "<html><head><noscript></noscript><template><td>x</td></template></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><frameset><frame src=\"a\"></frameset></html>|<frameset><frame src=\"a\"></frameset>",
+            "<html><head><noscript></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript></noscript></head><body><div><p>x</p></div></body></html>|<body><div><p>x</p></div></body>",
+            "<html><head><noscript></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript></noscript></head><body><br><p>x</p></body></html>|<body><br><p>x</p></body>",
+            "<html><head><noscript><style></noscript>x</style></noscript></head><body><p>y</p></body></html>|<body><p>y</p></body>",
+            "<html><head><noscript><link></noscript></head><body><p>x</p><p>z</p></body></html>|<body><p>x</p><p>z</p></body>",
+            "<html><head><noscript></noscript></head><body><p>x</p><p>y</p></body></html>|<body><p>x</p><p>y</p></body>",
+            "<html><head><noscript> <link> </noscript></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></body></html>|<body><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></body>",
+            "<html><head><noscript></noscript><script></noscript><p>x</script></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><svg></svg><p>xy</p></body></html>|<body><svg></svg><p>xy</p></body>",
+            "inert adj=<div id=\"a\"><p>start</p><i>end</i></div><noscript><p>xy</p></noscript>",
+            "inert ccf=<noscript><p>xy</p></noscript>|<p>start</p><i>end</i>",
+            "inert adjdiv=<p>start</p><i>end</i><noscript><p>xy</p></noscript>",
+            "inert tpl=<noscript><p>xy</p></noscript>",
+            "inert ns=<b>x</b>|1|1",
+            "inert outer=<div id=\"a\"><p>start</p><i>end</i><noscript><p>xy</p></noscript></div><noscript><p>xy</p></noscript>",
+            "inert shadow=<noscript><p>xy</p></noscript>",
+            "made adj=<div id=\"a\"><p>start</p><i>end</i></div><noscript><p>xy</p></noscript>",
+            "made ccf=<noscript><p>xy</p></noscript>|<p>start</p><i>end</i>",
+            "made adjdiv=<p>start</p><i>end</i><noscript><p>xy</p></noscript>",
+            "made tpl=<noscript><p>xy</p></noscript>",
+            "made ns=<b>x</b>|1|1",
+            "made outer=<div id=\"a\"><p>start</p><i>end</i><noscript><p>xy</p></noscript></div><noscript><p>xy</p></noscript>",
+            "made shadow=<noscript><p>xy</p></noscript>",
+            "live adj=<div id=\"a\"><p>start</p><i>end</i></div><noscript><p>x</noscript>y",
+            "live ccf=<noscript><p>x</noscript>|<p>start</p><i>end</i>",
+            "live adjdiv=<p>start</p><i>end</i><noscript><p>x</noscript>y",
+            "live tpl=<noscript><p>xy</p></noscript>",
+            "live ns=<b>x</b>|1|3",
+            "live outer=<div id=\"a\"><p>start</p><i>end</i><noscript><p>x</noscript>y</div><noscript><p>x</noscript>y",
+            "live shadow=<noscript><p>x</noscript>y",
+            "<div id=\"a\"><p>start</p><i>end</i><noscript><p>x</noscript>y</div><noscript><p>x</noscript>y<div></div>",
+            ]
+            .join("\n")
+        );
+    }
+    // CODEX13-TESTS-END
 
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {

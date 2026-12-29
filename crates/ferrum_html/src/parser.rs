@@ -48,25 +48,27 @@ pub fn parse_html(source: &str) -> Document {
 pub fn parse_inert_html(source: &str) -> Document {
     let mut doc = Document::new();
     let root = doc.root();
-    build_inert_html(&mut doc, root, source);
+    build_inert_html(&mut doc, root, source, true);
     doc
 }
 
 /// DOMParser creates a separate inert document in the calling arena. The
 /// main tree is never used as a temporary parent, and moving any returned
 /// node into it still goes through ordinary adoption and connection steps.
+/// Its scripting is off: a `noscript` there keeps its markup (Chrome 159).
 pub fn parse_inert_subdocument(doc: &mut Document, source: &str) -> NodeId {
     let root = doc.alloc_node(NodeKind::Document);
-    build_inert_html(doc, root, source);
+    build_inert_html(doc, root, source, false);
+    doc.set_scripting_off(root);
     root
 }
 
-fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
+fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: bool) {
     // Keep offsets from the tokenizer: searching for script text is ambiguous
     // with repeated scripts, comments and escaped markup. Scan each byte once.
     let mut positions = std::collections::HashMap::new();
     let (mut offset, mut line, mut column) = (0, 1u32, 1u32);
-    let (tokens, unterminated) = tokenize_with_script_offsets(source, Namespace::Html, |index, end| {
+    let (tokens, unterminated) = tokenize_with_script_offsets(source, Namespace::Html, scripting, |index, end| {
         let mut cr = false;
         for ch in source[offset..end].chars() {
             match ch {
@@ -91,6 +93,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut open_stack: Vec<NodeId> = vec![html_id];
     let mut textareas = Vec::new();
     let mut in_head = true;
+    // "In head noscript" of a document without scripting: the `noscript`
+    // that "in head" opened, while it is the current node.
+    let mut head_noscript: Option<NodeId> = None;
     // Chrome leaves "before head" at the first element or non-space text.
     let mut before_head = true;
     // "In template" per open template: its insertion mode is still the one
@@ -142,6 +147,26 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 doc.append_from_parser(parent, cid);
             }
             HtmlToken::Text(t) => {
+                // "In head noscript": leading whitespace stays in the noscript,
+                // the rest closes it and goes on "in head" (Chrome 159).
+                let t = if let Some(noscript) = head_noscript
+                    && open_stack.last() == Some(&noscript)
+                {
+                    let rest = t.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                    let spaces = &t[..t.len() - rest.len()];
+                    if !spaces.is_empty() {
+                        let tid = doc.alloc_node(NodeKind::Text(spaces.to_owned()));
+                        doc.append_from_parser(noscript, tid);
+                    }
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    open_stack.pop();
+                    head_noscript = None;
+                    rest.to_owned()
+                } else {
+                    t
+                };
                 if t.trim_ascii().is_empty() && open_stack.len() <= 1 && !after_frameset {
                     // "Before head" drops whitespace; "after head" keeps it in
                     // `html`, in front of the body still to come (Chrome 159).
@@ -233,6 +258,23 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 }
                 if after_frameset && !matches!(name.as_str(), "html" | "noframes") {
                     continue;
+                }
+                // "In head noscript" of a document without scripting: the
+                // head tags go into the noscript, `head` and `noscript` are
+                // dropped, anything else closes it and goes on "in head"
+                // (Chrome 159).
+                if let Some(noscript) = head_noscript
+                    && open_stack.last() == Some(&noscript)
+                    && !matches!(
+                        name.as_str(),
+                        "html" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style"
+                    )
+                {
+                    if matches!(name.as_str(), "head" | "noscript") {
+                        continue;
+                    }
+                    open_stack.pop();
+                    head_noscript = None;
                 }
                 if matches!(name.as_str(), "head" | "body") {
                     // Both break out of foreign content before "in body"
@@ -346,7 +388,8 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                                 name.as_str(),
                                 "basefont" | "bgsound" | "noframes" | "script" | "style" | "template" | "title"
                             );
-                        if head_tag || name == "noscript" {
+                        // Without scripting a `noscript` is an ordinary body element.
+                        if head_tag || (name == "noscript" && scripting) {
                             if name != "noscript" {
                                 let el = doc.create_element(&name, Namespace::Html, attrs);
                                 if name == "script"
@@ -429,6 +472,11 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         template_modes.push(true);
                         template_tables.push(true);
                     }
+                    // "In head" without scripting opens "in head noscript"; with
+                    // scripting on the noscript is raw text and stays as it is.
+                    if name == "noscript" && elem_ns == Namespace::Html && parent == head_id && !scripting {
+                        head_noscript = Some(el_id);
+                    }
                 }
             }
             HtmlToken::EndTag(name) => {
@@ -439,6 +487,20 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 }
                 if after_frameset && name != "noframes" {
                     continue;
+                }
+                // "In head noscript": `</noscript>` closes it, `</br>` closes
+                // it and goes on, any other end tag is dropped (Chrome 159).
+                if let Some(noscript) = head_noscript
+                    && open_stack.last() == Some(&noscript)
+                {
+                    if name == "noscript" {
+                        head_noscript = None;
+                    } else if name != "br" {
+                        continue;
+                    } else {
+                        open_stack.pop();
+                        head_noscript = None;
+                    }
                 }
                 if name == "frameset" {
                     let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
@@ -472,6 +534,16 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 if is_void_element(&name) {
                     // `</br>` acts as a `<br>` start tag (Chrome 159).
                     if name == "br" && !fresh {
+                        // Before the body, like any start tag but the head ones,
+                        // it leaves the head and creates the body first
+                        // (Chrome 159: `</br>x`, `<head></br>x`, `<head></head></br>x`).
+                        if open_stack.len() == 1 || open_stack.last() == Some(&head_id) {
+                            pop_to_node(&mut open_stack, head_id);
+                            in_head = false;
+                            before_head = false;
+                            frameset_ok = false;
+                            open_stack.push(body_id);
+                        }
                         let parent = *open_stack.last().unwrap_or(&body_id);
                         let br = doc.create_element("br", Namespace::Html, Vec::new());
                         doc.append_from_parser(parent, br);
@@ -536,8 +608,19 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
 /// Parses a fragment with the full context element, so HTML integration
 /// points behave the same as during document parsing.
 pub fn parse_fragment_with_context(source: &str, context: FragmentContext<'_>) -> Document {
+    parse_fragment_with_scripting(source, context, true)
+}
+
+/// The same with the parser's scripting flag: off for a node of a document
+/// made by `DOMParser` or `createHTMLDocument`, where a `noscript` keeps its
+/// markup (Chrome 159).
+pub fn parse_fragment_with_scripting(
+    source: &str,
+    context: FragmentContext<'_>,
+    scripting: bool,
+) -> Document {
     let mut doc = Document::new();
-    for child in fragment_roots(&mut doc, source, context) {
+    for child in fragment_roots(&mut doc, source, context, scripting) {
         doc.append_from_parser(doc.root(), child);
     }
     // Callers adopt these roots into another document, which re-queues their
@@ -554,8 +637,9 @@ pub(crate) fn fragment_roots(
     doc: &mut Document,
     source: &str,
     context: FragmentContext<'_>,
+    scripting: bool,
 ) -> Vec<NodeId> {
-    let (tokens, _) = tokenize_with_context(source, context, false, |_, _| {});
+    let (tokens, _) = tokenize_with_context(source, context, false, scripting, |_, _| {});
     let mut roots = Vec::new();
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
     // A template context starts "in template".
