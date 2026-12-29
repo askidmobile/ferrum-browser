@@ -116,11 +116,12 @@ impl Document {
         false
     }
     /// True when scripts may run in the document that owns `node`: false in a
-    /// document made by `DOMParser` or `createHTMLDocument`, where a `noscript`
-    /// keeps its markup (Chrome 159).
+    /// document made by `DOMParser` or `createHTMLDocument`, and in the owner
+    /// document of template contents, where a `noscript` keeps its markup
+    /// (Chrome 159).
     pub fn scripting_enabled(&self, node: NodeId) -> bool {
         let owner = self.nodes[node.0].owner_doc;
-        !self.components.unscripted.contains(&owner)
+        Some(owner) != self.components.inert && !self.components.unscripted.contains(&owner)
     }
     /// Marks the document `doc` as one whose scripting is off.
     pub fn set_scripting_off(&mut self, doc: NodeId) {

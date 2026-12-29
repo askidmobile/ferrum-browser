@@ -631,6 +631,22 @@ pub(crate) fn open_select<'a>(
     scope_contains(open, target).then_some(target)
 }
 
+/// Whether a start tag handled by the HTML rules sets the frameset-ok flag of
+/// a document to "not ok" (Chrome 159): the other start tags keep a later
+/// `frameset` possible. A hidden `input` is the one `input` that keeps it.
+pub(crate) fn clears_frameset_ok(name: &str, attrs: &[(String, String)]) -> bool {
+    match name {
+        "body" | "button" | "dd" | "dt" | "hr" | "iframe" | "img" | "li" | "pre" | "listing"
+        | "plaintext" | "select" | "table" | "textarea" | "object" | "applet" | "marquee"
+        | "embed" | "keygen" | "wbr" | "area" | "br" | "xmp" => true,
+        "input" => !attrs
+            .iter()
+            .find(|(key, _)| key == "type")
+            .is_some_and(|(_, value)| value.eq_ignore_ascii_case("hidden")),
+        _ => false,
+    }
+}
+
 /// HTML void elements never take children; foreign elements are leaves only
 /// when their start tag carries the self-closing flag.
 pub(crate) fn is_leaf_element(namespace: Namespace, name: &str, self_closing: bool) -> bool {

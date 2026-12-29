@@ -105,9 +105,12 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
     let mut template_tables: Vec<bool> = Vec::new();
     // The form element pointer of the tree builder.
     let mut form_pointer: Option<NodeId> = None;
-    // The frameset-ok flag: it falls at the first content after the head or
-    // at a `body` tag; only while it is set may a `frameset` replace the body.
+    // The frameset-ok flag: it falls at text other than HTML whitespace and at
+    // the start tags `clears_frameset_ok` names; a `frameset` may then no
+    // longer replace the body (Chrome 159).
     let mut frameset_ok = true;
+    // Whether the body has opened: before it a `frameset` is always taken.
+    let mut body_open = false;
     // "After frameset": the frameset that replaced the body is closed.
     let mut after_frameset = false;
     // "Before html": a comment still goes into the document, not into `html`.
@@ -223,6 +226,23 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 }
                 if !in_head && open_stack.len() == 1 {
                     open_stack.push(body_id);
+                    body_open = true;
+                }
+                // Text other than HTML whitespace lets the frameset-ok flag
+                // fall, unless it is the raw text of an element or lies inside
+                // template contents (Chrome 159).
+                let in_template = open_stack.iter().any(|&id| doc.template_contents(id).is_some());
+                let raw_parent = open_stack
+                    .last()
+                    .and_then(|&id| doc.as_element(id))
+                    .is_some_and(|el| {
+                        el.namespace == Namespace::Html
+                            && (crate::tokenizer::raw_text_element(&el.tag_name)
+                                || matches!(el.tag_name.as_str(), "textarea" | "title" | "plaintext")
+                                || (el.tag_name == "noscript" && scripting))
+                    });
+                if !t.trim_ascii().is_empty() && !in_template && !raw_parent {
+                    frameset_ok = false;
                 }
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let tid = doc.alloc_node(NodeKind::Text(t));
@@ -319,6 +339,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         }
                         open_stack.push(body_id);
                         in_head = false;
+                        body_open = true;
                     }
                     // A `<body>` before any head content leaves "before head".
                     before_head = false;
@@ -335,13 +356,24 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 }
 
                 if rule == StartTagRule::Html {
-                    // "in body": a `frameset` replaces the body only while the
-                    // frameset-ok flag is set, and a `frame` needs a frameset
-                    // (Chrome 159: `<body><frame>x</frame>y` gives `xy`).
+                    // The frameset-ok flag falls at the start tags the HTML
+                    // rules name and at a `template` in the body; tokens inside
+                    // template contents leave it (Chrome 159).
+                    if !in_template
+                        && (crate::foreign::clears_frameset_ok(&name, &attrs)
+                            || (name == "template" && body_open))
+                    {
+                        frameset_ok = false;
+                    }
+                    // Before the body opens a `frameset` is always taken; after
+                    // it the `frameset` replaces the body only while the
+                    // frameset-ok flag stands, and never inside a template. A
+                    // `frame` needs a frameset (Chrome 159: `<body><frame>x</frame>y`
+                    // gives `xy`).
                     if name == "frameset" && !frameset_now {
-                        if frameset_ok
-                            && open_stack.iter().all(|&id| id == html_id || id == head_id)
-                        {
+                        let second = open_stack.get(1).copied();
+                        let before_body = second.is_none() || second == Some(head_id);
+                        if !in_template && (before_body || (second == Some(body_id) && frameset_ok)) {
                             open_stack.truncate(1);
                             in_head = false;
                             doc.detach(body_id);
@@ -366,7 +398,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
 
                     if !in_template && in_head {
                         let allowed_in_head = HEAD_ONLY_TAGS.contains(&name.as_str())
-                            || matches!(name.as_str(), "style" | "script" | "noscript" | "noframes" | "template");
+                            || matches!(
+                                name.as_str(),
+                                "basefont" | "bgsound" | "style" | "script" | "noscript" | "noframes" | "template"
+                            );
                         if allowed_in_head {
                             if !open_stack.contains(&head_id) {
                                 open_stack.push(head_id);
@@ -374,9 +409,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         } else {
                             pop_to_node(&mut open_stack, head_id);
                             in_head = false;
-                            frameset_ok = false;
                             if !open_stack.contains(&body_id) {
                                 open_stack.push(body_id);
+                                body_open = true;
                             }
                         }
                     } else if !in_template && !frameset_now && !open_stack.contains(&body_id) {
@@ -415,8 +450,8 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                             }
                             continue;
                         }
-                        frameset_ok = false;
                         open_stack.push(body_id);
+                        body_open = true;
                     }
 
                     // "In body": a nested `form` is ignored unless a template
@@ -543,6 +578,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                             before_head = false;
                             frameset_ok = false;
                             open_stack.push(body_id);
+                            body_open = true;
                         }
                         let parent = *open_stack.last().unwrap_or(&body_id);
                         let br = doc.create_element("br", Namespace::Html, Vec::new());

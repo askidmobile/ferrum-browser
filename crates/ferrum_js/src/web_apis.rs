@@ -10606,6 +10606,104 @@ mod script_idl_tests {
     }
     // CODEX13-TESTS-END
 
+    // CODEX14-TESTS-START
+    #[test]
+    fn template_contents_are_parsed_without_scripting_like_chrome_159() {
+        let mut rt = runtime(
+            "<!doctype html><html><head></head><body><template id=in><noscript></noscript><div></div></template></body></html>",
+        );
+        // Chrome 159 (codex14_159.py): scripting is off for the nodes of
+        // template contents, so a `noscript` in them takes markup through
+        // every path that parses a fragment; in the live document its
+        // `innerHTML` is text.
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+
+(()=>{
+  const out = [];
+  const show = (name, n) => out.push(name + '=' + [n.innerHTML, n.childNodes.length, n.firstChild ? n.firstChild.nodeType : 'none', n.textContent].join('|'));
+  const t = document.createElement('template');
+  t.innerHTML = '<noscript></noscript>';
+  const n = t.content.firstChild;
+  n.innerHTML = '<b>x</b>';
+  show('detached-template-noscript-innerHTML', n);
+  out.push('template-innerHTML=' + t.innerHTML);
+  const n2 = t.content.appendChild(document.createElement('noscript'));
+  n2.innerHTML = '<b>y</b>';
+  show('template-appended-noscript-innerHTML', n2);
+  const inDoc = document.getElementById('in');
+  const n3 = inDoc.content.firstChild;
+  n3.innerHTML = '<b>z</b>';
+  show('document-template-noscript-innerHTML', n3);
+  out.push('document-template-innerHTML=' + inDoc.innerHTML);
+  const d = inDoc.content.querySelector('div');
+  d.insertAdjacentHTML('beforeend', '<noscript><b>x</b></noscript>');
+  out.push('adjdiv-in-template=' + d.innerHTML);
+  const r = document.createRange();
+  r.selectNodeContents(inDoc.content);
+  const f = r.createContextualFragment('<noscript><b>x</b></noscript>');
+  out.push('ccf-in-template=' + f.firstChild.innerHTML + '|' + f.firstChild.firstChild.nodeType);
+  const outer = document.createElement('noscript');
+  inDoc.content.appendChild(outer);
+  outer.outerHTML = '<noscript><b>o</b></noscript>';
+  out.push('outer-in-template=' + inDoc.content.lastChild.innerHTML + '|' + inDoc.content.lastChild.firstChild.nodeType);
+  const t2 = document.createElement('template');
+  t2.innerHTML = '<template><noscript></noscript></template>';
+  const inner = t2.content.firstChild.content.firstChild;
+  inner.innerHTML = '<b>n</b>';
+  show('nested-template-noscript-innerHTML', inner);
+  out.push('nested-template-innerHTML=' + t2.innerHTML);
+  const live = document.createElement('noscript');
+  live.innerHTML = '<b>x</b>';
+  show('live-noscript-innerHTML', live);
+  const pd = new DOMParser().parseFromString('<template><noscript></noscript></template>', 'text/html');
+  const pn = pd.querySelector('template').content.firstChild;
+  pn.innerHTML = '<b>p</b>';
+  show('domparser-template-noscript-innerHTML', pn);
+  const plain = document.createElement('template');
+  plain.innerHTML = '<plaintext></plaintext>';
+  const pl = plain.content.firstChild;
+  pl.innerHTML = '<b>x</b>';
+  out.push('plaintext-in-template=' + pl.innerHTML + '|' + pl.firstChild.nodeType);
+  const st = document.createElement('template');
+  st.innerHTML = '<style></style>';
+  st.content.firstChild.innerHTML = '<b>x</b>';
+  out.push('style-in-template=' + st.content.firstChild.innerHTML + '|' + st.content.firstChild.firstChild.nodeType);
+  const host = document.createElement('div');
+  inDoc.content.appendChild(host);
+  const s = host.attachShadow({mode:'open'});
+  s.innerHTML = '<noscript></noscript>';
+  const sn = s.firstChild;
+  sn.innerHTML = '<b>s</b>';
+  show('shadow-in-template-noscript-innerHTML', sn);
+  return out.join('\n');
+})()
+                "#,
+            ),
+            [
+            "detached-template-noscript-innerHTML=<b>x</b>|1|1|x",
+            "template-innerHTML=<noscript><b>x</b></noscript>",
+            "template-appended-noscript-innerHTML=<b>y</b>|1|1|y",
+            "document-template-noscript-innerHTML=<b>z</b>|1|1|z",
+            "document-template-innerHTML=<noscript><b>z</b></noscript><div></div>",
+            "adjdiv-in-template=<noscript><b>x</b></noscript>",
+            "ccf-in-template=<b>x</b>|1",
+            "outer-in-template=<b>o</b>|1",
+            "nested-template-noscript-innerHTML=<b>n</b>|1|1|n",
+            "nested-template-innerHTML=<template><noscript><b>n</b></noscript></template>",
+            "live-noscript-innerHTML=<b>x</b>|1|3|<b>x</b>",
+            "domparser-template-noscript-innerHTML=<b>p</b>|1|1|p",
+            "plaintext-in-template=<b>x</b>|3",
+            "style-in-template=<b>x</b>|3",
+            "shadow-in-template-noscript-innerHTML=<b>s</b>|1|1|s",
+            ]
+            .join("\n")
+        );
+    }
+    // CODEX14-TESTS-END
+
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {
         let mut rt = runtime(

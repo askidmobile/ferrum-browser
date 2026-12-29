@@ -111,6 +111,7 @@ fn open_start_tag<'a>(
     context_tag: &str,
     document: bool,
     frameset_ok: &mut bool,
+    body_open: &mut bool,
     after_frameset: &mut bool,
     form_pointer: &mut Option<u32>,
     next_form_id: &mut u32,
@@ -122,11 +123,23 @@ fn open_start_tag<'a>(
     if *after_frameset && !matches!(name, "noframes" | "html") {
         return;
     }
-    // The frameset-ok flag of a document falls at the first content that
-    // "in head" does not handle or at a `body` tag.
+    let template_open = has_open_template(stack);
+    // The body of a document opens at the first start tag that "in head" does
+    // not handle outside a template, and at a `body` tag. A `noscript` of the
+    // head is raw text and stays a head tag.
     if document
-        && !matches!(name, "head" | "html" | "noscript" | "frameset")
+        && !matches!(name, "html" | "head" | "noscript" | "frameset")
         && !crate::parser::IN_HEAD_START_TAGS.contains(&name)
+        && !template_open
+    {
+        *body_open = true;
+    }
+    // The frameset-ok flag falls at the start tags the HTML rules name, and at
+    // a `template` in the body; tokens inside template contents leave it
+    // (Chrome 159).
+    if document
+        && !template_open
+        && (crate::foreign::clears_frameset_ok(name, attrs) || (name == "template" && *body_open))
     {
         *frameset_ok = false;
     }
@@ -166,8 +179,9 @@ fn open_start_tag<'a>(
         return;
     }
     // "In frameset" takes `frame`, `frameset` and `noframes`; anywhere else
-    // a `frame` needs a frameset, and a `frameset` replaces the body of a
-    // document only while the frameset-ok flag is set (Chrome 159).
+    // a `frame` needs a frameset. A document takes a `frameset` before its
+    // body opens, and after it only while the frameset-ok flag stands; a
+    // template never does (Chrome 159).
     if rule == StartTagRule::Html {
         if in_frameset(stack, context_tag) {
             if !matches!(name, "frame" | "frameset" | "noframes") {
@@ -176,7 +190,11 @@ fn open_start_tag<'a>(
             if name == "frameset" {
                 *frameset_ok = false;
             }
-        } else if name == "frame" || (name == "frameset" && !(document && *frameset_ok)) {
+        } else if name == "frame" {
+            return;
+        } else if name == "frameset"
+            && (!document || !(*frameset_ok || !*body_open) || has_open_template(stack))
+        {
             return;
         }
     }
@@ -496,6 +514,9 @@ pub(crate) fn tokenize_with_context<'a>(
 ) -> (Vec<HtmlToken>, Option<usize>) {
     let mut tokens = Vec::new();
     let mut frameset_ok = document;
+    // Whether the body of a document has opened: before it a `frameset` is
+    // always taken, whatever the flag says (Chrome 159).
+    let mut body_open = false;
     let mut after_frameset = false;
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -619,9 +640,11 @@ pub(crate) fn tokenize_with_context<'a>(
                     foreign.pop();
                 }
                 // Text other than HTML whitespace starts the body of a
-                // document: the frameset-ok flag falls (Chrome 159).
-                if document && !decoded.trim_ascii().is_empty() {
+                // document and lets the frameset-ok flag fall; text inside
+                // template contents does neither (Chrome 159).
+                if document && !decoded.trim_ascii().is_empty() && !has_open_template(&foreign) {
                     frameset_ok = false;
+                    body_open = true;
                 }
                 tokens.push(HtmlToken::Text(decoded));
             }
@@ -747,8 +770,14 @@ pub(crate) fn tokenize_with_context<'a>(
             let mut name = raw.to_ascii_lowercase();
             let mut attrs = Vec::new();
             let Some((after, self_closing)) = scan_tag_rest(input, i, |key, value| {
-                // A NUL of an attribute value is the replacement character.
-                attrs.push((key.to_owned(), decode_entities(&value.replace('\0', "\u{FFFD}"))));
+                // Attribute names are ASCII-lowercased and a repeated name keeps
+                // its first occurrence (Chrome 159). A NUL of an attribute value
+                // is the replacement character.
+                let key = key.to_ascii_lowercase();
+                if attrs.iter().any(|(seen, _)| seen == &key) {
+                    return;
+                }
+                attrs.push((key, decode_entities(&value.replace('\0', "\u{FFFD}"))));
             }) else {
                 break;
             };
@@ -785,6 +814,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 context_tag,
                 document,
                 &mut frameset_ok,
+                &mut body_open,
                 &mut after_frameset,
                 &mut form_pointer,
                 &mut next_form_id,

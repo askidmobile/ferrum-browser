@@ -505,6 +505,10 @@ impl ElementData {
         if namespace == Namespace::Html || namespace == Namespace::MathMl {
             for (k, _) in &mut attributes {
                 k.make_ascii_lowercase();
+                // WHATWG HTML §13.2.6.1 "adjust MathML attributes" (Chrome 159).
+                if namespace == Namespace::MathMl && k == "definitionurl" {
+                    *k = String::from("definitionURL");
+                }
             }
         } else if namespace == Namespace::Svg && !attributes.is_empty() {
             let mut any_ns = false;

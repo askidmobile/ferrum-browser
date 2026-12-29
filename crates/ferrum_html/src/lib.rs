@@ -4648,6 +4648,1033 @@ mod tests {
     }
 
     // CODEX13-TESTS-END
+    // CODEX14-TESTS-START
+    #[test]
+    fn codex14_basefont_and_bgsound_are_head_tags_like_chrome_159() {
+        // Chrome 159 (codex14_159.py): `basefont` and `bgsound` are head tags.
+        // They stay in the head and keep a later `frameset` possible, so a
+        // `textarea` after them is still raw text in the body; a fragment
+        // treats them the same way in a `div` and in a template.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                // `innerHTML` of a `createElement(ctx)` element: even an `svg`
+                // context lies in the HTML namespace here.
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! inner_html_of {
+            ($markup:expr, $expected:expr) => {{
+                let mut doc = Document::new();
+                let template = doc.create_element("template", Namespace::Html, Vec::new());
+                doc.set_inner_html(template, $markup);
+                let actual = doc.inner_html(template);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} [innerHTML of a template]\n  got: {}\n   vs: {}", $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        document!("<head><basefont></head><p>x", "<html><head><basefont></head><body><p>x</p></body></html>");
+        document!("<head><basefont><p>x", "<html><head><basefont></head><body><p>x</p></body></html>");
+        document!("<basefont><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont></head><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<bgsound><frameset><frame src=a>", "<html><head><bgsound></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><bgsound src=x></head> <frameset><frame src=a>", "<html><head><bgsound src=\"x\"></head> <frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont><textarea>a<b>c</textarea>", "<html><head><basefont></head><body><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head><basefont></head><textarea>a<b>c</textarea>", "<html><head><basefont></head><body><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<basefont><frameset><frame src=a><textarea>a<b>c</textarea>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<basefont><title>t</title><p>x", "<html><head><basefont><title>t</title></head><body><p>x</p></body></html>");
+        document!("<basefont>x<frameset><frame src=a>", "<html><head><basefont></head><body>x</body></html>");
+        document!("<head><basefont><link><frameset><frame src=a>", "<html><head><basefont><link></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont/></head><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont><body><frameset><frame src=a>", "<html><head><basefont></head><body></body></html>");
+        document!("<head><basefont><script></script><frameset><frame src=a>", "<html><head><basefont><script></script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<style></style><basefont><frameset><frame src=a>", "<html><head><style></style><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<basefont><p>x<frameset><frame src=a>", "<html><head><basefont></head><body><p>x</p></body></html>");
+        document!("<head><basefont id=b></head><p>x", "<html><head><basefont id=\"b\"></head><body><p>x</p></body></html>");
+        document!("<head><basefont><noframes>a</noframes><frameset><frame src=a>", "<html><head><basefont><noframes>a</noframes></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont><template></template><frameset><frame src=a>", "<html><head><basefont><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont><style></style><frameset><frame src=a>", "<html><head><basefont><style></style></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont><meta charset=x><frameset><frame src=a>", "<html><head><basefont><meta charset=\"x\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont><div></div><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont><br><frameset><frame src=a>", "<html><head><basefont></head><body><br></body></html>");
+        document!("<bgsound><textarea>a<b>c</textarea>", "<html><head><bgsound></head><body><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<basefont><input><frameset><frame src=a>", "<html><head><basefont></head><body><input></body></html>");
+        document!("<link><frameset><frame src=a>", "<html><head><link></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<meta><frameset><frame src=a>", "<html><head><meta></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont></head><!--c--><frameset><frame src=a>", "<html><head><basefont></head><!--c--><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><basefont></head> <frameset><frame src=a>", "<html><head><basefont></head> <frameset><frame src=\"a\"></frameset></html>");
+        in_context!("<head><basefont><textarea>a<b>c</textarea>", "div", "<basefont><textarea>a&lt;b&gt;c</textarea>");
+        inner_html_of!("<head><basefont><textarea>a<b>c</textarea>", "<basefont><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<head><basefont></head><textarea>a<b>c</textarea>", "div", "<basefont><textarea>a&lt;b&gt;c</textarea>");
+        inner_html_of!("<head><basefont></head><textarea>a<b>c</textarea>", "<basefont><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<basefont><input><frameset><frame src=a>", "div", "<basefont><input>");
+        inner_html_of!("<basefont><input><frameset><frame src=a>", "<basefont><input>");
+        in_context!("<basefont><p>x", "div", "<basefont><p>x</p>");
+        inner_html_of!("<basefont><p>x", "<basefont><p>x</p>");
+        in_context!("<basefont>", "div", "<basefont>");
+        inner_html_of!("<basefont>", "<basefont>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn codex14_frameset_ok_flag_follows_chrome_159() {
+        // Chrome 159 (codex14b_159.py ... codex14e_159.py, codex14g_159.py):
+        // a `frameset` is taken while the body is not open,
+        // and in the body only while the frameset-ok flag is set. The flag is
+        // cleared by non-space text outside template contents and by the start
+        // tags the HTML rules handle (`body button dd dt hr iframe img input`
+        // but not a hidden one, `li pre listing plaintext select table
+        // textarea object applet marquee embed keygen wbr area br xmp image`)
+        // and by a `template` in the body; whitespace, comments, the other
+        // tags (`div`, `p`, `svg`, the head tags, `noscript`) and everything
+        // inside template contents keep it.
+        // Left out: 1 case(s) that need foster parenting (not modeled yet).
+        // Not included: 2 case(s) with an executing `document.write` in a script are left out:
+        // the written nodes open the body.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        document!("<head></head><address></address><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><article></article><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><aside></aside><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><blockquote></blockquote><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><body></body><frameset><frame src=a>", "<html><head></head><body></body></html>");
+        document!("<head></head><button></button><frameset><frame src=a>", "<html><head></head><body><button></button></body></html>");
+        document!("<head></head><canvas></canvas><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><caption></caption><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><center></center><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><details></details><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><dialog></dialog><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><dir></dir><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><dl></dl><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><dt></dt><frameset><frame src=a>", "<html><head></head><body><dt></dt></body></html>");
+        document!("<head></head><dd></dd><frameset><frame src=a>", "<html><head></head><body><dd></dd></body></html>");
+        document!("<head></head><fieldset></fieldset><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><figcaption></figcaption><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><figure></figure><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><footer></footer><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><form></form><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><h1></h1><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><h2></h2><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><h3></h3><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><h4></h4><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><h5></h5><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><h6></h6><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><header></header><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><hgroup></hgroup><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><hr><frameset><frame src=a>", "<html><head></head><body><hr></body></html>");
+        document!("<head></head><i></i><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><iframe></iframe><frameset><frame src=a>", "<html><head></head><body><iframe></iframe></body></html>");
+        document!("<head></head><img><frameset><frame src=a>", "<html><head></head><body><img></body></html>");
+        document!("<head></head><input><frameset><frame src=a>", "<html><head></head><body><input></body></html>");
+        document!("<head></head><ins></ins><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><kbd></kbd><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><label></label><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><legend></legend><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><li></li><frameset><frame src=a>", "<html><head></head><body><li></li></body></html>");
+        document!("<head></head><main></main><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><mark></mark><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><menu></menu><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><nav></nav><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><ol></ol><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><optgroup></optgroup><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><option></option><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><output></output><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><p></p><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><pre></pre><frameset><frame src=a>", "<html><head></head><body><pre></pre></body></html>");
+        document!("<head></head><listing></listing><frameset><frame src=a>", "<html><head></head><body><listing></listing></body></html>");
+        document!("<head></head><plaintext></plaintext><frameset><frame src=a>", "<html><head></head><body><plaintext></plaintext><frameset><frame src=a></plaintext></body></html>");
+        document!("<head></head><q></q><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><rp></rp><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><rt></rt><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><ruby></ruby><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><s></s><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><section></section><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><select></select><frameset><frame src=a>", "<html><head></head><body><select></select></body></html>");
+        document!("<head></head><slot></slot><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><small></small><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><span></span><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><strong></strong><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><sub></sub><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><summary></summary><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><sup></sup><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><table></table><frameset><frame src=a>", "<html><head></head><body><table></table></body></html>");
+        document!("<head></head><tbody></tbody><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><td></td><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><tfoot></tfoot><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><th></th><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><thead></thead><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><tr></tr><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><template></template><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><textarea></textarea><frameset><frame src=a>", "<html><head></head><body><textarea></textarea></body></html>");
+        document!("<head></head><u></u><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><ul></ul><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><var></var><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><video></video><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><audio></audio><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><picture></picture><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><source><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><track><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><svg></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><math></math><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><object></object><frameset><frame src=a>", "<html><head></head><body><object></object></body></html>");
+        document!("<head></head><embed><frameset><frame src=a>", "<html><head></head><body><embed></body></html>");
+        document!("<head></head><keygen><frameset><frame src=a>", "<html><head></head><body><keygen></body></html>");
+        document!("<head></head><wbr><frameset><frame src=a>", "<html><head></head><body><wbr></body></html>");
+        document!("<head></head><area><frameset><frame src=a>", "<html><head></head><body><area></body></html>");
+        document!("<head></head><br><frameset><frame src=a>", "<html><head></head><body><br></body></html>");
+        document!("<head></head><base><frameset><frame src=a>", "<html><head><base></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><basefont><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><bgsound><frameset><frame src=a>", "<html><head><bgsound></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><link><frameset><frame src=a>", "<html><head><link></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><meta><frameset><frame src=a>", "<html><head><meta></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><noframes></noframes><frameset><frame src=a>", "<html><head><noframes></noframes></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><script></script><frameset><frame src=a>", "<html><head><script></script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><style></style><frameset><frame src=a>", "<html><head><style></style></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><title></title><frameset><frame src=a>", "<html><head><title></title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><noscript></noscript><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><frame><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><frameset></frameset><frameset><frame src=a>", "<html><head></head><frameset></frameset></html>");
+        document!("<head></head><head></head><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><xmp></xmp><frameset><frame src=a>", "<html><head></head><body><xmp></xmp></body></html>");
+        document!("<head></head><big></big><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><strike></strike><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><tt></tt><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><code></code><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><em></em><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><abbr></abbr><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><bdo></bdo><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><cite></cite><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><dfn></dfn><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><samp></samp><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><time></time><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><custom-el></custom-el><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><a></a><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><b></b><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><font></font><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><nobr></nobr><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><del></del><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><acronym></acronym><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><marquee></marquee><frameset><frame src=a>", "<html><head></head><body><marquee></marquee></body></html>");
+        document!("<head></head><applet></applet><frameset><frame src=a>", "<html><head></head><body><applet></applet></body></html>");
+        document!("<head></head><param></param><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><isindex></isindex><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><spacer></spacer><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template>x</template><frameset><frame src=a>", "<html><head><template>x</template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template> </template><frameset><frame src=a>", "<html><head><template> </template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><p>x</p></template><frameset><frame src=a>", "<html><head><template><p>x</p></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><div></div></template><frameset><frame src=a>", "<html><head><template><div></div></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><br></template><frameset><frame src=a>", "<html><head><template><br></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><input type=hidden></template><frameset><frame src=a>", "<html><head><template><input type=\"hidden\"></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<svg>x</svg><frameset><frame src=a>", "<html><head></head><body><svg>x</svg></body></html>");
+        document!("<svg> </svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<svg><desc>x</desc></svg><frameset><frame src=a>", "<html><head></head><body><svg><desc>x</desc></svg></body></html>");
+        document!("<math><mi>x</mi></math><frameset><frame src=a>", "<html><head></head><body><math><mi>x</mi></math></body></html>");
+        document!("<svg><foreignObject><br></foreignObject></svg><frameset><frame src=a>", "<html><head></head><body><svg><foreignObject><br></foreignObject></svg></body></html>");
+        document!("<svg><foreignObject><div></div></foreignObject></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<svg><image></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<svg><foreignObject><img></foreignObject></svg><frameset><frame src=a>", "<html><head></head><body><svg><foreignObject><img></foreignObject></svg></body></html>");
+        document!("<svg><desc><input type=hidden></desc></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<svg><desc><p>x</p></desc></svg><frameset><frame src=a>", "<html><head></head><body><svg><desc><p>x</p></desc></svg></body></html>");
+        document!("<math><mtext><input type=hidden></mtext></math><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><!--c--></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><template><br></template></div><frameset><frame src=a>", "<html><head></head><body><div><template><br></template></div></body></html>");
+        document!("<input type=hidden><div></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<body onload=x><frameset><frame src=a>", "<html><head></head><body onload=\"x\"></body></html>");
+        document!("<html onload=x><div></div><frameset><frame src=a>", "<html onload=\"x\"><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<input TYPE=HIDDEN><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<input type=\" hidden \"><frameset><frame src=a>", "<html><head></head><body><input type=\" hidden \"></body></html>");
+        document!("<input type=hidden type=text><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<input type=text type=hidden><frameset><frame src=a>", "<html><head></head><body><input type=\"text\"></body></html>");
+        document!("<input type=Hidden><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<input type = hidden ><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<input value=hidden><frameset><frame src=a>", "<html><head></head><body><input value=\"hidden\"></body></html>");
+        document!("<input type=\"\"><frameset><frame src=a>", "<html><head></head><body><input type=\"\"></body></html>");
+        document!("<keygen/><frameset><frame src=a>", "<html><head></head><body><keygen></body></html>");
+        document!("<wbr/><frameset><frame src=a>", "<html><head></head><body><wbr></body></html>");
+        document!("<iframe src=a></iframe><frameset><frame src=a>", "<html><head></head><body><iframe src=\"a\"></iframe></body></html>");
+        document!("<noscript><br></noscript><frameset><frame src=a>", "<html><head><noscript><br></noscript></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><input type=hidden><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<a href=x><div></div></a><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<form><input type=hidden></form><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><spacer></spacer><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><custom-el><br></custom-el><frameset><frame src=a>", "<html><head></head><body><custom-el><br></custom-el></body></html>");
+        document!("<head></head><select><input type=hidden></select><frameset><frame src=a>", "<html><head></head><body><select></select><input type=\"hidden\"></body></html>");
+        document!("<head></head><table><input type=hidden></table><frameset><frame src=a>", "<html><head></head><body><table><input type=\"hidden\"></table></body></html>");
+        document!("<head></head><colgroup><input type=hidden></colgroup><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><li><div></div></li><frameset><frame src=a>", "<html><head></head><body><li><div></div></li></body></html>");
+        document!("<head></head><dl><dt></dt><dd></dd></dl><frameset><frame src=a>", "<html><head></head><body><dl><dt></dt><dd></dd></dl></body></html>");
+        document!("<head></head><menu><li></li></menu><frameset><frame src=a>", "<html><head></head><body><menu><li></li></menu></body></html>");
+        document!("<head></head><textarea></textarea><input type=hidden><frameset><frame src=a>", "<html><head></head><body><textarea></textarea><input type=\"hidden\"></body></html>");
+        document!("<head></head><div><textarea></textarea></div><frameset><frame src=a>", "<html><head></head><body><div><textarea></textarea></div></body></html>");
+        document!("<head></head><div><li></li></div><frameset><frame src=a>", "<html><head></head><body><div><li></li></div></body></html>");
+        document!("<head></head><div><hr></hr></div><frameset><frame src=a>", "<html><head></head><body><div><hr></div></body></html>");
+        document!("<head></head><div><wbr></div><frameset><frame src=a>", "<html><head></head><body><div><wbr></div></body></html>");
+        document!("<head></head><div><area></div><frameset><frame src=a>", "<html><head></head><body><div><area></div></body></html>");
+        document!("<head></head><div><embed></div><frameset><frame src=a>", "<html><head></head><body><div><embed></div></body></html>");
+        document!("<head></head><div><marquee></marquee></div><frameset><frame src=a>", "<html><head></head><body><div><marquee></marquee></div></body></html>");
+        document!("<head></head><div><object></object></div><frameset><frame src=a>", "<html><head></head><body><div><object></object></div></body></html>");
+        document!("<head></head><div><applet></applet></div><frameset><frame src=a>", "<html><head></head><body><div><applet></applet></div></body></html>");
+        document!("<head></head><div><button></button></div><frameset><frame src=a>", "<html><head></head><body><div><button></button></div></body></html>");
+        document!("<head></head><div><pre></pre></div><frameset><frame src=a>", "<html><head></head><body><div><pre></pre></div></body></html>");
+        document!("<head></head><div><listing></listing></div><frameset><frame src=a>", "<html><head></head><body><div><listing></listing></div></body></html>");
+        document!("<head></head><div><xmp></xmp></div><frameset><frame src=a>", "<html><head></head><body><div><xmp></xmp></div></body></html>");
+        document!("<head></head><div><iframe></iframe></div><frameset><frame src=a>", "<html><head></head><body><div><iframe></iframe></div></body></html>");
+        document!("<head></head><div><select></select></div><frameset><frame src=a>", "<html><head></head><body><div><select></select></div></body></html>");
+        document!("<head></head><div><table></table></div><frameset><frame src=a>", "<html><head></head><body><div><table></table></div></body></html>");
+        document!("<head></head><div><img></div><frameset><frame src=a>", "<html><head></head><body><div><img></div></body></html>");
+        document!("<head></head><div><keygen></div><frameset><frame src=a>", "<html><head></head><body><div><keygen></div></body></html>");
+        document!("<head></head><div><input></div><frameset><frame src=a>", "<html><head></head><body><div><input></div></body></html>");
+        document!("<head></head><div><input type=HIDDEN></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div><svg><br></svg></div><frameset><frame src=a>", "<html><head></head><body><div><svg></svg><br></div></body></html>");
+        document!("<head></head><div><svg><rect/></svg></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div><math><mo>x</mo></math></div><frameset><frame src=a>", "<html><head></head><body><div><math><mo>x</mo></math></div></body></html>");
+        document!("<frameset><frame src=a><input type=hidden><frame src=b>", "<html><head></head><frameset><frame src=\"a\"><frame src=\"b\"></frameset></html>");
+        document!("<frameset><frame src=a><div></div><frame src=b>", "<html><head></head><frameset><frame src=\"a\"><frame src=\"b\"></frameset></html>");
+        document!("<frameset><frame src=a><br><frame src=b>", "<html><head></head><frameset><frame src=\"a\"><frame src=\"b\"></frameset></html>");
+        document!("<head></head><div></div><frameset><frame src=a></frameset><frameset><frame src=b>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div></div><frameset><frame src=a></frameset><p>x", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div></div><frameset></frameset><noframes>a</noframes>", "<html><head></head><frameset></frameset><noframes>a</noframes></html>");
+        document!("<head></head><div></div></frameset>", "<html><head></head><body><div></div></body></html>");
+        document!("<head></head><div></div><frameset>", "<html><head></head><frameset></frameset></html>");
+        document!("<template><br></template><div></div><frameset><frame src=a>", "<html><head><template><br></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template>x</template><div></div><frameset><frame src=a>", "<html><head><template>x</template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template> </template><div></div><frameset><frame src=a>", "<html><head><template> </template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><p>x</p></template><div></div><frameset><frame src=a>", "<html><head><template><p>x</p></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><input type=hidden></template><div></div><frameset><frame src=a>", "<html><head><template><input type=\"hidden\"></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><table></table></template><div></div><frameset><frame src=a>", "<html><head><template><table></table></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><frameset><frame src=a></template><frameset><frame src=b>", "<html><head><template></template></head><frameset><frame src=\"b\"></frameset></html>");
+        document!("<template><frameset><frame src=a></template><p>x", "<html><head><template></template></head><body><p>x</p></body></html>");
+        document!("<template><div></div><frameset><frame src=a></template>x", "<html><head><template><div></div></template></head><body>x</body></html>");
+        document!("<div><template><div></div></template></div><frameset><frame src=a>", "<html><head></head><body><div><template><div></div></template></div></body></html>");
+        document!("<div><template> </template></div><frameset><frame src=a>", "<html><head></head><body><div><template> </template></div></body></html>");
+        document!("<div><template><!--c--></template></div><frameset><frame src=a>", "<html><head></head><body><div><template><!--c--></template></div></body></html>");
+        document!("<div><template><input type=hidden></template></div><frameset><frame src=a>", "<html><head></head><body><div><template><input type=\"hidden\"></template></div></body></html>");
+        document!("<div><template><svg><rect/></svg></template></div><frameset><frame src=a>", "<html><head></head><body><div><template><svg><rect></rect></svg></template></div></body></html>");
+        document!("<div><template><li></li></template></div><frameset><frame src=a>", "<html><head></head><body><div><template><li></li></template></div></body></html>");
+        document!("<head><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><script>/*x*/</script><div></div><frameset><frame src=a>", "<html><head><script>/*x*/</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<script>document.write(\"<div></div>\")</script><frameset><frame src=a>", "<html><head><script>document.write(\"<div></div>\")</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<svg><br></svg><frameset><frame src=a>", "<html><head></head><body><svg></svg><br></body></html>");
+        document!("<head></head><button></button><frameset><frame src=a>", "<html><head></head><body><button></button></body></html>");
+        document!("<head></head><button><input type=hidden></button><frameset><frame src=a>", "<html><head></head><body><button><input type=\"hidden\"></button></body></html>");
+        document!("<head></head><table><input type=hidden></table><frameset><frame src=a>", "<html><head></head><body><table><input type=\"hidden\"></table></body></html>");
+        document!("<frameset><frame src=a></frameset><div></div><frameset><frame src=b>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<frameset><frame src=a></frameset><noframes>a</noframes><frameset><frame src=b>", "<html><head></head><frameset><frame src=\"a\"></frameset><noframes>a</noframes></html>");
+        document!("<div></div><frameset><frame src=a></frameset><p>x", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><frameset><frame src=a></frameset></frameset><p>x", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><frameset><frame src=a></frameset><input type=hidden><frameset><frame src=b>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><frameset></frameset><div></div><frameset><frame src=a>", "<html><head></head><frameset></frameset></html>");
+        document!("<p></p><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<p></p><frameset>", "<html><head></head><frameset></frameset></html>");
+        document!("<a></a><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<form></form><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><li></li><frameset><frame src=a>", "<html><head></head><body><li></li></body></html>");
+        document!("<head></head><dl><dd></dd></dl><frameset><frame src=a>", "<html><head></head><body><dl><dd></dd></dl></body></html>");
+        document!("<head></head><dl><dt></dt></dl><frameset><frame src=a>", "<html><head></head><body><dl><dt></dt></dl></body></html>");
+        document!("<head></head><optgroup></optgroup><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><option></option><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><td></td><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><caption></caption><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><col><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><frame><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><head></head><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><html></html><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><frameset></html><frameset><frame src=a>", "<html><head></head><frameset><frameset><frame src=\"a\"></frameset></frameset></html>");
+        document!("<div></div><base href=a><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><base href=a></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><base href=a><frameset><frame src=a>", "<html><head><base href=\"a\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<base href=a><frameset><frame src=a>", "<html><head><base href=\"a\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><basefont><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><basefont></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><basefont><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<basefont><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><bgsound><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><bgsound></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><bgsound><frameset><frame src=a>", "<html><head><bgsound></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<bgsound><frameset><frame src=a>", "<html><head><bgsound></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><link><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><link></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><link><frameset><frame src=a>", "<html><head><link></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<link><frameset><frame src=a>", "<html><head><link></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><meta charset=x><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><meta charset=x></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><meta charset=x><frameset><frame src=a>", "<html><head><meta charset=\"x\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<meta charset=x><frameset><frame src=a>", "<html><head><meta charset=\"x\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><noframes>a</noframes><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><noframes>a</noframes></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><noframes>a</noframes><frameset><frame src=a>", "<html><head><noframes>a</noframes></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noframes>a</noframes><frameset><frame src=a>", "<html><head><noframes>a</noframes></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><script>/*a*/</script><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><script>/*a*/</script></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><script>/*a*/</script><frameset><frame src=a>", "<html><head><script>/*a*/</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<script>/*a*/</script><frameset><frame src=a>", "<html><head><script>/*a*/</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><style>/*a*/</style><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><style>/*a*/</style></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><style>/*a*/</style><frameset><frame src=a>", "<html><head><style>/*a*/</style></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<style>/*a*/</style><frameset><frame src=a>", "<html><head><style>/*a*/</style></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><template>a</template><frameset><frame src=a>", "<html><head></head><body><div></div><template>a</template></body></html>");
+        document!("<div><template>a</template></div><frameset><frame src=a>", "<html><head></head><body><div><template>a</template></div></body></html>");
+        document!("<head></head><template>a</template><frameset><frame src=a>", "<html><head><template>a</template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template>a</template><frameset><frame src=a>", "<html><head><template>a</template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><title>t</title><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><title>t</title></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><title>t</title><frameset><frame src=a>", "<html><head><title>t</title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<title>t</title><frameset><frame src=a>", "<html><head><title>t</title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><template></template></div><frameset><frame src=a>", "<html><head></head><body><div><template></template></div></body></html>");
+        document!("<span><template></template></span><frameset><frame src=a>", "<html><head></head><body><span><template></template></span></body></html>");
+        document!("<template></template><div></div><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div></div><template></template><frameset><frame src=a>", "<html><head></head><body><div></div><template></template></body></html>");
+        document!("<div></div><template></template><div></div><frameset><frame src=a>", "<html><head></head><body><div></div><template></template><div></div></body></html>");
+        document!("<div><template></template>x</div><frameset><frame src=a>", "<html><head></head><body><div><template></template>x</div></body></html>");
+        document!("<template></template><template></template><frameset><frame src=a>", "<html><head><template></template><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div><template></template></div><frameset><frame src=a>", "<html><head></head><body><div><template></template></div></body></html>");
+        document!("<svg><template></template></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<svg><desc><template></template></desc></svg><frameset><frame src=a>", "<html><head></head><body><svg><desc><template></template></desc></svg></body></html>");
+        document!("<div><template><template></template></template></div><frameset><frame src=a>", "<html><head></head><body><div><template><template></template></template></div></body></html>");
+        document!("<div><template></template", "<html><head></head><body><div><template></template></div></body></html>");
+        document!("<div><template></template></div><frameset><frame src=a></frameset><p>x", "<html><head></head><body><div><template></template></div><p>x</p></body></html>");
+        document!("<div><template></template></div><input type=hidden><frameset><frame src=a>", "<html><head></head><body><div><template></template></div><input type=\"hidden\"></body></html>");
+        document!("<div><template></template></div><body onload=x><frameset><frame src=a>", "<html><head></head><body onload=\"x\"><div><template></template></div></body></html>");
+        document!("<div><template></template></div></body><frameset><frame src=a>", "<html><head></head><body><div><template></template></div></body></html>");
+        document!("<table><template></template></table><frameset><frame src=a>", "<html><head></head><body><table><template></template></table></body></html>");
+        document!("<table><tr><td><template></template></td></tr></table><frameset><frame src=a>", "<html><head></head><body><table><tbody><tr><td><template></template></td></tr></tbody></table></body></html>");
+        document!("<select><template></template></select><frameset><frame src=a>", "<html><head></head><body><select><template></template></select></body></html>");
+        document!("<button><template></template></button><frameset><frame src=a>", "<html><head></head><body><button><template></template></button></body></html>");
+        document!("<p><template></template>", "<html><head></head><body><p><template></template></p></body></html>");
+        document!("<p><template></template><frameset><frame src=a>", "<html><head></head><body><p><template></template></p></body></html>");
+        document!("<ul><template></template></ul><frameset><frame src=a>", "<html><head></head><body><ul><template></template></ul></body></html>");
+        document!("<head><template></template></head><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><template></template><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><script>/*a*/</script></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><script></script></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><script type=template></script></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><title></title></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><style></style></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><link></link></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><meta></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><basefont></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><bgsound></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><base></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><noframes></noframes></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noscript></noscript><frameset><frame src=a>", "<html><head><noscript></noscript></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noscript></noscript><template></template><frameset><frame src=a>", "<html><head><noscript></noscript><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noscript></noscript><div></div><frameset><frame src=a>", "<html><head><noscript></noscript></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noscript></noscript><frameset><textarea>a<b>c</textarea>", "<html><head><noscript></noscript></head><frameset></frameset></html>");
+        document!("<noscript></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><noscript></noscript><template></template></head><frameset></frameset></html>");
+        document!("<noscript></noscript> <frameset><frame src=a>", "<html><head><noscript></noscript> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noscript>x</noscript><frameset><frame src=a>", "<html><head><noscript>x</noscript></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noscript>x</noscript><template></template><frameset><frame src=a>", "<html><head><noscript>x</noscript><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noscript>x</noscript><div></div><frameset><frame src=a>", "<html><head><noscript>x</noscript></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noscript>x</noscript><frameset><textarea>a<b>c</textarea>", "<html><head><noscript>x</noscript></head><frameset></frameset></html>");
+        document!("<noscript>x</noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><noscript>x</noscript><template></template></head><frameset></frameset></html>");
+        document!("<noscript>x</noscript> <frameset><frame src=a>", "<html><head><noscript>x</noscript> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<title>t</title><frameset><frame src=a>", "<html><head><title>t</title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<title>t</title><template></template><frameset><frame src=a>", "<html><head><title>t</title><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<title>t</title><div></div><frameset><frame src=a>", "<html><head><title>t</title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<title>t</title><frameset><textarea>a<b>c</textarea>", "<html><head><title>t</title></head><frameset></frameset></html>");
+        document!("<title>t</title><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><title>t</title><template></template></head><frameset></frameset></html>");
+        document!("<title>t</title> <frameset><frame src=a>", "<html><head><title>t</title> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<style></style><frameset><frame src=a>", "<html><head><style></style></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<style></style><template></template><frameset><frame src=a>", "<html><head><style></style><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<style></style><div></div><frameset><frame src=a>", "<html><head><style></style></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<style></style><frameset><textarea>a<b>c</textarea>", "<html><head><style></style></head><frameset></frameset></html>");
+        document!("<style></style><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><style></style><template></template></head><frameset></frameset></html>");
+        document!("<style></style> <frameset><frame src=a>", "<html><head><style></style> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<script>/*a*/</script><frameset><frame src=a>", "<html><head><script>/*a*/</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<script>/*a*/</script><template></template><frameset><frame src=a>", "<html><head><script>/*a*/</script><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<script>/*a*/</script><div></div><frameset><frame src=a>", "<html><head><script>/*a*/</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<script>/*a*/</script><frameset><textarea>a<b>c</textarea>", "<html><head><script>/*a*/</script></head><frameset></frameset></html>");
+        document!("<script>/*a*/</script><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><script>/*a*/</script><template></template></head><frameset></frameset></html>");
+        document!("<script>/*a*/</script> <frameset><frame src=a>", "<html><head><script>/*a*/</script> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template></template><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template></template><template></template><frameset><frame src=a>", "<html><head><template></template><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template></template><div></div><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template></template><frameset><textarea>a<b>c</textarea>", "<html><head><template></template></head><frameset></frameset></html>");
+        document!("<template></template><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><template></template><template></template></head><frameset></frameset></html>");
+        document!("<template></template> <frameset><frame src=a>", "<html><head><template></template> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noframes>a</noframes><frameset><frame src=a>", "<html><head><noframes>a</noframes></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noframes>a</noframes><template></template><frameset><frame src=a>", "<html><head><noframes>a</noframes><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noframes>a</noframes><div></div><frameset><frame src=a>", "<html><head><noframes>a</noframes></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<noframes>a</noframes><frameset><textarea>a<b>c</textarea>", "<html><head><noframes>a</noframes></head><frameset></frameset></html>");
+        document!("<noframes>a</noframes><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><noframes>a</noframes><template></template></head><frameset></frameset></html>");
+        document!("<noframes>a</noframes> <frameset><frame src=a>", "<html><head><noframes>a</noframes> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<link><frameset><frame src=a>", "<html><head><link></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<link><template></template><frameset><frame src=a>", "<html><head><link><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<link><div></div><frameset><frame src=a>", "<html><head><link></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<link><frameset><textarea>a<b>c</textarea>", "<html><head><link></head><frameset></frameset></html>");
+        document!("<link><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><link><template></template></head><frameset></frameset></html>");
+        document!("<link> <frameset><frame src=a>", "<html><head><link> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<meta charset=x><frameset><frame src=a>", "<html><head><meta charset=\"x\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<meta charset=x><template></template><frameset><frame src=a>", "<html><head><meta charset=\"x\"><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<meta charset=x><div></div><frameset><frame src=a>", "<html><head><meta charset=\"x\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<meta charset=x><frameset><textarea>a<b>c</textarea>", "<html><head><meta charset=\"x\"></head><frameset></frameset></html>");
+        document!("<meta charset=x><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><meta charset=\"x\"><template></template></head><frameset></frameset></html>");
+        document!("<meta charset=x> <frameset><frame src=a>", "<html><head><meta charset=\"x\"> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<base href=a><frameset><frame src=a>", "<html><head><base href=\"a\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<base href=a><template></template><frameset><frame src=a>", "<html><head><base href=\"a\"><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<base href=a><div></div><frameset><frame src=a>", "<html><head><base href=\"a\"></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<base href=a><frameset><textarea>a<b>c</textarea>", "<html><head><base href=\"a\"></head><frameset></frameset></html>");
+        document!("<base href=a><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><base href=\"a\"><template></template></head><frameset></frameset></html>");
+        document!("<base href=a> <frameset><frame src=a>", "<html><head><base href=\"a\"> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<basefont><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<basefont><template></template><frameset><frame src=a>", "<html><head><basefont><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<basefont><div></div><frameset><frame src=a>", "<html><head><basefont></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<basefont><frameset><textarea>a<b>c</textarea>", "<html><head><basefont></head><frameset></frameset></html>");
+        document!("<basefont><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><basefont><template></template></head><frameset></frameset></html>");
+        document!("<basefont> <frameset><frame src=a>", "<html><head><basefont> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<bgsound><frameset><frame src=a>", "<html><head><bgsound></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<bgsound><template></template><frameset><frame src=a>", "<html><head><bgsound><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<bgsound><div></div><frameset><frame src=a>", "<html><head><bgsound></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<bgsound><frameset><textarea>a<b>c</textarea>", "<html><head><bgsound></head><frameset></frameset></html>");
+        document!("<bgsound><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><bgsound><template></template></head><frameset></frameset></html>");
+        document!("<bgsound> <frameset><frame src=a>", "<html><head><bgsound> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<html><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<html><template></template><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<html><div></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<html><frameset><textarea>a<b>c</textarea>", "<html><head></head><frameset></frameset></html>");
+        document!("<html><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><template></template></head><frameset></frameset></html>");
+        document!("<html> <frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><template></template><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><div></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head><frameset><textarea>a<b>c</textarea>", "<html><head></head><frameset></frameset></html>");
+        document!("<head><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><template></template></head><frameset></frameset></html>");
+        document!("<head> <frameset><frame src=a>", "<html><head> </head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head> <frameset><frame src=a>", "<html><head></head> <frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head>\n	<frameset><frame src=a>", "<html><head></head>\n	<frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><!--c--><frameset><frame src=a>", "<html><head></head><!--c--><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><!doctype html><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><p></p><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><ul><li></li></ul><frameset><frame src=a>", "<html><head></head><body><ul><li></li></ul></body></html>");
+        document!("<head></head><form></form><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><template></template><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><script>1</script><frameset><frame src=a>", "<html><head><script>1</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><style></style><frameset><frame src=a>", "<html><head><style></style></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><title>t</title><frameset><frame src=a>", "<html><head><title>t</title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><noframes>a</noframes><frameset><frame src=a>", "<html><head><noframes>a</noframes></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><noscript></noscript><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><input type=hidden><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><input type=\"HIDDEN\"><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><input type=hidden value=x><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<p></p><div></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<p><span></span></p><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div><b><i></i></b></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<ul><li></li></ul><frameset><frame src=a>", "<html><head></head><body><ul><li></li></ul></body></html>");
+        document!("<head></head><div>&nbsp;</div><frameset><frame src=a>", "<html><head></head><body><div>&nbsp;</div></body></html>");
+        document!("<head></head><div>&#32;</div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div>&#9;</div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div>&#13;</div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div>\n</div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div></div> <frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div><input type=hidden></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div><br></div><frameset><frame src=a>", "<html><head></head><body><div><br></div></body></html>");
+        document!("<head></head><div><p></p></div><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div><hr></div><frameset><frame src=a>", "<html><head></head><body><div><hr></div></body></html>");
+        document!("<head></head><textarea></textarea><frameset><frame src=a>", "<html><head></head><body><textarea></textarea></body></html>");
+        document!("<head></head><textarea> </textarea><frameset><frame src=a>", "<html><head></head><body><textarea> </textarea></body></html>");
+        document!("<head></head><pre></pre><frameset><frame src=a>", "<html><head></head><body><pre></pre></body></html>");
+        document!("<head></head><pre> </pre><frameset><frame src=a>", "<html><head></head><body><pre> </pre></body></html>");
+        document!("<head></head><listing></listing><frameset><frame src=a>", "<html><head></head><body><listing></listing></body></html>");
+        document!("<head></head><button></button><frameset><frame src=a>", "<html><head></head><body><button></button></body></html>");
+        document!("<head></head><table></table><frameset><frame src=a>", "<html><head></head><body><table></table></body></html>");
+        document!("<head></head><table><tr><td></td></tr></table><frameset><frame src=a>", "<html><head></head><body><table><tbody><tr><td></td></tr></tbody></table></body></html>");
+        document!("<head></head><xmp></xmp><frameset><frame src=a>", "<html><head></head><body><xmp></xmp></body></html>");
+        document!("<head></head><iframe></iframe><frameset><frame src=a>", "<html><head></head><body><iframe></iframe></body></html>");
+        document!("<head></head><select></select><frameset><frame src=a>", "<html><head></head><body><select></select></body></html>");
+        document!("<head></head><svg></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><svg><desc></desc></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><math></math><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><image src=a><frameset><frame src=a>", "<html><head></head><body><img src=\"a\"></body></html>");
+        document!("<head></head><object></object><frameset><frame src=a>", "<html><head></head><body><object></object></body></html>");
+        document!("<head></head><applet></applet><frameset><frame src=a>", "<html><head></head><body><applet></applet></body></html>");
+        document!("<head></head><marquee></marquee><frameset><frame src=a>", "<html><head></head><body><marquee></marquee></body></html>");
+        document!("<head></head><fieldset></fieldset><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><isindex><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><spacer><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><plaintext><frameset><frame src=a>", "<html><head></head><body><plaintext><frameset><frame src=a></plaintext></body></html>");
+        document!("<head></head><keygen><frameset><frame src=a>", "<html><head></head><body><keygen></body></html>");
+        document!("<head></head><a></a><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div></div></body><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div></div></html><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><div></div><html><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><body></body><frameset><frame src=a>", "<html><head></head><body></body></html>");
+        document!("<head></head><div></div><head><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><template><div></div></template><frameset><frame src=a>", "<html><head><template><div></div></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><script>/* */</script><frameset><frame src=a>", "<html><head><script>/* */</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><style> </style><frameset><frame src=a>", "<html><head><style> </style></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><title> </title><frameset><frame src=a>", "<html><head><title> </title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><textarea></textarea>x<frameset><frame src=a>", "<html><head></head><body><textarea></textarea>x</body></html>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn codex14_attribute_names_follow_chrome_159() {
+        // Chrome 159 (codex14f_159.py): attribute names are ASCII-lowercased
+        // and a repeated name keeps its first occurrence, in a document, in a
+        // fragment, in a template and in a DOMParser document. SVG attributes
+        // take their mixed-case names (`viewBox`), MathML `definitionurl` is
+        // `definitionURL`, and letters outside ASCII keep their case.
+        let mut failures = Vec::new();
+        fn child_element(doc: &Document, parent: NodeId, tag: &str) -> Option<NodeId> {
+            doc.children(parent).into_iter().find(|&id| {
+                doc.as_element(id)
+                    .is_some_and(|el| el.namespace == Namespace::Html && el.tag_name == tag)
+            })
+        }
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                // `innerHTML` of a `createElement(ctx)` element: even an `svg`
+                // context lies in the HTML namespace here.
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! inert_document {
+            ($markup:expr, $html:expr, $body:expr) => {{
+                let mut doc = Document::new();
+                let d = crate::parser::parse_inert_subdocument(&mut doc, $markup);
+                let html = child_element(&doc, d, "html").expect("html");
+                let actual = doc.outer_html(html);
+                if actual != $html {
+                    failures.push(format!(
+                        "{} (DOMParser document)\n  got: {}\n   vs: {}", $markup, actual, $html
+                    ));
+                }
+                // `document.body` is the `frameset` when there is no `body`.
+                let body = child_element(&doc, html, "body")
+                    .or_else(|| child_element(&doc, html, "frameset"))
+                    .map(|body| doc.outer_html(body));
+                if body.as_deref() != $body {
+                    failures.push(format!(
+                        "{} (DOMParser body)\n  got: {:?}\n   vs: {:?}", $markup, body, $body
+                    ));
+                }
+            }};
+        }
+        macro_rules! inner_html_of {
+            ($markup:expr, $expected:expr) => {{
+                let mut doc = Document::new();
+                let template = doc.create_element("template", Namespace::Html, Vec::new());
+                doc.set_inner_html(template, $markup);
+                let actual = doc.inner_html(template);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} [innerHTML of a template]\n  got: {}\n   vs: {}", $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        document!("<div A=1 a=2>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div a=1 A=2>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div A=1 A=2>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div a=1 a=2 b=3>", "<html><head></head><body><div a=\"1\" b=\"3\"></div></body></html>");
+        document!("<div A=1 a=2 a=3>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div a=\"1\" a>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div a b a>", "<html><head></head><body><div a=\"\" b=\"\"></div></body></html>");
+        document!("<div a=1 b=2 a=3 b=4 c=5>", "<html><head></head><body><div a=\"1\" b=\"2\" c=\"5\"></div></body></html>");
+        document!("<div A=1 B=2 C=3>", "<html><head></head><body><div a=\"1\" b=\"2\" c=\"3\"></div></body></html>");
+        document!("<div DATA-X=1 Data-Y=\"2\">", "<html><head></head><body><div data-x=\"1\" data-y=\"2\"></div></body></html>");
+        document!("<div onclick=\"A\" ONCLICK=\"B\">", "<html><head></head><body><div onclick=\"A\"></div></body></html>");
+        document!("<div class=\"a\" CLASS=\"b\">", "<html><head></head><body><div class=\"a\"></div></body></html>");
+        document!("<input type=text TYPE=hidden>", "<html><head></head><body><input type=\"text\"></body></html>");
+        document!("<input TYPE=HIDDEN>", "<html><head></head><body><input type=\"HIDDEN\"></body></html>");
+        document!("<img src=a SRC=b alt=c ALT=d>", "<html><head></head><body><img src=\"a\" alt=\"c\"></body></html>");
+        document!("<div a=1 a=2><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<div A=1><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<body A=1 a=2 onload=x ONLOAD=y>", "<html><head></head><body a=\"1\" onload=\"x\"></body></html>");
+        document!("<html LANG=en lang=ru><body x=1>", "<html lang=\"en\"><head></head><body x=\"1\"></body></html>");
+        document!("<div A=1 a=2/><span>", "<html><head></head><body><div a=\"1\"><span></span></div></body></html>");
+        document!("<div a=1 a =2>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div a=1\n A=2>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div a = 1 A = 2>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div a=1/>", "<html><head></head><body><div a=\"1/\"></div></body></html>");
+        document!("<div A=1/>", "<html><head></head><body><div a=\"1/\"></div></body></html>");
+        document!("<div/ A=1 a=2>", "<html><head></head><body><div a=\"1\"></div></body></html>");
+        document!("<div a=1<!----> a=2>", "<html><head></head><body><div a=\"1&lt;!----\"> a=2&gt;</div></body></html>");
+        document!("<div a = 1 = 2 a = 3>", "<html><head></head><body><div a=\"1\" ==\"\" 2=\"\"></div></body></html>");
+        document!("<div a=b=c a=d>", "<html><head></head><body><div a=\"b=c\"></div></body></html>");
+        document!("<div é=1 É=2>", "<html><head></head><body><div é=\"1\" É=\"2\"></div></body></html>");
+        document!("<div а=1 А=2>", "<html><head></head><body><div а=\"1\" А=\"2\"></div></body></html>");
+        in_context!("<div A=1 a=2>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div A=1 a=2>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div A=1 a=2>", "<div a=\"1\"></div>");
+        in_context!("<div a=1 A=2>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div a=1 A=2>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div a=1 A=2>", "<div a=\"1\"></div>");
+        in_context!("<div A=1 A=2>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div A=1 A=2>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div A=1 A=2>", "<div a=\"1\"></div>");
+        in_context!("<div a=1 a=2 b=3>", "div", "<div a=\"1\" b=\"3\"></div>");
+        inert_document!("<div a=1 a=2 b=3>", "<html><head></head><body><div a=\"1\" b=\"3\"></div></body></html>", Some("<body><div a=\"1\" b=\"3\"></div></body>"));
+        inner_html_of!("<div a=1 a=2 b=3>", "<div a=\"1\" b=\"3\"></div>");
+        in_context!("<div A=1 a=2 a=3>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div A=1 a=2 a=3>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div A=1 a=2 a=3>", "<div a=\"1\"></div>");
+        in_context!("<div a=\"1\" a>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div a=\"1\" a>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div a=\"1\" a>", "<div a=\"1\"></div>");
+        in_context!("<div a b a>", "div", "<div a=\"\" b=\"\"></div>");
+        inert_document!("<div a b a>", "<html><head></head><body><div a=\"\" b=\"\"></div></body></html>", Some("<body><div a=\"\" b=\"\"></div></body>"));
+        inner_html_of!("<div a b a>", "<div a=\"\" b=\"\"></div>");
+        in_context!("<div a=1 b=2 a=3 b=4 c=5>", "div", "<div a=\"1\" b=\"2\" c=\"5\"></div>");
+        inert_document!("<div a=1 b=2 a=3 b=4 c=5>", "<html><head></head><body><div a=\"1\" b=\"2\" c=\"5\"></div></body></html>", Some("<body><div a=\"1\" b=\"2\" c=\"5\"></div></body>"));
+        inner_html_of!("<div a=1 b=2 a=3 b=4 c=5>", "<div a=\"1\" b=\"2\" c=\"5\"></div>");
+        in_context!("<div A=1 B=2 C=3>", "div", "<div a=\"1\" b=\"2\" c=\"3\"></div>");
+        inert_document!("<div A=1 B=2 C=3>", "<html><head></head><body><div a=\"1\" b=\"2\" c=\"3\"></div></body></html>", Some("<body><div a=\"1\" b=\"2\" c=\"3\"></div></body>"));
+        inner_html_of!("<div A=1 B=2 C=3>", "<div a=\"1\" b=\"2\" c=\"3\"></div>");
+        in_context!("<div DATA-X=1 Data-Y=\"2\">", "div", "<div data-x=\"1\" data-y=\"2\"></div>");
+        inert_document!("<div DATA-X=1 Data-Y=\"2\">", "<html><head></head><body><div data-x=\"1\" data-y=\"2\"></div></body></html>", Some("<body><div data-x=\"1\" data-y=\"2\"></div></body>"));
+        inner_html_of!("<div DATA-X=1 Data-Y=\"2\">", "<div data-x=\"1\" data-y=\"2\"></div>");
+        in_context!("<div onclick=\"A\" ONCLICK=\"B\">", "div", "<div onclick=\"A\"></div>");
+        inert_document!("<div onclick=\"A\" ONCLICK=\"B\">", "<html><head></head><body><div onclick=\"A\"></div></body></html>", Some("<body><div onclick=\"A\"></div></body>"));
+        inner_html_of!("<div onclick=\"A\" ONCLICK=\"B\">", "<div onclick=\"A\"></div>");
+        in_context!("<div class=\"a\" CLASS=\"b\">", "div", "<div class=\"a\"></div>");
+        inert_document!("<div class=\"a\" CLASS=\"b\">", "<html><head></head><body><div class=\"a\"></div></body></html>", Some("<body><div class=\"a\"></div></body>"));
+        inner_html_of!("<div class=\"a\" CLASS=\"b\">", "<div class=\"a\"></div>");
+        in_context!("<input type=text TYPE=hidden>", "div", "<input type=\"text\">");
+        inert_document!("<input type=text TYPE=hidden>", "<html><head></head><body><input type=\"text\"></body></html>", Some("<body><input type=\"text\"></body>"));
+        inner_html_of!("<input type=text TYPE=hidden>", "<input type=\"text\">");
+        in_context!("<input TYPE=HIDDEN>", "div", "<input type=\"HIDDEN\">");
+        inert_document!("<input TYPE=HIDDEN>", "<html><head></head><body><input type=\"HIDDEN\"></body></html>", Some("<body><input type=\"HIDDEN\"></body>"));
+        inner_html_of!("<input TYPE=HIDDEN>", "<input type=\"HIDDEN\">");
+        in_context!("<img src=a SRC=b alt=c ALT=d>", "div", "<img src=\"a\" alt=\"c\">");
+        inert_document!("<img src=a SRC=b alt=c ALT=d>", "<html><head></head><body><img src=\"a\" alt=\"c\"></body></html>", Some("<body><img src=\"a\" alt=\"c\"></body>"));
+        inner_html_of!("<img src=a SRC=b alt=c ALT=d>", "<img src=\"a\" alt=\"c\">");
+        in_context!("<div a=1 a=2><frameset><frame src=a>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div a=1 a=2><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>", Some("<frameset><frame src=\"a\"></frameset>"));
+        inner_html_of!("<div a=1 a=2><frameset><frame src=a>", "<div a=\"1\"></div>");
+        in_context!("<div A=1><frameset><frame src=a>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div A=1><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>", Some("<frameset><frame src=\"a\"></frameset>"));
+        inner_html_of!("<div A=1><frameset><frame src=a>", "<div a=\"1\"></div>");
+        in_context!("<body A=1 a=2 onload=x ONLOAD=y>", "div", "");
+        inert_document!("<body A=1 a=2 onload=x ONLOAD=y>", "<html><head></head><body a=\"1\" onload=\"x\"></body></html>", Some("<body a=\"1\" onload=\"x\"></body>"));
+        inner_html_of!("<body A=1 a=2 onload=x ONLOAD=y>", "");
+        in_context!("<html LANG=en lang=ru><body x=1>", "div", "");
+        inert_document!("<html LANG=en lang=ru><body x=1>", "<html lang=\"en\"><head></head><body x=\"1\"></body></html>", Some("<body x=\"1\"></body>"));
+        inner_html_of!("<html LANG=en lang=ru><body x=1>", "");
+        in_context!("<div A=1 a=2/><span>", "div", "<div a=\"1\"><span></span></div>");
+        inert_document!("<div A=1 a=2/><span>", "<html><head></head><body><div a=\"1\"><span></span></div></body></html>", Some("<body><div a=\"1\"><span></span></div></body>"));
+        inner_html_of!("<div A=1 a=2/><span>", "<div a=\"1\"><span></span></div>");
+        in_context!("<div a=1 a =2>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div a=1 a =2>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div a=1 a =2>", "<div a=\"1\"></div>");
+        in_context!("<div a=1\n A=2>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div a=1\n A=2>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div a=1\n A=2>", "<div a=\"1\"></div>");
+        in_context!("<div a = 1 A = 2>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div a = 1 A = 2>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div a = 1 A = 2>", "<div a=\"1\"></div>");
+        in_context!("<div a=1/>", "div", "<div a=\"1/\"></div>");
+        inert_document!("<div a=1/>", "<html><head></head><body><div a=\"1/\"></div></body></html>", Some("<body><div a=\"1/\"></div></body>"));
+        inner_html_of!("<div a=1/>", "<div a=\"1/\"></div>");
+        in_context!("<div A=1/>", "div", "<div a=\"1/\"></div>");
+        inert_document!("<div A=1/>", "<html><head></head><body><div a=\"1/\"></div></body></html>", Some("<body><div a=\"1/\"></div></body>"));
+        inner_html_of!("<div A=1/>", "<div a=\"1/\"></div>");
+        in_context!("<div/ A=1 a=2>", "div", "<div a=\"1\"></div>");
+        inert_document!("<div/ A=1 a=2>", "<html><head></head><body><div a=\"1\"></div></body></html>", Some("<body><div a=\"1\"></div></body>"));
+        inner_html_of!("<div/ A=1 a=2>", "<div a=\"1\"></div>");
+        in_context!("<div a=1<!----> a=2>", "div", "<div a=\"1&lt;!----\"> a=2&gt;</div>");
+        inert_document!("<div a=1<!----> a=2>", "<html><head></head><body><div a=\"1&lt;!----\"> a=2&gt;</div></body></html>", Some("<body><div a=\"1&lt;!----\"> a=2&gt;</div></body>"));
+        inner_html_of!("<div a=1<!----> a=2>", "<div a=\"1&lt;!----\"> a=2&gt;</div>");
+        in_context!("<div a = 1 = 2 a = 3>", "div", "<div a=\"1\" ==\"\" 2=\"\"></div>");
+        inert_document!("<div a = 1 = 2 a = 3>", "<html><head></head><body><div a=\"1\" ==\"\" 2=\"\"></div></body></html>", Some("<body><div a=\"1\" ==\"\" 2=\"\"></div></body>"));
+        inner_html_of!("<div a = 1 = 2 a = 3>", "<div a=\"1\" ==\"\" 2=\"\"></div>");
+        in_context!("<div a=b=c a=d>", "div", "<div a=\"b=c\"></div>");
+        inert_document!("<div a=b=c a=d>", "<html><head></head><body><div a=\"b=c\"></div></body></html>", Some("<body><div a=\"b=c\"></div></body>"));
+        inner_html_of!("<div a=b=c a=d>", "<div a=\"b=c\"></div>");
+        in_context!("<div é=1 É=2>", "div", "<div é=\"1\" É=\"2\"></div>");
+        inert_document!("<div é=1 É=2>", "<html><head></head><body><div é=\"1\" É=\"2\"></div></body></html>", Some("<body><div é=\"1\" É=\"2\"></div></body>"));
+        inner_html_of!("<div é=1 É=2>", "<div é=\"1\" É=\"2\"></div>");
+        in_context!("<div а=1 А=2>", "div", "<div а=\"1\" А=\"2\"></div>");
+        inert_document!("<div а=1 А=2>", "<html><head></head><body><div а=\"1\" А=\"2\"></div></body></html>", Some("<body><div а=\"1\" А=\"2\"></div></body>"));
+        inner_html_of!("<div а=1 А=2>", "<div а=\"1\" А=\"2\"></div>");
+        document!("<svg viewBox=\"0 0 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>");
+        document!("<svg viewbox=\"0 0 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>");
+        document!("<svg VIEWBOX=\"0 0 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>");
+        document!("<svg viewBox=\"0 0 1 1\" viewbox=\"1 1 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>");
+        document!("<svg viewbox=\"0 0 1 1\" viewBox=\"1 1 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>");
+        document!("<svg preserveAspectRatio=\"none\" PRESERVEASPECTRATIO=\"xMidYMid\"></svg>", "<html><head></head><body><svg preserveAspectRatio=\"none\"></svg></body></html>");
+        document!("<svg><text textLength=\"5\" TEXTLENGTH=\"6\" lengthAdjust=\"spacing\" LENGTHADJUST=\"spacingAndGlyphs\">x</text></svg>", "<html><head></head><body><svg><text textLength=\"5\" lengthAdjust=\"spacing\">x</text></svg></body></html>");
+        document!("<svg><foreignObject width=\"1\" HEIGHT=\"2\"><div A=1 a=2></div></foreignObject></svg>", "<html><head></head><body><svg><foreignObject width=\"1\" height=\"2\"><div a=\"1\"></div></foreignObject></svg></body></html>");
+        document!("<svg><foreignobject WIDTH=\"1\" height=\"2\"><div A=1 a=2></div></foreignobject></svg>", "<html><head></head><body><svg><foreignObject width=\"1\" height=\"2\"><div a=\"1\"></div></foreignObject></svg></body></html>");
+        document!("<svg><a xlink:href=\"#a\" XLINK:HREF=\"#b\"><text x=\"1\" X=\"2\">t</text></a></svg>", "<html><head></head><body><svg><a xlink:href=\"#a\"><text x=\"1\">t</text></a></svg></body></html>");
+        document!("<svg><a xlink:actuate=\"x\" xlink:show=\"y\" XLINK:TYPE=\"z\"></a></svg>", "<html><head></head><body><svg><a xlink:actuate=\"x\" xlink:show=\"y\" xlink:type=\"z\"></a></svg></body></html>");
+        document!("<svg><use href=\"#a\" HREF=\"#b\"></use></svg>", "<html><head></head><body><svg><use href=\"#a\"></use></svg></body></html>");
+        document!("<svg><image href=\"a\" HREF=\"b\"></image></svg>", "<html><head></head><body><svg><image href=\"a\"></image></svg></body></html>");
+        document!("<svg><desc><div A=1 a=2></div></desc><title><span B=1 b=2></span></title></svg>", "<html><head></head><body><svg><desc><div a=\"1\"></div></desc><title><span b=\"1\"></span></title></svg></body></html>");
+        document!("<svg><foreignObject><svg viewBox=\"0 0 1 1\"></svg></foreignObject></svg>", "<html><head></head><body><svg><foreignObject><svg viewBox=\"0 0 1 1\"></svg></foreignObject></svg></body></html>");
+        document!("<svg><template><div A=1 a=2></div><svg viewbox=\"0 0 1 1\"></svg></template></svg>", "<html><head></head><body><svg><template></template></svg><div a=\"1\"></div><svg viewBox=\"0 0 1 1\"></svg></body></html>");
+        document!("<svg><template viewBox=\"0 0 1 1\" viewbox=\"1 1 1 1\"></template></svg>", "<html><head></head><body><svg><template viewBox=\"0 0 1 1\"></template></svg></body></html>");
+        document!("<svg><style A=1 a=2>x</style><title B=1 b=2>t</title></svg>", "<html><head></head><body><svg><style a=\"1\">x</style><title b=\"1\">t</title></svg></body></html>");
+        document!("<svg><clipPath clipPathUnits=\"userSpaceOnUse\" CLIPPATHUNITS=\"objectBoundingBox\"></clipPath></svg>", "<html><head></head><body><svg><clipPath clipPathUnits=\"userSpaceOnUse\"></clipPath></svg></body></html>");
+        document!("<svg><feColorMatrix type=\"saturate\" TYPE=\"hueRotate\" values=\"1\"></feColorMatrix></svg>", "<html><head></head><body><svg><feColorMatrix type=\"saturate\" values=\"1\"></feColorMatrix></svg></body></html>");
+        document!("<svg><animate attributeName=\"x\" ATTRIBUTENAME=\"y\"></animate></svg>", "<html><head></head><body><svg><animate attributeName=\"x\"></animate></svg></body></html>");
+        document!("<svg><glyph unicode=\"a\" UNICODE=\"b\"></glyph></svg>", "<html><head></head><body><svg><glyph unicode=\"a\"></glyph></svg></body></html>");
+        document!("<svg><script type=\"text/javascript\" TYPE=\"x\">/*a*/</script></svg>", "<html><head></head><body><svg><script type=\"text/javascript\">/*a*/</script></svg></body></html>");
+        document!("<svg><g requiredExtensions=\"a\" REQUIREDEXTENSIONS=\"b\" requiredFeatures=\"c\" systemLanguage=\"d\"></g></svg>", "<html><head></head><body><svg><g requiredExtensions=\"a\" requiredFeatures=\"c\" systemLanguage=\"d\"></g></svg></body></html>");
+        document!("<svg><text zoomAndPan=\"disable\" ZOOMPAN=\"disable\"></text></svg>", "<html><head></head><body><svg><text zoomAndPan=\"disable\" zoompan=\"disable\"></text></svg></body></html>");
+        document!("<svg><view viewTarget=\"a\" VIEWTARGET=\"b\"></view></svg>", "<html><head></head><body><svg><view viewTarget=\"a\"></view></svg></body></html>");
+        document!("<svg><animateMotion path=\"a\" PATH=\"b\" keyPoints=\"c\" KEYSPLINES=\"d\"></animateMotion></svg>", "<html><head></head><body><svg><animateMotion path=\"a\" keyPoints=\"c\" keySplines=\"d\"></animateMotion></svg></body></html>");
+        document!("<svg><textPath startOffset=\"a\" STARTOFFSET=\"b\">t</textPath></svg>", "<html><head></head><body><svg><textPath startOffset=\"a\">t</textPath></svg></body></html>");
+        document!("<svg><mask maskContentUnits=\"a\" MASKCONTENTUNITS=\"b\"></mask></svg>", "<html><head></head><body><svg><mask maskContentUnits=\"a\"></mask></svg></body></html>");
+        document!("<svg><pattern patternContentUnits=\"a\" PATTERNUITS=\"b\"></pattern></svg>", "<html><head></head><body><svg><pattern patternContentUnits=\"a\" patternuits=\"b\"></pattern></svg></body></html>");
+        document!("<svg><filter primitiveUnits=\"a\" PRIMITIVEUNITS=\"b\"></filter></svg>", "<html><head></head><body><svg><filter primitiveUnits=\"a\"></filter></svg></body></html>");
+        document!("<svg><feDiffuseLighting surfaceScale=\"1\" SURFACESCALE=\"2\" diffuseConstant=\"3\" kernelUnitLength=\"4\"></feDiffuseLighting></svg>", "<html><head></head><body><svg><feDiffuseLighting surfaceScale=\"1\" diffuseConstant=\"3\" kernelUnitLength=\"4\"></feDiffuseLighting></svg></body></html>");
+        document!("<svg><feConvolveMatrix order=\"1\" ORDER=\"2\" edgeMode=\"a\"></feConvolveMatrix></svg>", "<html><head></head><body><svg><feConvolveMatrix order=\"1\" edgeMode=\"a\"></feConvolveMatrix></svg></body></html>");
+        document!("<svg><feComposite k1=\"1\" K1=\"2\" k2=\"3\" k3=\"4\" k4=\"5\" in=\"a\" IN=\"b\" in2=\"c\" operator=\"d\" OPERATOR=\"e\"></feComposite></svg>", "<html><head></head><body><svg><feComposite k1=\"1\" k2=\"3\" k3=\"4\" k4=\"5\" in=\"a\" in2=\"c\" operator=\"d\"></feComposite></svg></body></html>");
+        document!("<svg><feComponentTransfer><feFuncR type=\"table\" TYPE=\"gamma\" tableValues=\"1\" amplitude=\"2\" exponent=\"3\" offset=\"4\" slope=\"5\" intercept=\"6\"></feFuncR></feComponentTransfer></svg>", "<html><head></head><body><svg><feComponentTransfer><feFuncR type=\"table\" tableValues=\"1\" amplitude=\"2\" exponent=\"3\" offset=\"4\" slope=\"5\" intercept=\"6\"></feFuncR></feComponentTransfer></svg></body></html>");
+        document!("<svg><g gradientUnits=\"a\" GRADIENTUNITS=\"b\" gradientTransform=\"c\" spreadMethod=\"d\" SPREADMETHOD=\"e\"></g></svg>", "<html><head></head><body><svg><g gradientUnits=\"a\" gradientTransform=\"c\" spreadMethod=\"d\"></g></svg></body></html>");
+        document!("<svg><g baseFrequency=\"a\" BASEFREQUENCY=\"b\" numOctaves=\"c\" stitchTiles=\"d\" stitchTiles=\"e\"></g></svg>", "<html><head></head><body><svg><g baseFrequency=\"a\" numOctaves=\"c\" stitchTiles=\"d\"></g></svg></body></html>");
+        document!("<svg><g limitingConeAngle=\"a\" LIMITINGCONEANGLE=\"b\"></g></svg>", "<html><head></head><body><svg><g limitingConeAngle=\"a\"></g></svg></body></html>");
+        document!("<svg><g edgeMode=\"a\" preserveAlpha=\"b\" preserveAlpha=\"c\"></g></svg>", "<html><head></head><body><svg><g edgeMode=\"a\" preserveAlpha=\"b\"></g></svg></body></html>");
+        document!("<svg><text x=\"1\" y=\"2\" X=\"3\" Y=\"4\" dx=\"5\" DX=\"6\">t</text></svg>", "<html><head></head><body><svg><text x=\"1\" y=\"2\" dx=\"5\">t</text></svg></body></html>");
+        document!("<svg><g transform=\"a\" TRANSFORM=\"b\" style=\"c\" STYLE=\"d\" class=\"e\" CLASS=\"f\" id=\"g\" ID=\"h\"></g></svg>", "<html><head></head><body><svg><g transform=\"a\" style=\"c\" class=\"e\" id=\"g\"></g></svg></body></html>");
+        document!("<svg><g clip-path=\"a\" CLIP-PATH=\"b\" fill-rule=\"c\" FILL-RULE=\"d\" stroke-width=\"e\"></g></svg>", "<html><head></head><body><svg><g clip-path=\"a\" fill-rule=\"c\" stroke-width=\"e\"></g></svg></body></html>");
+        document!("<svg><g xml:lang=\"a\" XML:LANG=\"b\" xml:space=\"c\" XML:SPACE=\"d\"></g></svg>", "<html><head></head><body><svg><g xml:lang=\"a\" xml:space=\"c\"></g></svg></body></html>");
+        document!("<svg><g xmlns=\"a\" XMLNS=\"b\" xmlns:xlink=\"c\" XMLNS:XLINK=\"d\"></g></svg>", "<html><head></head><body><svg><g xmlns=\"a\" xmlns:xlink=\"c\"></g></svg></body></html>");
+        document!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg>", "<html><head></head><body><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg></body></html>");
+        document!("<math><mi mathvariant=\"bold\" MATHVARIANT=\"normal\">x</mi></math>", "<html><head></head><body><math><mi mathvariant=\"bold\">x</mi></math></body></html>");
+        document!("<math><mi definitionurl=\"a\" DEFINITIONURL=\"b\">x</mi></math>", "<html><head></head><body><math><mi definitionURL=\"a\">x</mi></math></body></html>");
+        document!("<math><mi DEFINITIONURL=\"b\" definitionurl=\"a\">x</mi></math>", "<html><head></head><body><math><mi definitionURL=\"b\">x</mi></math></body></html>");
+        document!("<math><mspace width=\"1\" WIDTH=\"2\"></mspace>", "<html><head></head><body><math><mspace width=\"1\"></mspace></math></body></html>");
+        document!("<math><mtext mathbackground=\"a\" MATHBACKGROUND=\"b\">x</mtext></math>", "<html><head></head><body><math><mtext mathbackground=\"a\">x</mtext></math></body></html>");
+        document!("<math><mrow scriptlevel=\"1\" SCRIPTLEVEL=\"2\" displaystyle=\"true\" DISPLAYSTYLE=\"false\"><mi>x</mi></mrow></math>", "<html><head></head><body><math><mrow scriptlevel=\"1\" displaystyle=\"true\"><mi>x</mi></mrow></math></body></html>");
+        document!("<math><annotation-xml encoding=\"text/html\"><div A=1 a=2></div></annotation-xml></math>", "<html><head></head><body><math><annotation-xml encoding=\"text/html\"><div a=\"1\"></div></annotation-xml></math></body></html>");
+        document!("<math><mtext><div A=1 a=2></div></mtext></math>", "<html><head></head><body><math><mtext><div a=\"1\"></div></mtext></math></body></html>");
+        document!("<math><ms><mglyph src=\"a\" SRC=\"b\"></mglyph><malignmark edge=\"left\" EDGE=\"right\"></malignmark></ms></math>", "<html><head></head><body><math><ms><mglyph src=\"a\"></mglyph><malignmark edge=\"left\"></malignmark></ms></math></body></html>");
+        document!("<math><mo lspace=\"1\" LSPACE=\"2\" rspace=\"3\" stretchy=\"true\" STRETCHY=\"false\">+</mo></math>", "<html><head></head><body><math><mo lspace=\"1\" rspace=\"3\" stretchy=\"true\">+</mo></math></body></html>");
+        document!("<math><mo largeop=\"true\" LARGEOP=\"false\" movablelimits=\"true\" MOVABLELIMITS=\"false\" accent=\"true\" ACCENT=\"false\">x</mo></math>", "<html><head></head><body><math><mo largeop=\"true\" movablelimits=\"true\" accent=\"true\">x</mo></math></body></html>");
+        document!("<math><mo fence=\"true\" FENCE=\"false\" separator=\"true\" SEPARATOR=\"false\" symmetric=\"true\" SYMMETRIC=\"false\">x</mo></math>", "<html><head></head><body><math><mo fence=\"true\" separator=\"true\" symmetric=\"true\">x</mo></math></body></html>");
+        document!("<math><mo maxsize=\"1\" MAXSIZE=\"2\" minsize=\"3\" MINSIZE=\"4\">x</mo></math>", "<html><head></head><body><math><mo maxsize=\"1\" minsize=\"3\">x</mo></math></body></html>");
+        document!("<math><mo form=\"prefix\" FORM=\"infix\" fence=\"true\" stretchy=\"false\">x</mo></math>", "<html><head></head><body><math><mo form=\"prefix\" fence=\"true\" stretchy=\"false\">x</mo></math></body></html>");
+        document!("<math><mo linebreak=\"before\" LINEBREAK=\"after\" linebreakstyle=\"before\" LINEBREAKSTYLE=\"after\" linebreakmultchar=\"a\" LINEBREAKMULTCHAR=\"b\">x</mo></math>", "<html><head></head><body><math><mo linebreak=\"before\" linebreakstyle=\"before\" linebreakmultchar=\"a\">x</mo></math></body></html>");
+        document!("<math><mo mathcolor=\"a\" MATHCOLOR=\"b\" mathsize=\"1\" MATHSIZE=\"2\" dir=\"ltr\" DIR=\"rtl\">x</mo></math>", "<html><head></head><body><math><mo mathcolor=\"a\" mathsize=\"1\" dir=\"ltr\">x</mo></math></body></html>");
+        document!("<math><mfrac bevelled=\"true\" BEVELLED=\"false\" numalign=\"left\" NUMALIGN=\"right\" denomalign=\"center\" DENOMALIGN=\"right\"><mi>a</mi><mi>b</mi></mfrac></math>", "<html><head></head><body><math><mfrac bevelled=\"true\" numalign=\"left\" denomalign=\"center\"><mi>a</mi><mi>b</mi></mfrac></math></body></html>");
+        document!("<math><mroot notation=\"a\" NOTATION=\"b\"></mroot><menclose notation=\"a\" NOTATION=\"b\"><mi>x</mi></menclose></math>", "<html><head></head><body><math><mroot notation=\"a\"></mroot><menclose notation=\"a\"><mi>x</mi></menclose></math></body></html>");
+        document!("<math><mstyle scriptminsize=\"1\" SCRIPTMINSIZE=\"2\" scriptsizemultiplier=\"3\" SCRIPTSIZEMULTIPLIER=\"4\" infixlinebreakstyle=\"before\" INFIXLINEBREAKSTYLE=\"after\"></mstyle></math>", "<html><head></head><body><math><mstyle scriptminsize=\"1\" scriptsizemultiplier=\"3\" infixlinebreakstyle=\"before\"></mstyle></math></body></html>");
+        document!("<math><mpadded voffset=\"1\" VOFFSET=\"2\" height=\"3\" HEIGHT=\"4\" depth=\"5\" DEPTH=\"6\" lsoffset=\"7\" LSOFFSET=\"8\"></mpadded>", "<html><head></head><body><math><mpadded voffset=\"1\" height=\"3\" depth=\"5\" lsoffset=\"7\"></mpadded></math></body></html>");
+        document!("<math><mtd columnalign=\"left\" COLUMNALIGN=\"right\" rowalign=\"top\" ROWALIGN=\"bottom\" columnlines=\"a\" COLUMNLINES=\"b\" rowlines=\"c\" ROWLINES=\"d\" columnspan=\"1\" COLUMNSPAN=\"2\" rowspan=\"3\" ROWSPAN=\"4\"><mi>x</mi></mtd></math>", "<html><head></head><body><math><mtd columnalign=\"left\" rowalign=\"top\" columnlines=\"a\" rowlines=\"c\" columnspan=\"1\" rowspan=\"3\"><mi>x</mi></mtd></math></body></html>");
+        document!("<math><mtable align=\"left\" ALIGN=\"right\" rowalign=\"top\" ROWALIGN=\"bottom\" columnalign=\"left\" COLUMNALIGN=\"right\" groupalign=\"a\" GROUPALIGN=\"b\" alignmentscope=\"c\" ALIGNMENTSCOPE=\"d\" columnwidth=\"1\" COLUMNWIDTH=\"2\" width=\"3\" WIDTH=\"4\" rowspacing=\"5\" ROWSPACING=\"6\" columnspacing=\"7\" COLUMNSPACING=\"8\" framespacing=\"9\" FRAMESPACING=\"10\" frame=\"solid\" FRAME=\"dashed\" equalrows=\"true\" EQUALROWS=\"false\" equalcolumns=\"true\" EQUALCOLUMNS=\"false\" displaystyle=\"true\" DISPLAYSTYLE=\"false\" side=\"left\" SIDE=\"right\" minlabelspacing=\"1\" MINLABELSPACING=\"2\"></mtable></math>", "<html><head></head><body><math><mtable align=\"left\" rowalign=\"top\" columnalign=\"left\" groupalign=\"a\" alignmentscope=\"c\" columnwidth=\"1\" width=\"3\" rowspacing=\"5\" columnspacing=\"7\" framespacing=\"9\" frame=\"solid\" equalrows=\"true\" equalcolumns=\"true\" displaystyle=\"true\" side=\"left\" minlabelspacing=\"1\"></mtable></math></body></html>");
+        document!("<math><maction actiontype=\"toggle\" ACTIONTYPE=\"statusline\" xref=\"a\" XREF=\"b\"><mi>x</mi></maction></math>", "<html><head></head><body><math><maction actiontype=\"toggle\" xref=\"a\"><mi>x</mi></maction></math></body></html>");
+        document!("<math><semantics><mi>x</mi><annotation encoding=\"a\" ENCODING=\"b\" src=\"c\" SRC=\"d\" cd=\"e\" CD=\"f\" name=\"g\" NAME=\"h\"></annotation></semantics></math>", "<html><head></head><body><math><semantics><mi>x</mi><annotation encoding=\"a\" src=\"c\" cd=\"e\" name=\"g\"></annotation></semantics></math></body></html>");
+        document!("<math><mglyph alt=\"a\" ALT=\"b\" index=\"1\" INDEX=\"2\" mathbackground=\"c\" MATHBACKGROUND=\"d\" width=\"1\" WIDTH=\"2\" height=\"3\" HEIGHT=\"4\" valign=\"top\" VALIGN=\"bottom\"></mglyph></math>", "<html><head></head><body><math><mglyph alt=\"a\" index=\"1\" mathbackground=\"c\" width=\"1\" height=\"3\" valign=\"top\"></mglyph></math></body></html>");
+        document!("<math><maligngroup groupalign=\"left\" GROUPALIGN=\"right\"></maligngroup></math>", "<html><head></head><body><math><maligngroup groupalign=\"left\"></maligngroup></math></body></html>");
+        document!("<math><mlabeledtr><mtd><mi>x</mi></mtd></mlabeledtr></math>", "<html><head></head><body><math><mlabeledtr><mtd><mi>x</mi></mtd></mlabeledtr></math></body></html>");
+        document!("<math><mmultiscripts><mi>x</mi><mprescripts></mprescripts><none></none></mmultiscripts></math>", "<html><head></head><body><math><mmultiscripts><mi>x</mi><mprescripts></mprescripts><none></none></mmultiscripts></math></body></html>");
+        document!("<svg><math><mi mathvariant=\"bold\" MATHVARIANT=\"normal\">x</mi></math></svg>", "<html><head></head><body><svg><math><mi mathvariant=\"bold\">x</mi></math></svg></body></html>");
+        document!("<svg><desc><math><mi definitionurl=\"a\" DEFINITIONURL=\"b\">x</mi></math></desc></svg>", "<html><head></head><body><svg><desc><math><mi definitionURL=\"a\">x</mi></math></desc></svg></body></html>");
+        document!("<math><mtext><svg viewbox=\"0 0 1 1\"></svg></mtext></math>", "<html><head></head><body><math><mtext><svg viewBox=\"0 0 1 1\"></svg></mtext></math></body></html>");
+        in_context!("<svg viewBox=\"0 0 1 1\"></svg>", "svg", "<svg viewBox=\"0 0 1 1\"></svg>");
+        in_context!("<svg viewbox=\"0 0 1 1\"></svg>", "svg", "<svg viewBox=\"0 0 1 1\"></svg>");
+        in_context!("<svg VIEWBOX=\"0 0 1 1\"></svg>", "svg", "<svg viewBox=\"0 0 1 1\"></svg>");
+        in_context!("<svg viewBox=\"0 0 1 1\" viewbox=\"1 1 1 1\"></svg>", "svg", "<svg viewBox=\"0 0 1 1\"></svg>");
+        in_context!("<svg viewbox=\"0 0 1 1\" viewBox=\"1 1 1 1\"></svg>", "svg", "<svg viewBox=\"0 0 1 1\"></svg>");
+        in_context!("<svg preserveAspectRatio=\"none\" PRESERVEASPECTRATIO=\"xMidYMid\"></svg>", "svg", "<svg preserveAspectRatio=\"none\"></svg>");
+        in_context!("<svg><text textLength=\"5\" TEXTLENGTH=\"6\" lengthAdjust=\"spacing\" LENGTHADJUST=\"spacingAndGlyphs\">x</text></svg>", "svg", "<svg><text textLength=\"5\" lengthAdjust=\"spacing\">x</text></svg>");
+        in_context!("<svg><foreignObject width=\"1\" HEIGHT=\"2\"><div A=1 a=2></div></foreignObject></svg>", "svg", "<svg><foreignObject width=\"1\" height=\"2\"><div a=\"1\"></div></foreignObject></svg>");
+        in_context!("<svg><foreignobject WIDTH=\"1\" height=\"2\"><div A=1 a=2></div></foreignobject></svg>", "svg", "<svg><foreignObject width=\"1\" height=\"2\"><div a=\"1\"></div></foreignObject></svg>");
+        in_context!("<svg><a xlink:href=\"#a\" XLINK:HREF=\"#b\"><text x=\"1\" X=\"2\">t</text></a></svg>", "svg", "<svg><a xlink:href=\"#a\"><text x=\"1\">t</text></a></svg>");
+        in_context!("<svg><a xlink:actuate=\"x\" xlink:show=\"y\" XLINK:TYPE=\"z\"></a></svg>", "svg", "<svg><a xlink:actuate=\"x\" xlink:show=\"y\" xlink:type=\"z\"></a></svg>");
+        in_context!("<svg><use href=\"#a\" HREF=\"#b\"></use></svg>", "svg", "<svg><use href=\"#a\"></use></svg>");
+        in_context!("<svg><image href=\"a\" HREF=\"b\"></image></svg>", "svg", "<svg><image href=\"a\"></image></svg>");
+        in_context!("<svg><desc><div A=1 a=2></div></desc><title><span B=1 b=2></span></title></svg>", "svg", "<svg><desc><div a=\"1\"></div></desc><title><span b=\"1\"></span></title></svg>");
+        in_context!("<svg><foreignObject><svg viewBox=\"0 0 1 1\"></svg></foreignObject></svg>", "svg", "<svg><foreignObject><svg viewBox=\"0 0 1 1\"></svg></foreignObject></svg>");
+        in_context!("<svg><template><div A=1 a=2></div><svg viewbox=\"0 0 1 1\"></svg></template></svg>", "svg", "<svg><template></template></svg><div a=\"1\"></div><svg viewBox=\"0 0 1 1\"></svg>");
+        in_context!("<svg><template viewBox=\"0 0 1 1\" viewbox=\"1 1 1 1\"></template></svg>", "svg", "<svg><template viewBox=\"0 0 1 1\"></template></svg>");
+        in_context!("<svg><style A=1 a=2>x</style><title B=1 b=2>t</title></svg>", "svg", "<svg><style a=\"1\">x</style><title b=\"1\">t</title></svg>");
+        in_context!("<svg><clipPath clipPathUnits=\"userSpaceOnUse\" CLIPPATHUNITS=\"objectBoundingBox\"></clipPath></svg>", "svg", "<svg><clipPath clipPathUnits=\"userSpaceOnUse\"></clipPath></svg>");
+        in_context!("<svg><feColorMatrix type=\"saturate\" TYPE=\"hueRotate\" values=\"1\"></feColorMatrix></svg>", "svg", "<svg><feColorMatrix type=\"saturate\" values=\"1\"></feColorMatrix></svg>");
+        in_context!("<svg><animate attributeName=\"x\" ATTRIBUTENAME=\"y\"></animate></svg>", "svg", "<svg><animate attributeName=\"x\"></animate></svg>");
+        in_context!("<svg><glyph unicode=\"a\" UNICODE=\"b\"></glyph></svg>", "svg", "<svg><glyph unicode=\"a\"></glyph></svg>");
+        in_context!("<svg><script type=\"text/javascript\" TYPE=\"x\">/*a*/</script></svg>", "svg", "<svg><script type=\"text/javascript\">/*a*/</script></svg>");
+        in_context!("<svg><g requiredExtensions=\"a\" REQUIREDEXTENSIONS=\"b\" requiredFeatures=\"c\" systemLanguage=\"d\"></g></svg>", "svg", "<svg><g requiredExtensions=\"a\" requiredFeatures=\"c\" systemLanguage=\"d\"></g></svg>");
+        in_context!("<svg><text zoomAndPan=\"disable\" ZOOMPAN=\"disable\"></text></svg>", "svg", "<svg><text zoomAndPan=\"disable\" zoompan=\"disable\"></text></svg>");
+        in_context!("<svg><view viewTarget=\"a\" VIEWTARGET=\"b\"></view></svg>", "svg", "<svg><view viewTarget=\"a\"></view></svg>");
+        in_context!("<svg><animateMotion path=\"a\" PATH=\"b\" keyPoints=\"c\" KEYSPLINES=\"d\"></animateMotion></svg>", "svg", "<svg><animateMotion path=\"a\" keyPoints=\"c\" keySplines=\"d\"></animateMotion></svg>");
+        in_context!("<svg><textPath startOffset=\"a\" STARTOFFSET=\"b\">t</textPath></svg>", "svg", "<svg><textPath startOffset=\"a\">t</textPath></svg>");
+        in_context!("<svg><mask maskContentUnits=\"a\" MASKCONTENTUNITS=\"b\"></mask></svg>", "svg", "<svg><mask maskContentUnits=\"a\"></mask></svg>");
+        in_context!("<svg><pattern patternContentUnits=\"a\" PATTERNUITS=\"b\"></pattern></svg>", "svg", "<svg><pattern patternContentUnits=\"a\" patternuits=\"b\"></pattern></svg>");
+        in_context!("<svg><filter primitiveUnits=\"a\" PRIMITIVEUNITS=\"b\"></filter></svg>", "svg", "<svg><filter primitiveUnits=\"a\"></filter></svg>");
+        in_context!("<svg><feDiffuseLighting surfaceScale=\"1\" SURFACESCALE=\"2\" diffuseConstant=\"3\" kernelUnitLength=\"4\"></feDiffuseLighting></svg>", "svg", "<svg><feDiffuseLighting surfaceScale=\"1\" diffuseConstant=\"3\" kernelUnitLength=\"4\"></feDiffuseLighting></svg>");
+        in_context!("<svg><feConvolveMatrix order=\"1\" ORDER=\"2\" edgeMode=\"a\"></feConvolveMatrix></svg>", "svg", "<svg><feConvolveMatrix order=\"1\" edgeMode=\"a\"></feConvolveMatrix></svg>");
+        in_context!("<svg><feComposite k1=\"1\" K1=\"2\" k2=\"3\" k3=\"4\" k4=\"5\" in=\"a\" IN=\"b\" in2=\"c\" operator=\"d\" OPERATOR=\"e\"></feComposite></svg>", "svg", "<svg><feComposite k1=\"1\" k2=\"3\" k3=\"4\" k4=\"5\" in=\"a\" in2=\"c\" operator=\"d\"></feComposite></svg>");
+        in_context!("<svg><feComponentTransfer><feFuncR type=\"table\" TYPE=\"gamma\" tableValues=\"1\" amplitude=\"2\" exponent=\"3\" offset=\"4\" slope=\"5\" intercept=\"6\"></feFuncR></feComponentTransfer></svg>", "svg", "<svg><feComponentTransfer><feFuncR type=\"table\" tableValues=\"1\" amplitude=\"2\" exponent=\"3\" offset=\"4\" slope=\"5\" intercept=\"6\"></feFuncR></feComponentTransfer></svg>");
+        in_context!("<svg><g gradientUnits=\"a\" GRADIENTUNITS=\"b\" gradientTransform=\"c\" spreadMethod=\"d\" SPREADMETHOD=\"e\"></g></svg>", "svg", "<svg><g gradientUnits=\"a\" gradientTransform=\"c\" spreadMethod=\"d\"></g></svg>");
+        in_context!("<svg><g baseFrequency=\"a\" BASEFREQUENCY=\"b\" numOctaves=\"c\" stitchTiles=\"d\" stitchTiles=\"e\"></g></svg>", "svg", "<svg><g baseFrequency=\"a\" numOctaves=\"c\" stitchTiles=\"d\"></g></svg>");
+        in_context!("<svg><g limitingConeAngle=\"a\" LIMITINGCONEANGLE=\"b\"></g></svg>", "svg", "<svg><g limitingConeAngle=\"a\"></g></svg>");
+        in_context!("<svg><g edgeMode=\"a\" preserveAlpha=\"b\" preserveAlpha=\"c\"></g></svg>", "svg", "<svg><g edgeMode=\"a\" preserveAlpha=\"b\"></g></svg>");
+        in_context!("<svg><text x=\"1\" y=\"2\" X=\"3\" Y=\"4\" dx=\"5\" DX=\"6\">t</text></svg>", "svg", "<svg><text x=\"1\" y=\"2\" dx=\"5\">t</text></svg>");
+        in_context!("<svg><g transform=\"a\" TRANSFORM=\"b\" style=\"c\" STYLE=\"d\" class=\"e\" CLASS=\"f\" id=\"g\" ID=\"h\"></g></svg>", "svg", "<svg><g transform=\"a\" style=\"c\" class=\"e\" id=\"g\"></g></svg>");
+        in_context!("<svg><g clip-path=\"a\" CLIP-PATH=\"b\" fill-rule=\"c\" FILL-RULE=\"d\" stroke-width=\"e\"></g></svg>", "svg", "<svg><g clip-path=\"a\" fill-rule=\"c\" stroke-width=\"e\"></g></svg>");
+        in_context!("<svg><g xml:lang=\"a\" XML:LANG=\"b\" xml:space=\"c\" XML:SPACE=\"d\"></g></svg>", "svg", "<svg><g xml:lang=\"a\" xml:space=\"c\"></g></svg>");
+        in_context!("<svg><g xmlns=\"a\" XMLNS=\"b\" xmlns:xlink=\"c\" XMLNS:XLINK=\"d\"></g></svg>", "svg", "<svg><g xmlns=\"a\" xmlns:xlink=\"c\"></g></svg>");
+        in_context!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg>", "svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg>");
+        in_context!("<math><mi mathvariant=\"bold\" MATHVARIANT=\"normal\">x</mi></math>", "svg", "<math><mi mathvariant=\"bold\">x</mi></math>");
+        in_context!("<math><mi definitionurl=\"a\" DEFINITIONURL=\"b\">x</mi></math>", "svg", "<math><mi definitionURL=\"a\">x</mi></math>");
+        in_context!("<math><mi DEFINITIONURL=\"b\" definitionurl=\"a\">x</mi></math>", "svg", "<math><mi definitionURL=\"b\">x</mi></math>");
+        in_context!("<math><mspace width=\"1\" WIDTH=\"2\"></mspace>", "svg", "<math><mspace width=\"1\"></mspace></math>");
+        in_context!("<math><mtext mathbackground=\"a\" MATHBACKGROUND=\"b\">x</mtext></math>", "svg", "<math><mtext mathbackground=\"a\">x</mtext></math>");
+        in_context!("<math><mrow scriptlevel=\"1\" SCRIPTLEVEL=\"2\" displaystyle=\"true\" DISPLAYSTYLE=\"false\"><mi>x</mi></mrow></math>", "svg", "<math><mrow scriptlevel=\"1\" displaystyle=\"true\"><mi>x</mi></mrow></math>");
+        in_context!("<math><annotation-xml encoding=\"text/html\"><div A=1 a=2></div></annotation-xml></math>", "svg", "<math><annotation-xml encoding=\"text/html\"><div a=\"1\"></div></annotation-xml></math>");
+        in_context!("<math><mtext><div A=1 a=2></div></mtext></math>", "svg", "<math><mtext><div a=\"1\"></div></mtext></math>");
+        in_context!("<math><ms><mglyph src=\"a\" SRC=\"b\"></mglyph><malignmark edge=\"left\" EDGE=\"right\"></malignmark></ms></math>", "svg", "<math><ms><mglyph src=\"a\"></mglyph><malignmark edge=\"left\"></malignmark></ms></math>");
+        in_context!("<math><mo lspace=\"1\" LSPACE=\"2\" rspace=\"3\" stretchy=\"true\" STRETCHY=\"false\">+</mo></math>", "svg", "<math><mo lspace=\"1\" rspace=\"3\" stretchy=\"true\">+</mo></math>");
+        in_context!("<math><mo largeop=\"true\" LARGEOP=\"false\" movablelimits=\"true\" MOVABLELIMITS=\"false\" accent=\"true\" ACCENT=\"false\">x</mo></math>", "svg", "<math><mo largeop=\"true\" movablelimits=\"true\" accent=\"true\">x</mo></math>");
+        in_context!("<math><mo fence=\"true\" FENCE=\"false\" separator=\"true\" SEPARATOR=\"false\" symmetric=\"true\" SYMMETRIC=\"false\">x</mo></math>", "svg", "<math><mo fence=\"true\" separator=\"true\" symmetric=\"true\">x</mo></math>");
+        in_context!("<math><mo maxsize=\"1\" MAXSIZE=\"2\" minsize=\"3\" MINSIZE=\"4\">x</mo></math>", "svg", "<math><mo maxsize=\"1\" minsize=\"3\">x</mo></math>");
+        in_context!("<math><mo form=\"prefix\" FORM=\"infix\" fence=\"true\" stretchy=\"false\">x</mo></math>", "svg", "<math><mo form=\"prefix\" fence=\"true\" stretchy=\"false\">x</mo></math>");
+        in_context!("<math><mo linebreak=\"before\" LINEBREAK=\"after\" linebreakstyle=\"before\" LINEBREAKSTYLE=\"after\" linebreakmultchar=\"a\" LINEBREAKMULTCHAR=\"b\">x</mo></math>", "svg", "<math><mo linebreak=\"before\" linebreakstyle=\"before\" linebreakmultchar=\"a\">x</mo></math>");
+        in_context!("<math><mo mathcolor=\"a\" MATHCOLOR=\"b\" mathsize=\"1\" MATHSIZE=\"2\" dir=\"ltr\" DIR=\"rtl\">x</mo></math>", "svg", "<math><mo mathcolor=\"a\" mathsize=\"1\" dir=\"ltr\">x</mo></math>");
+        in_context!("<math><mfrac bevelled=\"true\" BEVELLED=\"false\" numalign=\"left\" NUMALIGN=\"right\" denomalign=\"center\" DENOMALIGN=\"right\"><mi>a</mi><mi>b</mi></mfrac></math>", "svg", "<math><mfrac bevelled=\"true\" numalign=\"left\" denomalign=\"center\"><mi>a</mi><mi>b</mi></mfrac></math>");
+        in_context!("<math><mroot notation=\"a\" NOTATION=\"b\"></mroot><menclose notation=\"a\" NOTATION=\"b\"><mi>x</mi></menclose></math>", "svg", "<math><mroot notation=\"a\"></mroot><menclose notation=\"a\"><mi>x</mi></menclose></math>");
+        in_context!("<math><mstyle scriptminsize=\"1\" SCRIPTMINSIZE=\"2\" scriptsizemultiplier=\"3\" SCRIPTSIZEMULTIPLIER=\"4\" infixlinebreakstyle=\"before\" INFIXLINEBREAKSTYLE=\"after\"></mstyle></math>", "svg", "<math><mstyle scriptminsize=\"1\" scriptsizemultiplier=\"3\" infixlinebreakstyle=\"before\"></mstyle></math>");
+        in_context!("<math><mpadded voffset=\"1\" VOFFSET=\"2\" height=\"3\" HEIGHT=\"4\" depth=\"5\" DEPTH=\"6\" lsoffset=\"7\" LSOFFSET=\"8\"></mpadded>", "svg", "<math><mpadded voffset=\"1\" height=\"3\" depth=\"5\" lsoffset=\"7\"></mpadded></math>");
+        in_context!("<math><mtd columnalign=\"left\" COLUMNALIGN=\"right\" rowalign=\"top\" ROWALIGN=\"bottom\" columnlines=\"a\" COLUMNLINES=\"b\" rowlines=\"c\" ROWLINES=\"d\" columnspan=\"1\" COLUMNSPAN=\"2\" rowspan=\"3\" ROWSPAN=\"4\"><mi>x</mi></mtd></math>", "svg", "<math><mtd columnalign=\"left\" rowalign=\"top\" columnlines=\"a\" rowlines=\"c\" columnspan=\"1\" rowspan=\"3\"><mi>x</mi></mtd></math>");
+        in_context!("<math><mtable align=\"left\" ALIGN=\"right\" rowalign=\"top\" ROWALIGN=\"bottom\" columnalign=\"left\" COLUMNALIGN=\"right\" groupalign=\"a\" GROUPALIGN=\"b\" alignmentscope=\"c\" ALIGNMENTSCOPE=\"d\" columnwidth=\"1\" COLUMNWIDTH=\"2\" width=\"3\" WIDTH=\"4\" rowspacing=\"5\" ROWSPACING=\"6\" columnspacing=\"7\" COLUMNSPACING=\"8\" framespacing=\"9\" FRAMESPACING=\"10\" frame=\"solid\" FRAME=\"dashed\" equalrows=\"true\" EQUALROWS=\"false\" equalcolumns=\"true\" EQUALCOLUMNS=\"false\" displaystyle=\"true\" DISPLAYSTYLE=\"false\" side=\"left\" SIDE=\"right\" minlabelspacing=\"1\" MINLABELSPACING=\"2\"></mtable></math>", "svg", "<math><mtable align=\"left\" rowalign=\"top\" columnalign=\"left\" groupalign=\"a\" alignmentscope=\"c\" columnwidth=\"1\" width=\"3\" rowspacing=\"5\" columnspacing=\"7\" framespacing=\"9\" frame=\"solid\" equalrows=\"true\" equalcolumns=\"true\" displaystyle=\"true\" side=\"left\" minlabelspacing=\"1\"></mtable></math>");
+        in_context!("<math><maction actiontype=\"toggle\" ACTIONTYPE=\"statusline\" xref=\"a\" XREF=\"b\"><mi>x</mi></maction></math>", "svg", "<math><maction actiontype=\"toggle\" xref=\"a\"><mi>x</mi></maction></math>");
+        in_context!("<math><semantics><mi>x</mi><annotation encoding=\"a\" ENCODING=\"b\" src=\"c\" SRC=\"d\" cd=\"e\" CD=\"f\" name=\"g\" NAME=\"h\"></annotation></semantics></math>", "svg", "<math><semantics><mi>x</mi><annotation encoding=\"a\" src=\"c\" cd=\"e\" name=\"g\"></annotation></semantics></math>");
+        in_context!("<math><mglyph alt=\"a\" ALT=\"b\" index=\"1\" INDEX=\"2\" mathbackground=\"c\" MATHBACKGROUND=\"d\" width=\"1\" WIDTH=\"2\" height=\"3\" HEIGHT=\"4\" valign=\"top\" VALIGN=\"bottom\"></mglyph></math>", "svg", "<math><mglyph alt=\"a\" index=\"1\" mathbackground=\"c\" width=\"1\" height=\"3\" valign=\"top\"></mglyph></math>");
+        in_context!("<math><maligngroup groupalign=\"left\" GROUPALIGN=\"right\"></maligngroup></math>", "svg", "<math><maligngroup groupalign=\"left\"></maligngroup></math>");
+        in_context!("<math><mlabeledtr><mtd><mi>x</mi></mtd></mlabeledtr></math>", "svg", "<math><mlabeledtr><mtd><mi>x</mi></mtd></mlabeledtr></math>");
+        in_context!("<math><mmultiscripts><mi>x</mi><mprescripts></mprescripts><none></none></mmultiscripts></math>", "svg", "<math><mmultiscripts><mi>x</mi><mprescripts></mprescripts><none></none></mmultiscripts></math>");
+        in_context!("<svg><math><mi mathvariant=\"bold\" MATHVARIANT=\"normal\">x</mi></math></svg>", "svg", "<svg><math><mi mathvariant=\"bold\">x</mi></math></svg>");
+        in_context!("<svg><desc><math><mi definitionurl=\"a\" DEFINITIONURL=\"b\">x</mi></math></desc></svg>", "svg", "<svg><desc><math><mi definitionURL=\"a\">x</mi></math></desc></svg>");
+        in_context!("<math><mtext><svg viewbox=\"0 0 1 1\"></svg></mtext></math>", "svg", "<math><mtext><svg viewBox=\"0 0 1 1\"></svg></mtext></math>");
+        inert_document!("<svg viewBox=\"0 0 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>", Some("<body><svg viewBox=\"0 0 1 1\"></svg></body>"));
+        inert_document!("<svg viewbox=\"0 0 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>", Some("<body><svg viewBox=\"0 0 1 1\"></svg></body>"));
+        inert_document!("<svg VIEWBOX=\"0 0 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>", Some("<body><svg viewBox=\"0 0 1 1\"></svg></body>"));
+        inert_document!("<svg viewBox=\"0 0 1 1\" viewbox=\"1 1 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>", Some("<body><svg viewBox=\"0 0 1 1\"></svg></body>"));
+        inert_document!("<svg viewbox=\"0 0 1 1\" viewBox=\"1 1 1 1\"></svg>", "<html><head></head><body><svg viewBox=\"0 0 1 1\"></svg></body></html>", Some("<body><svg viewBox=\"0 0 1 1\"></svg></body>"));
+        inert_document!("<svg preserveAspectRatio=\"none\" PRESERVEASPECTRATIO=\"xMidYMid\"></svg>", "<html><head></head><body><svg preserveAspectRatio=\"none\"></svg></body></html>", Some("<body><svg preserveAspectRatio=\"none\"></svg></body>"));
+        inert_document!("<svg><text textLength=\"5\" TEXTLENGTH=\"6\" lengthAdjust=\"spacing\" LENGTHADJUST=\"spacingAndGlyphs\">x</text></svg>", "<html><head></head><body><svg><text textLength=\"5\" lengthAdjust=\"spacing\">x</text></svg></body></html>", Some("<body><svg><text textLength=\"5\" lengthAdjust=\"spacing\">x</text></svg></body>"));
+        inert_document!("<svg><foreignObject width=\"1\" HEIGHT=\"2\"><div A=1 a=2></div></foreignObject></svg>", "<html><head></head><body><svg><foreignObject width=\"1\" height=\"2\"><div a=\"1\"></div></foreignObject></svg></body></html>", Some("<body><svg><foreignObject width=\"1\" height=\"2\"><div a=\"1\"></div></foreignObject></svg></body>"));
+        inert_document!("<svg><foreignobject WIDTH=\"1\" height=\"2\"><div A=1 a=2></div></foreignobject></svg>", "<html><head></head><body><svg><foreignObject width=\"1\" height=\"2\"><div a=\"1\"></div></foreignObject></svg></body></html>", Some("<body><svg><foreignObject width=\"1\" height=\"2\"><div a=\"1\"></div></foreignObject></svg></body>"));
+        inert_document!("<svg><a xlink:href=\"#a\" XLINK:HREF=\"#b\"><text x=\"1\" X=\"2\">t</text></a></svg>", "<html><head></head><body><svg><a xlink:href=\"#a\"><text x=\"1\">t</text></a></svg></body></html>", Some("<body><svg><a xlink:href=\"#a\"><text x=\"1\">t</text></a></svg></body>"));
+        inert_document!("<svg><a xlink:actuate=\"x\" xlink:show=\"y\" XLINK:TYPE=\"z\"></a></svg>", "<html><head></head><body><svg><a xlink:actuate=\"x\" xlink:show=\"y\" xlink:type=\"z\"></a></svg></body></html>", Some("<body><svg><a xlink:actuate=\"x\" xlink:show=\"y\" xlink:type=\"z\"></a></svg></body>"));
+        inert_document!("<svg><use href=\"#a\" HREF=\"#b\"></use></svg>", "<html><head></head><body><svg><use href=\"#a\"></use></svg></body></html>", Some("<body><svg><use href=\"#a\"></use></svg></body>"));
+        inert_document!("<svg><image href=\"a\" HREF=\"b\"></image></svg>", "<html><head></head><body><svg><image href=\"a\"></image></svg></body></html>", Some("<body><svg><image href=\"a\"></image></svg></body>"));
+        inert_document!("<svg><desc><div A=1 a=2></div></desc><title><span B=1 b=2></span></title></svg>", "<html><head></head><body><svg><desc><div a=\"1\"></div></desc><title><span b=\"1\"></span></title></svg></body></html>", Some("<body><svg><desc><div a=\"1\"></div></desc><title><span b=\"1\"></span></title></svg></body>"));
+        inert_document!("<svg><foreignObject><svg viewBox=\"0 0 1 1\"></svg></foreignObject></svg>", "<html><head></head><body><svg><foreignObject><svg viewBox=\"0 0 1 1\"></svg></foreignObject></svg></body></html>", Some("<body><svg><foreignObject><svg viewBox=\"0 0 1 1\"></svg></foreignObject></svg></body>"));
+        inert_document!("<svg><template><div A=1 a=2></div><svg viewbox=\"0 0 1 1\"></svg></template></svg>", "<html><head></head><body><svg><template></template></svg><div a=\"1\"></div><svg viewBox=\"0 0 1 1\"></svg></body></html>", Some("<body><svg><template></template></svg><div a=\"1\"></div><svg viewBox=\"0 0 1 1\"></svg></body>"));
+        inert_document!("<svg><template viewBox=\"0 0 1 1\" viewbox=\"1 1 1 1\"></template></svg>", "<html><head></head><body><svg><template viewBox=\"0 0 1 1\"></template></svg></body></html>", Some("<body><svg><template viewBox=\"0 0 1 1\"></template></svg></body>"));
+        inert_document!("<svg><style A=1 a=2>x</style><title B=1 b=2>t</title></svg>", "<html><head></head><body><svg><style a=\"1\">x</style><title b=\"1\">t</title></svg></body></html>", Some("<body><svg><style a=\"1\">x</style><title b=\"1\">t</title></svg></body>"));
+        inert_document!("<svg><clipPath clipPathUnits=\"userSpaceOnUse\" CLIPPATHUNITS=\"objectBoundingBox\"></clipPath></svg>", "<html><head></head><body><svg><clipPath clipPathUnits=\"userSpaceOnUse\"></clipPath></svg></body></html>", Some("<body><svg><clipPath clipPathUnits=\"userSpaceOnUse\"></clipPath></svg></body>"));
+        inert_document!("<svg><feColorMatrix type=\"saturate\" TYPE=\"hueRotate\" values=\"1\"></feColorMatrix></svg>", "<html><head></head><body><svg><feColorMatrix type=\"saturate\" values=\"1\"></feColorMatrix></svg></body></html>", Some("<body><svg><feColorMatrix type=\"saturate\" values=\"1\"></feColorMatrix></svg></body>"));
+        inert_document!("<svg><animate attributeName=\"x\" ATTRIBUTENAME=\"y\"></animate></svg>", "<html><head></head><body><svg><animate attributeName=\"x\"></animate></svg></body></html>", Some("<body><svg><animate attributeName=\"x\"></animate></svg></body>"));
+        inert_document!("<svg><glyph unicode=\"a\" UNICODE=\"b\"></glyph></svg>", "<html><head></head><body><svg><glyph unicode=\"a\"></glyph></svg></body></html>", Some("<body><svg><glyph unicode=\"a\"></glyph></svg></body>"));
+        inert_document!("<svg><script type=\"text/javascript\" TYPE=\"x\">/*a*/</script></svg>", "<html><head></head><body><svg><script type=\"text/javascript\">/*a*/</script></svg></body></html>", Some("<body><svg><script type=\"text/javascript\">/*a*/</script></svg></body>"));
+        inert_document!("<svg><g requiredExtensions=\"a\" REQUIREDEXTENSIONS=\"b\" requiredFeatures=\"c\" systemLanguage=\"d\"></g></svg>", "<html><head></head><body><svg><g requiredExtensions=\"a\" requiredFeatures=\"c\" systemLanguage=\"d\"></g></svg></body></html>", Some("<body><svg><g requiredExtensions=\"a\" requiredFeatures=\"c\" systemLanguage=\"d\"></g></svg></body>"));
+        inert_document!("<svg><text zoomAndPan=\"disable\" ZOOMPAN=\"disable\"></text></svg>", "<html><head></head><body><svg><text zoomAndPan=\"disable\" zoompan=\"disable\"></text></svg></body></html>", Some("<body><svg><text zoomAndPan=\"disable\" zoompan=\"disable\"></text></svg></body>"));
+        inert_document!("<svg><view viewTarget=\"a\" VIEWTARGET=\"b\"></view></svg>", "<html><head></head><body><svg><view viewTarget=\"a\"></view></svg></body></html>", Some("<body><svg><view viewTarget=\"a\"></view></svg></body>"));
+        inert_document!("<svg><animateMotion path=\"a\" PATH=\"b\" keyPoints=\"c\" KEYSPLINES=\"d\"></animateMotion></svg>", "<html><head></head><body><svg><animateMotion path=\"a\" keyPoints=\"c\" keySplines=\"d\"></animateMotion></svg></body></html>", Some("<body><svg><animateMotion path=\"a\" keyPoints=\"c\" keySplines=\"d\"></animateMotion></svg></body>"));
+        inert_document!("<svg><textPath startOffset=\"a\" STARTOFFSET=\"b\">t</textPath></svg>", "<html><head></head><body><svg><textPath startOffset=\"a\">t</textPath></svg></body></html>", Some("<body><svg><textPath startOffset=\"a\">t</textPath></svg></body>"));
+        inert_document!("<svg><mask maskContentUnits=\"a\" MASKCONTENTUNITS=\"b\"></mask></svg>", "<html><head></head><body><svg><mask maskContentUnits=\"a\"></mask></svg></body></html>", Some("<body><svg><mask maskContentUnits=\"a\"></mask></svg></body>"));
+        inert_document!("<svg><pattern patternContentUnits=\"a\" PATTERNUITS=\"b\"></pattern></svg>", "<html><head></head><body><svg><pattern patternContentUnits=\"a\" patternuits=\"b\"></pattern></svg></body></html>", Some("<body><svg><pattern patternContentUnits=\"a\" patternuits=\"b\"></pattern></svg></body>"));
+        inert_document!("<svg><filter primitiveUnits=\"a\" PRIMITIVEUNITS=\"b\"></filter></svg>", "<html><head></head><body><svg><filter primitiveUnits=\"a\"></filter></svg></body></html>", Some("<body><svg><filter primitiveUnits=\"a\"></filter></svg></body>"));
+        inert_document!("<svg><feDiffuseLighting surfaceScale=\"1\" SURFACESCALE=\"2\" diffuseConstant=\"3\" kernelUnitLength=\"4\"></feDiffuseLighting></svg>", "<html><head></head><body><svg><feDiffuseLighting surfaceScale=\"1\" diffuseConstant=\"3\" kernelUnitLength=\"4\"></feDiffuseLighting></svg></body></html>", Some("<body><svg><feDiffuseLighting surfaceScale=\"1\" diffuseConstant=\"3\" kernelUnitLength=\"4\"></feDiffuseLighting></svg></body>"));
+        inert_document!("<svg><feConvolveMatrix order=\"1\" ORDER=\"2\" edgeMode=\"a\"></feConvolveMatrix></svg>", "<html><head></head><body><svg><feConvolveMatrix order=\"1\" edgeMode=\"a\"></feConvolveMatrix></svg></body></html>", Some("<body><svg><feConvolveMatrix order=\"1\" edgeMode=\"a\"></feConvolveMatrix></svg></body>"));
+        inert_document!("<svg><feComposite k1=\"1\" K1=\"2\" k2=\"3\" k3=\"4\" k4=\"5\" in=\"a\" IN=\"b\" in2=\"c\" operator=\"d\" OPERATOR=\"e\"></feComposite></svg>", "<html><head></head><body><svg><feComposite k1=\"1\" k2=\"3\" k3=\"4\" k4=\"5\" in=\"a\" in2=\"c\" operator=\"d\"></feComposite></svg></body></html>", Some("<body><svg><feComposite k1=\"1\" k2=\"3\" k3=\"4\" k4=\"5\" in=\"a\" in2=\"c\" operator=\"d\"></feComposite></svg></body>"));
+        inert_document!("<svg><feComponentTransfer><feFuncR type=\"table\" TYPE=\"gamma\" tableValues=\"1\" amplitude=\"2\" exponent=\"3\" offset=\"4\" slope=\"5\" intercept=\"6\"></feFuncR></feComponentTransfer></svg>", "<html><head></head><body><svg><feComponentTransfer><feFuncR type=\"table\" tableValues=\"1\" amplitude=\"2\" exponent=\"3\" offset=\"4\" slope=\"5\" intercept=\"6\"></feFuncR></feComponentTransfer></svg></body></html>", Some("<body><svg><feComponentTransfer><feFuncR type=\"table\" tableValues=\"1\" amplitude=\"2\" exponent=\"3\" offset=\"4\" slope=\"5\" intercept=\"6\"></feFuncR></feComponentTransfer></svg></body>"));
+        inert_document!("<svg><g gradientUnits=\"a\" GRADIENTUNITS=\"b\" gradientTransform=\"c\" spreadMethod=\"d\" SPREADMETHOD=\"e\"></g></svg>", "<html><head></head><body><svg><g gradientUnits=\"a\" gradientTransform=\"c\" spreadMethod=\"d\"></g></svg></body></html>", Some("<body><svg><g gradientUnits=\"a\" gradientTransform=\"c\" spreadMethod=\"d\"></g></svg></body>"));
+        inert_document!("<svg><g baseFrequency=\"a\" BASEFREQUENCY=\"b\" numOctaves=\"c\" stitchTiles=\"d\" stitchTiles=\"e\"></g></svg>", "<html><head></head><body><svg><g baseFrequency=\"a\" numOctaves=\"c\" stitchTiles=\"d\"></g></svg></body></html>", Some("<body><svg><g baseFrequency=\"a\" numOctaves=\"c\" stitchTiles=\"d\"></g></svg></body>"));
+        inert_document!("<svg><g limitingConeAngle=\"a\" LIMITINGCONEANGLE=\"b\"></g></svg>", "<html><head></head><body><svg><g limitingConeAngle=\"a\"></g></svg></body></html>", Some("<body><svg><g limitingConeAngle=\"a\"></g></svg></body>"));
+        inert_document!("<svg><g edgeMode=\"a\" preserveAlpha=\"b\" preserveAlpha=\"c\"></g></svg>", "<html><head></head><body><svg><g edgeMode=\"a\" preserveAlpha=\"b\"></g></svg></body></html>", Some("<body><svg><g edgeMode=\"a\" preserveAlpha=\"b\"></g></svg></body>"));
+        inert_document!("<svg><text x=\"1\" y=\"2\" X=\"3\" Y=\"4\" dx=\"5\" DX=\"6\">t</text></svg>", "<html><head></head><body><svg><text x=\"1\" y=\"2\" dx=\"5\">t</text></svg></body></html>", Some("<body><svg><text x=\"1\" y=\"2\" dx=\"5\">t</text></svg></body>"));
+        inert_document!("<svg><g transform=\"a\" TRANSFORM=\"b\" style=\"c\" STYLE=\"d\" class=\"e\" CLASS=\"f\" id=\"g\" ID=\"h\"></g></svg>", "<html><head></head><body><svg><g transform=\"a\" style=\"c\" class=\"e\" id=\"g\"></g></svg></body></html>", Some("<body><svg><g transform=\"a\" style=\"c\" class=\"e\" id=\"g\"></g></svg></body>"));
+        inert_document!("<svg><g clip-path=\"a\" CLIP-PATH=\"b\" fill-rule=\"c\" FILL-RULE=\"d\" stroke-width=\"e\"></g></svg>", "<html><head></head><body><svg><g clip-path=\"a\" fill-rule=\"c\" stroke-width=\"e\"></g></svg></body></html>", Some("<body><svg><g clip-path=\"a\" fill-rule=\"c\" stroke-width=\"e\"></g></svg></body>"));
+        inert_document!("<svg><g xml:lang=\"a\" XML:LANG=\"b\" xml:space=\"c\" XML:SPACE=\"d\"></g></svg>", "<html><head></head><body><svg><g xml:lang=\"a\" xml:space=\"c\"></g></svg></body></html>", Some("<body><svg><g xml:lang=\"a\" xml:space=\"c\"></g></svg></body>"));
+        inert_document!("<svg><g xmlns=\"a\" XMLNS=\"b\" xmlns:xlink=\"c\" XMLNS:XLINK=\"d\"></g></svg>", "<html><head></head><body><svg><g xmlns=\"a\" xmlns:xlink=\"c\"></g></svg></body></html>", Some("<body><svg><g xmlns=\"a\" xmlns:xlink=\"c\"></g></svg></body>"));
+        inert_document!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg>", "<html><head></head><body><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg></body></html>", Some("<body><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"></svg></body>"));
+        inert_document!("<math><mi mathvariant=\"bold\" MATHVARIANT=\"normal\">x</mi></math>", "<html><head></head><body><math><mi mathvariant=\"bold\">x</mi></math></body></html>", Some("<body><math><mi mathvariant=\"bold\">x</mi></math></body>"));
+        inert_document!("<math><mi definitionurl=\"a\" DEFINITIONURL=\"b\">x</mi></math>", "<html><head></head><body><math><mi definitionURL=\"a\">x</mi></math></body></html>", Some("<body><math><mi definitionURL=\"a\">x</mi></math></body>"));
+        inert_document!("<math><mi DEFINITIONURL=\"b\" definitionurl=\"a\">x</mi></math>", "<html><head></head><body><math><mi definitionURL=\"b\">x</mi></math></body></html>", Some("<body><math><mi definitionURL=\"b\">x</mi></math></body>"));
+        inert_document!("<math><mspace width=\"1\" WIDTH=\"2\"></mspace>", "<html><head></head><body><math><mspace width=\"1\"></mspace></math></body></html>", Some("<body><math><mspace width=\"1\"></mspace></math></body>"));
+        inert_document!("<math><mtext mathbackground=\"a\" MATHBACKGROUND=\"b\">x</mtext></math>", "<html><head></head><body><math><mtext mathbackground=\"a\">x</mtext></math></body></html>", Some("<body><math><mtext mathbackground=\"a\">x</mtext></math></body>"));
+        inert_document!("<math><mrow scriptlevel=\"1\" SCRIPTLEVEL=\"2\" displaystyle=\"true\" DISPLAYSTYLE=\"false\"><mi>x</mi></mrow></math>", "<html><head></head><body><math><mrow scriptlevel=\"1\" displaystyle=\"true\"><mi>x</mi></mrow></math></body></html>", Some("<body><math><mrow scriptlevel=\"1\" displaystyle=\"true\"><mi>x</mi></mrow></math></body>"));
+        inert_document!("<math><annotation-xml encoding=\"text/html\"><div A=1 a=2></div></annotation-xml></math>", "<html><head></head><body><math><annotation-xml encoding=\"text/html\"><div a=\"1\"></div></annotation-xml></math></body></html>", Some("<body><math><annotation-xml encoding=\"text/html\"><div a=\"1\"></div></annotation-xml></math></body>"));
+        inert_document!("<math><mtext><div A=1 a=2></div></mtext></math>", "<html><head></head><body><math><mtext><div a=\"1\"></div></mtext></math></body></html>", Some("<body><math><mtext><div a=\"1\"></div></mtext></math></body>"));
+        inert_document!("<math><ms><mglyph src=\"a\" SRC=\"b\"></mglyph><malignmark edge=\"left\" EDGE=\"right\"></malignmark></ms></math>", "<html><head></head><body><math><ms><mglyph src=\"a\"></mglyph><malignmark edge=\"left\"></malignmark></ms></math></body></html>", Some("<body><math><ms><mglyph src=\"a\"></mglyph><malignmark edge=\"left\"></malignmark></ms></math></body>"));
+        inert_document!("<math><mo lspace=\"1\" LSPACE=\"2\" rspace=\"3\" stretchy=\"true\" STRETCHY=\"false\">+</mo></math>", "<html><head></head><body><math><mo lspace=\"1\" rspace=\"3\" stretchy=\"true\">+</mo></math></body></html>", Some("<body><math><mo lspace=\"1\" rspace=\"3\" stretchy=\"true\">+</mo></math></body>"));
+        inert_document!("<math><mo largeop=\"true\" LARGEOP=\"false\" movablelimits=\"true\" MOVABLELIMITS=\"false\" accent=\"true\" ACCENT=\"false\">x</mo></math>", "<html><head></head><body><math><mo largeop=\"true\" movablelimits=\"true\" accent=\"true\">x</mo></math></body></html>", Some("<body><math><mo largeop=\"true\" movablelimits=\"true\" accent=\"true\">x</mo></math></body>"));
+        inert_document!("<math><mo fence=\"true\" FENCE=\"false\" separator=\"true\" SEPARATOR=\"false\" symmetric=\"true\" SYMMETRIC=\"false\">x</mo></math>", "<html><head></head><body><math><mo fence=\"true\" separator=\"true\" symmetric=\"true\">x</mo></math></body></html>", Some("<body><math><mo fence=\"true\" separator=\"true\" symmetric=\"true\">x</mo></math></body>"));
+        inert_document!("<math><mo maxsize=\"1\" MAXSIZE=\"2\" minsize=\"3\" MINSIZE=\"4\">x</mo></math>", "<html><head></head><body><math><mo maxsize=\"1\" minsize=\"3\">x</mo></math></body></html>", Some("<body><math><mo maxsize=\"1\" minsize=\"3\">x</mo></math></body>"));
+        inert_document!("<math><mo form=\"prefix\" FORM=\"infix\" fence=\"true\" stretchy=\"false\">x</mo></math>", "<html><head></head><body><math><mo form=\"prefix\" fence=\"true\" stretchy=\"false\">x</mo></math></body></html>", Some("<body><math><mo form=\"prefix\" fence=\"true\" stretchy=\"false\">x</mo></math></body>"));
+        inert_document!("<math><mo linebreak=\"before\" LINEBREAK=\"after\" linebreakstyle=\"before\" LINEBREAKSTYLE=\"after\" linebreakmultchar=\"a\" LINEBREAKMULTCHAR=\"b\">x</mo></math>", "<html><head></head><body><math><mo linebreak=\"before\" linebreakstyle=\"before\" linebreakmultchar=\"a\">x</mo></math></body></html>", Some("<body><math><mo linebreak=\"before\" linebreakstyle=\"before\" linebreakmultchar=\"a\">x</mo></math></body>"));
+        inert_document!("<math><mo mathcolor=\"a\" MATHCOLOR=\"b\" mathsize=\"1\" MATHSIZE=\"2\" dir=\"ltr\" DIR=\"rtl\">x</mo></math>", "<html><head></head><body><math><mo mathcolor=\"a\" mathsize=\"1\" dir=\"ltr\">x</mo></math></body></html>", Some("<body><math><mo mathcolor=\"a\" mathsize=\"1\" dir=\"ltr\">x</mo></math></body>"));
+        inert_document!("<math><mfrac bevelled=\"true\" BEVELLED=\"false\" numalign=\"left\" NUMALIGN=\"right\" denomalign=\"center\" DENOMALIGN=\"right\"><mi>a</mi><mi>b</mi></mfrac></math>", "<html><head></head><body><math><mfrac bevelled=\"true\" numalign=\"left\" denomalign=\"center\"><mi>a</mi><mi>b</mi></mfrac></math></body></html>", Some("<body><math><mfrac bevelled=\"true\" numalign=\"left\" denomalign=\"center\"><mi>a</mi><mi>b</mi></mfrac></math></body>"));
+        inert_document!("<math><mroot notation=\"a\" NOTATION=\"b\"></mroot><menclose notation=\"a\" NOTATION=\"b\"><mi>x</mi></menclose></math>", "<html><head></head><body><math><mroot notation=\"a\"></mroot><menclose notation=\"a\"><mi>x</mi></menclose></math></body></html>", Some("<body><math><mroot notation=\"a\"></mroot><menclose notation=\"a\"><mi>x</mi></menclose></math></body>"));
+        inert_document!("<math><mstyle scriptminsize=\"1\" SCRIPTMINSIZE=\"2\" scriptsizemultiplier=\"3\" SCRIPTSIZEMULTIPLIER=\"4\" infixlinebreakstyle=\"before\" INFIXLINEBREAKSTYLE=\"after\"></mstyle></math>", "<html><head></head><body><math><mstyle scriptminsize=\"1\" scriptsizemultiplier=\"3\" infixlinebreakstyle=\"before\"></mstyle></math></body></html>", Some("<body><math><mstyle scriptminsize=\"1\" scriptsizemultiplier=\"3\" infixlinebreakstyle=\"before\"></mstyle></math></body>"));
+        inert_document!("<math><mpadded voffset=\"1\" VOFFSET=\"2\" height=\"3\" HEIGHT=\"4\" depth=\"5\" DEPTH=\"6\" lsoffset=\"7\" LSOFFSET=\"8\"></mpadded>", "<html><head></head><body><math><mpadded voffset=\"1\" height=\"3\" depth=\"5\" lsoffset=\"7\"></mpadded></math></body></html>", Some("<body><math><mpadded voffset=\"1\" height=\"3\" depth=\"5\" lsoffset=\"7\"></mpadded></math></body>"));
+        inert_document!("<math><mtd columnalign=\"left\" COLUMNALIGN=\"right\" rowalign=\"top\" ROWALIGN=\"bottom\" columnlines=\"a\" COLUMNLINES=\"b\" rowlines=\"c\" ROWLINES=\"d\" columnspan=\"1\" COLUMNSPAN=\"2\" rowspan=\"3\" ROWSPAN=\"4\"><mi>x</mi></mtd></math>", "<html><head></head><body><math><mtd columnalign=\"left\" rowalign=\"top\" columnlines=\"a\" rowlines=\"c\" columnspan=\"1\" rowspan=\"3\"><mi>x</mi></mtd></math></body></html>", Some("<body><math><mtd columnalign=\"left\" rowalign=\"top\" columnlines=\"a\" rowlines=\"c\" columnspan=\"1\" rowspan=\"3\"><mi>x</mi></mtd></math></body>"));
+        inert_document!("<math><mtable align=\"left\" ALIGN=\"right\" rowalign=\"top\" ROWALIGN=\"bottom\" columnalign=\"left\" COLUMNALIGN=\"right\" groupalign=\"a\" GROUPALIGN=\"b\" alignmentscope=\"c\" ALIGNMENTSCOPE=\"d\" columnwidth=\"1\" COLUMNWIDTH=\"2\" width=\"3\" WIDTH=\"4\" rowspacing=\"5\" ROWSPACING=\"6\" columnspacing=\"7\" COLUMNSPACING=\"8\" framespacing=\"9\" FRAMESPACING=\"10\" frame=\"solid\" FRAME=\"dashed\" equalrows=\"true\" EQUALROWS=\"false\" equalcolumns=\"true\" EQUALCOLUMNS=\"false\" displaystyle=\"true\" DISPLAYSTYLE=\"false\" side=\"left\" SIDE=\"right\" minlabelspacing=\"1\" MINLABELSPACING=\"2\"></mtable></math>", "<html><head></head><body><math><mtable align=\"left\" rowalign=\"top\" columnalign=\"left\" groupalign=\"a\" alignmentscope=\"c\" columnwidth=\"1\" width=\"3\" rowspacing=\"5\" columnspacing=\"7\" framespacing=\"9\" frame=\"solid\" equalrows=\"true\" equalcolumns=\"true\" displaystyle=\"true\" side=\"left\" minlabelspacing=\"1\"></mtable></math></body></html>", Some("<body><math><mtable align=\"left\" rowalign=\"top\" columnalign=\"left\" groupalign=\"a\" alignmentscope=\"c\" columnwidth=\"1\" width=\"3\" rowspacing=\"5\" columnspacing=\"7\" framespacing=\"9\" frame=\"solid\" equalrows=\"true\" equalcolumns=\"true\" displaystyle=\"true\" side=\"left\" minlabelspacing=\"1\"></mtable></math></body>"));
+        inert_document!("<math><maction actiontype=\"toggle\" ACTIONTYPE=\"statusline\" xref=\"a\" XREF=\"b\"><mi>x</mi></maction></math>", "<html><head></head><body><math><maction actiontype=\"toggle\" xref=\"a\"><mi>x</mi></maction></math></body></html>", Some("<body><math><maction actiontype=\"toggle\" xref=\"a\"><mi>x</mi></maction></math></body>"));
+        inert_document!("<math><semantics><mi>x</mi><annotation encoding=\"a\" ENCODING=\"b\" src=\"c\" SRC=\"d\" cd=\"e\" CD=\"f\" name=\"g\" NAME=\"h\"></annotation></semantics></math>", "<html><head></head><body><math><semantics><mi>x</mi><annotation encoding=\"a\" src=\"c\" cd=\"e\" name=\"g\"></annotation></semantics></math></body></html>", Some("<body><math><semantics><mi>x</mi><annotation encoding=\"a\" src=\"c\" cd=\"e\" name=\"g\"></annotation></semantics></math></body>"));
+        inert_document!("<math><mglyph alt=\"a\" ALT=\"b\" index=\"1\" INDEX=\"2\" mathbackground=\"c\" MATHBACKGROUND=\"d\" width=\"1\" WIDTH=\"2\" height=\"3\" HEIGHT=\"4\" valign=\"top\" VALIGN=\"bottom\"></mglyph></math>", "<html><head></head><body><math><mglyph alt=\"a\" index=\"1\" mathbackground=\"c\" width=\"1\" height=\"3\" valign=\"top\"></mglyph></math></body></html>", Some("<body><math><mglyph alt=\"a\" index=\"1\" mathbackground=\"c\" width=\"1\" height=\"3\" valign=\"top\"></mglyph></math></body>"));
+        inert_document!("<math><maligngroup groupalign=\"left\" GROUPALIGN=\"right\"></maligngroup></math>", "<html><head></head><body><math><maligngroup groupalign=\"left\"></maligngroup></math></body></html>", Some("<body><math><maligngroup groupalign=\"left\"></maligngroup></math></body>"));
+        inert_document!("<math><mlabeledtr><mtd><mi>x</mi></mtd></mlabeledtr></math>", "<html><head></head><body><math><mlabeledtr><mtd><mi>x</mi></mtd></mlabeledtr></math></body></html>", Some("<body><math><mlabeledtr><mtd><mi>x</mi></mtd></mlabeledtr></math></body>"));
+        inert_document!("<math><mmultiscripts><mi>x</mi><mprescripts></mprescripts><none></none></mmultiscripts></math>", "<html><head></head><body><math><mmultiscripts><mi>x</mi><mprescripts></mprescripts><none></none></mmultiscripts></math></body></html>", Some("<body><math><mmultiscripts><mi>x</mi><mprescripts></mprescripts><none></none></mmultiscripts></math></body>"));
+        inert_document!("<svg><math><mi mathvariant=\"bold\" MATHVARIANT=\"normal\">x</mi></math></svg>", "<html><head></head><body><svg><math><mi mathvariant=\"bold\">x</mi></math></svg></body></html>", Some("<body><svg><math><mi mathvariant=\"bold\">x</mi></math></svg></body>"));
+        inert_document!("<svg><desc><math><mi definitionurl=\"a\" DEFINITIONURL=\"b\">x</mi></math></desc></svg>", "<html><head></head><body><svg><desc><math><mi definitionURL=\"a\">x</mi></math></desc></svg></body></html>", Some("<body><svg><desc><math><mi definitionURL=\"a\">x</mi></math></desc></svg></body>"));
+        inert_document!("<math><mtext><svg viewbox=\"0 0 1 1\"></svg></mtext></math>", "<html><head></head><body><math><mtext><svg viewBox=\"0 0 1 1\"></svg></mtext></math></body></html>", Some("<body><math><mtext><svg viewBox=\"0 0 1 1\"></svg></mtext></math></body>"));
+        inner_html_of!("<svg viewbox=\"0 0 1 1\"></svg>", "<svg viewBox=\"0 0 1 1\"></svg>");
+        inner_html_of!("<svg viewBox=\"0 0 1 1\"></svg>", "<svg viewBox=\"0 0 1 1\"></svg>");
+        inner_html_of!("<div A=1 a=2></div>", "<div a=\"1\"></div>");
+        inner_html_of!("<math><mi definitionurl=\"a\" DEFINITIONURL=\"b\">x</mi></math>", "<math><mi definitionURL=\"a\">x</mi></math>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX14-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");
