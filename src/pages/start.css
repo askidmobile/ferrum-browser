@@ -27,11 +27,10 @@ body {position:relative;min-height:100vh;color:var(--text);background:var(--sky)
   background-color:var(--sky);
 }
 .background {display:block;width:100%;height:100%;object-fit:cover;object-position:center bottom}
-/* Leave room for the maximum translation while the viewport stays fixed. */
-.scene.moving .background {
-  position:absolute;left:-16px;top:-10px;
-  width:calc(100vw + 32px);height:calc(100vh + 20px)
-}
+/* The top half of the original photograph is uninterrupted sky. */
+.scene.moving .background {height:200%;object-position:center top}
+.scene canvas {position:absolute;display:none}
+.scene.moving canvas {display:block}
 nav {position:absolute;z-index:2;right:24px;top:22px;display:flex;align-items:center;gap:2px}
 [dir="rtl"] nav {left:24px;right:auto}
 a {text-decoration:none;color:var(--text)}
@@ -58,7 +57,9 @@ footer a {
 footer a:hover {color:var(--text);background:var(--hover)}
 footer a:focus-visible {outline:2px solid var(--focus);outline-offset:1px}
 h1 {margin:0 0 36px;text-align:center}
-.logo {display:block;width:340px;height:78px;margin:0 auto}
+.logo {display:block;position:relative;width:340px;height:78px;margin:0 auto}
+.logo img,.shine {display:block;width:100%;height:100%;pointer-events:none}
+.shine {position:absolute;top:0;left:0}
 form,.hint {
   display:flex;width:100%;height:56px;align-items:center;
   padding:6px 6px 6px 18px;gap:12px;
@@ -129,7 +130,8 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
 }
 /* In very short windows or with wrapped shortcuts, peaks can sit under labels. */
 @media (max-height:420px), (max-width:450px) {
-  .background {object-position:center 75%;opacity:.45}
+  .background {object-position:center 75%}
+  .scene {opacity:.45}
 }
 @media (max-height:360px) {
   main {padding-top:46px;padding-bottom:52px}
