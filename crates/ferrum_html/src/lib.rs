@@ -8509,6 +8509,98 @@ mod tests {
     }
 
     // CODEX21-TESTS-END
+    // CODEX22-TESTS-START
+    #[test]
+    fn codex22_cdata_text_and_unmatched_template_in_colgroup_follow_chrome_159() {
+        // Chrome 159 (codex22_159.py): non-whitespace CDATA text in foreign
+        // content updates the document state like ordinary text, and an
+        // unmatched `</template>` does not close an open `colgroup`.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! inner_html_of {
+            ($markup:expr, $expected:expr) => {{
+                let mut doc = Document::new();
+                let template = doc.create_element("template", Namespace::Html, Vec::new());
+                doc.set_inner_html(template, $markup);
+                let actual = doc.inner_html(template);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} [innerHTML of a template]\n  got: {}\n   vs: {}", $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        document!("<svg><![CDATA[x]]></svg><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><svg>x</svg><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<svg><![CDATA[x]]></svg><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><svg>x</svg><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<svg><![CDATA[x]]></svg><frameset><frame></frameset>", "<html><head></head><body><svg>x</svg></body></html>");
+        document!("<svg><![CDATA[ ]]></svg><frameset><frame></frameset>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("<svg><![CDATA[]]></svg><frameset><frame></frameset>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("<svg><![CDATA[\\n ]]></svg><frameset><frame></frameset>", "<html><head></head><body><svg>\\n </svg></body></html>");
+        document!("<svg><![CDATA[ x ]]></svg><frameset><frame></frameset>", "<html><head></head><body><svg> x </svg></body></html>");
+        document!("<svg><![CDATA[x]]></svg><template></template><frameset><frame></frameset>", "<html><head></head><body><svg>x</svg><template></template></body></html>");
+        document!("<head></head><template><svg><![CDATA[x]]></svg></template><frameset><frame></frameset>", "<html><head><template><svg>x</svg></template></head><frameset><frame></frameset></html>");
+        document!("<head></head><template><svg><![CDATA[x]]></svg></template><frameset><textarea>a<b>c</textarea>", "<html><head><template><svg>x</svg></template></head><frameset></frameset></html>");
+        document!("<math><![CDATA[x]]></math><frameset><frame></frameset>", "<html><head></head><body><math>x</math></body></html>");
+        document!("<svg><foreignObject><![CDATA[x]]></foreignObject></svg><frameset><frame></frameset>", "<html><head></head><body><svg><foreignObject>x</foreignObject></svg></body></html>");
+        document!("<svg><desc><![CDATA[x]]></desc></svg><frameset><frame></frameset>", "<html><head></head><body><svg><desc>x</desc></svg></body></html>");
+        document!("<svg><![CDATA[x]]></svg><frameset><frameset><frame></frameset></frameset>", "<html><head></head><body><svg>x</svg></body></html>");
+        document!("<svg><![CDATA[x]]></svg><p>t</p><frameset><frame></frameset>", "<html><head></head><body><svg>x</svg><p>t</p></body></html>");
+        document!("<svg><![CDATA[x]]></svg><input type=hidden><frameset><frame></frameset>", "<html><head></head><body><svg>x</svg><input type=\"hidden\"></body></html>");
+        document!("<svg><![CDATA[x]]></svg><input><frameset><frame></frameset>", "<html><head></head><body><svg>x</svg><input></body></html>");
+        document!("<svg><![CDATA[x]]></svg><textarea>a<b>c</textarea>", "<html><head></head><body><svg>x</svg><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<table><colgroup id=g span=2></template><col span=3></colgroup></table>", "<html><head></head><body><table><colgroup id=\"g\" span=\"2\"><col span=\"3\"></colgroup></table></body></html>");
+        document!("<table><colgroup id=g></template><col></colgroup></table>", "<html><head></head><body><table><colgroup id=\"g\"><col></colgroup></table></body></html>");
+        document!("<table><colgroup id=g><template></template><col></colgroup></table>", "<html><head></head><body><table><colgroup id=\"g\"><template></template><col></colgroup></table></body></html>");
+        document!("<table><colgroup id=g><template><col></template><col></colgroup></table>", "<html><head></head><body><table><colgroup id=\"g\"><template><col></template><col></colgroup></table></body></html>");
+        document!("<table><colgroup id=g></template></colgroup></table>", "<html><head></head><body><table><colgroup id=\"g\"></colgroup></table></body></html>");
+        document!("<table><colgroup id=g></template><colgroup id=h></colgroup></table>", "<html><head></head><body><table><colgroup id=\"g\"></colgroup><colgroup id=\"h\"></colgroup></table></body></html>");
+        document!("<table><colgroup id=g><col></template><col></colgroup></table>", "<html><head></head><body><table><colgroup id=\"g\"><col><col></colgroup></table></body></html>");
+        document!("<table><colgroup id=g></div><col></colgroup></table>", "<html><head></head><body><table><colgroup id=\"g\"></colgroup><colgroup><col></colgroup></table></body></html>");
+        document!("<table><colgroup id=g></template></table>", "<html><head></head><body><table><colgroup id=\"g\"></colgroup></table></body></html>");
+        document!("<table><colgroup id=g></template><col></table>", "<html><head></head><body><table><colgroup id=\"g\"><col></colgroup></table></body></html>");
+        document!("<table><colgroup id=g></template></colgroup><col></table>", "<html><head></head><body><table><colgroup id=\"g\"></colgroup><colgroup><col></colgroup></table></body></html>");
+        document!("<table><template></template><colgroup id=g></template><col></colgroup></table>", "<html><head></head><body><table><template></template><colgroup id=\"g\"><col></colgroup></table></body></html>");
+        document!("<table><template><colgroup id=g></template><col></colgroup></template></table>", "<html><head></head><body><table><template><colgroup id=\"g\"></colgroup></template><colgroup><col></colgroup></table></body></html>");
+        in_context!("<colgroup id=g span=2></template><col span=3></colgroup>", "table", "<colgroup id=\"g\" span=\"2\"><col span=\"3\"></colgroup>");
+        in_context!("<colgroup id=g></template><col></colgroup>", "table", "<colgroup id=\"g\"><col></colgroup>");
+        in_context!("<colgroup id=g><template></template><col></colgroup>", "table", "<colgroup id=\"g\"><template></template><col></colgroup>");
+        in_context!("<colgroup id=g><template><col></template><col></colgroup>", "table", "<colgroup id=\"g\"><template><col></template><col></colgroup>");
+        in_context!("<colgroup id=g></template></colgroup>", "table", "<colgroup id=\"g\"></colgroup>");
+        in_context!("<colgroup id=g></template><colgroup id=h></colgroup>", "table", "<colgroup id=\"g\"></colgroup><colgroup id=\"h\"></colgroup>");
+        in_context!("<colgroup id=g><col></template><col></colgroup>", "table", "<colgroup id=\"g\"><col><col></colgroup>");
+        in_context!("<table><colgroup id=g span=2></template><col span=3></colgroup></table>", "table", "<colgroup id=\"g\" span=\"2\"><col span=\"3\"></colgroup>");
+        in_context!("<table><colgroup id=g span=2></template><col span=3></colgroup></table>", "div", "<table><colgroup id=\"g\" span=\"2\"><col span=\"3\"></colgroup></table>");
+        inner_html_of!("<table><colgroup id=g span=2></template><col span=3></colgroup></table>", "<table><colgroup id=\"g\" span=\"2\"><col span=\"3\"></colgroup></table>");
+        in_context!("<svg><![CDATA[x]]></svg><frameset><frame></frameset>", "div", "<svg>x</svg>");
+        in_context!("<svg><![CDATA[x]]></svg>", "div", "<svg>x</svg>");
+        in_context!("<svg><![CDATA[ ]]></svg>", "div", "<svg> </svg>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX22-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

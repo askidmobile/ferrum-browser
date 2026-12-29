@@ -751,14 +751,26 @@ pub(crate) fn tokenize_with_context<'a>(
         // bogus comment whose data keeps the `[CDATA[` prefix (Chrome 159).
         if input[i..].starts_with("<![CDATA[") && in_foreign_context(&foreign) {
             i += 9;
-            if let Some(end) = input[i..].find("]]>") {
-                tokens.push(HtmlToken::Text(input[i..i + end].to_owned()));
-                i += end + 3;
+            let (raw, next) = if let Some(end) = input[i..].find("]]>") {
+                (&input[i..i + end], Some(i + end + 3))
             } else {
-                tokens.push(HtmlToken::Text(input[i..].to_owned()));
-                break;
+                (&input[i..], None)
+            };
+            // CDATA of foreign content is ordinary text for the document
+            // state: non-whitespace text opens the body and clears
+            // frameset-ok unless it lies inside template contents (Chrome 159).
+            if document && !raw.trim_ascii().is_empty() && !has_open_template(&foreign) {
+                frameset_ok = false;
+                body_open = true;
             }
-            continue;
+            tokens.push(HtmlToken::Text(raw.to_owned()));
+            match next {
+                Some(after) => {
+                    i = after;
+                    continue;
+                }
+                None => break,
+            }
         }
 
         // Processing instruction `<?target data>`: Chrome 159 creates a

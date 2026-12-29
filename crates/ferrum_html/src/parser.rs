@@ -946,6 +946,14 @@ pub(crate) fn fragment_roots(
                         || (!frameset_now
                             && matches!(name.as_str(), "html" | "head" | "body" | "frame" | "frameset"))
                         || (TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name))
+                        || (name == "table"
+                            && matches!(
+                                table,
+                                TableContext::ContextTable
+                                    | TableContext::ContextSection
+                                    | TableContext::ContextRow
+                                    | TableContext::ContextColgroup
+                            ))
                     {
                         continue;
                     }

@@ -581,7 +581,9 @@ fn walk_end_tag<'a>(
         }
     }
     match innermost {
-        Some((index, Namespace::Html, "colgroup")) if !matches!(tag, "colgroup" | "col") => {
+        Some((index, Namespace::Html, "colgroup"))
+            if !matches!(tag, "colgroup" | "col" | "template") =>
+        {
             Some(index)
         }
         _ => None,
