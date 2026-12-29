@@ -112,6 +112,34 @@ fn in_frameset(stack: &[OpenElement], context_tag: &str) -> bool {
     })
 }
 
+/// A table start tag ignored by the fragment builder in a table context
+/// (no open table part, foreign element, select or template above it).
+fn fragment_context_ignores_table(stack: &[OpenElement], context_tag: &str) -> bool {
+    if !matches!(
+        context_tag,
+        "table" | "tbody" | "thead" | "tfoot" | "tr" | "colgroup"
+    ) {
+        return false;
+    }
+    !stack.iter().skip(1).any(|open| {
+        open.ns != Namespace::Html
+            || matches!(
+                open.name.as_deref(),
+                Some(
+                    "select"
+                        | "template"
+                        | "table"
+                        | "tbody"
+                        | "thead"
+                        | "tfoot"
+                        | "tr"
+                        | "td"
+                        | "th"
+                )
+            )
+    })
+}
+
 fn open_start_tag<'a>(
     stack: &mut Vec<OpenElement<'a>>,
     name: &str,
@@ -186,6 +214,13 @@ fn open_start_tag<'a>(
     // The document builder only merges `html`/`head`/`body` attributes and a
     // fragment drops the tags; none of them opens an element.
     if matches!(name, "html" | "head" | "body") {
+        return;
+    }
+    if rule == StartTagRule::Html
+        && !document
+        && name == "table"
+        && fragment_context_ignores_table(stack, context_tag)
+    {
         return;
     }
     // "In body": a nested `form` is ignored unless a template is open, before
@@ -417,6 +452,11 @@ fn close_end_tag(
         })
     {
         *head_closed = true;
+    }
+    // `</html>` before any body element creates the empty implicit body in
+    // the builder; the tokenizer opens it too (Chrome 159).
+    if name == "html" && document && !has_open_template(stack) {
+        *body_open = true;
     }
     // "In foreign content": `</br>` and `</p>` pop every foreign element up to
     // an integration point or HTML content and are reprocessed there (Chrome 159).

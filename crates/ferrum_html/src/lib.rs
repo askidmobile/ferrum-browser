@@ -8636,6 +8636,62 @@ mod tests {
     }
 
     // CODEX23-TESTS-END
+    // CODEX24-TESTS-START
+    #[test]
+    fn codex24_html_end_tag_and_nested_table_fragment_follow_chrome_159() {
+        // Chrome 159 (codex24_159.py): `</html>` before the body opens the
+        // body in the tokenizer too, and a nested `table` start tag ignored
+        // by the fragment builder is ignored by the tokenizer as well.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        document!("</html><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("</html><template></template><frameset><frame></frameset>", "<html><head></head><body><template></template></body></html>");
+        document!("</html><frameset><frame></frameset>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("</html><frameset><textarea>a<b>c</textarea>", "<html><head></head><frameset></frameset></html>");
+        document!("</html><noscript></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head></html><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("</html></html><template></template><frameset><frame></frameset>", "<html><head></head><body><template></template></body></html>");
+        document!("</body></html><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("</html><p>x</p><frameset><frame></frameset>", "<html><head></head><body><p>x</p></body></html>");
+        document!("</html><p></p><template></template><frameset><frame></frameset>", "<html><head></head><body><p></p><template></template></body></html>");
+        document!("</html><title>t</title><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><title>t</title><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("</html><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("</html> <template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body> <template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("</html><template></template><p>x</p><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><template></template><p>x</p><textarea>a&lt;b&gt;c</textarea></body></html>");
+        in_context!("<table><svg></table><script><![CDATA[x]]></script>", "table", "<svg><script>x</script></svg>");
+        in_context!("<table><svg></table><script><![CDATA[x]]></script></table>", "table", "<svg><script>x</script></svg>");
+        in_context!("<table><svg></svg></table><script><![CDATA[x]]></script>", "table", "<svg></svg><script><![CDATA[x]]></script>");
+        in_context!("<table><svg></table><script><![CDATA[x]]></script>", "tbody", "<svg><script>x</script></svg>");
+        in_context!("<table><svg></table><script><![CDATA[x]]></script>", "tr", "<svg><script>x</script></svg>");
+        in_context!("<table><svg></svg><script><![CDATA[x]]></script>", "table", "<svg></svg><script><![CDATA[x]]></script>");
+        in_context!("<table></table><script><![CDATA[x]]></script>", "table", "<script><![CDATA[x]]></script>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX24-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");
