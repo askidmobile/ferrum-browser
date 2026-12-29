@@ -182,10 +182,18 @@ const BUTTON_SCOPE_HTML: &[&str] = &[
 const TABLE_SCOPE_HTML: &[&str] = &["html", "table", "template", "body"];
 
 /// Scope elements of MathML and SVG: the text integration points and the HTML
-/// integration points, whatever their attributes.
-const SCOPE_FOREIGN: &[&str] = &[
-    "mi", "mo", "mn", "ms", "mtext", "annotation-xml", "foreignobject", "desc", "title",
-];
+/// integration points, whatever their attributes. Each list belongs to its own
+/// namespace: an SVG element named `mi` is no scope boundary (Chrome 159).
+const SCOPE_MATHML: &[&str] = &["mi", "mo", "mn", "ms", "mtext", "annotation-xml"];
+const SCOPE_SVG: &[&str] = &["foreignobject", "desc", "title"];
+
+fn is_foreign_scope(namespace: Namespace, name: &str) -> bool {
+    match namespace {
+        Namespace::MathMl => SCOPE_MATHML.contains(&name),
+        Namespace::Svg => SCOPE_SVG.contains(&name),
+        _ => false,
+    }
+}
 
 /// End tags that look for their target through other special elements ("has
 /// an element in scope"); every other end tag stops at a special element.
@@ -545,10 +553,10 @@ fn walk_end_tag<'a>(
                 break;
             }
         } else if in_html {
-            if foreign_scope && SCOPE_FOREIGN.contains(&name) {
+            if foreign_scope && is_foreign_scope(namespace, name) {
                 break;
             }
-        } else if foreign_scope && SCOPE_FOREIGN.contains(&name) {
+        } else if foreign_scope && is_foreign_scope(namespace, name) {
             foreign_scope_above = true;
         }
     }
@@ -576,7 +584,7 @@ pub(crate) fn scope_contains<'a>(
             if SCOPE_HTML.contains(&name) {
                 break;
             }
-        } else if in_html || SCOPE_FOREIGN.contains(&name) {
+        } else if in_html || is_foreign_scope(namespace, name) {
             break;
         }
     }

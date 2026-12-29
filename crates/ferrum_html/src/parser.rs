@@ -105,6 +105,8 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut frameset_ok = true;
     // "After frameset": the frameset that replaced the body is closed.
     let mut after_frameset = false;
+    // "Before html": a comment still goes into the document, not into `html`.
+    let mut before_html = true;
 
     for (index, tok) in tokens.into_iter().enumerate() {
         match tok {
@@ -125,9 +127,15 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
             }
             HtmlToken::Comment(c) => {
                 let cid = doc.alloc_node(NodeKind::Comment(c));
-                // "Before html": a comment goes into the document, not into `html`.
-                let parent = if before_head && open_stack.len() == 1 {
+                // "Before html": a comment goes into the document, not into
+                // `html`. Before the head or the body it keeps its place in
+                // front of the element still to come (Chrome 159).
+                let parent = if before_html {
                     root
+                } else if open_stack.len() == 1 && !after_frameset {
+                    let next = if before_head { head_id } else { body_id };
+                    doc.insert_before(html_id, cid, Some(next));
+                    continue;
                 } else {
                     *open_stack.last().unwrap_or(&body_id)
                 };
@@ -138,6 +146,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     continue;
                 }
                 before_head = false;
+                before_html = false;
                 // "In frameset" and "after frameset" insert whitespace only;
                 // a `noframes` after the frameset is raw text as usual.
                 if top_is_frameset(doc, &open_stack) || (after_frameset && open_stack.len() == 1) {
@@ -177,6 +186,8 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 attrs,
                 self_closing,
             } => {
+                // Any start tag creates the `html` element ("before html").
+                before_html = false;
                 if !IN_HEAD_START_TAGS.contains(&name.as_str())
                     && let Some(mode) = template_modes.last_mut()
                     && *mode

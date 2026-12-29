@@ -1392,6 +1392,107 @@ mod tests {
     }
 
     // CODEX8-TESTS-END
+    // CODEX9-TESTS-START
+    #[test]
+    fn codex9_foreign_scope_and_after_frameset_follow_chrome_159() {
+        // Chrome 159 (codex9_159.py): a scope boundary of MathML or SVG counts in
+        // its own namespace only, `</form>` closes a foreign form in the
+        // tokenizer as in the tree builders, a comment between the `html` and
+        // `head` start tags stays in `html`, and after the frameset of a
+        // document the tokenizer takes no start tag but `noframes`.
+        // Left out: 1 case(s) that need foster parenting (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let actual = doc.inner_html(doc.body().unwrap());
+                if actual != $doc {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}", $markup, actual, $doc
+                    ));
+                }
+            };
+        }
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = format!("{}|{}", doc.outer_html(html), doc.child_ids(doc.root()).count());
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: "frameset",
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [frameset]\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        check!("<div><svg><form><foreignObject></form></div></foreignObject><textarea>a<b>c</textarea>", "<div><svg><form><foreignObject></foreignObject></form></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><form></form></div><textarea>a<b>c</textarea>", "<div><svg><form></form></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><g><form></form></div><textarea>a<b>c</textarea>", "<div><svg><g><form></form></g></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><math><form><mi></form></div><textarea>a<b>c</textarea>", "<div><math><form><mi></mi></form></math></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><form></div><textarea>a<b>c</textarea>", "<div><svg><form></form></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><mi></div><textarea>a<b>c</textarea>", "<div><svg><mi></mi></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><mo></div><textarea>a<b>c</textarea>", "<div><svg><mo></mo></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><mparsed></div><textarea>a<b>c</textarea>", "<div><svg><mparsed></mparsed></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><mtext></div><textarea>a<b>c</textarea>", "<div><svg><mtext></mtext></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><annotation-xml></div><textarea>a<b>c</textarea>", "<div><svg><annotation-xml></annotation-xml></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><svg><foreignObject></div><textarea>a<b>c</textarea>", "<div><svg><foreignObject><textarea>a&lt;b&gt;c</textarea></foreignObject></svg></div>");
+        check!("<div><svg><desc></div><textarea>a<b>c</textarea>", "<div><svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></div>");
+        check!("<div><svg><title></div><textarea>a<b>c</textarea>", "<div><svg><title><textarea>a&lt;b&gt;c</textarea></title></svg></div>");
+        check!("<div><math><title></div><textarea>a<b>c</textarea>", "<div><math><title></title></math></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><math><desc></div><textarea>a<b>c</textarea>", "<div><math><desc></desc></math></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<div><math><foreignObject></div><textarea>a<b>c</textarea>", "<div><math><foreignobject></foreignobject></math></div><textarea>a&lt;b&gt;c</textarea>");
+        check!("<td><svg><mi></td><textarea>a<b>c</textarea>", "<svg><mi><textarea>a</textarea></mi></svg><b>c</b>");
+        check!("<button><svg><mi></button><textarea>a<b>c</textarea>", "<button><svg><mi></mi></svg></button><textarea>a&lt;b&gt;c</textarea>");
+        check!("<template><svg><mi></template><textarea>a<b>c</textarea>", "<template><svg><mi></mi></svg></template><textarea>a&lt;b&gt;c</textarea>");
+        check!("<p><svg><form><g></form></p><textarea>a<b>c</textarea>", "<p><svg><form><g></g></form></svg></p><textarea>a&lt;b&gt;c</textarea>");
+        check!("<form><svg><form></form></form><textarea>a<b>c</textarea>", "<form><svg><form></form><textarea>a</textarea></svg></form><b>c</b>");
+        document!("<html><!--marker--><head></head><body>x", "<html><!--marker--><head></head><body>x</body></html>|2");
+        document!("<!--a--><html><!--b--><head></head><body>x", "<html><!--b--><head></head><body>x</body></html>|3");
+        document!("<!--a--><!--b--><html><body>x", "<html><head></head><body>x</body></html>|4");
+        document!("<html><!--c--><body>x", "<html><!--c--><head></head><body>x</body></html>|2");
+        document!("<html x=1><!--c--><head></head><body>x", "<html x=\"1\"><!--c--><head></head><body>x</body></html>|2");
+        document!("<!--c--><head></head><body>x", "<html><head></head><body>x</body></html>|3");
+        document!("<head></head><!--c--><body>x", "<html><head></head><!--c--><body>x</body></html>|2");
+        document!("<head><title>t</title></head><!--c--><body>x", "<html><head><title>t</title></head><!--c--><body>x</body></html>|2");
+        document!("<html><!--a--><html><!--b--><body>x", "<html><!--a--><!--b--><head></head><body>x</body></html>|2");
+        document!("<frameset></frameset><svg><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>|2");
+        document!("<frameset></frameset><div><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>|2");
+        document!("<frameset></frameset><textarea><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>|2");
+        document!("<frameset></frameset><noframes><div></noframes><p>x", "<html><head></head><frameset></frameset><noframes><div></noframes></html>|2");
+        document!("<frameset></frameset><script>a<b>c</script>", "<html><head></head><frameset></frameset></html>|2");
+        document!("<frameset></frameset><title>a<b>c</title><noframes>d<e</noframes>", "<html><head></head><frameset></frameset><noframes>d<e</noframes></html>|2");
+        document!("<frameset><noframes>a<b>c</noframes></frameset><noframes>x<y</noframes>", "<html><head></head><frameset><noframes>a<b>c</noframes></frameset><noframes>x<y</noframes></html>|2");
+        document!("<frameset><frameset></frameset></frameset><svg><noframes>a<b>c</noframes>", "<html><head></head><frameset><frameset></frameset></frameset><noframes>a<b>c</noframes></html>|2");
+        document!("<frameset></frameset><html><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>|2");
+        document!("<frameset></frameset><!--c--><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><!--c--><noframes>a<b>c</noframes></html>|2");
+        in_context!("<head><title>t</title></head><!--c--><body>x", "<!--c-->");
+        in_context!("<html><!--a--><html><!--b--><body>x", "<!--a--><!--b-->");
+        in_context!("<frameset></frameset><svg><noframes>a<b>c</noframes>", "<frameset></frameset><noframes>a<b>c</noframes>");
+        in_context!("<frameset></frameset><div><noframes>a<b>c</noframes>", "<frameset></frameset><noframes>a<b>c</noframes>");
+        in_context!("<frameset></frameset><textarea><noframes>a<b>c</noframes>", "<frameset></frameset><noframes>a<b>c</noframes>");
+        in_context!("<frameset></frameset><noframes><div></noframes><p>x", "<frameset></frameset><noframes><div></noframes>");
+        in_context!("<frameset></frameset><script>a<b>c</script>", "<frameset></frameset>");
+        in_context!("<frameset></frameset><title>a<b>c</title><noframes>d<e</noframes>", "<frameset></frameset><noframes>d<e</noframes>");
+        in_context!("<frameset><noframes>a<b>c</noframes></frameset><noframes>x<y</noframes>", "<frameset><noframes>a<b>c</noframes></frameset><noframes>x<y</noframes>");
+        in_context!("<frameset><frameset></frameset></frameset><svg><noframes>a<b>c</noframes>", "<frameset><frameset></frameset></frameset><noframes>a<b>c</noframes>");
+        in_context!("<frameset></frameset><html><noframes>a<b>c</noframes>", "<frameset></frameset><noframes>a<b>c</noframes>");
+        in_context!("<frameset></frameset><!--c--><noframes>a<b>c</noframes>", "<frameset></frameset><!--c--><noframes>a<b>c</noframes>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX9-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

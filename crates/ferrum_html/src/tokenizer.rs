@@ -104,11 +104,17 @@ fn open_start_tag<'a>(
     context_tag: &str,
     document: bool,
     frameset_ok: &mut bool,
+    after_frameset: &mut bool,
     form_pointer: &mut Option<u32>,
     next_form_id: &mut u32,
     template_modes: &mut Vec<bool>,
     template_tables: &mut Vec<bool>,
 ) {
+    // "After frameset": a document whose frameset is closed takes no start
+    // tag but `noframes` (`html` only merges its attributes).
+    if *after_frameset && !matches!(name, "noframes" | "html") {
+        return;
+    }
     // The frameset-ok flag of a document falls at the first content that
     // "in head" does not handle or at a `body` tag.
     if document
@@ -267,9 +273,15 @@ fn close_end_tag(
     template_tables: &mut Vec<bool>,
     template_context: bool,
     context_tag: &str,
+    document: bool,
+    after_frameset: &mut bool,
 ) {
-    // "In frameset" ignores every end tag but `</frameset>` and `</noframes>`.
+    // "In frameset" ignores every end tag but `</frameset>` and `</noframes>`;
+    // "after frameset" every one but `</noframes>`.
     if in_frameset(stack, context_tag) && !matches!(name, "frameset" | "noframes") {
+        return;
+    }
+    if *after_frameset && name != "noframes" {
         return;
     }
     // "In template" ignores every end tag but `</template>`; with only the
@@ -301,6 +313,11 @@ fn close_end_tag(
         // With a template open `</form>` is the generic walk and the pointer
         // stays; otherwise "in body" nulls the pointer and removes its
         // element from the stack, keeping what is open above it.
+        // "In foreign content": `</form>` closes its foreign element, as in
+        // the tree builders.
+        if close_foreign_form(stack) {
+            return;
+        }
         if !has_open_template(stack) {
             let pointer = form_pointer.take();
             if let Some(index) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id))
@@ -319,6 +336,25 @@ fn close_end_tag(
         }
         stack.truncate(pos);
     }
+    // The frameset that replaced the body is closed: "after frameset".
+    if document && name == "frameset" && stack.len() == 1 {
+        *after_frameset = true;
+    }
+}
+
+/// `</form>` of "in foreign content": every foreign element up to a foreign
+/// `form` goes; an HTML element in between leaves the tag to the HTML rules.
+fn close_foreign_form(stack: &mut Vec<OpenElement>) -> bool {
+    for index in (1..stack.len()).rev() {
+        if stack[index].ns == Namespace::Html {
+            return false;
+        }
+        if stack[index].name.as_deref() == Some("form") {
+            stack.truncate(index);
+            return true;
+        }
+    }
+    false
 }
 
 /// Start and end tags share the attribute states. End tags discard attributes
@@ -404,6 +440,7 @@ pub(crate) fn tokenize_with_context<'a>(
 ) -> (Vec<HtmlToken>, Option<usize>) {
     let mut tokens = Vec::new();
     let mut frameset_ok = document;
+    let mut after_frameset = false;
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut raw_text_end_tag: Option<(usize, String)> = None;
@@ -482,6 +519,8 @@ pub(crate) fn tokenize_with_context<'a>(
                 &mut template_tables,
                 template_context,
                 context_tag,
+                document,
+                &mut after_frameset,
             );
             tokens.push(HtmlToken::EndTag(raw_tag.clone()));
             raw_text_end_tag = None;
@@ -606,6 +645,8 @@ pub(crate) fn tokenize_with_context<'a>(
                 &mut template_tables,
                 template_context,
                 context_tag,
+                document,
+                &mut after_frameset,
             );
             tokens.push(HtmlToken::EndTag(tag));
             continue;
@@ -636,7 +677,8 @@ pub(crate) fn tokenize_with_context<'a>(
             // like any other tag, so they never switch to raw text there.
             let enters_raw = (raw_text_element(&name) || matches!(name.as_str(), "textarea" | "title"))
                 && current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign
-                && (name == "noframes" || !in_frameset(&foreign, context_tag));
+                && (name == "noframes" || !in_frameset(&foreign, context_tag))
+                && !(after_frameset && name != "noframes");
             open_start_tag(
                 &mut foreign,
                 &name,
@@ -646,6 +688,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 context_tag,
                 document,
                 &mut frameset_ok,
+                &mut after_frameset,
                 &mut form_pointer,
                 &mut next_form_id,
                 &mut template_modes,
