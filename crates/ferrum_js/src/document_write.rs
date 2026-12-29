@@ -1194,18 +1194,60 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
 // Public entry points (called from web_apis document methods)
 // ============================================================================
 
-/// Starts a new write stream on `doc_nid`, emulating `document.open()`.
-/// Returns `false` when called while a stream merge is executing a script:
-/// Chrome 159 treats `document.open()` from a parser-blocking script as a
-/// no-op while that parser is active.
-pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) -> bool {
-    if rt
+/// Cancels parser scripts of `doc_nid`: queued `document.write()` scripts
+/// are dropped and every script in the old document tree is marked unable
+/// to execute, so an abandoned parser or write stream cannot modify the
+/// replacement document (Chrome 159).
+fn invalidate_document_scripts(rt: &mut JsRuntime, doc_nid: NodeId) {
+    let mut scripts: std::collections::HashSet<NodeId> = rt
+        .doc
+        .descendant_ids(doc_nid)
+        .filter(|&nid| {
+            rt.doc.as_element(nid).is_some_and(|el| {
+                el.tag_name == "script"
+                    && matches!(
+                        el.namespace_uri.as_deref(),
+                        Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
+                    )
+            })
+        })
+        .collect();
+    if let Some(paused) = rt
         .open_doc_buffers
         .get(&doc_nid)
-        .is_some_and(|stream| stream.merging)
+        .and_then(|stream| stream.paused_script.map(|(nid, _)| nid))
+    {
+        scripts.insert(paused);
+    }
+    if scripts.is_empty() {
+        return;
+    }
+    rt.invalidated_scripts.extend(scripts.iter().copied());
+    rt.pending_scripts.retain(|script| !scripts.contains(&script.node));
+    rt.written_scripts.retain(|script| {
+        let node = match script {
+            crate::vm::PendingWrittenScript::External { node, .. }
+            | crate::vm::PendingWrittenScript::Inline { node, .. } => *node,
+        };
+        !scripts.contains(&node)
+    });
+}
+
+/// Starts a new write stream on `doc_nid`, emulating `document.open()`.
+/// Returns `false` when called while the document's parser-blocking script
+/// is executing or a stream merge is active: Chrome 159 treats
+/// `document.open()` from a parser-blocking script as a no-op while that
+/// parser is active.
+pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) -> bool {
+    if rt.active_parser_docs.contains(&doc_nid)
+        || rt
+            .open_doc_buffers
+            .get(&doc_nid)
+            .is_some_and(|stream| stream.merging)
     {
         return false;
     }
+    invalidate_document_scripts(rt, doc_nid);
     let realm = rt.realms.active_realm_for_doc(doc_nid);
     crate::events::clear_reopened_document_listeners(rt, doc_nid, realm);
     for child in rt.doc.children(doc_nid) {

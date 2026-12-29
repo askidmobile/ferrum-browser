@@ -9086,6 +9086,159 @@ fn written_external_script_writes_at_its_stream_position_like_chrome_159() {
 }
 
 #[test]
+fn document_open_in_parser_blocking_inline_script_is_noop_like_chrome_159() {
+    // Chrome 159: open() from the active parser-blocking script returns the
+    // document without clearing it; document.write() inserts at the parser
+    // insertion point as usual.
+    let (base, root_srv) = server(2, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="keep">old</p><script>
+window.__open = {};
+window.__open.retDoc = document.open() === document;
+window.__open.keepAfterOpen = !!document.getElementById('keep');
+window.__open.rsAfterOpen = document.readyState;
+document.write('<p id="written">w</p>');
+window.__open.written = !!document.getElementById('written');
+window.__open.keepAfterWrite = !!document.getElementById('keep');
+</script><p id="tail">tail</p><script>
+window.__open.finalKeep = !!document.getElementById('keep');
+window.__open.readyFinal = document.readyState;
+</script>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval("[window.__open.retDoc, window.__open.keepAfterOpen, window.__open.rsAfterOpen, window.__open.written, window.__open.keepAfterWrite, window.__open.finalKeep, window.__open.readyFinal, document.readyState].join('|')"),
+        "true|true|loading|true|true|true|loading|complete"
+    );
+    assert_eq!(
+        page.eval("Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(',')"),
+        "keep,script,written,tail,script"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn document_open_in_parser_blocking_external_script_is_noop_like_chrome_159() {
+    let (base, root_srv) = server(3, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        if req.contains("GET /open.js") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__open = {};
+window.__open.retDoc = document.open() === document;
+window.__open.keepAfterOpen = !!document.getElementById('keep');
+window.__open.rsAfterOpen = document.readyState;
+document.write('<p id="written">w</p>');
+window.__open.written = !!document.getElementById('written');"#,
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="keep">old</p><script src="/open.js"></script><p id="tail">tail</p>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval("[window.__open.retDoc, window.__open.keepAfterOpen, window.__open.rsAfterOpen, window.__open.written, document.readyState].join('|')"),
+        "true|true|loading|true|complete"
+    );
+    assert_eq!(
+        page.eval("Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(',')"),
+        "keep,script,written,tail"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn reopening_document_while_stream_paused_cancels_old_script_like_chrome_159() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let requested = Arc::new(AtomicBool::new(false));
+    let requested_srv = requested.clone();
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_srv = finished.clone();
+    let (base, root_srv) = server(3, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        if req.contains("GET /slow.js") {
+            requested_srv.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(300));
+            finished_srv.store(true, Ordering::Release);
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__oldRan = true; if (document.body) document.body.setAttribute('data-old', '1');",
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="init">init</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval(
+            r#"(function(){
+                window.__log = [];
+                document.open();
+                document.write('<script src="slow.js"><\/script><p id="old">old</p>');
+                document.close();
+                window.__log.push('first:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+                return window.__log.join('|');
+            })()"#
+        ),
+        "first:loading:null"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    page.app.tick(&mut page.win);
+    while !requested.load(Ordering::Acquire) {
+        page.app.tick(&mut page.win);
+        assert!(Instant::now() < deadline, "slow script was never requested");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        page.eval(
+            r#"(function(){
+                document.open();
+                document.write('<p id="new">new</p>');
+                document.close();
+                window.__log.push('second:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+                return window.__log.join('|');
+            })()"#
+        ),
+        "first:loading:null|second:complete:<p id=\"new\">new</p>"
+    );
+    while !finished.load(Ordering::Acquire) {
+        page.app.tick(&mut page.win);
+        assert!(Instant::now() < deadline, "slow script response never finished");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..30 {
+        page.app.tick(&mut page.win);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        page.eval("[String(window.__oldRan), document.body.innerHTML, String(document.body.getAttribute('data-old')), document.readyState].join('|')"),
+        "undefined|<p id=\"new\">new</p>|null|complete"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
 fn parser_script_cannot_change_compat_mode_with_a_written_doctype() {
     // Chrome 159: a DOCTYPE token is ignored once the parser left its
     // "initial" state, so a script in `<body>` cannot switch a no-doctype

@@ -288,6 +288,16 @@ pub struct JsRuntime {
     pub base_url: Url,
     pub document_base_url: Url,
     pub(crate) created_scripts: std::collections::HashSet<NodeId>,
+    /// Script nodes of a document replaced by `document.open()`: queued
+    /// parser scripts must not run against the new document (Chrome 159).
+    pub(crate) invalidated_scripts: std::collections::HashSet<NodeId>,
+    /// Documents whose parser-blocking script is executing (including its
+    /// load event and microtask checkpoint): `document.open()` on such a
+    /// document is a no-op while its parser is active (Chrome 159).
+    pub(crate) active_parser_docs: Vec<NodeId>,
+    /// Parser-blocking scripts queued outside the root ordered queue (in-heap
+    /// child realms): the host wraps their execution with `begin_parser_script`.
+    pub(crate) parser_blocking_scripts: std::collections::HashSet<NodeId>,
     pub(crate) force_async_scripts: std::collections::HashSet<NodeId>,
     pub(crate) script_parser_docs: FxHashMap<NodeId, NodeId>,
     pub(crate) script_prep_docs: FxHashMap<NodeId, NodeId>,
@@ -839,6 +849,9 @@ impl JsRuntime {
             document_base_url: base_url.clone(),
             base_url,
             created_scripts: Default::default(),
+            invalidated_scripts: Default::default(),
+            active_parser_docs: Vec::new(),
+            parser_blocking_scripts: Default::default(),
             force_async_scripts: Default::default(),
             script_parser_docs: fx_hash_map(),
             script_prep_docs: fx_hash_map(),
@@ -1762,6 +1775,9 @@ impl JsRuntime {
     }
 
     pub fn script_can_execute_in_current_doc(&self, nid: NodeId) -> bool {
+        if self.invalidated_scripts.contains(&nid) {
+            return false;
+        }
         let Some(node) = self.doc.nodes.get(nid.0) else {
             return false;
         };
@@ -1777,6 +1793,27 @@ impl JsRuntime {
             return false;
         }
         true
+    }
+
+    pub fn mark_parser_blocking_script(&mut self, nid: NodeId) {
+        self.parser_blocking_scripts.insert(nid);
+    }
+
+    pub fn take_parser_blocking_script(&mut self, nid: NodeId) -> bool {
+        self.parser_blocking_scripts.remove(&nid)
+    }
+
+    pub fn begin_parser_script(&mut self, nid: NodeId) {
+        let doc = self
+            .doc
+            .nodes
+            .get(nid.0)
+            .map_or_else(|| self.doc.root(), |node| node.owner_doc);
+        self.active_parser_docs.push(doc);
+    }
+
+    pub fn end_parser_script(&mut self) {
+        self.active_parser_docs.pop();
     }
 
     pub fn push_current_script(&mut self, next: Option<NodeId>) -> SavedCurrentScript {
@@ -3694,6 +3731,8 @@ impl JsRuntime {
         self.submitting.retain(|node| !set.contains(node));
         self.form_data_stack.retain(|node| !set.contains(node));
         self.created_scripts.retain(|node| !set.contains(node));
+        self.invalidated_scripts.retain(|node| !set.contains(node));
+        self.parser_blocking_scripts.retain(|node| !set.contains(node));
         self.force_async_scripts.retain(|node| !set.contains(node));
         self.script_parser_docs
             .retain(|node, doc| !set.contains(node) && !set.contains(doc));

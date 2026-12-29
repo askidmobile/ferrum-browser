@@ -4753,6 +4753,7 @@ pub(crate) fn run_parsed_subdoc_scripts(
                     blocking.push_back(ChildParserScript::WaitForStyles(seen_styles.clone()));
                 }
                 blocking.push_back(ChildParserScript::External(sid));
+                rt.mark_parser_blocking_script(sid);
             }
         } else {
             if !seen_styles.is_empty() {
@@ -4789,6 +4790,7 @@ pub(crate) fn queue_child_written_scripts(
     if scripts.is_empty() || !rt.realms.is_active(realm) {
         return;
     }
+    let mut external_ids = Vec::new();
     let awaiting = {
         let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
             return;
@@ -4799,6 +4801,7 @@ pub(crate) fn queue_child_written_scripts(
             .min(slot.meta.pending_parser_scripts.len());
         for (nid, is_external) in scripts {
             let item = if is_external {
+                external_ids.push(nid);
                 ChildParserScript::External(nid)
             } else {
                 ChildParserScript::Inline(nid)
@@ -4809,6 +4812,9 @@ pub(crate) fn queue_child_written_scripts(
         slot.meta.written_insert_pos = idx;
         slot.meta.awaiting_script.is_some()
     };
+    for nid in external_ids {
+        rt.mark_parser_blocking_script(nid);
+    }
     if !awaiting {
         let _ = advance_child_parser_scripts(rt, realm);
     }
@@ -4904,7 +4910,9 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                         return;
                     }
                     let saved = rt.push_current_script(Some(sid));
+                    rt.begin_parser_script(sid);
                     let _ = rt.eval_script(&code);
+                    rt.end_parser_script();
                     rt.pop_current_script(saved);
                     rt.clear_write_cursor(sid);
                 });

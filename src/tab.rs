@@ -4882,7 +4882,9 @@ impl Tab {
                 } else if !has_blocking_ext && !rt.has_drainable_microtask_checkpoint() {
                     if rt.script_can_execute_in_current_doc(script_nid) {
                         let saved_cs = rt.push_current_script(Some(script_nid));
+                        rt.begin_parser_script(script_nid);
                         let _ = rt.eval_script(&inline_code);
+                        rt.end_parser_script();
                         rt.pop_current_script(saved_cs);
                     }
                     rt.clear_write_cursor(script_nid);
@@ -9292,11 +9294,13 @@ impl Tab {
                                 Some(Err(mpsc::TryRecvError::Disconnected)) | None => None,
                             };
                             let saved_cs = js.push_current_script(Some(nid));
+                            js.begin_parser_script(nid);
                             if let Some(parsed) = parsed {
                                 let _ = js.eval_pre_parsed_result(parsed);
                             } else {
                                 let _ = js.eval_script(&code);
                             }
+                            js.end_parser_script();
                             js.pop_current_script(saved_cs);
                         }
                         js.clear_write_cursor(nid);
@@ -9307,7 +9311,9 @@ impl Tab {
                             .scripts_ready
                             .remove(&seq)
                             .unwrap_or(ReadyScript::Failed(None));
+                        js.begin_parser_script(nid);
                         Self::run_external_script(js, nid, ready);
+                        js.end_parser_script();
                         ran_any = true;
                     }
                 }
@@ -9474,7 +9480,14 @@ impl Tab {
                         .scripts_ready
                         .remove(&seq)
                         .unwrap_or(ReadyScript::Failed(None));
+                    let parser_blocking = js.take_parser_blocking_script(nid);
+                    if parser_blocking {
+                        js.begin_parser_script(nid);
+                    }
                     Self::run_external_script(js, nid, ready);
+                    if parser_blocking {
+                        js.end_parser_script();
+                    }
                     ran_any = true;
                     progressed = true;
                 }
