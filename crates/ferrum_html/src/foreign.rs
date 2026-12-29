@@ -523,6 +523,9 @@ pub(crate) fn matching_end_tag<'a>(
             (TABLE_SCOPE_HTML, false)
         }
         "p" => (BUTTON_SCOPE_HTML, true),
+        // "In table": a section closes its open rows and cells too, and needs a
+        // section of its own in table scope (Chrome 159).
+        "tbody" | "thead" | "tfoot" => (TABLE_SCOPE_HTML, false),
         _ if SCOPED_END_TAGS.contains(&tag) => (SCOPE_HTML, true),
         _ => (SPECIAL_HTML, true),
     };
