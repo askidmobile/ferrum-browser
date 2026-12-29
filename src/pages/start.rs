@@ -173,7 +173,7 @@ fn tools(lang: Language) -> String {
 }
 
 /// Footer of the start page: build version, author's website and repository.
-/// Like the rest of the page it stays inert until the user clicks a link.
+/// Links make no requests until the user clicks one.
 fn footer() -> String {
     format!(
         r#"<a href="about:ferrum">Ferrum Browser {version}</a><a href="{website}" rel="noreferrer">{website_label}</a><a href="{repository}" rel="noreferrer">GitHub</a>"#,
@@ -198,17 +198,21 @@ pub(super) fn home(storage: &BrowserStorage, dark: bool) -> String {
     let theme = if dark { "night" } else { "day" };
     let logo = short_logo_data_url(dark);
     let background = summits_data_url(dark);
+    let parallax = if storage.settings.js_enabled {
+        concat!("<script>", include_str!("start.js"), "</script>")
+    } else {
+        ""
+    };
     format!(
         r#"<!doctype html><html lang="{lang_code}" dir="{dir}"><head><meta charset="utf-8">
-    <title>{title}</title><style>{css}
-    .background{{background-image:url('{background}')}}</style></head>
-    <body class="{theme}"><div class="background" aria-hidden="true"></div>
+    <title>{title}</title><style>{css}</style></head>
+    <body class="{theme}"><div class="scene" aria-hidden="true"><img class="background" src="{background}" alt=""></div>
     <nav aria-label="{nav_aria}">{tools}</nav>
     <main>
     <h1><img class="logo" src="{logo}" alt="Ferrum" width="340" height="78"></h1>
     {form}
     <div class="shortcuts">{items}</div>
-    </main><footer>{footer}</footer></body></html>"#,
+    </main>{parallax}<footer>{footer}</footer></body></html>"#,
         lang_code = lang.code(),
         dir = lang.dir(),
         title = escape_html(s.new_tab),

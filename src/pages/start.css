@@ -21,11 +21,16 @@ body {position:relative;min-height:100vh;color:var(--text);background:var(--sky)
   --font-heading:"Montserrat","Roboto","Segoe UI",Arial,sans-serif;
   --font-mono:"JetBrains Mono",Consolas,"Courier New",monospace;
 }
-.background {
+.scene {
   position:fixed;top:0;left:0;width:100vw;height:100vh;
   overflow:hidden;pointer-events:none;
   background-color:var(--sky);
-  background-repeat:no-repeat;background-position:center bottom;background-size:cover;
+}
+.background {display:block;width:100%;height:100%;object-fit:cover;object-position:center bottom}
+/* Leave room for the maximum translation while the viewport stays fixed. */
+.scene.moving .background {
+  position:absolute;left:-16px;top:-10px;
+  width:calc(100vw + 32px);height:calc(100vh + 20px)
 }
 nav {position:absolute;z-index:2;right:24px;top:22px;display:flex;align-items:center;gap:2px}
 [dir="rtl"] nav {left:24px;right:auto}
@@ -95,7 +100,6 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
 .badge svg {width:22px;height:22px;color:var(--muted)}
 .caption {font:500 14px/20px var(--font-ui);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 @media (max-height:630px) {
-  .background {background-size:auto 58%}
   main {padding-top:16vh;padding-bottom:56px}
   h1 {margin-bottom:22px}
   .shortcuts {margin-top:18px}
@@ -120,12 +124,12 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
   .logo {width:220px;height:51px}
 }
 @media (max-height:500px) {
-  .background {background-size:auto 42%}
   main {padding-top:64px}
   .logo {width:230px;height:53px}
 }
-@media (max-width:600px) {
-  .background {background-size:auto 48%}
+/* In very short windows or with wrapped shortcuts, peaks can sit under labels. */
+@media (max-height:420px), (max-width:450px) {
+  .background {object-position:center 75%;opacity:.45}
 }
 @media (max-height:360px) {
   main {padding-top:46px;padding-bottom:52px}
@@ -138,7 +142,6 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
   .shortcuts {margin-top:8px}
   .shortcut {padding-top:4px;padding-bottom:4px}
   .badge {width:38px;height:38px;border-radius:10px;line-height:36px;font-size:16px;margin-bottom:4px}
-  .background {background-size:auto 36%}
 }
 
 @media (prefers-reduced-motion:reduce) {
