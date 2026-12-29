@@ -3489,10 +3489,9 @@ impl Document {
                 if let Some(meta) = doc_meta {
                     self.doc_meta.insert(d, meta);
                 }
-                // A cloned inert document keeps scripting disabled (Chrome 159).
-                if self.is_unscripted_document(id) {
-                    self.set_scripting_off(d);
-                }
+                // Every cloned document is detached from a browsing context, so
+                // scripting is off in it (Chrome 159).
+                self.set_scripting_off(d);
                 return d;
             }
             NodeKind::DocumentFragment => self.create_fragment(),

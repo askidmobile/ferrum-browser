@@ -11415,6 +11415,43 @@ mod script_idl_tests {
     }
     // CODEX23-TESTS-END
 
+    // CODEX25-TESTS-START
+    #[test]
+    fn cloned_documents_disable_scripting_follow_chrome_159() {
+        // Chrome 159 (codex25_159.py): cloning any document (including the
+        // active page document) yields a detached document with scripting off,
+        // so markup setters keep noscript fallback markup as elements.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const probe = (name, c) => {
+        c.body.innerHTML = '<noscript><b>x</b></noscript>';
+        out.push(name + '=' + JSON.stringify([c.querySelector('b') ? 'B' : 'NOB', c.body.innerHTML, c.body.textContent]));
+      };
+      probe('clone-true', document.cloneNode(true));
+      const cf = document.cloneNode(false);
+      const cb = cf.createElement('body');
+      cf.appendChild(cb);
+      cb.innerHTML = '<noscript><b>x</b></noscript>';
+      out.push('clone-false=' + JSON.stringify([cb.querySelector('b') ? 'B' : 'NOB', cb.innerHTML, cb.textContent]));
+      const htmlDoc = document.implementation.createHTMLDocument('t');
+      probe('createHTML-clone', htmlDoc.cloneNode(true));
+      const parsed = new DOMParser().parseFromString('<!doctype html><body></body>', 'text/html');
+      probe('domparser-clone', parsed.cloneNode(true));
+      const parsedXml = new DOMParser().parseFromString('<r/>', 'application/xml');
+      const cx = parsedXml.cloneNode(true);
+      out.push('xml-clone-nodeType=' + cx.nodeType + ' root=' + (cx.documentElement ? cx.documentElement.nodeName : 'null'));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "clone-true=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\nclone-false=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\ncreateHTML-clone=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\ndomparser-clone=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\nxml-clone-nodeType=9 root=r");
+    }
+    // CODEX25-TESTS-END
+
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {
         let mut rt = runtime(

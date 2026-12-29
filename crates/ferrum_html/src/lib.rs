@@ -8692,6 +8692,60 @@ mod tests {
     }
 
     // CODEX24-TESTS-END
+    // CODEX25-TESTS-START
+    #[test]
+    fn codex25_form_implied_end_tags_and_depth_follow_chrome_159() {
+        // Chrome 159 (codex25_159.py): `</form>` generates implied end tags
+        // before the form leaves the stack; at the document depth limit the
+        // tokenizer accounts for the implicit body so it stops pushing where
+        // the builder does.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        document!("<span><form><p></form><svg></span><textarea>a<b>c</textarea>", "<html><head></head><body><span><form><p></p></form><svg></svg></span><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<span><form><p></form><svg></span><textarea>a<b>c</textarea></textarea>", "<html><head></head><body><span><form><p></p></form><svg></svg></span><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<span><form><p></form></span><textarea>a<b>c</textarea>", "<html><head></head><body><span><form><p></p></form></span><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<div><form><p></form><svg></span><textarea>a<b>c</textarea>", "<html><head></head><body><div><form><p></p></form><svg><textarea>a</textarea></svg><b>c</b></div></body></html>");
+        document!("<span><form><li></form><svg></span><textarea>a<b>c</textarea>", "<html><head></head><body><span><form><li></li></form><svg></svg></span><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<span><form><p><b></form><svg></span><textarea>a<b>c</textarea>", "<html><head></head><body><span><form><p><b><svg><textarea>a</textarea></svg><b>c</b></b></p></form></span></body></html>");
+        document!("<span><form><p></template></form><svg></span><textarea>a<b>c</textarea>", "<html><head></head><body><span><form><p></p></form><svg></svg></span><textarea>a&lt;b&gt;c</textarea></body></html>");
+        in_context!("<span><form><p></form><svg></span><textarea>a<b>c</textarea>", "div", "<span><form><p></p></form><svg></svg></span><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<span><form><p></form></span><textarea>a<b>c</textarea>", "div", "<span><form><p></p></form></span><textarea>a&lt;b&gt;c</textarea>");
+        let depth_markup = format!(
+            "<!doctype html>{}<svg><textarea>a<b>c</textarea>",
+            "<div>".repeat(510)
+        );
+        let doc = parse_html(&depth_markup);
+        let html = doc.outer_html(doc.document_element().unwrap());
+        if html.contains("<b>") || !html.contains("a&lt;b&gt;c") {
+            failures.push(format!("depth 510: textarea became markup ({})", html.chars().rev().take(160).collect::<String>()));
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX25-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

@@ -349,7 +349,10 @@ fn open_start_tag<'a>(
             }
         }
     }
-    if is_leaf_element(ns, name, self_closing) || stack.len() >= MAX_DOM_DEPTH {
+    // A document's stack adds the implicit html and body elements the builder
+    // keeps open (the tokenizer has one sentinel for them, Chrome 159).
+    let depth = stack.len() + usize::from(document);
+    if is_leaf_element(ns, name, self_closing) || depth >= MAX_DOM_DEPTH {
         return;
     }
     // The form element pointer moves to a new `form` outside a template, as
@@ -500,7 +503,12 @@ fn close_end_tag(
             if let Some(index) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id))
                 && crate::foreign::scope_contains(open_entries(stack), index)
             {
-                stack.remove(index);
+                // The builder generates implied end tags before removing the
+                // form, so a paragraph above it leaves the stack too (Chrome 159).
+                generate_implied_end_tags(stack, None);
+                if let Some(pos) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id)) {
+                    stack.remove(pos);
+                }
             }
             return;
         }
