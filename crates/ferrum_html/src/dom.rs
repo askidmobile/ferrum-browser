@@ -3368,13 +3368,16 @@ impl Document {
 
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
         // The children of a template go into its content, but the fragment
-        // context is the template itself (Chrome 159).
+        // context is the template itself (Chrome 159). A `noscript` takes
+        // its markup as text: scripting is on, and `plaintext` never parses.
         let host=node;
         let node=self.content_target(node);
         if let Some(e) = self.as_element(host)
             && e.namespace == Namespace::Html
         {
-            if crate::tokenizer::raw_text_element(&e.tag_name) {
+            if crate::tokenizer::raw_text_element(&e.tag_name)
+                || matches!(e.tag_name.as_str(), "noscript" | "plaintext")
+            {
                 self.set_text_content(host, html);
                 return;
             } else if matches!(e.tag_name.as_str(), "title" | "textarea") {
@@ -3769,6 +3772,8 @@ impl Document {
                     out.push_str("<![CDATA[");
                     out.push_str(t);
                     out.push_str("]]>");
+                } else if self.literal_text_parent(node) {
+                    out.push_str(t);
                 } else {
                     escape_text(t, out);
                 }

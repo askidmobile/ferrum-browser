@@ -173,6 +173,28 @@ fn open_start_tag<'a>(
             return;
         }
     }
+    // The `select` rules of the tree builders (Chrome 159): a fragment of
+    // a `select` drops the tag, and with a `select` in scope `select` and
+    // `input` close it while `hr`, `optgroup` and `option` close the implied
+    // end tags above it.
+    if rule == StartTagRule::Html {
+        if name == "select" && !document && context_tag == "select" {
+            return;
+        }
+        if matches!(name, "select" | "input" | "hr" | "optgroup" | "option")
+            && let Some(index) = crate::foreign::open_select(open_entries(stack))
+        {
+            match name {
+                "select" => {
+                    stack.truncate(index);
+                    return;
+                }
+                "input" => stack.truncate(index),
+                "option" => generate_implied_end_tags(stack, Some("optgroup")),
+                _ => generate_implied_end_tags(stack, None),
+            }
+        }
+    }
     let ns = match rule {
         StartTagRule::Html => html_start_tag_namespace(name),
         StartTagRule::Foreign => match stack.last() {
@@ -257,12 +279,28 @@ fn open_start_tag<'a>(
 /// The open elements of `stack`, innermost first, up to the sentinel.
 fn open_entries<'s, 'c>(
     stack: &'s [OpenElement<'c>],
-) -> impl Iterator<Item = (usize, Namespace, &'s str)> {
+) -> impl Iterator<Item = (usize, Namespace, &'s str)> + Clone {
     stack
         .iter()
         .enumerate()
         .rev()
         .map_while(|(index, entry)| Some((index, entry.ns, entry.name.as_deref()?)))
+}
+
+/// "Generate implied end tags" on the tokenizer's stack: the current node
+/// leaves while it is one of the implied elements, except `except`.
+fn generate_implied_end_tags(stack: &mut Vec<OpenElement>, except: Option<&str>) {
+    while stack.last().is_some_and(|top| {
+        top.ns == Namespace::Html
+            && top
+                .name
+                .as_deref()
+                .is_some_and(|name| {
+                    crate::foreign::IMPLIED_END_TAGS.contains(&name) && Some(name) != except
+                })
+    }) {
+        stack.pop();
+    }
 }
 
 fn close_end_tag(
@@ -526,7 +564,9 @@ pub(crate) fn tokenize_with_context<'a>(
             if len > 0 {
                 let raw_slice = &input[i..i + len];
                 let content = if raw_tag == "textarea" || raw_tag == "title" {
-                    decode_entities(raw_slice)
+                    decode_entities(&raw_slice.replace('\0', "\u{FFFD}"))
+                } else if raw_slice.contains('\0') {
+                    raw_slice.replace('\0', "\u{FFFD}")
                 } else {
                     raw_slice.to_owned()
                 };
@@ -555,7 +595,22 @@ pub(crate) fn tokenize_with_context<'a>(
             while i < bytes.len() && bytes[i] != b'<' {
                 i += 1;
             }
-            let decoded = decode_entities(&input[start..i]);
+            let mut decoded = decode_entities(&input[start..i]);
+            if decoded.contains('\0') {
+                // A NUL of HTML text is dropped; in foreign content it is the
+                // replacement character (Chrome 159).
+                if foreign.last().is_some_and(|top| {
+                    top.ns != Namespace::Html
+                        && !matches!(
+                            top.integration,
+                            IntegrationPoint::Html | IntegrationPoint::MathText
+                        )
+                }) {
+                    decoded = decoded.replace('\0', "\u{FFFD}");
+                } else {
+                    decoded.retain(|ch| ch != '\0');
+                }
+            }
             if !decoded.is_empty() {
                 // "in column group": anything but whitespace leaves it, as in
                 // the tree builders.
@@ -693,18 +748,25 @@ pub(crate) fn tokenize_with_context<'a>(
             let name = raw.to_ascii_lowercase();
             let mut attrs = Vec::new();
             let Some((after, self_closing)) = scan_tag_rest(input, i, |key, value| {
-                attrs.push((key.to_owned(), decode_entities(value)));
+                // A NUL of an attribute value is the replacement character.
+                attrs.push((key.to_owned(), decode_entities(&value.replace('\0', "\u{FFFD}"))));
             }) else {
                 break;
             };
             i = after;
             // In HTML, a trailing slash does not close non-void elements.
-            // "In frameset" ignores `script`, `style`, `title` and `textarea`
-            // like any other tag, so they never switch to raw text there.
-            let enters_raw = (raw_text_element(&name) || matches!(name.as_str(), "textarea" | "title"))
-                && current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign
+            // "In frameset" ignores `script`, `style`, `title`, `textarea`,
+            // `noscript` and `plaintext` like any other tag, so they never
+            // switch to raw text there.
+            let html_text = current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign
                 && (name == "noframes" || !in_frameset(&foreign, context_tag))
                 && !(after_frameset && name != "noframes");
+            // `noscript` is raw text while scripting is on: everywhere but a
+            // fragment whose context element is a template (Chrome 159).
+            let enters_raw = html_text
+                && (raw_text_element(&name)
+                    || matches!(name.as_str(), "textarea" | "title")
+                    || (name == "noscript" && (document || context_tag != "template")));
             open_start_tag(
                 &mut foreign,
                 &name,
@@ -726,11 +788,20 @@ pub(crate) fn tokenize_with_context<'a>(
             if name == "script" {
                 script(tokens.len(), i);
             }
+            // The "plaintext" state: the rest of the input is text and no tag
+            // ever closes the element (Chrome 159).
+            let plaintext = html_text && name == "plaintext";
             tokens.push(HtmlToken::StartTag {
                 name,
                 attrs,
                 self_closing,
             });
+            if plaintext {
+                if i < bytes.len() {
+                    tokens.push(HtmlToken::Text(input[i..].replace('\0', "\u{FFFD}")));
+                }
+                break;
+            }
             continue;
         }
 
