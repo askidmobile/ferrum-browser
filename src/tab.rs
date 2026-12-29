@@ -308,6 +308,18 @@ pub struct PerfSnapshot {
     pub long_tasks: Vec<PerfLongTask>,
 }
 
+/// `<link rel=stylesheet>` whose media query does not match the viewport:
+/// the parser requests it only once the parser-blocking scripts before it
+/// in document order have executed (Chrome 159, WPT preloader-link-media).
+struct DeferredMediaCss {
+    order_idx: usize,
+    url: Url,
+    link_nid: Option<NodeId>,
+    owner: (NodeId, String),
+    /// Number of initial parser-blocking scripts before this link.
+    after_barriers: usize,
+}
+
 enum PendingScript {
     WaitForStyles(usize),
     Inline {
@@ -1041,8 +1053,16 @@ pub struct Tab {
 
     pub external_stylesheets: Vec<(usize, Rc<Stylesheet>)>,
     /// `<link rel=stylesheet>` with a non-matching media query: fetched
-    /// when the parser would reach it, after parser-blocking scripts.
-    deferred_media_css: Vec<(usize, Url, Option<NodeId>, (NodeId, String))>,
+    /// once the parser-blocking scripts before it have executed.
+    deferred_media_css: Vec<DeferredMediaCss>,
+    /// Parser-blocking scripts from the initial document scan that have not
+    /// executed yet; their completion advances `parser_barriers_done`.
+    static_parser_barriers: HashSet<NodeId>,
+    /// Initial parser-blocking scripts completed in document order.
+    parser_barriers_done: usize,
+    /// A static barrier finished executing and its document.write scripts
+    /// must drain before stylesheets behind it are requested.
+    pending_barrier_completion: bool,
     pub(super) preserved_mirror_css: HashMap<String, Rc<Stylesheet>>,
     pub stylesheets: Vec<(usize, Rc<Stylesheet>)>,
     has_hover_rules: bool,
@@ -1767,6 +1787,9 @@ impl Tab {
             cached_ram_bytes: (0, 0),
             external_stylesheets: Vec::new(),
             deferred_media_css: Vec::new(),
+            static_parser_barriers: HashSet::new(),
+            parser_barriers_done: 0,
+            pending_barrier_completion: false,
             preserved_mirror_css: HashMap::new(),
             stylesheets: Vec::new(),
             has_hover_rules: false,
@@ -2732,6 +2755,10 @@ impl Tab {
         self.defer_scripts.clear();
         self.dynamic_ordered_scripts.clear();
         self.scripts_ready.clear();
+        self.deferred_media_css.clear();
+        self.static_parser_barriers.clear();
+        self.parser_barriers_done = 0;
+        self.pending_barrier_completion = false;
         self.in_flight_preloads.clear();
         self.preload_consumers.clear();
         self.pending_link_events.clear();
@@ -3122,6 +3149,9 @@ impl Tab {
         self.reset_or_preserve_net_logs_on_nav();
         self.external_stylesheets.clear();
         self.deferred_media_css.clear();
+        self.static_parser_barriers.clear();
+        self.parser_barriers_done = 0;
+        self.pending_barrier_completion = false;
         self.stylesheets.clear();
         self.preloaded_resources.clear();
         self.in_flight_preloads.clear();
@@ -4058,6 +4088,9 @@ impl Tab {
         self.raw_html = html.clone();
         self.external_stylesheets.clear();
         self.deferred_media_css.clear();
+        self.static_parser_barriers.clear();
+        self.parser_barriers_done = 0;
+        self.pending_barrier_completion = false;
         self.stylesheets.clear();
         self.preloaded_resources.clear();
         self.in_flight_preloads.clear();
@@ -4139,7 +4172,8 @@ impl Tab {
             Vec::new();
         let mut style_order = 0usize;
         let mut external_css = Vec::new();
-        let mut deferred_media_css: Vec<(usize, Url, Option<NodeId>, (NodeId, String))> = Vec::new();
+        let mut deferred_media_css: Vec<DeferredMediaCss> = Vec::new();
+        let mut static_parser_barriers: HashSet<NodeId> = HashSet::new();
         let mut preloads: Vec<(NodeId, Url, PreloadAs)> = Vec::new();
         let mut scripts = Vec::new();
         let mut unstarted_scripts: Vec<NodeId> = Vec::new();
@@ -4185,7 +4219,14 @@ impl Tab {
                                     if self.link_media_matches(el) {
                                         external_css.push(entry);
                                     } else {
-                                        deferred_media_css.push(entry);
+                                        let (order_idx, url, link_nid, owner) = entry;
+                                        deferred_media_css.push(DeferredMediaCss {
+                                            order_idx,
+                                            url,
+                                            link_nid,
+                                            owner,
+                                            after_barriers: scripts.len(),
+                                        });
                                     }
                                 } else {
                                     self.pending_link_events.push_back((nid, "error", None));
@@ -4717,12 +4758,13 @@ impl Tab {
             self.spawn_net_task(request, NetResourceKind::Stylesheet { order_idx, link_nid, owner });
         }
         self.preserved_mirror_css.clear();
-        self.deferred_media_css = deferred_media_css;
 
         let pre_paint_script_deadline = self
             .net_waker
             .as_ref()
             .map(|_| std::time::Instant::now() + std::time::Duration::from_millis(20));
+        let mut parser_barriers = 0usize;
+        let mut barriers_at_start: Vec<usize> = Vec::with_capacity(scripts.len());
         if self.js_enabled {
             rt.set_ready_state("loading");
             let mut has_blocking_ext = false;
@@ -4735,6 +4777,7 @@ impl Tab {
             for (script_nid, block_kind, ext_opt, inline_code, is_async, is_defer, style_order) in
                 scripts
             {
+                barriers_at_start.push(parser_barriers);
                 // Position among all inline script blocks of the document
                 // (synchronous, deferred, module and import map alike), so
                 // the cache key stays stable when unrelated blocks change.
@@ -4844,6 +4887,8 @@ impl Tab {
                                     seq,
                                     nid: script_nid,
                                 });
+                                parser_barriers += 1;
+                                static_parser_barriers.insert(script_nid);
                                 self.spawn_net_task(
                                     request,
                                     NetResourceKind::ExternalScript {
@@ -4866,6 +4911,8 @@ impl Tab {
                                     seq,
                                     nid: script_nid,
                                 });
+                                parser_barriers += 1;
+                                static_parser_barriers.insert(script_nid);
                             }
                         }
                     }
@@ -4888,6 +4935,8 @@ impl Tab {
                                         seq,
                                         nid: node,
                                     });
+                                    parser_barriers += 1;
+                                    static_parser_barriers.insert(node);
                                     self.spawn_net_task(
                                         request,
                                         NetResourceKind::ExternalScript {
@@ -4903,6 +4952,8 @@ impl Tab {
                                         code,
                                         pre_parsed: None,
                                     });
+                                    parser_barriers += 1;
+                                    static_parser_barriers.insert(node);
                                 }
                             }
                         }
@@ -4943,10 +4994,23 @@ impl Tab {
                         code: inline_code,
                         pre_parsed,
                     });
+                    parser_barriers += 1;
+                    static_parser_barriers.insert(script_nid);
                 }
             }
 
         }
+        for entry in &mut deferred_media_css {
+            entry.after_barriers = if entry.after_barriers < barriers_at_start.len() {
+                barriers_at_start[entry.after_barriers]
+            } else {
+                parser_barriers
+            };
+        }
+        self.deferred_media_css = deferred_media_css;
+        self.static_parser_barriers = static_parser_barriers;
+        self.parser_barriers_done = 0;
+        self.pending_barrier_completion = false;
 
         // With scripting enabled the ordered queue may still contain
         // parser-blocking work, even after the initial paint deadline.
@@ -9052,25 +9116,43 @@ impl Tab {
         })
     }
 
-    /// Starts stylesheet requests whose media query does not match once no
-    /// parser-blocking script is pending, like the parser reaching the link
-    /// after a blocking script (Chrome 159, WPT preloader-link-media).
+    /// Starts stylesheet requests whose media query does not match once the
+    /// parser-blocking scripts before the link have executed, like the
+    /// parser reaching the link after those scripts (Chrome 159,
+    /// WPT preloader-link-media).
     fn spawn_deferred_media_css(&mut self) {
-        if self.deferred_media_css.is_empty() || !self.ordered_scripts.is_empty() {
+        if self.deferred_media_css.is_empty() {
             return;
         }
-        let pending = std::mem::take(&mut self.deferred_media_css);
-        for (order_idx, css_url, link_nid, owner) in pending {
-            let request = if let Some(link) = link_nid
+        let done = if self.js_enabled {
+            self.parser_barriers_done
+        } else {
+            usize::MAX
+        };
+        let mut released = Vec::new();
+        let mut index = 0;
+        while index < self.deferred_media_css.len() {
+            if self.deferred_media_css[index].after_barriers <= done {
+                released.push(self.deferred_media_css.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        for entry in released {
+            let request = if let Some(link) = entry.link_nid
                 && let Some(js) = &self.js
             {
-                js.element_request(link, css_url.clone(), ferrum_net::ResourceKind::Style, false)
+                js.element_request(link, entry.url.clone(), ferrum_net::ResourceKind::Style, false)
             } else {
-                HttpRequest::subresource_get(css_url.clone(), &self.url)
+                HttpRequest::subresource_get(entry.url.clone(), &self.url)
             };
             self.spawn_net_task(
                 request,
-                NetResourceKind::Stylesheet { order_idx, link_nid, owner },
+                NetResourceKind::Stylesheet {
+                    order_idx: entry.order_idx,
+                    link_nid: entry.link_nid,
+                    owner: entry.owner,
+                },
             );
         }
     }
@@ -9280,8 +9362,15 @@ impl Tab {
                     self.deferred_tick_work = true;
                     break;
                 }
+                let barrier_static: bool;
                 match self.ordered_scripts.pop_front().unwrap() {
-                    PendingScript::WaitForStyles(_) => continue,
+                    PendingScript::WaitForStyles(_) => {
+                        if self.pending_barrier_completion {
+                            self.pending_barrier_completion = false;
+                            self.parser_barriers_done += 1;
+                        }
+                        continue;
+                    }
                     PendingScript::Inline {
                         nid,
                         code,
@@ -9301,6 +9390,13 @@ impl Tab {
                                 // Fall back to local parsing if a pool job failed.
                                 Some(Err(mpsc::TryRecvError::Disconnected)) | None => None,
                             };
+                            if self.pending_barrier_completion
+                                && self.static_parser_barriers.contains(&nid)
+                            {
+                                self.pending_barrier_completion = false;
+                                self.parser_barriers_done += 1;
+                            }
+                            barrier_static = self.static_parser_barriers.remove(&nid);
                             let saved_cs = js.push_current_script(Some(nid));
                             if let Some(parsed) = parsed {
                                 let _ = js.eval_pre_parsed_result(parsed);
@@ -9308,6 +9404,14 @@ impl Tab {
                                 let _ = js.eval_script(&code);
                             }
                             js.pop_current_script(saved_cs);
+                        } else {
+                            if self.pending_barrier_completion
+                                && self.static_parser_barriers.contains(&nid)
+                            {
+                                self.pending_barrier_completion = false;
+                                self.parser_barriers_done += 1;
+                            }
+                            barrier_static = self.static_parser_barriers.remove(&nid);
                         }
                         js.clear_write_cursor(nid);
                         ran_any = true;
@@ -9317,11 +9421,26 @@ impl Tab {
                             .scripts_ready
                             .remove(&seq)
                             .unwrap_or(ReadyScript::Failed(None));
+                        if self.pending_barrier_completion
+                            && self.static_parser_barriers.contains(&nid)
+                        {
+                            self.pending_barrier_completion = false;
+                            self.parser_barriers_done += 1;
+                        }
+                        barrier_static = self.static_parser_barriers.remove(&nid);
                         Self::run_external_script(js, nid, ready);
                         ran_any = true;
                     }
                 }
-                if !js.written_scripts.is_empty() {
+                let wrote_scripts = !js.written_scripts.is_empty();
+                if barrier_static {
+                    if wrote_scripts {
+                        self.pending_barrier_completion = true;
+                    } else {
+                        self.parser_barriers_done += 1;
+                    }
+                }
+                if wrote_scripts {
                     let newly_written = std::mem::take(&mut js.written_scripts);
                     let mut prepended = Vec::with_capacity(newly_written.len());
                     for ws in newly_written {
@@ -9353,6 +9472,17 @@ impl Tab {
                     }
                 }
             }
+        }
+        let at_barrier_boundary = match self.ordered_scripts.front() {
+            None => true,
+            Some(PendingScript::WaitForStyles(_)) => true,
+            Some(PendingScript::Inline { nid, .. }) | Some(PendingScript::External { nid, .. }) => {
+                self.static_parser_barriers.contains(nid)
+            }
+        };
+        if self.pending_barrier_completion && at_barrier_boundary {
+            self.pending_barrier_completion = false;
+            self.parser_barriers_done += 1;
         }
         for (req, kind) in written_net {
             self.spawn_net_task(req, kind);

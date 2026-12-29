@@ -383,6 +383,176 @@ window.addEventListener('load', () => {
     assert_eq!(srv.hits("/non-print.css"), 1);
 }
 
+// Non-matching media stylesheet before a blocking script starts loading when
+// the parser reaches the link, concurrently with the script (Chrome 159).
+#[test]
+fn non_matching_link_media_before_blocking_script_loads_concurrently() {
+    let start = Instant::now();
+    let log: Arc<Mutex<Vec<(String, u128)>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_srv = log.clone();
+    let srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html>
+<link rel="stylesheet" media="print" href="/print.css"
+    onload="window.__printOnload = performance.now(); this.media = 'all'">
+<script src="/slow.js"></script>
+<script>window.__slowRan = performance.now();</script>
+<script>
+window.addEventListener('load', () => {
+    window.__order = window.__printOnload && window.__slowRan
+        ? (window.__printOnload < window.__slowRan ? 'ok'
+            : 'late:' + window.__printOnload + ':' + window.__slowRan)
+        : 'missing';
+});
+</script>"#,
+        ),
+        "/slow.js" => {
+            thread::sleep(Duration::from_millis(500));
+            log_srv.lock().unwrap().push((path.to_owned(), start.elapsed().as_millis()));
+            http_response("200 OK", "Content-Type: application/javascript\r\n", "")
+        }
+        "/print.css" => {
+            log_srv.lock().unwrap().push((path.to_owned(), start.elapsed().as_millis()));
+            http_response("200 OK", "Content-Type: text/css\r\n", "body{}")
+        }
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "missing"),
+    });
+    let mut page = TestPage::open(&format!("{}/", srv.base));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        page.tick_n(10);
+        if page.eval("window.__order") == "ok" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "order={:?} log={:?}",
+            page.eval("window.__order"),
+            log.lock().unwrap()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(srv.hits("/print.css"), 1);
+    assert_eq!(srv.hits("/slow.js"), 1);
+}
+
+// A non-matching stylesheet between two blocking scripts starts once the
+// preceding script ran, without waiting for the later script (Chrome 159).
+#[test]
+fn non_matching_link_media_between_blocking_scripts_waits_only_for_previous() {
+    let start = Instant::now();
+    let log: Arc<Mutex<Vec<(String, u128)>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_srv = log.clone();
+    let srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html>
+<script src="/a.js"></script>
+<link rel="stylesheet" media="print" href="/mid.css"
+    onload="window.__midOnload = performance.now()">
+<script src="/b.js"></script>
+<script>
+window.__afterB = performance.now();
+window.addEventListener('load', () => {
+    window.__order = window.__midOnload && window.__afterB
+        ? (window.__midOnload < window.__afterB ? 'ok'
+            : 'late:' + window.__midOnload + ':' + window.__afterB)
+        : 'missing';
+});
+</script>"#,
+        ),
+        "/a.js" => {
+            thread::sleep(Duration::from_millis(250));
+            log_srv.lock().unwrap().push((String::from("a:done"), start.elapsed().as_millis()));
+            http_response("200 OK", "Content-Type: application/javascript\r\n", "")
+        }
+        "/b.js" => {
+            thread::sleep(Duration::from_millis(800));
+            log_srv.lock().unwrap().push((String::from("b:done"), start.elapsed().as_millis()));
+            http_response("200 OK", "Content-Type: application/javascript\r\n", "")
+        }
+        "/mid.css" => {
+            log_srv.lock().unwrap().push((String::from("mid"), start.elapsed().as_millis()));
+            http_response("200 OK", "Content-Type: text/css\r\n", "body{}")
+        }
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "missing"),
+    });
+    let mut page = TestPage::open(&format!("{}/", srv.base));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        page.tick_n(10);
+        if page.eval("window.__order") == "ok" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "order={:?} log={:?}",
+            page.eval("window.__order"),
+            log.lock().unwrap()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let entries = log.lock().unwrap().clone();
+    let at = |name: &str| {
+        entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, ms)| *ms)
+            .unwrap_or_else(|| panic!("missing {name} in {entries:?}"))
+    };
+    let a_done = at("a:done");
+    let mid = at("mid");
+    let b_done = at("b:done");
+    assert!(mid >= a_done, "mid={mid} must start after a.js ({a_done}): {entries:?}");
+    assert!(mid < b_done, "mid={mid} must start before b.js ends ({b_done}): {entries:?}");
+    assert_eq!(srv.hits("/mid.css"), 1);
+}
+
+// Stopping a pending load must drop queued non-matching stylesheets so a
+// later tick does not issue new requests or run their link handlers.
+#[test]
+fn stop_loading_clears_deferred_media_stylesheets() {
+    let slow_sent = Arc::new(AtomicBool::new(false));
+    let slow_sent_srv = slow_sent.clone();
+    let srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html>
+<script src="/slow.js"></script>
+<link rel="stylesheet" media="print" href="/print.css" onload="window.__printLoaded = 1">
+<script>window.__tailRan = 1</script>"#,
+        ),
+        "/slow.js" => {
+            thread::sleep(Duration::from_millis(400));
+            slow_sent_srv.store(true, Ordering::Release);
+            http_response("200 OK", "Content-Type: application/javascript\r\n", "")
+        }
+        "/print.css" => http_response("200 OK", "Content-Type: text/css\r\n", "body{}"),
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "missing"),
+    });
+    let mut page = TestPage::open(&format!("{}/", srv.base));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while srv.hits("/slow.js") == 0 {
+        page.tick_n(5);
+        assert!(Instant::now() < deadline, "slow.js was never requested");
+        thread::sleep(Duration::from_millis(2));
+    }
+    page.app.cur_tab_mut().stop_loading();
+    while !slow_sent.load(Ordering::Acquire) {
+        page.tick_n(5);
+        assert!(Instant::now() < deadline, "slow.js response never finished");
+        thread::sleep(Duration::from_millis(2));
+    }
+    page.tick_n(30);
+    assert_eq!(srv.hits("/print.css"), 0, "deferred stylesheet requested after Stop");
+    assert_eq!(page.eval("String(window.__printLoaded)"), "undefined");
+    assert_eq!(page.eval("String(window.__tailRan)"), "undefined");
+}
+
 #[test]
 fn preload_dynamic_insertion_mutation_sri_and_dedup() {
     // SHA-256 of `body { margin: 7px; }` is checked dynamically via SRI.
