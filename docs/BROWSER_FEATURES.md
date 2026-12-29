@@ -32,7 +32,7 @@
 | JS-09 | `Temporal` | ✅ есть | `crates/ferrum_js/src/temporal/`, `tests/js_temporal.rs` |
 | JS-10 | RegExp: `dgimsuvy`, lookbehind, named groups, `v`-sets, modifiers, `RegExp.escape` | ✅ есть | `tests/js_regexp.rs`; 12 режимов упираются в instruction budget / lone surrogate |
 | JS-11 | TypedArray/DataView/ArrayBuffer/SharedArrayBuffer/Atomics, resizable/growable/transfer | ✅ есть | `tests/ecma_conformance.rs`, `js_numeric.rs`, `js_webassembly.rs` |
-| JS-12 | WeakRef / FinalizationRegistry | ✅ есть | `tests/ecma_conformance.rs`; обработчики FinalizationRegistry — отдельная задача |
+| JS-12 | WeakRef / FinalizationRegistry (включая вызов cleanup-колбэков) | ✅ есть | `tests/ecma_conformance.rs`, `vm/weak.rs::run_cleanups`, `vm.rs`; `automatic_collection_resolves_weak_edges_before_reusing_slots` в `vm/reclaim/tests.rs` проверяет получение held value |
 | JS-13 | `Error.cause`, AggregateError, SuppressedError, `Error.isError`, JSON, `structuredClone` | ✅ есть | `tests/js_promises.rs`, `crates/ferrum_js/src/errors.rs` |
 | JS-14 | Iterator helpers, `Array.fromAsync`, resource management | ✅ есть | `tests/js_iterators.rs`, `js_resources.rs` |
 | JS-15 | AST → quick bytecode → numeric-loop VM; v2 register bytecode за `FERRUM_V2=on` | ✅ есть | `docs/ARCHITECTURE.md`, `crates/ferrum_js/src/vm/` |
@@ -275,7 +275,8 @@
 | SEC-12 | Reporting API (`ReportingObserver`, Report-To/Reporting-Endpoints) | ❌ нет | не найдено |
 | SEC-13 | HSTS | ✅ есть | `ferrum_net/src/security.rs` |
 | SEC-14 | User Activation / Transient Activation | ✅ есть | `fullscreen.rs`, `tests/page_input.rs` |
-| SEC-15 | Mixed content / safe browsing / phishing / malware | ❌ нет | Safe Browsing-проверок нет |
+| SEC-15 | Mixed content protection (блокировка HTTP-субресурсов/запросов на HTTPS-страницах) | ✅ есть | `ferrum_net/src/resource.rs::mixed_content()`, `web_request.rs::check_url` |
+| SEC-17 | Safe Browsing / фишинг / malware / репутация загрузок | ❌ нет | проверок и списков репутации нет |
 | SEC-16 | Изоляция процессов (Windows AppContainer) и Job Object-лимиты | ✅ есть | `src/tab/worker/process/`, `docs/NETWORKING_AND_SECURITY.md`; на не-Windows — поток/in-process |
 
 ---
@@ -369,7 +370,7 @@
 - [ ] **P0-08 WebGL 2 / WebGPU / GPU-растеризация** (MED-04, MED-06).
 - [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21).
 - [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04).
-- [ ] **P0-11 Safe Browsing** (APP-13, SEC-15).
+- [ ] **P0-11 Safe Browsing** (APP-13, SEC-17).
 - [ ] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22).
 
 ### P1 — пользовательская и платформенная полнота
