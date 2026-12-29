@@ -8601,6 +8601,41 @@ mod tests {
     }
 
     // CODEX22-TESTS-END
+    // CODEX23-TESTS-START
+    #[test]
+    fn codex23_literal_less_than_text_updates_document_state_follows_chrome_159() {
+        // Chrome 159 (codex23_159.py): a literal `<` that does not start a
+        // tag is ordinary text for the document state and opens the body
+        // outside template contents.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        document!("<<frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body>&lt;<textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<<frameset><frame></frameset>", "<html><head></head><body>&lt;</body></html>");
+        document!("<<template></template><frameset><frame></frameset>", "<html><head></head><body>&lt;<template></template></body></html>");
+        document!("<head></head><<template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body>&lt;<template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><<frameset><textarea>a<b>c</textarea>", "<html><head></head><body>&lt;<textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><template><</template><frameset><frame></frameset>", "<html><head><template>&lt;</template></head><frameset><frame></frameset></html>");
+        document!("<head></head><template><</template><frameset><textarea>a<b>c</textarea>", "<html><head><template>&lt;</template></head><frameset></frameset></html>");
+        document!("<svg><</svg><frameset><frame></frameset>", "<html><head></head><body><svg>&lt;</svg></body></html>");
+        document!("<svg><</svg><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><svg>&lt;</svg><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("< <frameset><frame></frameset>", "<html><head></head><body>&lt; </body></html>");
+        document!("<head></head> <<frameset><frame></frameset>", "<html><head></head> <body>&lt;</body></html>");
+        document!("<head></head><template><<textarea>a<b>c</textarea></template><frameset><frame></frameset>", "<html><head><template>&lt;<textarea>a&lt;b&gt;c</textarea></template></head><frameset><frame></frameset></html>");
+        document!("<math><</math><frameset><frame></frameset>", "<html><head></head><body><math>&lt;</math></body></html>");
+        document!("<svg><![CDATA[x]]><</svg><frameset><frame></frameset>", "<html><head></head><body><svg>x&lt;</svg></body></html>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX23-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

@@ -1020,6 +1020,12 @@ pub(crate) fn tokenize_with_context<'a>(
         }
 
         // Literal `<` not forming a valid tag (e.g. `2 < 5` in loose text)
+        // is ordinary text for the document state: it opens the body and
+        // clears frameset-ok outside template contents (Chrome 159).
+        if document && !has_open_template(&foreign) {
+            frameset_ok = false;
+            body_open = true;
+        }
         tokens.push(HtmlToken::Text(String::from("<")));
         i += 1;
     }
