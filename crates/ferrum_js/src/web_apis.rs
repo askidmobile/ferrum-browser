@@ -2857,7 +2857,8 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
                 let name_end = s[1..]
                     .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
                     .map_or(s.len(), |i| i + 1);
-                s.insert_str(name_end, &format!(" xmlns=\"{uri}\""));
+                let escaped = ferrum_html::dom::xml_escape_attribute(uri);
+                s.insert_str(name_end, &format!(" xmlns=\"{escaped}\""));
             }
             Ok(JsVal::str(s))
         });
@@ -11132,6 +11133,124 @@ mod script_idl_tests {
         assert_eq!(actual, "x1=\"<r> </r>\"\nx2=\"<r a=\\\" \\\">x</r>\"\nx3=\"<r> &amp;&lt;&gt;\\\"'</r>\"\nx4=\"<r a=\\\"&quot;'&amp;&lt;&gt; \\\">x</r>\"\nx5=\"<r> </r>\"\nx6=\"<r a=\\\" \\\">x</r>\"\nx7=\"<r>©😀</r>\"\nx8=\"<r a=\\\"©😀\\\">x</r>\"\nx9=\"<r>&lt;&gt;&amp;\\\"'</r>\"\nx1-outer=\"<r> </r>\"\nx1-text=\" \"\nhtml-ser=\"<div xmlns=\\\"http://www.w3.org/1999/xhtml\\\" a=\\\" &amp;&lt;&gt;&quot;\\\"> </div>\"\nhtml-inner=\"&nbsp;\"\nhtml-outer=\"<div a=\\\"&nbsp;&amp;&lt;&gt;&quot;\\\">&nbsp;</div>\"\nxml-nodes=\"<r a=\\\" \\\">  </r>\"");
     }
     // CODEX18-TESTS-END
+
+    // CODEX20-TESTS-START
+    #[test]
+    fn domparser_noscript_after_head_is_an_element_follows_chrome_159() {
+        // Chrome 159 (codex20_159.py): a `DOMParser` document keeps
+        // `noscript` after `</head>` as an element of the body.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{const d=new DOMParser().parseFromString('<!doctype html><head></head><noscript>x</noscript><p>p</p>','text/html');return JSON.stringify([d.documentElement.outerHTML, d.querySelector('noscript') ? 'EL' : 'NOEL']);})()
+            "#,
+        );
+        assert_eq!(actual, "[\"<html><head></head><body><noscript>x</noscript><p>p</p></body></html>\",\"EL\"]");
+    }
+
+    #[test]
+    fn xmlns_namespace_uri_is_escaped_follows_chrome_159() {
+        // Chrome 159 (codex20_159.py): the default namespace declaration of
+        // XMLSerializer escapes the namespace URI as an XML attribute value.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const uris = ['https://example.test/ns?a=1&b=2', 'urn:a&b', 'urn:a"b', 'urn:a<b', 'urn:a>b', "urn:a'b", 'urn:a&amp;b', 'urn:a b', 'urn:a\tb'];
+      for (const uri of uris) {
+        try {
+          const e = document.createElementNS(uri, 'x');
+          const s = new XMLSerializer().serializeToString(e);
+          let parsed = 'usernames';
+          out.push(JSON.stringify(uri) + ' => ' + JSON.stringify(s) + ' | ' + parsed);
+        } catch (err) { out.push(JSON.stringify(uri) + ' => THROWS ' + err.name); }
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "\"https://example.test/ns?a=1&b=2\" => \"<x xmlns=\\\"https://example.test/ns?a=1&amp;b=2\\\"/>\" | usernames\n\"urn:a&b\" => \"<x xmlns=\\\"urn:a&amp;b\\\"/>\" | usernames\n\"urn:a\\\"b\" => \"<x xmlns=\\\"urn:a&quot;b\\\"/>\" | usernames\n\"urn:a<b\" => \"<x xmlns=\\\"urn:a&lt;b\\\"/>\" | usernames\n\"urn:a>b\" => \"<x xmlns=\\\"urn:a&gt;b\\\"/>\" | usernames\n\"urn:a'b\" => \"<x xmlns=\\\"urn:a'b\\\"/>\" | usernames\n\"urn:a&amp;b\" => \"<x xmlns=\\\"urn:a&amp;amp;b\\\"/>\" | usernames\n\"urn:a b\" => \"<x xmlns=\\\"urn:a b\\\"/>\" | usernames\n\"urn:a\\tb\" => \"<x xmlns=\\\"urn:a&#9;b\\\"/>\" | usernames");
+    }
+
+    #[test]
+    fn xml_serializer_empty_elements_follow_chrome_159() {
+        // Chrome 159 (codex20d_159.py): an empty element outside the HTML
+        // namespace serializes as `<x/>`; HTML void elements use ` />` and
+        // other HTML elements keep an explicit end tag; a child node (even
+        // an empty text node) disables self-closing.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + e.name; } };
+      const H = 'http://www.w3.org/1999/xhtml';
+      const S = 'http://www.w3.org/2000/svg';
+      for (const tag of ['div', 'br', 'img', 'script', 'span']) {
+        const e = document.createElementNS(H, tag);
+        out.push('html ' + tag + ' = ' + ser(e));
+      }
+      const brText = document.createElementNS(H, 'br');
+      brText.appendChild(document.createTextNode('x'));
+      out.push('html br text = ' + ser(brText));
+      const divEmpty = document.createElementNS(H, 'div');
+      divEmpty.appendChild(document.createTextNode(''));
+      out.push('html div emptytext = ' + ser(divEmpty));
+      const svg = document.createElementNS(S, 'svg');
+      out.push('svg = ' + ser(svg));
+      const svgTree = document.createElementNS(S, 'g');
+      svgTree.appendChild(document.createElementNS(S, 'path'));
+      out.push('svg tree = ' + ser(svgTree));
+      const nullNs = document.createElementNS(null, 'x');
+      out.push('null = ' + ser(nullNs));
+      const urn = document.createElementNS('urn:a', 'x');
+      out.push('urn = ' + ser(urn));
+      const urnEmpty = document.createElementNS('urn:a', 'x');
+      urnEmpty.appendChild(document.createTextNode(''));
+      out.push('urn emptytext = ' + ser(urnEmpty));
+      const xml = new DOMParser().parseFromString('<r><a/><b></b><c> </c><d><!--x--></d><e x="1"/></r>', 'application/xml');
+      out.push('xml parsed = ' + ser(xml));
+      const xmlHtml = new DOMParser().parseFromString('<r xmlns="http://www.w3.org/1999/xhtml"><br/></r>', 'application/xml');
+      out.push('xml html = ' + ser(xmlHtml));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "html div = <div xmlns=\"http://www.w3.org/1999/xhtml\"></div>\nhtml br = <br xmlns=\"http://www.w3.org/1999/xhtml\" />\nhtml img = <img xmlns=\"http://www.w3.org/1999/xhtml\" />\nhtml script = <script xmlns=\"http://www.w3.org/1999/xhtml\"></script>\nhtml span = <span xmlns=\"http://www.w3.org/1999/xhtml\"></span>\nhtml br text = <br xmlns=\"http://www.w3.org/1999/xhtml\">x</br>\nhtml div emptytext = <div xmlns=\"http://www.w3.org/1999/xhtml\"></div>\nsvg = <svg xmlns=\"http://www.w3.org/2000/svg\"/>\nsvg tree = <g xmlns=\"http://www.w3.org/2000/svg\"><path/></g>\nnull = <x/>\nurn = <x xmlns=\"urn:a\"/>\nurn emptytext = <x xmlns=\"urn:a\"></x>\nxml parsed = <r><a/><b/><c> </c><d><!--x--></d><e x=\"1\"/></r>\nxml html = <r xmlns=\"http://www.w3.org/1999/xhtml\"><br /></r>");
+    }
+
+    #[test]
+    fn xml_attribute_whitespace_is_escaped_follows_chrome_159() {
+        // Chrome 159 (codex20e_159.py): tab, line feed and carriage return in
+        // XML attribute values (including the xmlns declaration) are written
+        // as character references.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + e.name; } };
+      const e = document.createElementNS('urn:a', 'x');
+      e.setAttribute('a', 'p\tq\nr\rs');
+      out.push('attr ws = ' + JSON.stringify(ser(e)));
+      for (const uri of ['urn:a\nb', 'urn:a\rb']) {
+        try {
+          const n = document.createElementNS(uri, 'x');
+          out.push(JSON.stringify(uri) + ' = ' + JSON.stringify(ser(n)));
+        } catch (err) { out.push(JSON.stringify(uri) + ' => THROWS ' + err.name); }
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "attr ws = \"<x xmlns=\\\"urn:a\\\" a=\\\"p&#9;q&#10;r&#13;s\\\"/>\"\n\"urn:a\\nb\" = \"<x xmlns=\\\"urn:a&#10;b\\\"/>\"\n\"urn:a\\rb\" = \"<x xmlns=\\\"urn:a&#13;b\\\"/>\"");
+    }
+    // CODEX20-TESTS-END
 
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {

@@ -482,36 +482,33 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         }
                     } else if !in_template && !frameset_now && !open_stack.contains(&body_id) {
                         // "After head": the tags that "in head" takes go back
-                        // into the head and keep the frameset-ok flag; a
-                        // `noscript` is dropped there (scripting on, Chrome 159).
+                        // into the head and keep the frameset-ok flag; anything
+                        // else, including `noscript`, starts the body (Chrome 159).
                         let head_tag = HEAD_ONLY_TAGS.contains(&name.as_str())
                             || matches!(
                                 name.as_str(),
                                 "basefont" | "bgsound" | "noframes" | "script" | "style" | "template" | "title"
                             );
-                        // Without scripting a `noscript` is an ordinary body element.
-                        if head_tag || (name == "noscript" && scripting) {
-                            if name != "noscript" {
-                                let el = doc.create_element(&name, Namespace::Html, attrs);
-                                if name == "script"
-                                    && let Some(&pos) = positions.get(&index)
-                                {
-                                    doc.script_positions.insert(el, pos);
-                                }
-                                doc.append_child(head_id, el);
-                                if unterminated == Some(index)
-                                    && let Some(fields) = doc.as_element_mut(el)
-                                {
-                                    fields.raw_text_unterminated = true;
-                                }
-                                // An HTML element ignores the self-closing
-                                // flag, and a template opens its modes.
-                                if !is_leaf_element(Namespace::Html, &name, self_closing) {
-                                    open_stack.push(el);
-                                    if name == "template" {
-                                        template_modes.push(true);
-                                        template_tables.push(true);
-                                    }
+                        if head_tag {
+                            let el = doc.create_element(&name, Namespace::Html, attrs);
+                            if name == "script"
+                                && let Some(&pos) = positions.get(&index)
+                            {
+                                doc.script_positions.insert(el, pos);
+                            }
+                            doc.append_child(head_id, el);
+                            if unterminated == Some(index)
+                                && let Some(fields) = doc.as_element_mut(el)
+                            {
+                                fields.raw_text_unterminated = true;
+                            }
+                            // An HTML element ignores the self-closing
+                            // flag, and a template opens its modes.
+                            if !is_leaf_element(Namespace::Html, &name, self_closing) {
+                                open_stack.push(el);
+                                if name == "template" {
+                                    template_modes.push(true);
+                                    template_tables.push(true);
                                 }
                             }
                             continue;

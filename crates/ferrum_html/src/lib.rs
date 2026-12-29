@@ -8372,6 +8372,81 @@ mod tests {
     }
 
     // CODEX19-TESTS-END
+    // CODEX20-TESTS-START
+    #[test]
+    fn codex20_noscript_after_head_follows_chrome_159() {
+        // Chrome 159 (codex20_159.py): after an explicit `</head>` a
+        // `noscript` start tag starts the implicit body and becomes an
+        // element there (raw text inside when scripting is on); it is not
+        // dropped, and the other head tags still go back into `head`.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! inner_html_of {
+            ($markup:expr, $expected:expr) => {{
+                let mut doc = Document::new();
+                let template = doc.create_element("template", Namespace::Html, Vec::new());
+                doc.set_inner_html(template, $markup);
+                let actual = doc.inner_html(template);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} [innerHTML of a template]\n  got: {}\n   vs: {}", $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        document!("<head></head><noscript>Enable JavaScript</noscript><p>Page</p>", "<html><head></head><body><noscript>Enable JavaScript</noscript><p>Page</p></body></html>");
+        document!("<head></head><noscript><b>x</b></noscript>", "<html><head></head><body><noscript><b>x</b></noscript></body></html>");
+        document!("<head></head> <noscript>x</noscript>", "<html><head></head> <body><noscript>x</noscript></body></html>");
+        document!("<head></head><noscript></noscript>", "<html><head></head><body><noscript></noscript></body></html>");
+        document!("<head></head><title>t</title><noscript>x</noscript>", "<html><head><title>t</title></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><noscript>x</noscript><noscript>y</noscript>", "<html><head></head><body><noscript>x</noscript><noscript>y</noscript></body></html>");
+        document!("<head></head><base href=x><noscript>x</noscript>", "<html><head><base href=\"x\"></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><template></template><noscript>x</noscript>", "<html><head><template></template></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><script>/*a*/</script><noscript>x</noscript>", "<html><head><script>/*a*/</script></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><style>a</style><noscript>x</noscript>", "<html><head><style>a</style></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><link><noscript>x</noscript>", "<html><head><link></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><meta charset=x><noscript>x</noscript>", "<html><head><meta charset=\"x\"></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><basefont><noscript>x</noscript>", "<html><head><basefont></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><bgsound><noscript>x</noscript>", "<html><head><bgsound></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><noframes>a</noframes><noscript>x</noscript>", "<html><head><noframes>a</noframes></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><!--c--><noscript>x</noscript>", "<html><head></head><!--c--><body><noscript>x</noscript></body></html>");
+        document!("<head></head><noscript/>x", "<html><head></head><body><noscript>x</noscript></body></html>");
+        document!("<head></head><noscript src=a>x</noscript>", "<html><head></head><body><noscript src=\"a\">x</noscript></body></html>");
+        document!("<head></head><noscript>x", "<html><head></head><body><noscript>x</noscript></body></html>");
+        document!("<head><noscript>x</noscript><title>t</title></head><p>p", "<html><head><noscript>x</noscript><title>t</title></head><body><p>p</p></body></html>");
+        document!("<noscript>x</noscript><p>p", "<html><head><noscript>x</noscript></head><body><p>p</p></body></html>");
+        document!("<head></head><frameset><noscript>x</noscript></frameset>", "<html><head></head><frameset></frameset></html>");
+        in_context!("<noscript>x</noscript>", "div", "<noscript>x</noscript>");
+        inner_html_of!("<noscript>x</noscript>", "<noscript>x</noscript>");
+        in_context!("<head></head><noscript>x</noscript><p>p", "div", "<noscript>x</noscript><p>p</p>");
+        inner_html_of!("<head></head><noscript>x</noscript><p>p", "<noscript>x</noscript><p>p</p>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX20-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

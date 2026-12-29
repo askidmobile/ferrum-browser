@@ -3621,6 +3621,18 @@ impl Document {
                     out.push('>');
                     return;
                 }
+                if xml {
+                    let has_children = n.first_child.is_some();
+                    if el.namespace_uri.as_deref() == Some(HTML_NAMESPACE_URI) {
+                        if !has_children && is_void_element(&el.tag_name) {
+                            out.push_str(" />");
+                            return;
+                        }
+                    } else if !has_children {
+                        out.push_str("/>");
+                        return;
+                    }
+                }
                 out.push('>');
                 if !xml
                     && el.namespace == Namespace::Html
@@ -3686,9 +3698,19 @@ fn escape_attribute_xml(text: &str, out: &mut String) {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
             _ => out.push(ch),
         }
     }
+}
+
+/// Escapes an XML attribute value (used for namespace declarations too).
+pub fn xml_escape_attribute(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    escape_attribute_xml(text, &mut out);
+    out
 }
 
 /// HTML void elements, the obsolete `basefont`, `bgsound`, `frame` and
