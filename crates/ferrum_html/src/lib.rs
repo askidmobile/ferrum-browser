@@ -1609,6 +1609,151 @@ mod tests {
     }
 
     // CODEX9-TESTS-END
+    // CODEX10-TESTS-START
+    #[test]
+    fn codex10_void_end_tags_in_foreign_content_follow_chrome_159() {
+        // Chrome 159 (codex10_159.py): an end tag closes the foreign element of
+        // its name even where HTML calls the element void; text other than HTML
+        // whitespace starts the body of a document, so a `frameset` after it is
+        // ignored, and only HTML whitespace is dropped before the first content.
+        // Left out: 1 case(s) that need the adoption agency algorithm (active formatting elements) (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let actual = doc.inner_html(doc.body().unwrap());
+                if actual != $doc {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}", $markup, actual, $doc
+                    ));
+                }
+            };
+        }
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ns:expr, $tag:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: $ns,
+                    tag_name: $tag,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $tag, actual, $expected));
+                }
+            };
+        }
+        check!("<span><p>s</span>plain", "<span><p>splain</p></span>");
+        check!("<label><p>l</label>plain", "<label><p>lplain</p></label>");
+        check!("<a><table><tr><td>t</a>plain", "<a><table><tbody><tr><td>tplain</td></tr></tbody></table></a>");
+        check!("<a><p>1</p>2</a>3", "<a><p>1</p>2</a>3");
+        check!("<a href=x><p>link</p></a>plain", "<a href=\"x\"><p>link</p></a>plain");
+        check!("<svg><link></link><circle/></svg>", "<svg><link></link><circle></circle></svg>");
+        check!("<svg><br></br><circle/></svg>", "<svg></svg><br><br><circle></circle>");
+        check!("<math><img></img><mi/></math>", "<math></math><img><mi></mi>");
+        check!("<svg><link><g></link><circle/></svg>", "<svg><link><g></g></link><circle></circle></svg>");
+        check!("<svg><desc><link></link></desc></svg>", "<svg><desc><link></desc></svg>");
+        check!("<svg><foreignObject><link></link></foreignObject></svg>", "<svg><foreignObject><link></foreignObject></svg>");
+        document!("x<frameset><textarea>a<b>c</textarea>", "<html><head></head><body>x<textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!(" x<frameset><textarea>a<b>c</textarea>", "<html><head></head><body>x<textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("	\n x<frameset><textarea>a<b>c</textarea>", "<html><head></head><body>x<textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<p>x</p><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><p>x</p><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("&nbsp;hello", "<html><head></head><body>&nbsp;hello</body></html>");
+        document!("<html>&nbsp;hello", "<html><head></head><body>&nbsp;hello</body></html>");
+        document!("&#160;a", "<html><head></head><body>&nbsp;a</body></html>");
+        document!(" b", "<html><head></head><body> b</body></html>");
+        document!("	\n c", "<html><head></head><body>c</body></html>");
+        document!("&#9;a", "<html><head></head><body>a</body></html>");
+        document!(" x<frameset><textarea>a<b>c</textarea>", "<html><head></head><body>&nbsp;x<textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!(" x", "<html><head></head><body> x</body></html>");
+        document!("﻿x", "<html><head></head><body>﻿x</body></html>");
+        document!("　x", "<html><head></head><body>　x</body></html>");
+        document!(" ", "<html><head></head><body> </body></html>");
+        document!(" ", "<html><head></head><body>&nbsp;</body></html>");
+        document!("   ", "<html><head></head><body>  </body></html>");
+        document!(" ", "<html><head></head><body> </body></html>");
+        in_context!("<link></link><circle/>", Namespace::Svg, "svg", "<link></link><circle></circle>");
+        in_context!("<link><circle/></link>", Namespace::Svg, "svg", "<link><circle></circle></link>");
+        in_context!("<br></br><circle/>", Namespace::Svg, "svg", "<br><br><circle></circle>");
+        in_context!("<img></img><circle/>", Namespace::Svg, "svg", "<img><circle></circle>");
+        in_context!("<input></input>", Namespace::Svg, "svg", "<input></input>");
+        in_context!("<meta></meta>", Namespace::Svg, "svg", "<meta>");
+        in_context!("<area></area>", Namespace::Svg, "svg", "<area></area>");
+        in_context!("<hr></hr>", Namespace::Svg, "svg", "<hr>");
+        in_context!("<wbr></wbr>", Namespace::Svg, "svg", "<wbr></wbr>");
+        in_context!("<col></col>", Namespace::Svg, "svg", "<col></col>");
+        in_context!("<source></source>", Namespace::Svg, "svg", "<source></source>");
+        in_context!("<track></track>", Namespace::Svg, "svg", "<track></track>");
+        in_context!("<param></param>", Namespace::Svg, "svg", "<param></param>");
+        in_context!("<embed></embed>", Namespace::Svg, "svg", "<embed>");
+        in_context!("<base></base>", Namespace::Svg, "svg", "<base></base>");
+        in_context!("<keygen></keygen>", Namespace::Svg, "svg", "<keygen></keygen>");
+        in_context!("<link><g></link><circle/>", Namespace::Svg, "svg", "<link><g></g></link><circle></circle>");
+        in_context!("<a></a><circle/>", Namespace::Svg, "svg", "<a></a><circle></circle>");
+        in_context!("<p></p><circle/>", Namespace::Svg, "svg", "<p></p><circle></circle>");
+        in_context!("<link></link><circle/>", Namespace::MathMl, "math", "<link></link><circle></circle>");
+        in_context!("<link><circle/></link>", Namespace::MathMl, "math", "<link><circle></circle></link>");
+        in_context!("<br></br><circle/>", Namespace::MathMl, "math", "<br><br><circle></circle>");
+        in_context!("<img></img><circle/>", Namespace::MathMl, "math", "<img><circle></circle>");
+        in_context!("<input></input>", Namespace::MathMl, "math", "<input></input>");
+        in_context!("<meta></meta>", Namespace::MathMl, "math", "<meta>");
+        in_context!("<area></area>", Namespace::MathMl, "math", "<area></area>");
+        in_context!("<hr></hr>", Namespace::MathMl, "math", "<hr>");
+        in_context!("<wbr></wbr>", Namespace::MathMl, "math", "<wbr></wbr>");
+        in_context!("<col></col>", Namespace::MathMl, "math", "<col></col>");
+        in_context!("<source></source>", Namespace::MathMl, "math", "<source></source>");
+        in_context!("<track></track>", Namespace::MathMl, "math", "<track></track>");
+        in_context!("<param></param>", Namespace::MathMl, "math", "<param></param>");
+        in_context!("<embed></embed>", Namespace::MathMl, "math", "<embed>");
+        in_context!("<base></base>", Namespace::MathMl, "math", "<base></base>");
+        in_context!("<keygen></keygen>", Namespace::MathMl, "math", "<keygen></keygen>");
+        in_context!("<link><g></link><circle/>", Namespace::MathMl, "math", "<link><g></g></link><circle></circle>");
+        in_context!("<a></a><circle/>", Namespace::MathMl, "math", "<a></a><circle></circle>");
+        in_context!("<p></p><circle/>", Namespace::MathMl, "math", "<p></p><circle></circle>");
+        in_context!("<span><p>s</span>plain", Namespace::Html, "div", "<span><p>splain</p></span>");
+        in_context!("<label><p>l</label>plain", Namespace::Html, "div", "<label><p>lplain</p></label>");
+        in_context!("<a><table><tr><td>t</a>plain", Namespace::Html, "div", "<a><table><tbody><tr><td>tplain</td></tr></tbody></table></a>");
+        in_context!("<a><p>1</p>2</a>3", Namespace::Html, "div", "<a><p>1</p>2</a>3");
+        in_context!("<a href=x><p>link</p></a>plain", Namespace::Html, "div", "<a href=\"x\"><p>link</p></a>plain");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn serializes_nbsp_and_attribute_characters_like_chrome_159() {
+        // Chrome 159 (ser_159.py): the no-break space is written as `&nbsp;` in
+        // text, RCDATA and attribute values; an attribute value escapes `<`, `>`
+        // and the quote as well; the text of `script` stays literal.
+        for (html, outer, inner) in [
+            ("<div id=d>t&nbsp;u</div>", "<div id=\"d\">t&nbsp;u</div>", "t&nbsp;u"),
+            ("<div id=d a=\"<>\" b=\"x&nbsp;y\" c=\"&amp;\" d=\"&lt;\">z</div>", "<div id=\"d\" a=\"&lt;&gt;\" b=\"x&nbsp;y\" c=\"&amp;\" d=\"&lt;\">z</div>", "z"),
+            ("<div id=d>a b</div>", "<div id=\"d\">a&nbsp;b</div>", "a&nbsp;b"),
+            ("<svg id=d><text>a&nbsp;b</text></svg>", "<svg id=\"d\"><text>a&nbsp;b</text></svg>", "<text>a&nbsp;b</text>"),
+            ("<textarea id=d>a&nbsp;b</textarea>", "<textarea id=\"d\">a&nbsp;b</textarea>", "a&nbsp;b"),
+            ("<script id=d>var x=1<2&&3;</script>", "<script id=\"d\">var x=1<2&&3;</script>", "var x=1<2&&3;"),
+        ] {
+            let doc = parse_html(&format!("<!doctype html><body>{}", html));
+            let mut found = None;
+            for id in doc.descendant_ids(doc.root()) {
+                if doc.get_attribute(id, "id").as_deref() == Some("d") {
+                    found = Some(id);
+                }
+            }
+            let node = found.expect("element with id");
+            assert_eq!(doc.outer_html(node), outer, "{html}");
+            assert_eq!(doc.inner_html(node), inner, "{html}");
+        }
+    }
+    // CODEX10-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

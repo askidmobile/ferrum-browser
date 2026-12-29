@@ -3770,14 +3770,7 @@ impl Document {
                     out.push_str(t);
                     out.push_str("]]>");
                 } else {
-                    for ch in t.chars() {
-                        match ch {
-                            '&' => out.push_str("&amp;"),
-                            '<' => out.push_str("&lt;"),
-                            '>' => out.push_str("&gt;"),
-                            _ => out.push(ch),
-                        }
-                    }
+                    escape_text(t, out);
                 }
             }
             NodeKind::Element(el) => {
@@ -3794,13 +3787,7 @@ impl Document {
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");
-                    for ch in v.chars() {
-                        match ch {
-                            '&' => out.push_str("&amp;"),
-                            '"' => out.push_str("&quot;"),
-                            _ => out.push(ch),
-                        }
-                    }
+                    escape_attribute(v, out);
                     out.push('"');
                 }
                 if el.namespace == Namespace::Html && is_void_element(&el.tag_name) {
@@ -3817,6 +3804,34 @@ impl Document {
                 out.push_str(name);
                 out.push('>');
             }
+        }
+    }
+}
+
+/// Text of an HTML serialization: `&`, `<`, `>` and the no-break space,
+/// which Chrome 159 writes as `&nbsp;`.
+fn escape_text(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// An attribute value escapes the quote as well; `<` and `>` too (Chrome 159).
+fn escape_attribute(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
         }
     }
 }
