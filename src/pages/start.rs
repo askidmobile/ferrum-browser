@@ -198,6 +198,11 @@ pub(super) fn home(storage: &BrowserStorage, dark: bool) -> String {
     let theme = if dark { "night" } else { "day" };
     let logo = short_logo_data_url(dark);
     let background = summits_data_url(dark);
+    let motion = if storage.settings.home_motion_override() {
+        r#" data-motion="on""#
+    } else {
+        ""
+    };
     let parallax = if storage.settings.js_enabled {
         concat!("<script>", include_str!("start.js"), "</script>")
     } else {
@@ -206,10 +211,11 @@ pub(super) fn home(storage: &BrowserStorage, dark: bool) -> String {
     format!(
         r#"<!doctype html><html lang="{lang_code}" dir="{dir}"><head><meta charset="utf-8">
     <title>{title}</title><style>{css}</style></head>
-    <body class="{theme}"><div class="scene" aria-hidden="true"><img class="background" src="{background}" alt=""></div>
+    <body class="{theme}"{motion}><div class="scene" aria-hidden="true"><img class="background" src="{background}" alt=""></div>
     <nav aria-label="{nav_aria}">{tools}</nav>
     <main>
-    <h1><img class="logo" src="{logo}" alt="Ferrum" width="340" height="78"></h1>
+    <h1><span class="logo"><img src="{logo}" alt="Ferrum" width="340" height="78">
+    <canvas class="shine" width="680" height="156" aria-hidden="true"></canvas></span></h1>
     {form}
     <div class="shortcuts">{items}</div>
     </main>{parallax}<footer>{footer}</footer></body></html>"#,
