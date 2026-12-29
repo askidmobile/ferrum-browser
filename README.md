@@ -92,7 +92,8 @@ The browser shell and 11 library crates live in this repository. On Windows, Fer
 ### Browser UI and DevTools
 
 - Multi-tab UI with tab overflow and recently closed tab restore (`Ctrl+Shift+T`).
-- On the new tab page (`about:home`), the mountains and logo shift gently as you move the pointer. Search and shortcuts stay in place. Parallax is disabled when Reduce motion is active or JavaScript is off.
+- On the new tab page (`about:home`), the sun crosses the sky from 06:00 to 18:00 and the moon from 18:00 to 06:00 on your computer's local clock. The position updates every minute and when you return to the tab. This year-round schedule requires no location access. With JavaScript off, the original static background remains.
+- As you move the pointer, the foothills shift faster than the distant mountains. The logo, search and shortcuts stay in place. Hover over Ferrum to see a highlight travel across the letters. If your system reduces motion, open **Settings → Reduce motion**, keep **Auto** selected and set **New Tab** to **Off** to lift that restriction on the start page alone.
 - Omnibox with URL/search autofill, security/TLS/cache/cookie popover, bookmarks bar, history, downloads manager (`about:downloads`), find-in-page, zoom 50–300%, dark and light themes.
 - Open **DevTools** with `F12` or `Ctrl+Shift+I`. Inspect DOM nodes and computed CSS in Elements, run JavaScript in Console and compare request status, cache use, sizes and durations in Network.
 - **About and Help**: the start page footer shows the build version, [askid.tech](https://askid.tech) and the [GitHub repository](https://github.com/askidmobile/ferrum-browser). Open **About** (`about:ferrum`) and **Help** (`about:help`, `F1`) from the main menu; Help opens a prefilled GitHub issue form that carries the version, platform and interface language.
