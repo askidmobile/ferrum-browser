@@ -143,6 +143,12 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
             }
             HtmlToken::Text(t) => {
                 if t.trim_ascii().is_empty() && open_stack.len() <= 1 && !after_frameset {
+                    // "Before head" drops whitespace; "after head" keeps it in
+                    // `html`, in front of the body still to come (Chrome 159).
+                    if !before_head {
+                        let tid = doc.alloc_node(NodeKind::Text(t));
+                        doc.insert_before(html_id, tid, Some(body_id));
+                    }
                     continue;
                 }
                 before_head = false;
@@ -164,6 +170,21 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     in_head = false;
                     t.trim_start_matches(|c: char| c.is_ascii_whitespace())
                         .to_owned()
+                } else {
+                    t
+                };
+                // "After head": the HTML whitespace in front of the first text
+                // stays in `html`, in front of the body (Chrome 159).
+                let t = if !in_head && open_stack.len() == 1 {
+                    let rest = t.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                    let spaces = &t[..t.len() - rest.len()];
+                    if !spaces.is_empty() {
+                        let tid = doc.alloc_node(NodeKind::Text(spaces.to_owned()));
+                        doc.insert_before(html_id, tid, Some(body_id));
+                        rest.to_owned()
+                    } else {
+                        t
+                    }
                 } else {
                     t
                 };
@@ -317,16 +338,31 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                             }
                         }
                     } else if !in_template && !frameset_now && !open_stack.contains(&body_id) {
-                        if HEAD_ONLY_TAGS.contains(&name.as_str()) {
-                            let el = doc.create_element(&name, Namespace::Html, attrs);
-                            doc.append_child(head_id, el);
-                            if unterminated == Some(index)
-                                && let Some(fields) = doc.as_element_mut(el)
-                            {
-                                fields.raw_text_unterminated = true;
-                            }
-                            if !is_void_element(&name) && !self_closing {
-                                open_stack.push(el);
+                        // "After head": the tags that "in head" takes go back
+                        // into the head and keep the frameset-ok flag; a
+                        // `noscript` is dropped there (scripting on, Chrome 159).
+                        let head_tag = HEAD_ONLY_TAGS.contains(&name.as_str())
+                            || matches!(
+                                name.as_str(),
+                                "basefont" | "bgsound" | "noframes" | "script" | "style" | "template" | "title"
+                            );
+                        if head_tag || name == "noscript" {
+                            if name != "noscript" {
+                                let el = doc.create_element(&name, Namespace::Html, attrs);
+                                if name == "script"
+                                    && let Some(&pos) = positions.get(&index)
+                                {
+                                    doc.script_positions.insert(el, pos);
+                                }
+                                doc.append_child(head_id, el);
+                                if unterminated == Some(index)
+                                    && let Some(fields) = doc.as_element_mut(el)
+                                {
+                                    fields.raw_text_unterminated = true;
+                                }
+                                if !is_void_element(&name) && !self_closing {
+                                    open_stack.push(el);
+                                }
                             }
                             continue;
                         }
