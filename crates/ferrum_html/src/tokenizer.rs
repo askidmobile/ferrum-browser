@@ -133,26 +133,6 @@ fn open_start_tag<'a>(
     if *after_frameset && !matches!(name, "noframes" | "html") {
         return;
     }
-    let template_open = has_open_template(stack);
-    // The body of a document opens at the first start tag that "in head" does
-    // not handle outside a template, and at a `body` tag. A `noscript` of the
-    // head is raw text and stays a head tag.
-    if document
-        && !matches!(name, "html" | "head" | "noscript" | "frameset")
-        && !crate::parser::IN_HEAD_START_TAGS.contains(&name)
-        && !template_open
-    {
-        *body_open = true;
-    }
-    // The frameset-ok flag falls at the start tags the HTML rules name, and at
-    // a `template` in the body; tokens inside template contents leave it
-    // (Chrome 159).
-    if document
-        && !template_open
-        && (crate::foreign::clears_frameset_ok(name, attrs) || (name == "template" && *body_open))
-    {
-        *frameset_ok = false;
-    }
     // "In template" ends at the first start tag that "in head" does not
     // handle, as in the tree builders.
     if !crate::parser::IN_HEAD_START_TAGS.contains(&name)
@@ -173,6 +153,31 @@ fn open_start_tag<'a>(
             stack.pop();
         }
         rule = StartTagRule::Html;
+    }
+    // Only start tags the HTML rules handle change the body and frameset-ok
+    // state of a document (Chrome 159: a foreign `textarea` does not).
+    if rule == StartTagRule::Html {
+        let template_open = has_open_template(stack);
+        // The body of a document opens at the first start tag that "in head"
+        // does not handle outside a template, and at a `body` tag. A `noscript`
+        // of the head is raw text and stays a head tag.
+        if document
+            && !matches!(name, "html" | "head" | "noscript" | "frameset")
+            && !crate::parser::IN_HEAD_START_TAGS.contains(&name)
+            && !template_open
+        {
+            *body_open = true;
+        }
+        // The frameset-ok flag falls at the start tags the HTML rules name, and
+        // at a `template` in the body; tokens inside template contents leave it
+        // (Chrome 159).
+        if document
+            && !template_open
+            && (crate::foreign::clears_frameset_ok(name, attrs)
+                || (name == "template" && *body_open))
+        {
+            *frameset_ok = false;
+        }
     }
     // The document builder only merges `html`/`head`/`body` attributes and a
     // fragment drops the tags; none of them opens an element.

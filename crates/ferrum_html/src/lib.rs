@@ -8242,6 +8242,136 @@ mod tests {
     }
 
     // CODEX18-TESTS-END
+    // CODEX19-TESTS-START
+    #[test]
+    fn codex19_foreign_flags_and_html_end_tag_scope_follow_chrome_159() {
+        // Chrome 159 (codex19_159.py): only start tags the HTML rules handle
+        // change the document's body/frameset-ok state, so a foreign SVG or
+        // MathML element with an HTML name (`textarea`, `button`, `input`…)
+        // keeps frameset-ok while breakout names clear it after leaving
+        // foreign content. `</html>` is ignored while the body is out of
+        // scope (object, table, cells, select, applet, marquee, template and
+        // MathML/SVG integration points); a comment or PI inside foreign
+        // content still goes to the current node after an accepted `</html>`.
+        // Not included: 3 foster-parenting cases (foreign `table` and text
+        // after a table with `</html>`).
+        let mut failures = Vec::new();
+        macro_rules! document_nodes {
+            ($markup:expr, $expected:expr) => {{
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let nodes: Vec<String> = doc
+                    .children(doc.root())
+                    .into_iter()
+                    .map(|id| match &doc.nodes[id.0].kind {
+                        crate::dom::NodeKind::Comment(text) => match doc.pi_target(id) {
+                            Some(target) => format!("<?{target}|{text}>"),
+                            None => format!("<!--{text}-->"),
+                        },
+                        crate::dom::NodeKind::Text(text) => format!("#{text}"),
+                        crate::dom::NodeKind::Doctype(dt) => dt.name.clone(),
+                        crate::dom::NodeKind::Element(el) => el.tag_name.to_ascii_uppercase(),
+                        _ => String::new(),
+                    })
+                    .collect();
+                let actual = format!("{} || {}", doc.outer_html(html), nodes.join(" "));
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} (document nodes)\n  got: {}\n   vs: {}", $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        document_nodes!("<svg><textarea/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><button/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><input/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><select/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><object/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><applet/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><marquee/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><embed/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><embed><style>x</style><noframes>fallback</noframes></body></html> || html HTML");
+        document_nodes!("<svg><keygen/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><wbr/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><area/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><br/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><br><style>x</style><noframes>fallback</noframes></body></html> || html HTML");
+        document_nodes!("<svg><xmp/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><plaintext/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><img/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><img><style>x</style><noframes>fallback</noframes></body></html> || html HTML");
+        document_nodes!("<svg><image/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><hr/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><hr><style>x</style><noframes>fallback</noframes></body></html> || html HTML");
+        document_nodes!("<svg><li/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><li><style>x</style><noframes>fallback</noframes></li></body></html> || html HTML");
+        document_nodes!("<svg><dd/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><dd><style>x</style><noframes>fallback</noframes></dd></body></html> || html HTML");
+        document_nodes!("<svg><dt/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><dt><style>x</style><noframes>fallback</noframes></dt></body></html> || html HTML");
+        document_nodes!("<svg><pre/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><pre><style>x</style><noframes>fallback</noframes></pre></body></html> || html HTML");
+        document_nodes!("<svg><listing/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><listing><style>x</style><noframes>fallback</noframes></listing></body></html> || html HTML");
+        document_nodes!("<svg><iframe/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><template/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><textarea/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><button/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><input/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><select/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><object/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><applet/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><marquee/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><embed/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><embed><style>x</style><noframes>fallback</noframes></body></html> || html HTML");
+        document_nodes!("<math><keygen/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><wbr/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><area/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><br/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><br><style>x</style><noframes>fallback</noframes></body></html> || html HTML");
+        document_nodes!("<math><xmp/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><plaintext/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><img/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><img><style>x</style><noframes>fallback</noframes></body></html> || html HTML");
+        document_nodes!("<math><image/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><hr/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><hr><style>x</style><noframes>fallback</noframes></body></html> || html HTML");
+        document_nodes!("<math><li/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><li><style>x</style><noframes>fallback</noframes></li></body></html> || html HTML");
+        document_nodes!("<math><dd/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><dd><style>x</style><noframes>fallback</noframes></dd></body></html> || html HTML");
+        document_nodes!("<math><dt/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><dt><style>x</style><noframes>fallback</noframes></dt></body></html> || html HTML");
+        document_nodes!("<math><pre/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><pre><style>x</style><noframes>fallback</noframes></pre></body></html> || html HTML");
+        document_nodes!("<math><listing/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><listing><style>x</style><noframes>fallback</noframes></listing></body></html> || html HTML");
+        document_nodes!("<math><iframe/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<math><template/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><frameset></frameset><noframes>fallback</noframes></html> || html HTML");
+        document_nodes!("<svg><textarea></textarea></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html> || html HTML");
+        document_nodes!("<svg><textarea>a<b>c</textarea></svg><frameset><frame src=a>", "<html><head></head><body><svg><textarea>a</textarea></svg><b>c</b></body></html> || html HTML");
+        document_nodes!("<svg><button></button></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html> || html HTML");
+        document_nodes!("<svg><input></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html> || html HTML");
+        document_nodes!("<math><textarea/></math><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html> || html HTML");
+        document_nodes!("<svg><div></div></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html> || html HTML");
+        document_nodes!("<svg><template></template></svg><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html> || html HTML");
+        document_nodes!("<svg><desc><textarea/></desc></svg><frameset><frame src=a>", "<html><head></head><body><svg><desc><textarea>&lt;/desc&gt;&lt;/svg&gt;&lt;frameset&gt;&lt;frame src=a&gt;</textarea></desc></svg></body></html> || html HTML");
+        document_nodes!("<svg><foreignObject><textarea/></foreignObject></svg><frameset><frame src=a>", "<html><head></head><body><svg><foreignObject><textarea>&lt;/foreignObject&gt;&lt;/svg&gt;&lt;frameset&gt;&lt;frame src=a&gt;</textarea></foreignObject></svg></body></html> || html HTML");
+        document_nodes!("<svg><foreignObject><button></button></foreignObject></svg><frameset><frame src=a>", "<html><head></head><body><svg><foreignObject><button></button></foreignObject></svg></body></html> || html HTML");
+        document_nodes!("<svg><textarea/></svg><frameset><frame src=a></frameset><noframes>a<b>c</noframes>", "<html><head></head><frameset><frame src=\"a\"></frameset><noframes>a<b>c</noframes></html> || html HTML");
+        document_nodes!("<body><object></html><!--marker--></object><p>x", "<html><head></head><body><object><!--marker--></object><p>x</p></body></html> || html HTML");
+        document_nodes!("<table></html><!--marker--><tr><td>x</table>", "<html><head></head><body><table><!--marker--><tbody><tr><td>x</td></tr></tbody></table></body></html> || html HTML");
+        document_nodes!("<body><select></html><!--marker--></select>", "<html><head></head><body><select><!--marker--></select></body></html> || html HTML");
+        document_nodes!("<body><div></html><!--marker--></div>", "<html><head></head><body><div></div></body></html> || html HTML <!--marker-->");
+        document_nodes!("<body><table><tr><td></html><!--marker--></td></tr></table>", "<html><head></head><body><table><tbody><tr><td><!--marker--></td></tr></tbody></table></body></html> || html HTML");
+        document_nodes!("<body></html><!--marker-->", "<html><head></head><body></body></html> || html HTML <!--marker-->");
+        document_nodes!("</frameset></html><!--marker-->", "<html><head></head><body></body></html> || html HTML <!--marker-->");
+        document_nodes!("<body><svg><foreignObject></html><!--marker--></foreignObject></svg>", "<html><head></head><body><svg><foreignObject><!--marker--></foreignObject></svg></body></html> || html HTML");
+        document_nodes!("<body><svg></html><!--marker--></svg>", "<html><head></head><body><svg><!--marker--></svg></body></html> || html HTML");
+        document_nodes!("<body><math><mtext></html><!--marker--></mtext></math>", "<html><head></head><body><math><mtext><!--marker--></mtext></math></body></html> || html HTML");
+        document_nodes!("<body><applet></html><!--marker--></applet>", "<html><head></head><body><applet><!--marker--></applet></body></html> || html HTML");
+        document_nodes!("<body><marquee></html><!--marker--></marquee>", "<html><head></head><body><marquee><!--marker--></marquee></body></html> || html HTML");
+        document_nodes!("<body><template></html><!--marker--></template>", "<html><head></head><body><template><!--marker--></template></body></html> || html HTML");
+        document_nodes!("<body><table></html><!--marker--></table><p>x", "<html><head></head><body><table><!--marker--></table><p>x</p></body></html> || html HTML");
+        document_nodes!("<body><object></html><p>x", "<html><head></head><body><object><p>x</p></object></body></html> || html HTML");
+        document_nodes!("<body><object></html></object><!--marker-->", "<html><head></head><body><object></object><!--marker--></body></html> || html HTML");
+        document_nodes!("<body><object></html><frameset><frame src=a>", "<html><head></head><body><object></object></body></html> || html HTML");
+        document_nodes!("<body><table></html><frameset><frame src=a>", "<html><head></head><body><table></table></body></html> || html HTML");
+        document_nodes!("<div></html><!--marker-->", "<html><head></head><body><div></div></body></html> || html HTML <!--marker-->");
+        document_nodes!("<p></html><!--marker-->x", "<html><head></head><body><p>x</p></body></html> || html HTML <!--marker-->");
+        document_nodes!("<body><button></html><!--marker--></button>", "<html><head></head><body><button></button></body></html> || html HTML <!--marker-->");
+        document_nodes!("<body><form></html><!--marker--></form>", "<html><head></head><body><form></form></body></html> || html HTML <!--marker-->");
+        document_nodes!("<body></html><?pi x>z", "<html><head></head><body>z</body></html> || html HTML <?pi|x>");
+        document_nodes!("<body><object></html><?pi x></object>z", "<html><head></head><body><object><?pi x?></object>z</body></html> || html HTML");
+        document_nodes!("<frameset></frameset></html><!--marker-->", "<html><head></head><frameset></frameset></html> || html HTML <!--marker-->");
+        document_nodes!("<frameset></frameset></html><?pi x>", "<html><head></head><frameset></frameset></html> || html HTML <?pi|x>");
+        document_nodes!("<body><object></html><!--marker--></object></html><!--second-->", "<html><head></head><body><object><!--marker--></object></body></html> || html HTML <!--second-->");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX19-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

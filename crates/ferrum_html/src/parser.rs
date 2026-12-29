@@ -149,7 +149,15 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
             }
             HtmlToken::Comment(c) => {
                 let cid = doc.alloc_node(NodeKind::Comment(c));
-                if after_after_frameset || after_after_body {
+                // In foreign content a comment goes to the current node,
+                // whatever the insertion mode is (Chrome 159).
+                let (ns, integration) = current_adjusted(doc, &open_stack, None);
+                let in_foreign_content = ns != Namespace::Html
+                    && !matches!(integration, IntegrationPoint::Html | IntegrationPoint::MathText);
+                if in_foreign_content {
+                    let parent = *open_stack.last().unwrap_or(&body_id);
+                    doc.append_from_parser(parent, cid);
+                } else if after_after_frameset || after_after_body {
                     // Chrome 159: after `</html>` a comment is a child of the
                     // document, after `html`.
                     after_html_nodes.push(cid);
@@ -172,7 +180,13 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
             }
             HtmlToken::ProcessingInstruction { target, data } => {
                 let id = doc.create_processing_instruction(&target, &data);
-                if before_html {
+                let (ns, integration) = current_adjusted(doc, &open_stack, None);
+                let in_foreign_content = ns != Namespace::Html
+                    && !matches!(integration, IntegrationPoint::Html | IntegrationPoint::MathText);
+                if in_foreign_content {
+                    let parent = *open_stack.last().unwrap_or(&html_id);
+                    doc.append_from_parser(parent, id);
+                } else if before_html {
                     // "Initial"/"before html": a child of the document before
                     // `html` (Chrome 159).
                     doc.append_from_parser(root, id);
@@ -650,6 +664,11 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         before_head = false;
                         open_stack.push(body_id);
                         body_open = true;
+                    } else if !body_in_scope(doc, &open_stack, body_id) {
+                        // A scope boundary (`object`, `table`, `select`, a cell,
+                        // an integration point…) keeps the body out of scope:
+                        // the end tag is ignored (Chrome 159).
+                        continue;
                     }
                     after_body = false;
                     after_after_body = true;
@@ -1243,19 +1262,24 @@ fn pop_to_node(stack: &mut Vec<NodeId>, target: NodeId) {
 
 /// Whether `body_id` is in scope: no HTML scope marker above it on the stack
 /// (`applet`, `caption`, `table`, cells, `object`, `marquee`, `template`,
-/// `select`; Chrome 159).
+/// `select`) and no MathML/SVG integration point (Chrome 159).
 fn body_in_scope(doc: &Document, stack: &[NodeId], body_id: NodeId) -> bool {
     let Some(pos) = stack.iter().position(|&id| id == body_id) else {
         return false;
     };
     stack[pos + 1..].iter().all(|&id| {
         doc.as_element(id).map_or(true, |el| {
-            el.namespace != Namespace::Html
-                || !matches!(
-                    el.tag_name.as_str(),
-                    "applet" | "caption" | "table" | "td" | "th" | "marquee" | "object"
-                        | "template" | "select"
-                )
+            if el.namespace != Namespace::Html {
+                return !matches!(
+                    element_integration(el),
+                    IntegrationPoint::Html | IntegrationPoint::MathText | IntegrationPoint::SvgOnly
+                );
+            }
+            !matches!(
+                el.tag_name.as_str(),
+                "applet" | "caption" | "table" | "td" | "th" | "marquee" | "object"
+                    | "template" | "select"
+            )
         })
     })
 }
