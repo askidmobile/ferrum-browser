@@ -22,10 +22,20 @@ pub enum HtmlToken {
     EndTag(String),
     Text(String),
     Comment(String),
+    /// `<?target data>`: Chrome 159 creates a ProcessingInstruction node for
+    /// a target of ASCII letters, digits, `-` and `_` (starting with a letter
+    /// or `_`), except the reserved `xml` and `xml-stylesheet`; anything else
+    /// and an unfinished tag at EOF stay a bogus comment or are dropped.
+    ProcessingInstruction { target: String, data: String },
 }
 
 pub(crate) fn raw_text_element(name: &str) -> bool {
     matches!(name, "script" | "style" | "xmp" | "noembed" | "noframes" | "iframe")
+}
+
+/// HTML whitespace of the tokenizer: space, tab, LF, FF, CR.
+fn is_html_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
 }
 
 fn comment_data(raw: &str) -> String {
@@ -69,12 +79,19 @@ fn in_foreign_context(stack: &[OpenElement]) -> bool {
 
 /// Whether the template at `index` still takes table parts: "in template"
 /// turns into "in body" at its first start tag that neither "in head" nor a
-/// table part handles (Chrome 159).
-fn template_takes_parts(stack: &[OpenElement], index: usize, template_tables: &[bool]) -> bool {
-    let ordinal = stack[..=index]
-        .iter()
-        .filter(|open| open.ns == Namespace::Html && open.name.as_deref() == Some("template"))
-        .count();
+/// table part handles (Chrome 159). The context template of a fragment has
+/// the first slot of `template_tables`, like in the tree builders.
+fn template_takes_parts(
+    stack: &[OpenElement],
+    index: usize,
+    template_tables: &[bool],
+    context_template: bool,
+) -> bool {
+    let ordinal = usize::from(context_template)
+        + stack[..=index]
+            .iter()
+            .filter(|open| open.ns == Namespace::Html && open.name.as_deref() == Some("template"))
+            .count();
     template_tables.get(ordinal.wrapping_sub(1)).copied().unwrap_or(true)
 }
 
@@ -95,6 +112,34 @@ fn in_frameset(stack: &[OpenElement], context_tag: &str) -> bool {
     })
 }
 
+/// A table start tag ignored by the fragment builder in a table context
+/// (no open table part, foreign element, select or template above it).
+fn fragment_context_ignores_table(stack: &[OpenElement], context_tag: &str) -> bool {
+    if !matches!(
+        context_tag,
+        "table" | "tbody" | "thead" | "tfoot" | "tr" | "colgroup"
+    ) {
+        return false;
+    }
+    !stack.iter().skip(1).any(|open| {
+        open.ns != Namespace::Html
+            || matches!(
+                open.name.as_deref(),
+                Some(
+                    "select"
+                        | "template"
+                        | "table"
+                        | "tbody"
+                        | "thead"
+                        | "tfoot"
+                        | "tr"
+                        | "td"
+                        | "th"
+                )
+            )
+    })
+}
+
 fn open_start_tag<'a>(
     stack: &mut Vec<OpenElement<'a>>,
     name: &str,
@@ -104,24 +149,18 @@ fn open_start_tag<'a>(
     context_tag: &str,
     document: bool,
     frameset_ok: &mut bool,
+    body_open: &mut bool,
     after_frameset: &mut bool,
     form_pointer: &mut Option<u32>,
     next_form_id: &mut u32,
     template_modes: &mut Vec<bool>,
     template_tables: &mut Vec<bool>,
+    head_closed: bool,
 ) {
     // "After frameset": a document whose frameset is closed takes no start
     // tag but `noframes` (`html` only merges its attributes).
     if *after_frameset && !matches!(name, "noframes" | "html") {
         return;
-    }
-    // The frameset-ok flag of a document falls at the first content that
-    // "in head" does not handle or at a `body` tag.
-    if document
-        && !matches!(name, "head" | "html" | "noscript" | "frameset")
-        && !crate::parser::IN_HEAD_START_TAGS.contains(&name)
-    {
-        *frameset_ok = false;
     }
     // "In template" ends at the first start tag that "in head" does not
     // handle, as in the tree builders.
@@ -144,9 +183,44 @@ fn open_start_tag<'a>(
         }
         rule = StartTagRule::Html;
     }
+    // Only start tags the HTML rules handle change the body and frameset-ok
+    // state of a document (Chrome 159: a foreign `textarea` does not).
+    if rule == StartTagRule::Html {
+        let template_open = has_open_template(stack);
+        // The body of a document opens at the first start tag that "in head"
+        // does not handle outside a template, and at a `body` tag. A `noscript`
+        // of the head is raw text and stays a head tag; after `</head>` it
+        // starts the body (Chrome 159).
+        let head_noscript = name == "noscript" && !head_closed;
+        if document
+            && !matches!(name, "html" | "head" | "frameset")
+            && !head_noscript
+            && !crate::parser::IN_HEAD_START_TAGS.contains(&name)
+            && !template_open
+        {
+            *body_open = true;
+        }
+        // The frameset-ok flag falls at the start tags the HTML rules name, and
+        // at a `template` in the body; tokens inside template contents leave it
+        // (Chrome 159).
+        if document
+            && !template_open
+            && (crate::foreign::clears_frameset_ok(name, attrs)
+                || (name == "template" && *body_open))
+        {
+            *frameset_ok = false;
+        }
+    }
     // The document builder only merges `html`/`head`/`body` attributes and a
     // fragment drops the tags; none of them opens an element.
     if matches!(name, "html" | "head" | "body") {
+        return;
+    }
+    if rule == StartTagRule::Html
+        && !document
+        && name == "table"
+        && fragment_context_ignores_table(stack, context_tag)
+    {
         return;
     }
     // "In body": a nested `form` is ignored unless a template is open, before
@@ -159,8 +233,9 @@ fn open_start_tag<'a>(
         return;
     }
     // "In frameset" takes `frame`, `frameset` and `noframes`; anywhere else
-    // a `frame` needs a frameset, and a `frameset` replaces the body of a
-    // document only while the frameset-ok flag is set (Chrome 159).
+    // a `frame` needs a frameset. A document takes a `frameset` before its
+    // body opens, and after it only while the frameset-ok flag stands; a
+    // template never does (Chrome 159).
     if rule == StartTagRule::Html {
         if in_frameset(stack, context_tag) {
             if !matches!(name, "frame" | "frameset" | "noframes") {
@@ -169,8 +244,15 @@ fn open_start_tag<'a>(
             if name == "frameset" {
                 *frameset_ok = false;
             }
-        } else if name == "frame" || (name == "frameset" && !(document && *frameset_ok)) {
+        } else if name == "frame" {
             return;
+        } else if name == "frameset" {
+            if !document || !(*frameset_ok || !*body_open) || has_open_template(stack) {
+                return;
+            }
+            // The tree builder drops every element the replaced body left
+            // open, below the new frameset (Chrome 159).
+            stack.truncate(1);
         }
     }
     // The `select` rules of the tree builders (Chrome 159): a fragment of
@@ -209,7 +291,7 @@ fn open_start_tag<'a>(
                 // A template whose mode turned into "in body" is no table context.
                 let name = if name == "template"
                     && open.ns == Namespace::Html
-                    && !template_takes_parts(stack, index, template_tables)
+                    && !template_takes_parts(stack, index, template_tables, context_tag == "template")
                 {
                     crate::foreign::TEMPLATE_IN_BODY
                 } else {
@@ -221,16 +303,36 @@ fn open_start_tag<'a>(
     };
     if rule == StartTagRule::Html {
         // Below index 1 sits the sentinel: the context of a fragment, nothing
-        // that decides for a document.
-        let table = table_context(1, stack.len(), entry, Some(context_tag));
+        // that decides for a document. A template context stops being one
+        // once its mode turns into "in body" (Chrome 159).
+        let fallback_context = if context_tag == "template"
+            && template_tables.first() == Some(&false)
+        {
+            ""
+        } else {
+            context_tag
+        };
+        let table = table_context(1, stack.len(), entry, Some(fallback_context));
         // Mirror the tree builders: Chrome ignores a table part without a
         // table; it never opens an element.
         if TABLE_PARTS.contains(&name) && !table.takes(name) {
             return;
         }
         // Implied end tags and table parts of the tree builders: the same
-        // elements have to stay open here as there.
-        let (len, implied) = crate::foreign::auto_close_html(name, 1, stack.len(), entry, table);
+        // elements have to stay open here as there. Auto-closure needs the
+        // real element names, so a template is a boundary even after its
+        // table-context lookup name changed (Chrome 159).
+        let (len, implied) = crate::foreign::auto_close_html(
+            name,
+            1,
+            stack.len(),
+            |index| {
+                stack.get(index).and_then(|open| {
+                    open.name.as_deref().map(|name| (open.ns, name))
+                })
+            },
+            table,
+        );
         stack.truncate(len);
         for part in [
             (implied.columns.is_some(), "colgroup"),
@@ -247,7 +349,10 @@ fn open_start_tag<'a>(
             }
         }
     }
-    if is_leaf_element(ns, name, self_closing) || stack.len() >= MAX_DOM_DEPTH {
+    // A document's stack adds the implicit html and body elements the builder
+    // keeps open (the tokenizer has one sentinel for them, Chrome 159).
+    let depth = stack.len() + usize::from(document);
+    if is_leaf_element(ns, name, self_closing) || depth >= MAX_DOM_DEPTH {
         return;
     }
     // The form element pointer moves to a new `form` outside a template, as
@@ -271,7 +376,11 @@ fn open_start_tag<'a>(
             Cow::Borrowed(raw)
         }),
         ns,
-        integration: integration_point(ns, name, attrs),
+        integration: if ns == Namespace::Svg {
+            integration_point(ns, &crate::dom::canonical_svg_tag(name), attrs)
+        } else {
+            integration_point(ns, name, attrs)
+        },
         form_id,
     });
 }
@@ -312,7 +421,10 @@ fn close_end_tag(
     template_context: bool,
     context_tag: &str,
     document: bool,
+    frameset_ok: &mut bool,
+    body_open: &mut bool,
     after_frameset: &mut bool,
+    head_closed: &mut bool,
 ) {
     // "In frameset" ignores every end tag but `</frameset>` and `</noframes>`;
     // "after frameset" every one but `</noframes>`.
@@ -332,6 +444,23 @@ fn close_end_tag(
     {
         return;
     }
+    // After `</head>` a `noscript` starts the body, unlike one in the head
+    // (Chrome 159). Foreign and template end tags do not close the head.
+    if name == "head"
+        && document
+        && !has_open_template(stack)
+        && !stack.last().is_some_and(|top| {
+            top.ns != Namespace::Html
+                && !matches!(top.integration, IntegrationPoint::Html | IntegrationPoint::MathText)
+        })
+    {
+        *head_closed = true;
+    }
+    // `</html>` before any body element creates the empty implicit body in
+    // the builder; the tokenizer opens it too (Chrome 159).
+    if name == "html" && document && !has_open_template(stack) {
+        *body_open = true;
+    }
     // "In foreign content": `</br>` and `</p>` pop every foreign element up to
     // an integration point or HTML content and are reprocessed there (Chrome 159).
     if matches!(name, "br" | "p") {
@@ -347,6 +476,12 @@ fn close_end_tag(
     // content" an end tag closes the foreign element of that name, whatever
     // the name means in HTML (Chrome 159).
     if is_void_element(name) {
+        if name == "br" && document && !has_open_template(stack) {
+            // `</br>` acts as a `br` start tag: in a document it opens the
+            // body and clears frameset-ok (Chrome 159).
+            *body_open = true;
+            *frameset_ok = false;
+        }
         if stack.last().is_some_and(|top| top.ns != Namespace::Html)
             && let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name)
         {
@@ -368,21 +503,30 @@ fn close_end_tag(
             if let Some(index) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id))
                 && crate::foreign::scope_contains(open_entries(stack), index)
             {
-                stack.remove(index);
+                // The builder generates implied end tags before removing the
+                // form, so a paragraph above it leaves the stack too (Chrome 159).
+                generate_implied_end_tags(stack, None);
+                if let Some(pos) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id)) {
+                    stack.remove(pos);
+                }
             }
             return;
         }
     }
+    let mut closed_frameset = false;
     if let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name) {
         // "Close the template": the insertion mode of that template goes with it.
         if stack[pos].ns == Namespace::Html && stack[pos].name.as_deref() == Some("template") {
             template_modes.pop();
             template_tables.pop();
         }
+        closed_frameset =
+            stack[pos].ns == Namespace::Html && stack[pos].name.as_deref() == Some("frameset");
         stack.truncate(pos);
     }
-    // The frameset that replaced the body is closed: "after frameset".
-    if document && name == "frameset" && stack.len() == 1 {
+    // The frameset that replaced the body is closed: "after frameset". An
+    // unmatched `</frameset>` is ignored, as the builders ignore it (Chrome 159).
+    if document && closed_frameset && stack.len() == 1 {
         *after_frameset = true;
     }
 }
@@ -502,7 +646,7 @@ pub fn raw_text_boundary(input: &str, tag: &str, eof: bool) -> (usize, Option<us
 }
 
 pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
-    tokenize_with_script_offsets(input, Namespace::Html, |_, _| {}).0
+    tokenize_with_script_offsets(input, Namespace::Html, true, |_, _| {}).0
 }
 
 /// Only the last raw text element can be open at EOF. Return its start token
@@ -510,21 +654,30 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
 pub(crate) fn tokenize_with_script_offsets(
     input: &str,
     context_ns: Namespace,
+    scripting: bool,
     script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
-    tokenize_with_context(input, FragmentContext::new(context_ns), true, script)
+    tokenize_with_context(input, FragmentContext::new(context_ns), true, scripting, script)
 }
 
 /// `document` tells a document from a fragment: only a document has the
-/// frameset-ok flag, and only a fragment has a context element.
+/// frameset-ok flag, and only a fragment has a context element. `scripting`
+/// is the parser's scripting flag: off in a `DOMParser` document, where a
+/// `noscript` keeps its markup.
 pub(crate) fn tokenize_with_context<'a>(
     input: &'a str,
     context: FragmentContext<'_>,
     document: bool,
+    scripting: bool,
     mut script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
     let mut tokens = Vec::new();
     let mut frameset_ok = document;
+    // Whether the body of a document has opened: before it a `frameset` is
+    // always taken, whatever the flag says (Chrome 159).
+    let mut body_open = false;
+    // Whether `</head>` has been seen: an after-head `noscript` opens the body.
+    let mut head_closed = false;
     let mut after_frameset = false;
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -583,7 +736,10 @@ pub(crate) fn tokenize_with_context<'a>(
                 template_context,
                 context_tag,
                 document,
+                &mut frameset_ok,
+                &mut body_open,
                 &mut after_frameset,
+                &mut head_closed,
             );
             tokens.push(HtmlToken::EndTag(raw_tag.clone()));
             raw_text_end_tag = None;
@@ -622,9 +778,11 @@ pub(crate) fn tokenize_with_context<'a>(
                     foreign.pop();
                 }
                 // Text other than HTML whitespace starts the body of a
-                // document: the frameset-ok flag falls (Chrome 159).
-                if document && !decoded.trim_ascii().is_empty() {
+                // document and lets the frameset-ok flag fall; text inside
+                // template contents does neither (Chrome 159).
+                if document && !decoded.trim_ascii().is_empty() && !has_open_template(&foreign) {
                     frameset_ok = false;
+                    body_open = true;
                 }
                 tokens.push(HtmlToken::Text(decoded));
             }
@@ -655,20 +813,115 @@ pub(crate) fn tokenize_with_context<'a>(
         // bogus comment whose data keeps the `[CDATA[` prefix (Chrome 159).
         if input[i..].starts_with("<![CDATA[") && in_foreign_context(&foreign) {
             i += 9;
-            if let Some(end) = input[i..].find("]]>") {
-                tokens.push(HtmlToken::Text(input[i..i + end].to_owned()));
-                i += end + 3;
+            let (raw, next) = if let Some(end) = input[i..].find("]]>") {
+                (&input[i..i + end], Some(i + end + 3))
             } else {
-                tokens.push(HtmlToken::Text(input[i..].to_owned()));
-                break;
+                (&input[i..], None)
+            };
+            // CDATA of foreign content is ordinary text for the document
+            // state: non-whitespace text opens the body and clears
+            // frameset-ok unless it lies inside template contents (Chrome 159).
+            if document && !raw.trim_ascii().is_empty() && !has_open_template(&foreign) {
+                frameset_ok = false;
+                body_open = true;
             }
-            continue;
+            tokens.push(HtmlToken::Text(raw.to_owned()));
+            match next {
+                Some(after) => {
+                    i = after;
+                    continue;
+                }
+                None => break,
+            }
         }
 
-        // Bogus comment `<?...>` (WHATWG HTML5 §13.2.5.6 -> §13.2.5.42; reconsumes `?`)
+        // Processing instruction `<?target data>`: Chrome 159 creates a
+        // ProcessingInstruction node for a target of ASCII letters, digits,
+        // `-` and `_` that starts with a letter or `_`, and turns everything
+        // else into a bogus comment or drops an unfinished tag at EOF
+        // (`kProcessingInstructionOpenState` … of the HTML tokenizer).
         if bytes[i..].starts_with(b"<?") {
-            i += 1;
-            let start = i;
+            let open = i + 2;
+            let first = bytes.get(open).copied();
+            let target_start = first.is_some_and(|b| b == b'_' || b.is_ascii_alphabetic());
+            if !target_start && first.is_none() {
+                // EOF right after `<?`: the tag is dropped (Chrome 159).
+                break;
+            }
+            if target_start {
+                let mut j = open;
+                while j < bytes.len()
+                    && (bytes[j] == b'-' || bytes[j] == b'_' || bytes[j].is_ascii_alphanumeric())
+                {
+                    j += 1;
+                }
+                let target = &input[open..j];
+                let reserved = target.eq_ignore_ascii_case("xml")
+                    || target.eq_ignore_ascii_case("xml-stylesheet");
+                let next = bytes.get(j).copied();
+                let valid_next = next.is_some_and(|b| {
+                    is_html_space(b) || b == b'>' || b == b'?'
+                });
+                if next.is_none() {
+                    // EOF inside the target: the unfinished tag is dropped.
+                    break;
+                }
+                if !reserved && valid_next {
+                    let mut k = j;
+                    while k < bytes.len() && is_html_space(bytes[k]) {
+                        k += 1;
+                    }
+                    let mut data = String::new();
+                    let mut end = None;
+                    while k < bytes.len() {
+                        let ch = input[k..].chars().next().unwrap();
+                        if ch == '?' {
+                            let after = k + 1;
+                            if bytes.get(after) == Some(&b'>') {
+                                end = Some(after + 1);
+                                break;
+                            }
+                            data.push('?');
+                            k = after;
+                            continue;
+                        }
+                        if ch == '>' {
+                            end = Some(k + 1);
+                            break;
+                        }
+                        if ch == '\0' {
+                            data.push('\u{FFFD}');
+                        } else {
+                            data.push(ch);
+                        }
+                        k += ch.len_utf8();
+                    }
+                    // EOF inside the instruction drops the unfinished tag.
+                    let Some(end) = end else { break };
+                    i = end;
+                    tokens.push(HtmlToken::ProcessingInstruction {
+                        target: target.to_owned(),
+                        data,
+                    });
+                    continue;
+                }
+                if !reserved {
+                    // An invalid character after the target: bogus comment.
+                    let start = i + 1;
+                    i = j;
+                    while i < bytes.len() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    tokens.push(HtmlToken::Comment(comment_data(&input[start..i])));
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            // Bogus comment `?…` from the `?` to the next `>` (Chrome 159).
+            let start = i + 1;
+            i = open;
             while i < bytes.len() && bytes[i] != b'>' {
                 i += 1;
             }
@@ -727,7 +980,10 @@ pub(crate) fn tokenize_with_context<'a>(
                 template_context,
                 context_tag,
                 document,
+                &mut frameset_ok,
+                &mut body_open,
                 &mut after_frameset,
+                &mut head_closed,
             );
             tokens.push(HtmlToken::EndTag(tag));
             continue;
@@ -745,15 +1001,31 @@ pub(crate) fn tokenize_with_context<'a>(
                 i += 1;
             }
             let raw = &input[name_start..i];
-            let name = raw.to_ascii_lowercase();
+            let mut name = raw.to_ascii_lowercase();
             let mut attrs = Vec::new();
             let Some((after, self_closing)) = scan_tag_rest(input, i, |key, value| {
-                // A NUL of an attribute value is the replacement character.
-                attrs.push((key.to_owned(), decode_entities(&value.replace('\0', "\u{FFFD}"))));
+                // Attribute names are ASCII-lowercased and a repeated name keeps
+                // its first occurrence (Chrome 159). A NUL of an attribute value
+                // is the replacement character.
+                let key = key.to_ascii_lowercase();
+                if attrs.iter().any(|(seen, _)| seen == &key) {
+                    return;
+                }
+                attrs.push((key, decode_entities(&value.replace('\0', "\u{FFFD}"))));
             }) else {
                 break;
             };
             i = after;
+            // "In body": an `image` start tag is an `img` with the same
+            // attributes; foreign content keeps its own `image` (Chrome 159).
+            let raw = if name == "image"
+                && current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign
+            {
+                name = "img".to_owned();
+                "img"
+            } else {
+                raw
+            };
             // In HTML, a trailing slash does not close non-void elements.
             // "In frameset" ignores `script`, `style`, `title`, `textarea`,
             // `noscript` and `plaintext` like any other tag, so they never
@@ -766,7 +1038,7 @@ pub(crate) fn tokenize_with_context<'a>(
             let enters_raw = html_text
                 && (raw_text_element(&name)
                     || matches!(name.as_str(), "textarea" | "title")
-                    || (name == "noscript" && (document || context_tag != "template")));
+                    || (name == "noscript" && scripting && (document || context_tag != "template")));
             open_start_tag(
                 &mut foreign,
                 &name,
@@ -776,11 +1048,13 @@ pub(crate) fn tokenize_with_context<'a>(
                 context_tag,
                 document,
                 &mut frameset_ok,
+                &mut body_open,
                 &mut after_frameset,
                 &mut form_pointer,
                 &mut next_form_id,
                 &mut template_modes,
                 &mut template_tables,
+                head_closed,
             );
             if enters_raw {
                 raw_text_end_tag = Some((tokens.len(), name.clone()));
@@ -806,6 +1080,12 @@ pub(crate) fn tokenize_with_context<'a>(
         }
 
         // Literal `<` not forming a valid tag (e.g. `2 < 5` in loose text)
+        // is ordinary text for the document state: it opens the body and
+        // clears frameset-ok outside template contents (Chrome 159).
+        if document && !has_open_template(&foreign) {
+            frameset_ok = false;
+            body_open = true;
+        }
         tokens.push(HtmlToken::Text(String::from("<")));
         i += 1;
     }
@@ -822,7 +1102,9 @@ mod tests {
         let input = "ю<script>π<η</scripture><</sCrIpT ><textarea>&amp;≤</textarea><script>終<";
         let mut offsets = Vec::new();
         let (tokens, unterminated) =
-            tokenize_with_script_offsets(input, Namespace::Html, |token, byte| offsets.push((token, byte)));
+            tokenize_with_script_offsets(input, Namespace::Html, true, |token, byte| {
+                offsets.push((token, byte))
+            });
         assert_eq!(unterminated, Some(7));
         assert_eq!(offsets, [(1, input.find('π').unwrap()), (7, input.find('終').unwrap())]);
         assert_eq!(tokens[2], HtmlToken::Text("π<η</scripture><".into()));
@@ -876,12 +1158,27 @@ mod tests {
             ]
         );
 
-        // Unclosed bogus comments at EOF.
+        // Unclosed bogus comments at EOF; an unfinished processing
+        // instruction is dropped, as Chrome 159 does.
+        assert_eq!(tokenize_html("<?abc"), Vec::<HtmlToken>::new());
+        assert_eq!(tokenize_html("<?"), Vec::<HtmlToken>::new());
         assert_eq!(
-            tokenize_html("<?abc"),
-            vec![HtmlToken::Comment("?abc".into())]
+            tokenize_html("<?a x>"),
+            vec![HtmlToken::ProcessingInstruction {
+                target: "a".into(),
+                data: "x".into(),
+            }]
         );
-        assert_eq!(tokenize_html("<?"), vec![HtmlToken::Comment("?".into())]);
+        assert_eq!(
+            tokenize_html("<?pi?><??>"),
+            vec![
+                HtmlToken::ProcessingInstruction {
+                    target: "pi".into(),
+                    data: String::new(),
+                },
+                HtmlToken::Comment("??".into()),
+            ]
+        );
         assert_eq!(
             tokenize_html("<!abc"),
             vec![HtmlToken::Comment("abc".into())]

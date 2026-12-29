@@ -33,7 +33,7 @@ impl<'a> FragmentContext<'a> {
     pub fn element(el: &'a ElementData) -> Self {
         Self {
             namespace: el.namespace,
-            tag_name: &el.tag_name,
+            tag_name: el.local_name(),
             attrs: &el.attributes,
         }
     }
@@ -48,25 +48,27 @@ pub fn parse_html(source: &str) -> Document {
 pub fn parse_inert_html(source: &str) -> Document {
     let mut doc = Document::new();
     let root = doc.root();
-    build_inert_html(&mut doc, root, source);
+    build_inert_html(&mut doc, root, source, true);
     doc
 }
 
 /// DOMParser creates a separate inert document in the calling arena. The
 /// main tree is never used as a temporary parent, and moving any returned
 /// node into it still goes through ordinary adoption and connection steps.
+/// Its scripting is off: a `noscript` there keeps its markup (Chrome 159).
 pub fn parse_inert_subdocument(doc: &mut Document, source: &str) -> NodeId {
     let root = doc.alloc_node(NodeKind::Document);
-    build_inert_html(doc, root, source);
+    build_inert_html(doc, root, source, false);
+    doc.set_scripting_off(root);
     root
 }
 
-fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
+fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: bool) {
     // Keep offsets from the tokenizer: searching for script text is ambiguous
     // with repeated scripts, comments and escaped markup. Scan each byte once.
     let mut positions = std::collections::HashMap::new();
     let (mut offset, mut line, mut column) = (0, 1u32, 1u32);
-    let (tokens, unterminated) = tokenize_with_script_offsets(source, Namespace::Html, |index, end| {
+    let (tokens, unterminated) = tokenize_with_script_offsets(source, Namespace::Html, scripting, |index, end| {
         let mut cr = false;
         for ch in source[offset..end].chars() {
             match ch {
@@ -91,7 +93,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut open_stack: Vec<NodeId> = vec![html_id];
     let mut textareas = Vec::new();
     let mut in_head = true;
-    let mut initial = true;
+    // "In head noscript" of a document without scripting: the `noscript`
+    // that "in head" opened, while it is the current node.
+    let mut head_noscript: Option<NodeId> = None;
     // Chrome leaves "before head" at the first element or non-space text.
     let mut before_head = true;
     // "In template" per open template: its insertion mode is still the one
@@ -101,50 +105,119 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     let mut template_tables: Vec<bool> = Vec::new();
     // The form element pointer of the tree builder.
     let mut form_pointer: Option<NodeId> = None;
-    // The frameset-ok flag: it falls at the first content after the head or
-    // at a `body` tag; only while it is set may a `frameset` replace the body.
+    // The frameset-ok flag: it falls at text other than HTML whitespace and at
+    // the start tags `clears_frameset_ok` names; a `frameset` may then no
+    // longer replace the body (Chrome 159).
     let mut frameset_ok = true;
+    // Whether the body has opened: before it a `frameset` is always taken.
+    let mut body_open = false;
     // "After frameset": the frameset that replaced the body is closed.
     let mut after_frameset = false;
+    // "After frameset" after `</html>`: comments go into the document.
+    let mut after_after_frameset = false;
+    // "After body" (`</body>` seen) and "after after body" (`</html>` seen):
+    // comments and processing instructions go to `html` and to the document.
+    let mut after_body = false;
+    let mut after_after_body = false;
+    // Document-level nodes inserted after the `html` element is in place.
+    let mut after_html_nodes: Vec<NodeId> = Vec::new();
+    // "Initial": a DOCTYPE is taken only before any other token than
+    // whitespace, comments and processing instructions (Chrome 159).
+    let mut doctype_allowed = true;
     // "Before html": a comment still goes into the document, not into `html`.
     let mut before_html = true;
 
     for (index, tok) in tokens.into_iter().enumerate() {
-        // Only a leading declaration can set the document mode. Whitespace
-        // and comments do not end the initial insertion mode.
-        if initial {
-            match &tok {
-                HtmlToken::Comment(_) => {}
-                HtmlToken::Text(t) if t.trim_ascii().is_empty() => continue,
-                _ => {
-                    initial = false;
-                    if let HtmlToken::Doctype(data) = tok {
-                        let dt = doc.alloc_node(NodeKind::Doctype(data));
-                        doc.append_child(root, dt);
-                        continue;
-                    }
-                }
-            }
-        }
         match tok {
-            HtmlToken::Doctype(_) => continue,
+            HtmlToken::Doctype(d) => {
+                // Only the "initial" mode takes a DOCTYPE; everywhere else,
+                // in frameset content and after closing it, it is ignored
+                // (Chrome 159).
+                if !doctype_allowed || top_is_frameset(doc, &open_stack) || after_frameset {
+                    continue;
+                }
+                doctype_allowed = false;
+                let dt = doc.alloc_node(crate::dom::NodeKind::Doctype(d));
+                doc.append_child(root, dt);
+            }
             HtmlToken::Comment(c) => {
                 let cid = doc.alloc_node(NodeKind::Comment(c));
-                // "Before html": a comment goes into the document, not into
-                // `html`. Before the head or the body it keeps its place in
-                // front of the element still to come (Chrome 159).
-                let parent = if before_html {
-                    root
-                } else if open_stack.len() == 1 && !after_frameset {
+                // In foreign content a comment goes to the current node,
+                // whatever the insertion mode is (Chrome 159).
+                let (ns, integration) = current_adjusted(doc, &open_stack, None);
+                let in_foreign_content = ns != Namespace::Html
+                    && !matches!(integration, IntegrationPoint::Html | IntegrationPoint::MathText);
+                if in_foreign_content {
+                    let parent = *open_stack.last().unwrap_or(&body_id);
+                    doc.append_from_parser(parent, cid);
+                } else if after_after_frameset || after_after_body {
+                    // Chrome 159: after `</html>` a comment is a child of the
+                    // document, after `html`.
+                    after_html_nodes.push(cid);
+                } else if before_html {
+                    // "Before html": a comment goes into the document.
+                    doc.append_from_parser(root, cid);
+                } else if after_body || after_frameset {
+                    // "After body" and "after frameset": the last child of
+                    // `html`.
+                    doc.append_from_parser(html_id, cid);
+                } else if open_stack.len() == 1 {
+                    // Before the head or the body it keeps its place in front
+                    // of the element still to come (Chrome 159).
                     let next = if before_head { head_id } else { body_id };
                     doc.insert_before(html_id, cid, Some(next));
-                    continue;
                 } else {
-                    *open_stack.last().unwrap_or(&body_id)
-                };
-                doc.append_from_parser(parent, cid);
+                    let parent = *open_stack.last().unwrap_or(&body_id);
+                    doc.append_from_parser(parent, cid);
+                }
+            }
+            HtmlToken::ProcessingInstruction { target, data } => {
+                let id = doc.create_processing_instruction(&target, &data);
+                let (ns, integration) = current_adjusted(doc, &open_stack, None);
+                let in_foreign_content = ns != Namespace::Html
+                    && !matches!(integration, IntegrationPoint::Html | IntegrationPoint::MathText);
+                if in_foreign_content {
+                    let parent = *open_stack.last().unwrap_or(&html_id);
+                    doc.append_from_parser(parent, id);
+                } else if before_html {
+                    // "Initial"/"before html": a child of the document before
+                    // `html` (Chrome 159).
+                    doc.append_from_parser(root, id);
+                } else if after_after_frameset || after_after_body {
+                    after_html_nodes.push(id);
+                } else if after_body || after_frameset {
+                    doc.append_from_parser(html_id, id);
+                } else if open_stack.len() == 1 {
+                    // "Before head" and "after head": the current node is
+                    // `html`, in front of the element still to come.
+                    let next = if before_head { head_id } else { body_id };
+                    doc.insert_before(html_id, id, Some(next));
+                } else {
+                    let parent = *open_stack.last().unwrap_or(&html_id);
+                    doc.append_from_parser(parent, id);
+                }
             }
             HtmlToken::Text(t) => {
+                // "In head noscript": leading whitespace stays in the noscript,
+                // the rest closes it and goes on "in head" (Chrome 159).
+                let t = if let Some(noscript) = head_noscript
+                    && open_stack.last() == Some(&noscript)
+                {
+                    let rest = t.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                    let spaces = &t[..t.len() - rest.len()];
+                    if !spaces.is_empty() {
+                        let tid = doc.alloc_node(NodeKind::Text(spaces.to_owned()));
+                        doc.append_from_parser(noscript, tid);
+                    }
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    open_stack.pop();
+                    head_noscript = None;
+                    rest.to_owned()
+                } else {
+                    t
+                };
                 if t.trim_ascii().is_empty() && open_stack.len() <= 1 && !after_frameset {
                     // "Before head" drops whitespace; "after head" keeps it in
                     // `html`, in front of the body still to come (Chrome 159).
@@ -156,6 +229,14 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 }
                 before_head = false;
                 before_html = false;
+                // Text other than HTML whitespace leaves the "initial",
+                // "after body" and "after after body" modes for "in body"
+                // (Chrome 159).
+                if !t.trim_ascii().is_empty() {
+                    doctype_allowed = false;
+                    after_body = false;
+                    after_after_body = false;
+                }
                 // "In frameset" and "after frameset" insert whitespace only;
                 // a `noframes` after the frameset is raw text as usual.
                 if top_is_frameset(doc, &open_stack) || (after_frameset && open_stack.len() == 1) {
@@ -201,6 +282,23 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 }
                 if !in_head && open_stack.len() == 1 {
                     open_stack.push(body_id);
+                    body_open = true;
+                }
+                // Text other than HTML whitespace lets the frameset-ok flag
+                // fall, unless it is the raw text of an element or lies inside
+                // template contents (Chrome 159).
+                let in_template = open_stack.iter().any(|&id| doc.template_contents(id).is_some());
+                let raw_parent = open_stack
+                    .last()
+                    .and_then(|&id| doc.as_element(id))
+                    .is_some_and(|el| {
+                        el.namespace == Namespace::Html
+                            && (crate::tokenizer::raw_text_element(&el.tag_name)
+                                || matches!(el.tag_name.as_str(), "textarea" | "title" | "plaintext")
+                                || (el.tag_name == "noscript" && scripting))
+                    });
+                if !t.trim_ascii().is_empty() && !in_template && !raw_parent {
+                    frameset_ok = false;
                 }
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let tid = doc.alloc_node(NodeKind::Text(t));
@@ -211,8 +309,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 attrs,
                 self_closing,
             } => {
-                // Any start tag creates the `html` element ("before html").
+                // Any start tag creates the `html` element ("before html")
+                // and leaves the "initial" mode.
                 before_html = false;
+                doctype_allowed = false;
                 if !IN_HEAD_START_TAGS.contains(&name.as_str())
                     && let Some(mode) = template_modes.last_mut()
                     && *mode
@@ -237,6 +337,23 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 if after_frameset && !matches!(name.as_str(), "html" | "noframes") {
                     continue;
                 }
+                // "In head noscript" of a document without scripting: the
+                // head tags go into the noscript, `head` and `noscript` are
+                // dropped, anything else closes it and goes on "in head"
+                // (Chrome 159).
+                if let Some(noscript) = head_noscript
+                    && open_stack.last() == Some(&noscript)
+                    && !matches!(
+                        name.as_str(),
+                        "html" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style"
+                    )
+                {
+                    if matches!(name.as_str(), "head" | "noscript") {
+                        continue;
+                    }
+                    open_stack.pop();
+                    head_noscript = None;
+                }
                 if matches!(name.as_str(), "head" | "body") {
                     // Both break out of foreign content before "in body"
                     // ignores the one and merges the other (Chrome 159).
@@ -249,6 +366,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     copy_missing_attrs(doc, html_id, attrs);
                     continue;
                 }
+                // "After body"/"after after body": any other start tag goes
+                // back to "in body" (Chrome 159).
+                after_body = false;
+                after_after_body = false;
                 if after_frameset {
                     // "After frameset": `noframes` follows the "in head" rules.
                     let parent = *open_stack.last().unwrap_or(&html_id);
@@ -280,6 +401,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         }
                         open_stack.push(body_id);
                         in_head = false;
+                        body_open = true;
                     }
                     // A `<body>` before any head content leaves "before head".
                     before_head = false;
@@ -296,13 +418,24 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 }
 
                 if rule == StartTagRule::Html {
-                    // "in body": a `frameset` replaces the body only while the
-                    // frameset-ok flag is set, and a `frame` needs a frameset
-                    // (Chrome 159: `<body><frame>x</frame>y` gives `xy`).
+                    // The frameset-ok flag falls at the start tags the HTML
+                    // rules name and at a `template` in the body; tokens inside
+                    // template contents leave it (Chrome 159).
+                    if !in_template
+                        && (crate::foreign::clears_frameset_ok(&name, &attrs)
+                            || (name == "template" && body_open))
+                    {
+                        frameset_ok = false;
+                    }
+                    // Before the body opens a `frameset` is always taken; after
+                    // it the `frameset` replaces the body only while the
+                    // frameset-ok flag stands, and never inside a template. A
+                    // `frame` needs a frameset (Chrome 159: `<body><frame>x</frame>y`
+                    // gives `xy`).
                     if name == "frameset" && !frameset_now {
-                        if frameset_ok
-                            && open_stack.iter().all(|&id| id == html_id || id == head_id)
-                        {
+                        let second = open_stack.get(1).copied();
+                        let before_body = second.is_none() || second == Some(head_id);
+                        if !in_template && (before_body || (second == Some(body_id) && frameset_ok)) {
                             open_stack.truncate(1);
                             in_head = false;
                             doc.detach(body_id);
@@ -321,13 +454,13 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         |index| table_entry(doc, &open_stack, index, false, &template_tables),
                         None,
                     );
-                    if TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name) {
-                        continue;
-                    }
 
                     if !in_template && in_head {
                         let allowed_in_head = HEAD_ONLY_TAGS.contains(&name.as_str())
-                            || matches!(name.as_str(), "style" | "script" | "noscript" | "noframes" | "template");
+                            || matches!(
+                                name.as_str(),
+                                "basefont" | "bgsound" | "style" | "script" | "noscript" | "noframes" | "template"
+                            );
                         if allowed_in_head {
                             if !open_stack.contains(&head_id) {
                                 open_stack.push(head_id);
@@ -335,48 +468,54 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         } else {
                             pop_to_node(&mut open_stack, head_id);
                             in_head = false;
-                            frameset_ok = false;
                             if !open_stack.contains(&body_id) {
                                 open_stack.push(body_id);
+                                body_open = true;
                             }
                         }
                     } else if !in_template && !frameset_now && !open_stack.contains(&body_id) {
                         // "After head": the tags that "in head" takes go back
-                        // into the head and keep the frameset-ok flag; a
-                        // `noscript` is dropped there (scripting on, Chrome 159).
+                        // into the head and keep the frameset-ok flag; anything
+                        // else, including `noscript`, starts the body (Chrome 159).
                         let head_tag = HEAD_ONLY_TAGS.contains(&name.as_str())
                             || matches!(
                                 name.as_str(),
                                 "basefont" | "bgsound" | "noframes" | "script" | "style" | "template" | "title"
                             );
-                        if head_tag || name == "noscript" {
-                            if name != "noscript" {
-                                let el = doc.create_element(&name, Namespace::Html, attrs);
-                                if name == "script"
-                                    && let Some(&pos) = positions.get(&index)
-                                {
-                                    doc.script_positions.insert(el, pos);
-                                }
-                                doc.append_child(head_id, el);
-                                if unterminated == Some(index)
-                                    && let Some(fields) = doc.as_element_mut(el)
-                                {
-                                    fields.raw_text_unterminated = true;
-                                }
-                                // An HTML element ignores the self-closing
-                                // flag, and a template opens its modes.
-                                if !is_leaf_element(Namespace::Html, &name, self_closing) {
-                                    open_stack.push(el);
-                                    if name == "template" {
-                                        template_modes.push(true);
-                                        template_tables.push(true);
-                                    }
+                        if head_tag {
+                            let el = doc.create_element(&name, Namespace::Html, attrs);
+                            if name == "script"
+                                && let Some(&pos) = positions.get(&index)
+                            {
+                                doc.script_positions.insert(el, pos);
+                            }
+                            doc.append_child(head_id, el);
+                            if unterminated == Some(index)
+                                && let Some(fields) = doc.as_element_mut(el)
+                            {
+                                fields.raw_text_unterminated = true;
+                            }
+                            // An HTML element ignores the self-closing
+                            // flag, and a template opens its modes.
+                            if !is_leaf_element(Namespace::Html, &name, self_closing) {
+                                open_stack.push(el);
+                                if name == "template" {
+                                    template_modes.push(true);
+                                    template_tables.push(true);
                                 }
                             }
                             continue;
                         }
-                        frameset_ok = false;
                         open_stack.push(body_id);
+                        body_open = true;
+                    }
+
+                    // A table part without a table is ignored after the head
+                    // has given way to the body: `<td><title>t` puts the title
+                    // in the body, and `<td><template>` clears frameset-ok
+                    // (Chrome 159).
+                    if TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name) {
+                        continue;
                     }
 
                     // "In body": a nested `form` is ignored unless a template
@@ -432,16 +571,55 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                         template_modes.push(true);
                         template_tables.push(true);
                     }
+                    // "In head" without scripting opens "in head noscript"; with
+                    // scripting on the noscript is raw text and stays as it is.
+                    if name == "noscript" && elem_ns == Namespace::Html && parent == head_id && !scripting {
+                        head_noscript = Some(el_id);
+                    }
                 }
             }
             HtmlToken::EndTag(name) => {
+                doctype_allowed = false;
                 // "In frameset" ignores every end tag but `</frameset>`,
-                // "after frameset" every one (Chrome 159).
+                // "after frameset" every one but `</noframes>` (Chrome 159).
                 if top_is_frameset(doc, &open_stack) && name != "frameset" {
                     continue;
                 }
-                if after_frameset && name != "noframes" {
-                    continue;
+                if after_frameset {
+                    if name == "html" && !after_after_frameset {
+                        // `</html>` leaves "after frameset" for "after after
+                        // frameset": comments go into the document.
+                        after_after_frameset = true;
+                    }
+                    if name != "noframes" {
+                        continue;
+                    }
+                }
+                // "After body"/"after after body": `</html>` reaches "after
+                // after body", any other end tag is reprocessed "in body"
+                // (Chrome 159).
+                if after_body || after_after_body {
+                    if name == "html" {
+                        after_body = false;
+                        after_after_body = true;
+                        continue;
+                    }
+                    after_body = false;
+                    after_after_body = false;
+                }
+                // "In head noscript": `</noscript>` closes it, `</br>` closes
+                // it and goes on, any other end tag is dropped (Chrome 159).
+                if let Some(noscript) = head_noscript
+                    && open_stack.last() == Some(&noscript)
+                {
+                    if name == "noscript" {
+                        head_noscript = None;
+                    } else if name != "br" {
+                        continue;
+                    } else {
+                        open_stack.pop();
+                        head_noscript = None;
+                    }
                 }
                 if name == "frameset" {
                     let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
@@ -455,7 +633,36 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     in_head = false;
                     continue;
                 }
-                if name == "body" || name == "html" {
+                if name == "body" {
+                    // "In body": `</body>` leaves for "after body" while the
+                    // body is in scope and no template is open (Chrome 159).
+                    if body_in_scope(doc, &open_stack, body_id) {
+                        after_body = true;
+                    }
+                    continue;
+                }
+                if name == "html" {
+                    if open_stack.iter().any(|&id| doc.template_contents(id).is_some()) {
+                        // "In template": `</html>` is ignored.
+                        continue;
+                    }
+                    if !open_stack.contains(&body_id) {
+                        // Before the body opens, `</html>` creates it first
+                        // (Chrome 159: `</frameset></html>` gives an empty body).
+                        pop_to_node(&mut open_stack, head_id);
+                        in_head = false;
+                        before_head = false;
+                        open_stack.push(body_id);
+                        body_open = true;
+                    } else if !body_in_scope(doc, &open_stack, body_id) {
+                        // A scope boundary (`object`, `table`, `select`, a cell,
+                        // an integration point…) keeps the body out of scope:
+                        // the end tag is ignored (Chrome 159).
+                        continue;
+                    }
+                    after_body = false;
+                    after_after_body = true;
+                    before_html = false;
                     continue;
                 }
                 if matches!(name.as_str(), "br" | "p") {
@@ -475,6 +682,23 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 if is_void_element(&name) {
                     // `</br>` acts as a `<br>` start tag (Chrome 159).
                     if name == "br" && !fresh {
+                        // Before the body, like any start tag but the head ones,
+                        // it leaves the head and creates the body first
+                        // (Chrome 159: `</br>x`, `<head></br>x`, `<head></head></br>x`).
+                        if open_stack.len() == 1 || open_stack.last() == Some(&head_id) {
+                            pop_to_node(&mut open_stack, head_id);
+                            in_head = false;
+                            before_head = false;
+                            open_stack.push(body_id);
+                            body_open = true;
+                        }
+                        // A synthetic `br` start tag clears frameset-ok like a
+                        // real one, unless it is template contents.
+                        let in_template =
+                            open_stack.iter().any(|&id| doc.template_contents(id).is_some());
+                        if !in_template {
+                            frameset_ok = false;
+                        }
                         let parent = *open_stack.last().unwrap_or(&body_id);
                         let br = doc.create_element("br", Namespace::Html, Vec::new());
                         doc.append_from_parser(parent, br);
@@ -503,7 +727,13 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     template_tables.pop();
                 }
                 // "In body": without a `p` in button scope, `</p>` inserts `<p></p>`.
-                if name == "p" && closed.is_none() && !fresh {
+                // Before body parsing (or in the initial template mode) the
+                // stray end tag is ignored (Chrome 159).
+                if name == "p"
+                    && closed.is_none()
+                    && !fresh
+                    && (body_open || template_modes.last() == Some(&false))
+                {
                     let parent = *open_stack.last().unwrap_or(&body_id);
                     let p = doc.create_element("p", Namespace::Html, Vec::new());
                     doc.append_from_parser(parent, p);
@@ -523,6 +753,11 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
     // Set the owner document once for the complete subtree and initialize
     // only the textareas encountered in this parse, not every arena node.
     doc.append_child(root, html_id);
+    // Comments and processing instructions after `</html>` are children of
+    // the document, in order, after `html` (Chrome 159).
+    for id in after_html_nodes {
+        doc.append_child(root, id);
+    }
     for nid in textareas {
         let txt = doc.text_content(nid);
         if let Some(el) = doc.as_element_mut(nid) {
@@ -539,8 +774,19 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
 /// Parses a fragment with the full context element, so HTML integration
 /// points behave the same as during document parsing.
 pub fn parse_fragment_with_context(source: &str, context: FragmentContext<'_>) -> Document {
+    parse_fragment_with_scripting(source, context, true)
+}
+
+/// The same with the parser's scripting flag: off for a node of a document
+/// made by `DOMParser` or `createHTMLDocument`, where a `noscript` keeps its
+/// markup (Chrome 159).
+pub fn parse_fragment_with_scripting(
+    source: &str,
+    context: FragmentContext<'_>,
+    scripting: bool,
+) -> Document {
     let mut doc = Document::new();
-    for child in fragment_roots(&mut doc, source, context) {
+    for child in fragment_roots(&mut doc, source, context, scripting) {
         doc.append_from_parser(doc.root(), child);
     }
     // Callers adopt these roots into another document, which re-queues their
@@ -557,8 +803,37 @@ pub(crate) fn fragment_roots(
     doc: &mut Document,
     source: &str,
     context: FragmentContext<'_>,
+    scripting: bool,
 ) -> Vec<NodeId> {
-    let (tokens, _) = tokenize_with_context(source, context, false, |_, _| {});
+    // A raw-text context element starts the fragment tokenizer in its raw
+    // state: `textarea`/`title` in RCDATA (entities decoded, NUL dropped),
+    // `style`, `xmp`, `iframe`, `noembed`, `noframes`, `script`, `plaintext`
+    // and `noscript` with scripting on in RAWTEXT (no entities, NUL becomes
+    // U+FFFD). Tags stay text: the context element is not open to close.
+    if context.namespace == Namespace::Html {
+        let rcdata = match context.tag_name {
+            "textarea" | "title" => Some(true),
+            "style" | "xmp" | "iframe" | "noembed" | "noframes" | "script" | "plaintext" => {
+                Some(false)
+            }
+            "noscript" if scripting => Some(false),
+            _ => None,
+        };
+        if let Some(rcdata) = rcdata {
+            let text = if rcdata {
+                let without_nul: String = source.chars().filter(|&ch| ch != '\0').collect();
+                crate::entities::decode_entities(&without_nul)
+            } else {
+                source.replace('\0', "\u{FFFD}")
+            };
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let tid = doc.create_text(&text);
+            return vec![tid];
+        }
+    }
+    let (tokens, _) = tokenize_with_context(source, context, false, scripting, |_, _| {});
     let mut roots = Vec::new();
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
     // A template context starts "in template".
@@ -586,6 +861,11 @@ pub(crate) fn fragment_roots(
                 let cid = doc.alloc_node(NodeKind::Comment(c));
                 let parent = *open_stack.last().unwrap();
                 append(doc, parent, cid);
+            }
+            HtmlToken::ProcessingInstruction { target, data } => {
+                let id = doc.create_processing_instruction(&target, &data);
+                let parent = *open_stack.last().unwrap();
+                append(doc, parent, id);
             }
             HtmlToken::Text(t) => {
                 // "In frameset" inserts whitespace only (Chrome 159).
@@ -659,6 +939,14 @@ pub(crate) fn fragment_roots(
                         || (!frameset_now
                             && matches!(name.as_str(), "html" | "head" | "body" | "frame" | "frameset"))
                         || (TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name))
+                        || (name == "table"
+                            && matches!(
+                                table,
+                                TableContext::ContextTable
+                                    | TableContext::ContextSection
+                                    | TableContext::ContextRow
+                                    | TableContext::ContextColgroup
+                            ))
                     {
                         continue;
                     }
@@ -968,6 +1256,30 @@ fn pop_to_node(stack: &mut Vec<NodeId>, target: NodeId) {
     if let Some(pos) = stack.iter().rposition(|&x| x == target) {
         stack.truncate(pos);
     }
+}
+
+/// Whether `body_id` is in scope: no HTML scope marker above it on the stack
+/// (`applet`, `caption`, `table`, cells, `object`, `marquee`, `template`,
+/// `select`) and no MathML/SVG integration point (Chrome 159).
+fn body_in_scope(doc: &Document, stack: &[NodeId], body_id: NodeId) -> bool {
+    let Some(pos) = stack.iter().position(|&id| id == body_id) else {
+        return false;
+    };
+    stack[pos + 1..].iter().all(|&id| {
+        doc.as_element(id).map_or(true, |el| {
+            if el.namespace != Namespace::Html {
+                return !matches!(
+                    element_integration(el),
+                    IntegrationPoint::Html | IntegrationPoint::MathText | IntegrationPoint::SvgOnly
+                );
+            }
+            !matches!(
+                el.tag_name.as_str(),
+                "applet" | "caption" | "table" | "td" | "th" | "marquee" | "object"
+                    | "template" | "select"
+            )
+        })
+    })
 }
 
 fn close_matching_tag(
