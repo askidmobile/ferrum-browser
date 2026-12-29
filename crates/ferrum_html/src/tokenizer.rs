@@ -112,6 +112,34 @@ fn in_frameset(stack: &[OpenElement], context_tag: &str) -> bool {
     })
 }
 
+/// A table start tag ignored by the fragment builder in a table context
+/// (no open table part, foreign element, select or template above it).
+fn fragment_context_ignores_table(stack: &[OpenElement], context_tag: &str) -> bool {
+    if !matches!(
+        context_tag,
+        "table" | "tbody" | "thead" | "tfoot" | "tr" | "colgroup"
+    ) {
+        return false;
+    }
+    !stack.iter().skip(1).any(|open| {
+        open.ns != Namespace::Html
+            || matches!(
+                open.name.as_deref(),
+                Some(
+                    "select"
+                        | "template"
+                        | "table"
+                        | "tbody"
+                        | "thead"
+                        | "tfoot"
+                        | "tr"
+                        | "td"
+                        | "th"
+                )
+            )
+    })
+}
+
 fn open_start_tag<'a>(
     stack: &mut Vec<OpenElement<'a>>,
     name: &str,
@@ -186,6 +214,13 @@ fn open_start_tag<'a>(
     // The document builder only merges `html`/`head`/`body` attributes and a
     // fragment drops the tags; none of them opens an element.
     if matches!(name, "html" | "head" | "body") {
+        return;
+    }
+    if rule == StartTagRule::Html
+        && !document
+        && name == "table"
+        && fragment_context_ignores_table(stack, context_tag)
+    {
         return;
     }
     // "In body": a nested `form` is ignored unless a template is open, before
@@ -314,7 +349,10 @@ fn open_start_tag<'a>(
             }
         }
     }
-    if is_leaf_element(ns, name, self_closing) || stack.len() >= MAX_DOM_DEPTH {
+    // A document's stack adds the implicit html and body elements the builder
+    // keeps open (the tokenizer has one sentinel for them, Chrome 159).
+    let depth = stack.len() + usize::from(document);
+    if is_leaf_element(ns, name, self_closing) || depth >= MAX_DOM_DEPTH {
         return;
     }
     // The form element pointer moves to a new `form` outside a template, as
@@ -418,6 +456,11 @@ fn close_end_tag(
     {
         *head_closed = true;
     }
+    // `</html>` before any body element creates the empty implicit body in
+    // the builder; the tokenizer opens it too (Chrome 159).
+    if name == "html" && document && !has_open_template(stack) {
+        *body_open = true;
+    }
     // "In foreign content": `</br>` and `</p>` pop every foreign element up to
     // an integration point or HTML content and are reprocessed there (Chrome 159).
     if matches!(name, "br" | "p") {
@@ -460,7 +503,12 @@ fn close_end_tag(
             if let Some(index) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id))
                 && crate::foreign::scope_contains(open_entries(stack), index)
             {
-                stack.remove(index);
+                // The builder generates implied end tags before removing the
+                // form, so a paragraph above it leaves the stack too (Chrome 159).
+                generate_implied_end_tags(stack, None);
+                if let Some(pos) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id)) {
+                    stack.remove(pos);
+                }
             }
             return;
         }
@@ -780,14 +828,26 @@ pub(crate) fn tokenize_with_context(
         // bogus comment whose data keeps the `[CDATA[` prefix (Chrome 159).
         if input[i..].starts_with("<![CDATA[") && in_foreign_context(&foreign) {
             i += 9;
-            if let Some(end) = input[i..].find("]]>") {
-                tokens.push(HtmlToken::Text(input[i..i + end].to_owned()));
-                i += end + 3;
+            let (raw, next) = if let Some(end) = input[i..].find("]]>") {
+                (&input[i..i + end], Some(i + end + 3))
             } else {
-                tokens.push(HtmlToken::Text(input[i..].to_owned()));
-                break;
+                (&input[i..], None)
+            };
+            // CDATA of foreign content is ordinary text for the document
+            // state: non-whitespace text opens the body and clears
+            // frameset-ok unless it lies inside template contents (Chrome 159).
+            if document && !raw.trim_ascii().is_empty() && !has_open_template(&foreign) {
+                frameset_ok = false;
+                body_open = true;
             }
-            continue;
+            tokens.push(HtmlToken::Text(raw.to_owned()));
+            match next {
+                Some(after) => {
+                    i = after;
+                    continue;
+                }
+                None => break,
+            }
         }
 
         // Processing instruction `<?target data>`: Chrome 159 creates a
@@ -1037,6 +1097,12 @@ pub(crate) fn tokenize_with_context(
         }
 
         // Literal `<` not forming a valid tag (e.g. `2 < 5` in loose text)
+        // is ordinary text for the document state: it opens the body and
+        // clears frameset-ok outside template contents (Chrome 159).
+        if document && !has_open_template(&foreign) {
+            frameset_ok = false;
+            body_open = true;
+        }
         tokens.push(HtmlToken::Text(String::from("<")));
         i += 1;
     }

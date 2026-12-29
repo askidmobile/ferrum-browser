@@ -11335,6 +11335,123 @@ mod script_idl_tests {
     }
     // CODEX21-TESTS-END
 
+    // CODEX23-TESTS-START
+    #[test]
+    fn xml_serializer_explicit_xmlns_attributes_follow_chrome_159() {
+        // Chrome 159 (codex23_159.py): a null-namespace xmlns attribute with
+        // the element's own namespace is not duplicated, while one with a
+        // different value is kept beside the generated declaration.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + (e && e.name); } };
+      const d = document.createElement('div');
+      d.setAttribute('xmlns', 'urn:x');
+      out.push('div-literal-urn = ' + ser(d));
+      const d2 = document.createElement('div');
+      d2.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
+      out.push('div-literal-html = ' + ser(d2));
+      const d3 = document.createElement('div');
+      d3.setAttribute('xmlns', 'urn:x');
+      d3.appendChild(document.createElement('span'));
+      out.push('div-literal-child = ' + ser(d3));
+      const u = document.createElementNS('urn:a', 'x');
+      u.setAttribute('xmlns', 'urn:a');
+      out.push('urn-literal-same = ' + ser(u));
+      const u2 = document.createElementNS('urn:a', 'x');
+      u2.setAttribute('xmlns', 'urn:b');
+      out.push('urn-literal-other = ' + ser(u2));
+      const u3 = document.createElementNS('urn:a', 'x');
+      u3.setAttribute('xmlns', 'urn:a');
+      u3.appendChild(document.createElementNS(null, 'child'));
+      out.push('urn-literal-child = ' + ser(u3));
+      const xml = new DOMParser().parseFromString('<html xmlns="http://www.w3.org/1999/xhtml"><head/><body/></html>', 'application/xml');
+      out.push('xml-html = ' + ser(xml.documentElement));
+      const xml2 = new DOMParser().parseFromString('<r xmlns="urn:a"><c xmlns=""/></r>', 'application/xml');
+      out.push('xml-urn = ' + ser(xml2.documentElement));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "div-literal-urn = <div xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"></div>\ndiv-literal-html = <div xmlns=\"http://www.w3.org/1999/xhtml\"></div>\ndiv-literal-child = <div xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"><span></span></div>\nurn-literal-same = <x xmlns=\"urn:a\"/>\nurn-literal-other = <x xmlns=\"urn:a\" xmlns=\"urn:b\"/>\nurn-literal-child = <x xmlns=\"urn:a\"><child xmlns=\"\"/></x>\nxml-html = <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body></body></html>\nxml-urn = <r xmlns=\"urn:a\"><c xmlns=\"\"/></r>");
+    }
+
+    #[test]
+    fn xml_serializer_html_documents_with_xmlns_follow_chrome_159() {
+        // Chrome 159 (codex23b_159.py): HTML documents with an explicit
+        // xmlns attribute serialize as well-formed XML when the value is the
+        // element's namespace.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + (e && e.name); } };
+      const cases = [
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head></head><body></body></html>',
+        '<html xmlns="urn:x"><head></head><body></body></html>',
+        '<div xmlns="urn:x"></div>',
+        '<div xmlns=""></div>',
+        '<div xmlns="http://www.w3.org/1999/xhtml" a="1"></div>',
+        '<svg xmlns="http://www.w3.org/2000/svg"><path></path></svg>',
+        '<math xmlns="http://www.w3.org/1998/Math/MathML"><mi></mi></math>',
+      ];
+      for (const html of cases) {
+        const d = new DOMParser().parseFromString(html, 'text/html');
+        const first = d.body && d.body.firstElementChild;
+        let line = ser(d) + ' | ' + ser(d.documentElement);
+        if (first) line += ' | ' + ser(first);
+        out.push(html + ' => ' + line);
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body></body></html> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body></body></html>\n<html xmlns=\"urn:x\"><head></head><body></body></html> => <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"><head></head><body></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"><head></head><body></body></html>\n<div xmlns=\"urn:x\"></div> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"urn:x\"></div></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"urn:x\"></div></body></html> | <div xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"></div>\n<div xmlns=\"\"></div> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"\"></div></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"\"></div></body></html> | <div xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"\"></div>\n<div xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1\"></div> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1\"></div></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1\"></div></body></html> | <div xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1\"></div>\n<svg xmlns=\"http://www.w3.org/2000/svg\"><path></path></svg> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg></body></html> | <svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg>\n<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi></mi></math> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi/></math></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi/></math></body></html> | <math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi/></math>");
+    }
+    // CODEX23-TESTS-END
+
+    // CODEX25-TESTS-START
+    #[test]
+    fn cloned_documents_disable_scripting_follow_chrome_159() {
+        // Chrome 159 (codex25_159.py): cloning any document (including the
+        // active page document) yields a detached document with scripting off,
+        // so markup setters keep noscript fallback markup as elements.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const probe = (name, c) => {
+        c.body.innerHTML = '<noscript><b>x</b></noscript>';
+        out.push(name + '=' + JSON.stringify([c.querySelector('b') ? 'B' : 'NOB', c.body.innerHTML, c.body.textContent]));
+      };
+      probe('clone-true', document.cloneNode(true));
+      const cf = document.cloneNode(false);
+      const cb = cf.createElement('body');
+      cf.appendChild(cb);
+      cb.innerHTML = '<noscript><b>x</b></noscript>';
+      out.push('clone-false=' + JSON.stringify([cb.querySelector('b') ? 'B' : 'NOB', cb.innerHTML, cb.textContent]));
+      const htmlDoc = document.implementation.createHTMLDocument('t');
+      probe('createHTML-clone', htmlDoc.cloneNode(true));
+      const parsed = new DOMParser().parseFromString('<!doctype html><body></body>', 'text/html');
+      probe('domparser-clone', parsed.cloneNode(true));
+      const parsedXml = new DOMParser().parseFromString('<r/>', 'application/xml');
+      const cx = parsedXml.cloneNode(true);
+      out.push('xml-clone-nodeType=' + cx.nodeType + ' root=' + (cx.documentElement ? cx.documentElement.nodeName : 'null'));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "clone-true=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\nclone-false=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\ncreateHTML-clone=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\ndomparser-clone=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\nxml-clone-nodeType=9 root=r");
+    }
+    // CODEX25-TESTS-END
+
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {
         let mut rt = runtime(

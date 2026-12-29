@@ -134,7 +134,7 @@ impl BrowserApp {
         self.needs_redraw = true;
     }
 
-    fn update_preferences(&mut self, refresh_home: bool) {
+    pub(super) fn update_preferences(&mut self, refresh_home: bool) {
         self.settings_saved = self.storage.save_settings();
         for tab in &mut self.tabs {
             if tab.url.scheme == "about"
@@ -208,6 +208,12 @@ impl BrowserApp {
             Command::ReducedMotion(pref) => {
                 self.set_reduced_motion(pref);
                 self.open_menu(Page::Preferences, keyboard.map(|_| 6));
+            }
+            Command::ToggleHomeMotion => {
+                let settings = &mut self.storage.settings;
+                settings.allow_home_motion = !settings.allow_home_motion;
+                self.update_preferences(true);
+                reopen = Some(Page::ReducedMotion);
             }
             Command::Zoom(delta) => {
                 let z = if delta == 0 {

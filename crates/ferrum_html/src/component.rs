@@ -127,10 +127,6 @@ impl Document {
     pub fn set_scripting_off(&mut self, doc: NodeId) {
         self.components.unscripted.insert(doc);
     }
-    /// True when `doc` itself is a scripting-disabled document.
-    pub(crate) fn is_unscripted_document(&self, doc: NodeId) -> bool {
-        self.components.unscripted.contains(&doc)
-    }
     /// Validity of insertions additionally accounts for host links (DOM
     /// 'host-including inclusive ancestor'). A normal parent walk must not
     /// expose template contents or a shadow root as children of a host.

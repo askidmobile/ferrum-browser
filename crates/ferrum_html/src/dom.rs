@@ -3489,10 +3489,9 @@ impl Document {
                 if let Some(meta) = doc_meta {
                     self.doc_meta.insert(d, meta);
                 }
-                // A cloned inert document keeps scripting disabled (Chrome 159).
-                if self.is_unscripted_document(id) {
-                    self.set_scripting_off(d);
-                }
+                // Every cloned document is detached from a browsing context, so
+                // scripting is off in it (Chrome 159).
+                self.set_scripting_off(d);
                 return d;
             }
             NodeKind::DocumentFragment => self.create_fragment(),
@@ -3726,6 +3725,7 @@ impl Document {
             }
             NodeKind::Element(el) => {
                 let mut child_scope = scope.clone();
+                let ns_uri = el.namespace_uri.as_deref().filter(|uri| !uri.is_empty());
                 let mut explicit_default: Option<Option<String>> = None;
                 let mut explicit_prefixes: Vec<String> = Vec::new();
                 let mut literal_prefixes: Vec<String> = Vec::new();
@@ -3736,7 +3736,10 @@ impl Document {
                         .and_then(|ns| ns.as_deref())
                         == Some(XMLNS_NAMESPACE_URI);
                     if k == "xmlns" {
-                        if is_xmlns_attr {
+                        if is_xmlns_attr || ns_uri == Some(v.as_str()) {
+                            // An XMLNS declaration or a null-namespace attribute
+                            // equal to the element's namespace already declares
+                            // the default: do not emit a duplicate (Chrome 159).
                             explicit_default = Some(if v.is_empty() { None } else { Some(v.clone()) });
                         } else {
                             literal_prefixes.push(String::from("xmlns"));
@@ -3750,7 +3753,6 @@ impl Document {
                         }
                     }
                 }
-                let ns_uri = el.namespace_uri.as_deref().filter(|uri| !uri.is_empty());
                 let (own_prefix, local_name) = if el.has_prefix {
                     el.qualified_name
                         .split_once(':')
