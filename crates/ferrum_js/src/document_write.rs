@@ -14,7 +14,6 @@ use crate::web_apis::{DomEventInit, dispatch_dom_event};
 use crate::JsRuntime;
 use ferrum_html::dom::NodeKind;
 use ferrum_html::{CompatMode, Document, ElementData, Namespace, NodeId};
-use std::collections::{HashMap, HashSet};
 
 pub(crate) struct WriteStream {
     pub(crate) html: String,
@@ -37,6 +36,9 @@ pub(crate) struct WriteStream {
     pub(crate) splice_stack: Vec<usize>,
     /// Compatibility mode has been determined from the stream's leading token.
     pub(crate) compat_committed: bool,
+    /// The last text node of `written` that can still grow: its pre-order
+    /// index and the byte length of its text already inserted.
+    pub(crate) text_inserted: Option<(usize, usize)>,
 }
 
 impl WriteStream {
@@ -51,6 +53,7 @@ impl WriteStream {
             reentry: 0,
             splice_stack: Vec::new(),
             compat_committed: false,
+            text_inserted: None,
         }
     }
 }
@@ -683,90 +686,137 @@ fn stream_changed(
     None
 }
 
-fn validate_written_prefix(
+/// The nodes an earlier pass inserted must still map onto the start of the
+/// freshly parsed prefix: same kinds and tag names. The open elements of
+/// Chrome's parser are the nodes themselves, so whatever a script did to them
+/// is left alone: a removed or moved element still takes the children the
+/// stream writes into it, and changed text stays as the script left it.
+fn written_prefix_matches(
     rt: &JsRuntime,
-    doc_nid: NodeId,
     temp: &Document,
     temp_nodes: &[TempNode],
     old_written: &[NodeId],
-) -> Option<Vec<(NodeId, String)>> {
+) -> bool {
     if old_written.len() > temp_nodes.len() {
-        return None;
+        return false;
     }
-    let mut text_updates = Vec::new();
     for (i, &live_id) in old_written.iter().enumerate() {
-        let live_node = rt.doc.nodes.get(live_id.0)?;
-        let temp_node = temp.nodes.get(temp_nodes[i].id.0)?;
+        let Some(live_node) = rt.doc.nodes.get(live_id.0) else {
+            return false;
+        };
+        let Some(temp_node) = temp.nodes.get(temp_nodes[i].id.0) else {
+            return false;
+        };
         match (&live_node.kind, &temp_node.kind) {
             (NodeKind::Element(live_el), NodeKind::Element(temp_el)) => {
-                if live_el.tag_name != temp_el.tag_name
-                    || live_el.namespace != temp_el.namespace
-                {
-                    return None;
+                if live_el.tag_name != temp_el.tag_name || live_el.namespace != temp_el.namespace {
+                    return false;
                 }
             }
-            (NodeKind::Text(live_text), NodeKind::Text(temp_text)) => {
-                if !temp_text.starts_with(live_text.as_str()) {
-                    return None;
-                }
-                if temp_text != live_text {
-                    text_updates.push((live_id, temp_text.clone()));
-                }
-            }
+            (NodeKind::Text(_), NodeKind::Text(_)) => {}
             (NodeKind::Comment(_), NodeKind::Comment(_)) => {}
             (NodeKind::Doctype(_), NodeKind::Doctype(_)) => {}
-            _ => return None,
-        }
-        let expected_parent = match temp_nodes[i].parent {
-            None => doc_nid,
-            Some(parent_idx) => {
-                let parent_live = old_written[parent_idx];
-                rt.doc
-                    .template_contents(parent_live)
-                    .unwrap_or(parent_live)
-            }
-        };
-        if live_node.parent != Some(expected_parent) {
-            return None;
+            _ => return false,
         }
     }
-    Some(text_updates)
+    true
 }
 
-fn insert_new_node(
-    rt: &mut JsRuntime,
-    _doc_nid: NodeId,
-    container: NodeId,
-    new_id: NodeId,
-    written_set: &HashSet<NodeId>,
-    cursors: &mut HashMap<NodeId, Option<NodeId>>,
-) {
-    let after = if let Some(value) = cursors.get(&container) {
-        *value
-    } else {
-        let initial = rt
-            .doc
-            .children(container)
-            .into_iter()
-            .rev()
-            .find(|child| written_set.contains(child));
-        cursors.insert(container, initial);
-        initial
-    };
-    let ref_child = match after {
-        Some(anchor) => rt
-            .doc
-            .nodes
-            .get(anchor.0)
-            .and_then(|node| node.next_sibling),
-        None => rt.doc.children(container).first().copied(),
-    };
-    if let Some(reference) = ref_child {
-        rt.doc.insert_before(container, new_id, Some(reference));
-    } else {
-        rt.doc.append_child(container, new_id);
+/// The live element that takes the children of the temp node `tn`: the
+/// document, or the live node of its temp parent (the contents of a template).
+fn live_container(
+    rt: &JsRuntime,
+    doc_nid: NodeId,
+    new_written: &[NodeId],
+    tn: &TempNode,
+) -> NodeId {
+    match tn.parent {
+        None => doc_nid,
+        Some(parent_idx) => {
+            let parent_live = new_written[parent_idx];
+            rt.doc.template_contents(parent_live).unwrap_or(parent_live)
+        }
     }
-    cursors.insert(container, Some(new_id));
+}
+
+fn text_of(doc: &Document, id: NodeId) -> Option<&str> {
+    match &doc.nodes.get(id.0)?.kind {
+        NodeKind::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// Adds the characters the stream wrote since the previous pass to the end of
+/// `container`, like Chrome 159: appended to the last child when that is a
+/// text node, whichever node the script left there, and otherwise a new
+/// text node. Returns the node that now carries the stream's text.
+fn append_stream_text(rt: &mut JsRuntime, doc_nid: NodeId, container: NodeId, delta: &str) -> NodeId {
+    let last = rt.doc.children(container).last().copied();
+    if let Some(last) = last.filter(|&id| text_of(&rt.doc, id).is_some()) {
+        let mut data = text_of(&rt.doc, last).unwrap_or("").to_owned();
+        data.push_str(delta);
+        rt.doc.set_character_data(last, data);
+        return last;
+    }
+    let id = rt.doc.create_text(delta);
+    rt.doc.nodes[id.0].owner_doc = doc_nid;
+    rt.doc.append_child(container, id);
+    id
+}
+
+/// Adds the characters the stream wrote since the previous pass to the text
+/// node it is still writing into (see `append_stream_text`). The mapping of
+/// that temp node follows the node that now carries the text.
+fn append_pending_text(
+    rt: &mut JsRuntime,
+    doc_nid: NodeId,
+    generation: u64,
+    temp: &Document,
+    temp_nodes: &[TempNode],
+    new_written: &mut Vec<NodeId>,
+    text_inserted: &mut Option<(usize, usize)>,
+) -> bool {
+    let Some((index, inserted)) = *text_inserted else {
+        return true;
+    };
+    if index + 1 != new_written.len() {
+        *text_inserted = None;
+        if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+            && stream.generation == generation
+        {
+            stream.text_inserted = None;
+        }
+        return true;
+    }
+    let Some(temp_text) = text_of(temp, temp_nodes[index].id) else {
+        return false;
+    };
+    if !temp_text.is_char_boundary(inserted) {
+        return false;
+    }
+    if temp_text.len() > inserted {
+        let container = live_container(rt, doc_nid, new_written, &temp_nodes[index]);
+        let id = append_stream_text(rt, doc_nid, container, &temp_text[inserted..]);
+        new_written[index] = id;
+        if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+            && stream.generation == generation
+        {
+            stream.written[index] = id;
+        }
+    }
+    *text_inserted = Some((index, temp_text.len()));
+    if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+        && stream.generation == generation
+    {
+        stream.text_inserted = *text_inserted;
+    }
+    true
+}
+
+// Chrome 159 appends every node of a `document.write()` stream at the end of
+// the current element, after whatever a script has put there.
+fn insert_new_node(rt: &mut JsRuntime, container: NodeId, new_id: NodeId) {
+    rt.doc.append_child(container, new_id);
 }
 
 // At the streaming boundary the element can only be followed by its text.
@@ -799,8 +849,10 @@ fn attempt_merge_inner(
     prefix: &str,
     final_close: bool,
 ) -> MergeOutcome {
-    let old_written = match rt.open_doc_buffers.get(&doc_nid) {
-        Some(stream) if stream.generation == generation => stream.written.clone(),
+    let (old_written, text_inserted) = match rt.open_doc_buffers.get(&doc_nid) {
+        Some(stream) if stream.generation == generation => {
+            (stream.written.clone(), stream.text_inserted)
+        }
         _ => return MergeOutcome::Gone,
     };
     let baseline_reentry = rt
@@ -814,24 +866,28 @@ fn attempt_merge_inner(
     update_stream_compat(rt, doc_nid, generation, &temp);
 
     let temp_nodes = flatten_temp_nodes(&temp);
-    let Some(text_updates) =
-        validate_written_prefix(rt, doc_nid, &temp, &temp_nodes, &old_written)
-    else {
+    let mut new_written = old_written.clone();
+    let mut text_inserted = text_inserted;
+    if !written_prefix_matches(rt, &temp, &temp_nodes, &old_written)
+        || !append_pending_text(
+            rt,
+            doc_nid,
+            generation,
+            &temp,
+            &temp_nodes,
+            &mut new_written,
+            &mut text_inserted,
+        )
+    {
         if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
             && stream.generation == generation
         {
             stream.broken = true;
         }
         return MergeOutcome::Broken;
-    };
-    for (id, text) in text_updates {
-        rt.doc.set_character_data(id, text);
     }
 
     let (_, script_ends) = scan_html(prefix, 0);
-    let mut new_written = old_written.clone();
-    let mut written_set: HashSet<NodeId> = old_written.iter().copied().collect();
-    let mut cursors: HashMap<NodeId, Option<NodeId>> = HashMap::new();
     let mut pending_script: Option<(usize, NodeId, Option<usize>)> = None;
     // The start tag may have been exposed by an earlier write. Reuse its
     // node and wait for any newly appended text before running the script.
@@ -884,32 +940,17 @@ fn attempt_merge_inner(
             }
         }
         let tn = &temp_nodes[idx];
-        let container = match tn.parent {
-            None => doc_nid,
-            Some(parent_idx) => {
-                let parent_live = *new_written
-                    .get(parent_idx)
-                    .expect("pre-order parent is already mapped");
-                rt.doc
-                    .template_contents(parent_live)
-                    .unwrap_or(parent_live)
-            }
-        };
+        let container = live_container(rt, doc_nid, &new_written, tn);
         let live_id = copy_temp_shallow(rt, &temp, tn.id, doc_nid);
-        insert_new_node(
-            rt,
-            doc_nid,
-            container,
-            live_id,
-            &written_set,
-            &mut cursors,
-        );
-        written_set.insert(live_id);
+        insert_new_node(rt, container, live_id);
+        // Only the last text node of the stream can still grow.
+        text_inserted = text_of(&temp, tn.id).map(|text| (idx, text.len()));
         new_written.push(live_id);
         if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
             && stream.generation == generation
         {
             stream.written.push(live_id);
+            stream.text_inserted = text_inserted;
         }
         if !tn.inside_template {
             if tn.kind == TempKind::Element && is_script_element_in(&temp, tn.id) {
@@ -1416,6 +1457,166 @@ mod tests {
             assert_eq!(rt.val_to_string(&result), expected, "{first:?} + {last:?}");
         }
     }
+
+    #[test]
+    fn reopened_root_writes_are_visible_before_close_like_chrome_159() {
+        // Chrome 159 (codex182c_159.py, «sync-write»): a reopened document is
+        // empty after `open()` and takes its written nodes synchronously, so
+        // scripts find and change them between the writes and `close()`.
+        let mut rt = runtime("<!doctype html><html><head></head><body>start</body></html>");
+        let result = rt
+            .eval_script(
+                r#"
+                (() => {
+                  const out = [];
+                  const run = (name, fn) => { try { out.push(name + ': ' + fn()); } catch (e) { out.push(name + ': THROWS ' + e.name); } };
+                  run('A', () => { document.open(); document.write('<div id=target></div>'); const e = document.getElementById('target'); const found = !!e; if (e) e.textContent = 'ready'; document.close(); return [found, document.body.innerHTML, document.readyState].join('|'); });
+                  run('B', () => { document.open(); document.write('<div id=u>1</div>'); const e = document.getElementById('u'); const r = [!!e, e && e.textContent, document.readyState, document.documentElement.outerHTML]; document.close(); return r.join('|'); });
+                  run('C', () => { document.open(); document.write('<div id=t><span>x'); const t = document.getElementById('t'); const r = [!!t, t && t.innerHTML, document.body.innerHTML]; document.write('</span>y'); r.push(t && t.innerHTML, document.body.innerHTML); document.close(); r.push(document.body.innerHTML); return r.join('|'); });
+                  run('D', () => { window.__x = 0; document.open(); document.write('<script>window.__x=1<\/script>'); const r = [window.__x]; document.close(); r.push(window.__x); return r.join('|'); });
+                  run('E', () => { document.open(); const r = [String(document.body), document.documentElement ? document.documentElement.outerHTML : 'NODOC', document.readyState, document.compatMode, document.doctype ? document.doctype.name : 'NODOCTYPE']; document.write(''); r.push(String(document.body), document.documentElement ? document.documentElement.outerHTML : 'NODOC'); document.write('<p id=a>1'); r.push(String(document.body), document.body.innerHTML, !!document.getElementById('a'), document.head.innerHTML); document.write('<p id=b>2'); r.push(document.body.innerHTML, !!document.getElementById('b')); document.close(); r.push(document.body.innerHTML, document.readyState); return r.join('|'); });
+                  run('F', () => { document.write('<div id=w>1</div>'); const r = [!!document.getElementById('w'), document.readyState, document.body.innerHTML]; document.close(); r.push(document.body.innerHTML, document.readyState); return r.join('|'); });
+                  run('G', () => { document.open(); document.write('<table><tr><td id=c>x'); const c = document.getElementById('c'); const r = [!!c, c && c.textContent, document.body.innerHTML]; document.close(); r.push(document.body.innerHTML); return r.join('|'); });
+                  run('J', () => { document.open(); document.write('<html><head><title>t</title></head><body><p id=a>1'); const r = [!!document.getElementById('a'), document.title, document.head.innerHTML]; document.close(); r.push(document.documentElement.outerHTML); return r.join('|'); });
+                  run('K', () => { document.open(); document.write('<!--c--><p id=a>1'); const r = [!!document.getElementById('a'), document.documentElement.outerHTML]; document.close(); r.push(document.documentElement.outerHTML); return r.join('|'); });
+                  run('L', () => { document.open(); document.write('<p id=a>1'); document.open(); const r = [!!document.getElementById('a'), document.documentElement ? document.documentElement.outerHTML : 'NODOC']; document.write('<p id=b>2'); r.push(!!document.getElementById('a'), !!document.getElementById('b'), document.getElementById('b').isSameNode(document.body.lastElementChild)); document.close(); r.push(document.body.innerHTML); return r.join('|'); });
+                  run('M', () => { document.open(); document.write('<p id=a>1'); const a = document.getElementById('a'); document.write('<div id=b>2</div>'); const b = document.getElementById('b'); const r = [!!a, !!b, a.isSameNode(document.getElementById('a')), document.body.innerHTML]; document.close(); r.push(a.isSameNode(document.getElementById('a')), b.isSameNode(document.getElementById('b')), document.body.innerHTML); return r.join('|'); });
+                  run('N', () => { document.open(); document.write('<p id=a>1'); const r = [document.getElementById('a').textContent]; document.getElementById('a').textContent = 'changed'; document.write('<div id=b>2</div>'); r.push(document.body.innerHTML); document.close(); r.push(document.body.innerHTML); return r.join('|'); });
+                  return out.join('\n');
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&result),
+            [
+                "A: true|<div id=\"target\">ready</div>|complete",
+                "B: true|1|loading|<html><head></head><body><div id=\"u\">1</div></body></html>",
+                "C: true|<span>x</span>|<div id=\"t\"><span>x</span></div>|<span>x</span>y|<div id=\"t\"><span>x</span>y</div>|<div id=\"t\"><span>x</span>y</div>",
+                "D: 1|1",
+                "E: null|NODOC|loading|CSS1Compat|NODOCTYPE|null|NODOC|[object HTMLBodyElement]|<p id=\"a\">1</p>|true||<p id=\"a\">1</p><p id=\"b\">2</p>|true|<p id=\"a\">1</p><p id=\"b\">2</p>|complete",
+                "F: true|loading|<div id=\"w\">1</div>|<div id=\"w\">1</div>|complete",
+                "G: true|x|<table><tbody><tr><td id=\"c\">x</td></tr></tbody></table>|<table><tbody><tr><td id=\"c\">x</td></tr></tbody></table>",
+                "J: true|t|<title>t</title>|<html><head><title>t</title></head><body><p id=\"a\">1</p></body></html>",
+                "K: true|<html><head></head><body><p id=\"a\">1</p></body></html>|<html><head></head><body><p id=\"a\">1</p></body></html>",
+                "L: false|NODOC|false|true|true|<p id=\"b\">2</p>",
+                "M: true|true|true|<p id=\"a\">1</p><div id=\"b\">2</div>|true|true|<p id=\"a\">1</p><div id=\"b\">2</div>",
+                "N: 1|<p id=\"a\">changed</p><div id=\"b\">2</div>|<p id=\"a\">changed</p><div id=\"b\">2</div>",
+            ]
+            .join("\n")
+        );
+    }
+
+    // CODEX182D-TESTS-START
+    #[test]
+    fn stream_continues_after_script_changes_written_nodes_like_chrome_159() {
+        // Chrome 159 (codex182d_159.py, codex182e_159.py): the parser keeps its
+        // open elements whatever a script does between the writes to the nodes
+        // the stream inserted. New nodes go to the end of the current element,
+        // after what the script put there, even when a script moved or removed
+        // that element; new characters go to the last child when it is a text
+        // node and otherwise make a new text node; text a script changed stays
+        // as it left it.
+        let mut rt = runtime("<!doctype html><html><head></head><body>start</body></html>");
+        let result = rt
+            .eval_script(
+                r#"
+(() => {
+  const out = [];
+  const run = (name, fn) => { try { out.push(name + ': ' + fn()); } catch (e) { out.push(name + ': THROWS ' + e.name); } };
+  const bi = () => document.body ? document.body.innerHTML : 'NOBODY';
+  run('P1', () => { document.open(); document.write('<p id=a>1'); document.getElementById('a').firstChild.data = 'changed'; const r = [bi()]; document.write('<div id=b>2</div>'); r.push(bi()); document.close(); r.push(bi()); return r.join('|'); });
+  run('P2', () => { document.open(); document.write('<p id=a>1'); document.getElementById('a').firstChild.data = 'changed'; const r = [bi()]; document.write(' more'); r.push(bi(), document.getElementById('a').textContent); document.close(); r.push(bi()); return r.join('|'); });
+  run('P3', () => { document.open(); document.write('<p id=a>1'); document.getElementById('a').textContent = 'changed'; const r = [bi()]; document.write(' more'); r.push(bi(), document.getElementById('a').textContent); document.close(); r.push(bi()); return r.join('|'); });
+  run('P4', () => { document.open(); document.write('<p id=a>1<p id=b>2'); document.getElementById('a').remove(); const r = [bi()]; document.write('<div id=c>3</div>'); r.push(bi(), document.getElementById('c').isSameNode(document.body.lastElementChild)); document.close(); r.push(bi()); return r.join('|'); });
+  run('P5', () => { document.open(); document.write('<div id=a>'); const a = document.getElementById('a'); a.remove(); document.write('<span id=s>x</span></div>'); const r = [bi(), a.innerHTML, !!document.getElementById('s')]; document.close(); r.push(bi(), a.innerHTML); return r.join('|'); });
+  run('P6', () => { document.open(); document.write('<div id=a>'); const a = document.getElementById('a'); const c = document.createElement('section'); document.body.appendChild(c); c.appendChild(a); document.write('<span id=s>x</span>'); const r = [bi(), c.innerHTML]; document.close(); r.push(bi(), c.innerHTML); return r.join('|'); });
+  run('P7', () => { document.open(); document.write('<p id=a>1'); document.body.innerHTML = '<p id=z>9</p>'; const r = [bi()]; document.write('<div id=b>2</div>'); r.push(bi()); document.close(); r.push(bi()); return r.join('|'); });
+  run('P8', () => { document.open(); document.write('<div id=a>'); document.getElementById('a').appendChild(document.createElement('i')); document.write('<b>x</b>'); const r = [bi()]; document.close(); r.push(bi()); return r.join('|'); });
+  run('P9', () => { document.open(); document.write('<ul id=l><li id=a>1'); document.getElementById('a').textContent = 'changed'; document.write('<li id=b>2'); const r = [bi()]; document.close(); r.push(bi()); return r.join('|'); });
+  run('P10', () => { document.open(); document.write('<div id=a><span id=s>1</span>'); const s = document.getElementById('s'); s.remove(); document.write('tail'); const r = [bi(), document.getElementById('a').innerHTML]; document.close(); r.push(bi()); return r.join('|'); });
+  run('P11', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); a.insertBefore(document.createTextNode('pre'), a.firstChild); document.write('t2'); const r = [bi(), a.innerHTML]; document.close(); r.push(bi(), a.innerHTML); return r.join('|'); });
+  run('P12', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); a.appendChild(document.createTextNode('post')); document.write('t2'); const r = [bi(), a.innerHTML]; document.close(); r.push(bi(), a.innerHTML); return r.join('|'); });
+  run('P13', () => { document.open(); document.write('<p id=a>1</p>'); const a = document.getElementById('a'); a.setAttribute('title', 'x'); document.write('<p id=b>2'); const r = [bi(), a.title, a.isSameNode(document.getElementById('a'))]; document.close(); r.push(bi()); return r.join('|'); });
+  run('P14', () => { document.open(); document.write('<p id=a>1'); document.getElementById('a').remove(); document.write('<p id=b>2'); const r = [bi()]; document.close(); r.push(bi()); return r.join('|'); });
+  run('P15', () => { document.open(); document.write('<b id=a>1'); document.getElementById('a').textContent = ''; document.write('2</b><p id=p>x'); const r = [bi()]; document.close(); r.push(bi()); return r.join('|'); });
+  run('P16', () => { document.open(); document.write('<p id=a>1'); const a = document.getElementById('a'); document.write('<p id=b>2'); a.textContent = 'changed'; document.write('<p id=c>3'); const r = [bi()]; document.close(); r.push(bi()); return r.join('|'); });
+  run('P17', () => { document.open(); document.write('<table id=t><tr><td id=a>1'); document.getElementById('a').textContent = 'changed'; document.write('<td id=b>2'); const r = [bi()]; document.close(); r.push(bi()); return r.join('|'); });
+  run('P18', () => { document.open(); document.write('<script>window.__q=1<\/script><p id=a>1'); document.getElementById('a').textContent = 'changed'; document.write('<script>window.__q=2<\/script>'); const r = [bi(), window.__q]; document.close(); r.push(bi(), window.__q); return r.join('|'); });
+  run('P19', () => { document.open(); document.write('<style id=a>p{}'); const a = document.getElementById('a'); a.remove(); document.write('i{}'); const r = [document.head.innerHTML, a.textContent, bi()]; document.close(); r.push(document.head.innerHTML, a.textContent, bi()); return r.join('|'); });
+  run('P20', () => { document.open(); document.write('<p id=a>1'); const a = document.getElementById('a'); const t = a.firstChild; t.remove(); document.write('2'); const r = [bi(), a.innerHTML, t.data]; document.close(); r.push(bi()); return r.join('|'); });
+  return out.join('\n');
+})()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&result),
+            [
+                "P1: <p id=\"a\">changed</p>|<p id=\"a\">changed</p><div id=\"b\">2</div>|<p id=\"a\">changed</p><div id=\"b\">2</div>",
+                "P2: <p id=\"a\">changed</p>|<p id=\"a\">changed more</p>|changed more|<p id=\"a\">changed more</p>",
+                "P3: <p id=\"a\">changed</p>|<p id=\"a\">changed more</p>|changed more|<p id=\"a\">changed more</p>",
+                "P4: <p id=\"b\">2</p>|<p id=\"b\">2</p><div id=\"c\">3</div>|true|<p id=\"b\">2</p><div id=\"c\">3</div>",
+                "P5: |<span id=\"s\">x</span>|false||<span id=\"s\">x</span>",
+                "P6: <section><div id=\"a\"><span id=\"s\">x</span></div></section>|<div id=\"a\"><span id=\"s\">x</span></div>|<section><div id=\"a\"><span id=\"s\">x</span></div></section>|<div id=\"a\"><span id=\"s\">x</span></div>",
+                "P7: <p id=\"z\">9</p>|<p id=\"z\">9</p><div id=\"b\">2</div>|<p id=\"z\">9</p><div id=\"b\">2</div>",
+                "P8: <div id=\"a\"><i></i><b>x</b></div>|<div id=\"a\"><i></i><b>x</b></div>",
+                "P9: <ul id=\"l\"><li id=\"a\">changed</li><li id=\"b\">2</li></ul>|<ul id=\"l\"><li id=\"a\">changed</li><li id=\"b\">2</li></ul>",
+                "P10: <div id=\"a\">tail</div>|tail|<div id=\"a\">tail</div>",
+                "P11: <div id=\"a\">pret1t2</div>|pret1t2|<div id=\"a\">pret1t2</div>|pret1t2",
+                "P12: <div id=\"a\">t1postt2</div>|t1postt2|<div id=\"a\">t1postt2</div>|t1postt2",
+                "P13: <p id=\"a\" title=\"x\">1</p><p id=\"b\">2</p>|x|true|<p id=\"a\" title=\"x\">1</p><p id=\"b\">2</p>",
+                "P14: <p id=\"b\">2</p>|<p id=\"b\">2</p>",
+                "P15: <b id=\"a\">2</b><p id=\"p\">x</p>|<b id=\"a\">2</b><p id=\"p\">x</p>",
+                "P16: <p id=\"a\">changed</p><p id=\"b\">2</p><p id=\"c\">3</p>|<p id=\"a\">changed</p><p id=\"b\">2</p><p id=\"c\">3</p>",
+                "P17: <table id=\"t\"><tbody><tr><td id=\"a\">changed</td><td id=\"b\">2</td></tr></tbody></table>|<table id=\"t\"><tbody><tr><td id=\"a\">changed</td><td id=\"b\">2</td></tr></tbody></table>",
+                "P18: <p id=\"a\">changed<script>window.__q=2</script></p>|2|<p id=\"a\">changed<script>window.__q=2</script></p>|2",
+                "P19: |p{}|NOBODY||p{}i{}|",
+                "P20: <p id=\"a\">2</p>|2|1|<p id=\"a\">2</p>",
+            ]
+            .join("\n")
+        );
+        let mut rt = runtime("<!doctype html><html><head></head><body>start</body></html>");
+        let result = rt
+            .eval_script(
+                r#"
+(() => {
+  const out = [];
+  const run = (name, fn) => { try { out.push(name + ': ' + fn()); } catch (e) { out.push(name + ': THROWS ' + e.name); } };
+  const kids = (el) => [...el.childNodes].map(n => n.nodeType === 3 ? '#' + n.data : n.nodeType === 8 ? '//' : '<' + n.nodeName.toLowerCase() + '>').join(' ');
+  run('Q1', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); a.insertBefore(document.createTextNode('pre'), a.firstChild); document.write('t2'); const r = [kids(a)]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q2', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); a.appendChild(document.createTextNode('post')); document.write('t2'); const r = [kids(a)]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q3', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); document.write('t2'); const r = [kids(a)]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q4', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); a.firstChild.data = 'changed'; document.write('t2'); const r = [kids(a), a.firstChild.data]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q5', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); a.textContent = 'changed'; const t = a.firstChild; document.write('t2'); const r = [kids(a), t.data, t.isSameNode(a.firstChild)]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q6', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); const t = a.firstChild; t.remove(); a.appendChild(document.createElement('b')); document.write('t2'); const r = [kids(a), t.data]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q7', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); a.firstChild.remove(); document.write('t2'); const r = [kids(a)]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q8', () => { document.open(); document.write('<div id=a>t1<!--c-->'); const a = document.getElementById('a'); document.write('t2'); const r = [kids(a)]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q9', () => { document.open(); document.write('<div id=a><b id=b>t1</b>'); const a = document.getElementById('a'); document.write('t2'); const r = [kids(a)]; document.close(); r.push(kids(a)); return r.join('|'); });
+  run('Q10', () => { document.open(); document.write('<div id=a>t1'); const a = document.getElementById('a'); const t = a.firstChild; document.write('t2'); const r = [kids(a), t.data]; document.close(); r.push(kids(a)); return r.join('|'); });
+  return out.join('\n');
+})()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&result),
+            [
+                "Q1: #pre #t1t2|#pre #t1t2",
+                "Q2: #t1 #postt2|#t1 #postt2",
+                "Q3: #t1t2|#t1t2",
+                "Q4: #changedt2|changedt2|#changedt2",
+                "Q5: #changedt2|changedt2|true|#changedt2",
+                "Q6: <b> #t2|t1|<b> #t2",
+                "Q7: #t2|#t2",
+                "Q8: #t1 // #t2|#t1 // #t2",
+                "Q9: <b> #t2|<b> #t2",
+                "Q10: #t1t2|t1t2|#t1t2",
+            ]
+            .join("\n")
+        );
+    }
+    // CODEX182D-TESTS-END
 
     #[test]
     fn safe_prefix_cuts_incomplete_constructs() {
