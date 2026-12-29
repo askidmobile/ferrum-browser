@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### Стили с несовпадающим media не предзагружаются (WPT preloader-link-media)
+
+- `<link rel="stylesheet" media="print">` и другие несовпадающие media-запросы больше не ставятся в общую очередь стилей до парсер-блокирующих скриптов: они откладываются (`deferred_media_css` в `src/tab.rs`) и запрашиваются по позиции в документе — когда выполнены только предшествующие парсер-блокирующие скрипты. Ссылка до медленного скрипта грузится параллельно с ним, ссылка между скриптами стартует после предыдущего, не дожидаясь следующего. При заблокированном скрипте совпадающий стиль стартует первым, несовпадающий загружается позже, как в Chrome 159; к `window.load` обе записи присутствуют в `performance.getEntriesByType('resource')` с правильным порядком `startTime`. `Tab::stop_loading` очищает очередь отложенных стилей и счётчики барьеров, поэтому Stop не запускает новые загрузки и их `load`-обработчики.
+- Тесты: `tests/link_preload.rs::non_matching_link_media_is_not_preloaded_before_matching_sheet`, `non_matching_link_media_before_blocking_script_loads_concurrently`, `non_matching_link_media_between_blocking_scripts_waits_only_for_previous`, `stop_loading_clears_deferred_media_stylesheets` (локальный сервер с задержанными `/slow.js`, `/a.js`, `/b.js`; сценарий WPT `loading/preloader-link-media.html`, поведение сверено в Chrome 159).
+
 ### Время суток и параллакс на новой вкладке
 
 - На `about:home` с 06:00 до 18:00 по часам компьютера над горами движется солнце, в остальное время — луна. Положение обновляется раз в минуту. Скрытая вкладка останавливает таймер и сверяется с часами при возвращении. Смена дня и ночи не зависит от темы и не требует геолокации.
