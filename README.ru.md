@@ -126,7 +126,7 @@
 - **Проверка изменений JavaScript.** В [18 выбранных разделах](docs/JS_ASM_ARM_PLAN.md) прошли 10 288 из 10 292 режимов. Четыре прежних сбоя относятся к одиночным суррогатам UTF-16 в `RegExp.source`. Выборка пересекается с предыдущим отчётом.
 - **Web Platform Tests.** В [отчёте WPT](docs/BENCHMARKS.md) перечислены 15 закреплённых наборов и известные сбои. По умолчанию запускается IndexedDB. Другой набор можно выбрать через `--suite`.
 - **Производительность.** [Бенчмарк JavaScript](examples/js_bench.rs) измеряет 51 заранее разобранную программу девяти классов — от числовых циклов до смешанной «страничной» нагрузки; [базовая линия против Chrome](docs/JS_PERF_BASELINE.md) фиксирует текущие числа. Разбор исходников, JSON, регулярные выражения и загрузку страниц нужно измерять отдельно.
-- [Методы проверки и план ARM64](docs/JS_ASM_ARM_PLAN.md) · [Базовая линия JS](docs/JS_PERF_BASELINE.md) · [План JS-движка v2](docs/JS_ENGINE_V2_PLAN.md) · [Сеть и безопасность](docs/NETWORKING_AND_SECURITY.md) · [JavaScript, Wasm и WebGL](docs/JS_WASM_WEBGL.md) · [Отрисовка и вёрстка](docs/RENDERING_AND_LAYOUT.md)
+- [Методы проверки и план ARM64](docs/JS_ASM_ARM_PLAN.md) · [Базовая линия JS](docs/JS_PERF_BASELINE.md) · [План JS-движка v2](docs/JS_ENGINE_V2_PLAN.md) · [Сеть и безопасность](docs/NETWORKING_AND_SECURITY.md) · [JavaScript, Wasm и WebGL](docs/JS_WASM_WEBGL.md) · [Отрисовка и вёрстка](docs/RENDERING_AND_LAYOUT.md) · [Матрица возможностей браузера](docs/BROWSER_FEATURES.md)
 
 ## Быстрый старт (Windows x64)
 

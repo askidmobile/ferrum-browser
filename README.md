@@ -126,7 +126,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full dependency graph a
 - **Focused JavaScript regression run.** Across [18 selected suites](docs/JS_ASM_ARM_PLAN.md), 10,288 of 10,292 modes passed. The four remaining failures involve lone UTF-16 surrogates in `RegExp.source`. This sample overlaps the earlier report.
 - **Web Platform Tests.** The [WPT report](docs/BENCHMARKS.md) lists 15 pinned suites and known failures. The runner selects IndexedDB by default. Use `--suite` to select another group.
 - **Performance.** The [JavaScript benchmark](examples/js_bench.rs) times 51 pre-parsed workloads across nine classes, from numeric loops to a mixed page-like workload; the [Chrome baseline](docs/JS_PERF_BASELINE.md) records the current numbers. Measure parsing, JSON, regular expressions and page loading separately.
-- [Measurement methods and ARM64 work](docs/JS_ASM_ARM_PLAN.md) · [JS baseline](docs/JS_PERF_BASELINE.md) · [JS engine v2 plan](docs/JS_ENGINE_V2_PLAN.md) · [Network and security](docs/NETWORKING_AND_SECURITY.md) · [JavaScript, Wasm and WebGL](docs/JS_WASM_WEBGL.md) · [Rendering and layout](docs/RENDERING_AND_LAYOUT.md)
+- [Measurement methods and ARM64 work](docs/JS_ASM_ARM_PLAN.md) · [JS baseline](docs/JS_PERF_BASELINE.md) · [JS engine v2 plan](docs/JS_ENGINE_V2_PLAN.md) · [Network and security](docs/NETWORKING_AND_SECURITY.md) · [JavaScript, Wasm and WebGL](docs/JS_WASM_WEBGL.md) · [Rendering and layout](docs/RENDERING_AND_LAYOUT.md) · [Browser feature matrix](docs/BROWSER_FEATURES.md)
 
 ## Quick start (Windows x64)
 
