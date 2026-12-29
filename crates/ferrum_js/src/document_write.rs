@@ -408,13 +408,10 @@ fn normalize_temp_document(doc: &mut Document, final_close: bool) {
         .filter(|&id| matches!(doc.nodes[id.0].kind, NodeKind::Text(_)))
         .collect();
     if texts.is_empty() {
-        // A whole-document parse synthesizes a body at EOF. While a head
-        // script is still open, its text must precede that future body.
-        if !final_close && doc.nodes[body.0].first_child.is_none()
-            && let Some(head) = doc.head()
-            && let Some(last) = doc.nodes[head.0].last_child
-            && doc.as_element(last).is_some_and(|el| el.raw_text_unterminated)
-        {
+        // A whole-document parse synthesizes a body at EOF. While the parser
+        // has not opened a body yet (head-only writes), keep it out of the
+        // temporary tree so later head writes match the same prefix.
+        if !final_close && !doc.parsed_body_opened && doc.nodes[body.0].first_child.is_none() {
             doc.detach(body);
         }
         return;
@@ -842,6 +839,45 @@ fn prefix_has_meaningful_content(prefix: &str) -> bool {
         })
 }
 
+fn merge_root_attributes(
+    rt: &mut JsRuntime,
+    temp: &Document,
+    temp_nodes: &[TempNode],
+    old_written: &[NodeId],
+) {
+    let mut updates = Vec::new();
+    for (index, &live_id) in old_written.iter().enumerate() {
+        let Some(tn) = temp_nodes.get(index) else {
+            break;
+        };
+        let Some(temp_el) = temp.as_element(tn.id) else {
+            continue;
+        };
+        let Some(live_el) = rt.doc.as_element(live_id) else {
+            continue;
+        };
+        if live_el.namespace != Namespace::Html
+            || !matches!(live_el.tag_name.as_str(), "html" | "head" | "body")
+        {
+            continue;
+        }
+        let missing: Vec<(String, String)> = temp_el
+            .attributes
+            .iter()
+            .filter(|(key, _)| live_el.get_attr(key).is_none())
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            updates.push((live_id, missing));
+        }
+    }
+    for (id, attrs) in updates {
+        for (key, value) in attrs {
+            rt.doc.set_attribute(id, &key, &value);
+        }
+    }
+}
+
 fn attempt_merge_inner(
     rt: &mut JsRuntime,
     doc_nid: NodeId,
@@ -887,6 +923,7 @@ fn attempt_merge_inner(
         return MergeOutcome::Broken;
     }
 
+    merge_root_attributes(rt, &temp, &temp_nodes, &old_written);
     let (_, script_ends) = scan_html(prefix, 0);
     let mut pending_script: Option<(usize, NodeId, Option<usize>)> = None;
     // The start tag may have been exposed by an earlier write. Reuse its
@@ -1051,9 +1088,7 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
             scan_html(&html, consumed).0
         };
         // EOF can complete the implicit body even without additional bytes.
-        let flush = final_close && (written_empty || rt.open_doc_buffers.get(&doc_nid)
-            .is_some_and(|s| pending_raw_index(&rt.doc, &s.written).is_some()));
-        if !flush && p <= consumed {
+        if !final_close && p <= consumed {
             return;
         }
         let prefix = &html[..p];
@@ -1109,6 +1144,7 @@ pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) -> bool {
         }
         rt.open_doc_buffers
             .insert(doc_nid, WriteStream::new(generation));
+        rt.pending_root_close = None;
         rt.design_mode_docs.remove(&doc_nid);
         rt.doc.clear_children(doc_nid);
         return true;
@@ -1339,7 +1375,11 @@ pub(crate) fn close_document(rt: &mut JsRuntime, doc_nid: NodeId) {
     rt.doc.set_compat_override(doc_nid, None);
     rt.doc.materialize_declarative(doc_nid);
     if doc_nid == rt.doc.root() {
-        dispatch_root_close_events(rt, doc_nid);
+        if rt.written_scripts.is_empty() {
+            dispatch_root_close_events(rt, doc_nid);
+        } else {
+            rt.pending_root_close = Some(doc_nid);
+        }
         rt.doc.mark_dirty();
     } else {
         if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
@@ -1361,6 +1401,18 @@ pub(crate) fn close_document(rt: &mut JsRuntime, doc_nid: NodeId) {
         }
     }
     rt.dom_mutated = true;
+}
+
+impl JsRuntime {
+    /// Delivers the deferred root `document.close()` lifecycle after the
+    /// written script queue has drained. Returns true when events fired.
+    pub fn finish_pending_root_close(&mut self) -> bool {
+        let Some(doc_nid) = self.pending_root_close.take() else {
+            return false;
+        };
+        dispatch_root_close_events(self, doc_nid);
+        true
+    }
 }
 
 fn dispatch_root_close_events(rt: &mut JsRuntime, doc_nid: NodeId) {
@@ -1884,6 +1936,54 @@ mod tests {
         write_markup(&mut rt, root, "<p id=\"b\">B</p>");
         close_document(&mut rt, root);
         assert!(rt.doc.get_element_by_id("b").is_some());
+    }
+
+    #[test]
+    fn reopened_head_writes_keep_eof_synthesized_body_out_of_prefix_like_chrome_159() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(&mut rt, root, "<title>one</title>");
+        let v = rt.eval_script("(document.body === null) + '|' + document.documentElement.outerHTML").unwrap();
+        assert_eq!(rt.val_to_string(&v), "true|<html><head><title>one</title></head></html>");
+        write_markup(&mut rt, root, "<meta id=m>");
+        let v = rt.eval_script("!!document.getElementById('m') + '|' + document.getElementById('m').parentNode.nodeName + '|' + document.documentElement.outerHTML").unwrap();
+        assert_eq!(rt.val_to_string(&v), "true|HEAD|<html><head><title>one</title><meta id=\"m\"></head></html>");
+        close_document(&mut rt, root);
+        let v = rt.eval_script("document.readyState + '|' + document.documentElement.outerHTML").unwrap();
+        assert_eq!(rt.val_to_string(&v), "complete|<html><head><title>one</title><meta id=\"m\"></head><body></body></html>");
+    }
+
+    #[test]
+    fn reopened_root_attributes_merge_without_overwriting_script_mutations_like_chrome_159() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(&mut rt, root, "<!doctype html>");
+        write_markup(&mut rt, root, "<body class=theme><p>hello</p>");
+        let v = rt.eval_script("document.body.className + '|' + document.documentElement.outerHTML").unwrap();
+        assert_eq!(rt.val_to_string(&v), "theme|<html><head></head><body class=\"theme\"><p>hello</p></body></html>");
+        let mut rt2 = runtime("");
+        let root = rt2.doc.root();
+        open_document(&mut rt2, root);
+        write_markup(&mut rt2, root, "<!doctype html><html lang=ru>");
+        write_markup(&mut rt2, root, "<head data-h=1></head>");
+        write_markup(&mut rt2, root, "<body class=theme style='color: red' id=b>x");
+        let v = rt2.eval_script("[document.documentElement.lang, document.head.getAttribute('data-h'), document.body.className, document.body.id, document.body.style.color].join('|')").unwrap();
+        assert_eq!(rt2.val_to_string(&v), "ru|1|theme|b|red");
+        open_document(&mut rt2, root);
+        write_markup(&mut rt2, root, "<!doctype html><body class=initial>");
+        let _ = rt2.eval_script("document.body.className = 'changed'; document.body.setAttribute('data-x', 'keep');");
+        write_markup(&mut rt2, root, "<body class=second id=b data-x=over data-y=added>");
+        let v = rt2.eval_script("[document.body.className, document.body.id, document.body.getAttribute('data-x'), document.body.getAttribute('data-y')].join('|')").unwrap();
+        assert_eq!(rt2.val_to_string(&v), "changed|b|keep|added");
+        open_document(&mut rt2, root);
+        write_markup(&mut rt2, root, "<!doctype html><html lang=ru>");
+        let _ = rt2.eval_script("document.documentElement.lang = 'de';");
+        write_markup(&mut rt2, root, "<html lang=fr dir=rtl><body class=a>");
+        let v = rt2.eval_script("[document.documentElement.lang, document.documentElement.dir, document.body.className].join('|')").unwrap();
+        assert_eq!(rt2.val_to_string(&v), "de|rtl|a");
+        close_document(&mut rt2, root);
     }
 
     #[test]

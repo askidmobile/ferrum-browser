@@ -9019,7 +9019,7 @@ fn reopened_root_document_runs_written_scripts() {
             return response(
                 "200 OK",
                 "Content-Type: application/javascript\r\n",
-                "window.externalRan = [document.readyState, document.compatMode, !!document.getElementById('nw')].join('/');",
+                "window.externalRan = [document.readyState, document.compatMode, !!document.getElementById('nw')].join('/'); window.externalDcl = 0; document.addEventListener('DOMContentLoaded', () => { window.externalDcl = 1; });",
             );
         }
         response(
@@ -9044,12 +9044,12 @@ fn reopened_root_document_runs_written_scripts() {
             return [document.readyState, document.compatMode, document.getElementById('old') === null, !!document.getElementById('nw'), window.inlineRan].join('|');
         })()"##
         ),
-        "complete|BackCompat|true|true|"
+        "loading|BackCompat|true|true|"
     );
     page.tick();
     assert_eq!(
-        page.eval("[window.externalRan, window.inlineRan].join('|')"),
-        "complete/BackCompat/true|true/complete/BackCompat"
+        page.eval("[window.externalRan, window.inlineRan, window.externalDcl].join('|')"),
+        "loading/BackCompat/true|true/loading/BackCompat|1"
     );
     root_srv.join().unwrap();
 }

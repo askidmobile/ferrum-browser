@@ -296,6 +296,9 @@ pub struct JsRuntime {
     pub(crate) design_mode_docs: FxHashMap<NodeId, bool>,
     pub pending_scripts: Vec<PendingDynamicScript>,
     pub written_scripts: VecDeque<PendingWrittenScript>,
+    /// Root document whose `document.close()` events wait for the written
+    /// script queue to drain (deferred by the host after scripts finish).
+    pub pending_root_close: Option<NodeId>,
     pub http_client: HttpClient,
     pub fonts: FontSystem,
     pub images: HashMap<String, ImageResource>,
@@ -843,6 +846,7 @@ impl JsRuntime {
             design_mode_docs: fx_hash_map(),
             pending_scripts: Vec::new(),
             written_scripts: VecDeque::new(),
+            pending_root_close: None,
             http_client,
             fonts: FontSystem::new(),
             images: HashMap::new(),

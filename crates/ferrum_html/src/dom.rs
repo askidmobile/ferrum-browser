@@ -1080,6 +1080,9 @@ pub struct Document {
     pub pi_targets: HashMap<NodeId, String>,
     /// One-based line and UTF-16 column immediately after a script start tag.
     pub script_positions: HashMap<NodeId, (u32, u32)>,
+    /// Whether the last root document parse opened the body (false when the
+    /// parser only synthesized it at EOF). Used by streaming document.write.
+    pub parsed_body_opened: bool,
     /// `<img>` elements whose source selection may have changed (connected,
     /// src/picture-related attributes updated, picture source list changed)
     /// since the host last drained this queue. Entries are full `NodeId`s, so
@@ -1154,6 +1157,7 @@ impl Document {
             cdata_nodes: Default::default(),
             pi_targets: HashMap::new(),
             script_positions: HashMap::new(),
+            parsed_body_opened: false,
             pending_images: Vec::new(),
             pending_images_seen: HashSet::new(),
             pending_images_overflow: false,

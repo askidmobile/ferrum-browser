@@ -9494,6 +9494,23 @@ impl Tab {
             return;
         }
 
+        if js.pending_root_close.is_some()
+            && self.ordered_scripts.is_empty()
+            && self.defer_scripts.is_empty()
+            && self.dynamic_ordered_scripts.is_empty()
+            && self.pending_async_scripts.is_empty()
+            && js.written_scripts.is_empty()
+            && !js.modules_pending()
+        {
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
+            if js.finish_pending_root_close() {
+                ran_any = true;
+            }
+        }
+
         if self.ordered_scripts.is_empty()
             && self.defer_scripts.is_empty()
             && js.written_scripts.is_empty()

@@ -764,6 +764,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
             el.input_value = txt;
         }
     }
+    if root == doc.root() {
+        doc.parsed_body_opened = body_open;
+    }
 }
 
 /// Parses an HTML/SVG/MathML fragment with a namespace-only context.
