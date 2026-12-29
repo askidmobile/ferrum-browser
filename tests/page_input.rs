@@ -3609,7 +3609,10 @@ fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
     page.app.set_reduced_motion(ReducedMotionPreference::Off);
     page.load();
     let vp = page.app.chrome_layout.webpage_viewport;
-    let background = bounds(&page, "background");
+    let sky = bounds(&page, "background");
+    let sun = bounds(&page, "sun");
+    let mountains = bounds(&page, "mountains");
+    let foothills = bounds(&page, "foothills");
     let logo = bounds(&page, "logo");
     let query = bounds(&page, "query");
     let shortcuts = bounds(&page, "shortcuts");
@@ -3618,15 +3621,22 @@ fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
     pointer(&mut page, vp.x + 1., vp.y + 1.);
     pointer(&mut page, vp.right() - 1., vp.bottom() - 1.);
     settle(&mut page);
-    let moved = bounds(&page, "background");
-    assert!(moved.x < background.x && moved.y < background.y);
-    assert!(moved.right() >= vp.width && moved.bottom() >= vp.height);
-    assert!(bounds(&page, "logo").x > logo.x && bounds(&page, "logo").y > logo.y);
+    let far = bounds(&page, "mountains");
+    let near = bounds(&page, "foothills");
+    assert!(bounds(&page, "sun").x > sun.x && bounds(&page, "sun").y > sun.y);
+    assert!(far.x < mountains.x && far.y < mountains.y);
+    assert!(foothills.x - near.x > mountains.x - far.x);
+    assert!(foothills.y - near.y > mountains.y - far.y);
+    assert!(near.right() >= vp.width && near.bottom() >= vp.height);
+    assert_eq!(bounds(&page, "background"), sky);
+    assert_eq!(bounds(&page, "logo"), logo);
     assert_eq!(bounds(&page, "query"), query);
     assert_eq!(bounds(&page, "shortcuts"), shortcuts);
     pointer(&mut page, -1., -1.);
     settle(&mut page);
-    assert_eq!(bounds(&page, "background"), background);
+    assert_eq!(bounds(&page, "sun"), sun);
+    assert_eq!(bounds(&page, "mountains"), mountains);
+    assert_eq!(bounds(&page, "foothills"), foothills);
     assert_eq!(bounds(&page, "logo"), logo);
 
     pointer(&mut page, vp.x + 1., vp.y + 1.);
@@ -3644,11 +3654,16 @@ fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
     page.load();
     page.app.cur_tab_mut().set_reduced_motion(true);
     page.load();
-    assert_eq!(page.eval("matchMedia('(prefers-reduced-motion: reduce)').matches"), "true");
+    assert_eq!(
+        page.eval("matchMedia('(prefers-reduced-motion: reduce)').matches"),
+        "true"
+    );
     pointer(&mut page, vp.x + 1., vp.y + 1.);
     settle(&mut page);
-    assert!(bounds(&page, "logo").x < logo.x);
-    assert!(bounds(&page, "background").x > background.x);
+    assert_eq!(bounds(&page, "logo"), logo);
+    assert!(bounds(&page, "sun").x < sun.x);
+    assert!(bounds(&page, "mountains").x > mountains.x);
+    assert!(bounds(&page, "foothills").x <= 0.);
 
     // An explicit Reduce must take precedence over the Auto exception.
     page.app.set_reduced_motion(ReducedMotionPreference::Reduce);

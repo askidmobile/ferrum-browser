@@ -71,17 +71,20 @@ fn home_motion_in_auto_reaches_the_desktop_renderer() {
     );
     d.navigate("about:home");
 
-    // The red stripe of the F and the coloured part of the word occupy
-    // disjoint regions, even at the extremes of the parallax movement.
-    fn red_center(app: &BrowserApp, columns: std::ops::Range<usize>) -> Option<usize> {
+    // The F stripe, the highlight and the sun occupy disjoint regions.
+    fn red_center(
+        app: &BrowserApp,
+        columns: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+    ) -> Option<usize> {
         let top = app.chrome_layout.webpage_viewport.y as usize;
         let mut sum = 0;
         let mut count = 0;
-        for y in top + 68..top + 170 {
-            let row = y * app.painter.width as usize;
+        for y in rows {
+            let row = (top + y) * app.painter.width as usize;
             for x in columns.clone() {
                 let pixel = app.painter.pixels[row + x];
-                if (pixel >> 16) & 255 > 180 && (pixel >> 8) & 255 < 130 {
+                if (pixel >> 16) & 255 > ((pixel >> 8) & 255) + 80 {
                     sum += x;
                     count += 1;
                 }
@@ -89,26 +92,29 @@ fn home_motion_in_auto_reaches_the_desktop_renderer() {
         }
         (count > 80).then(|| sum / count)
     }
-    let mark = |a: &BrowserApp| red_center(a, 225..325);
-    let letters = |a: &BrowserApp| red_center(a, 325..590);
+    let mark = |a: &BrowserApp| red_center(a, 225..325, 68..170);
+    let letters = |a: &BrowserApp| red_center(a, 325..590, 68..170);
+    let sun = |a: &BrowserApp| red_center(a, 580..780, 300..435);
     let pointer = |x, y| WindowEvent::MouseMove {
         x,
         y,
         modifiers: Modifiers::default(),
     };
-    d.until(|a| !a.cur_tab().is_loading() && mark(a).is_some());
-    let start = mark(&d.app).unwrap();
+    d.until(|a| !a.cur_tab().is_loading() && mark(a).is_some() && sun(a).is_some());
+    let logo = mark(&d.app);
     let y = d.app.chrome_layout.webpage_viewport.y + 119.;
     d.event(pointer(15., y));
-    d.until(|a| mark(a).is_some_and(|x| x + 3 < start));
+    d.until(|a| sun(a).is_some_and(|x| x < 663));
+    assert_eq!(mark(&d.app), logo);
     d.event(pointer(805., y));
-    d.until(|a| mark(a).is_some_and(|x| x > start + 3));
+    d.until(|a| sun(a).is_some_and(|x| x > 671));
+    assert_eq!(mark(&d.app), logo);
     assert!(letters(&d.app).is_none());
     d.event(pointer(430., y));
     d.until(|a| letters(a).is_some_and(|x| x < 410));
     d.until(|a| letters(a).is_some_and(|x| x > 490));
     d.event(pointer(-1., -1.));
-    d.until(|a| mark(a) == Some(start) && letters(a).is_none());
+    d.until(|a| mark(a) == logo && letters(a).is_none());
 
     d.navigate(&data(
         "<script>document.title='site-'+matchMedia('(prefers-reduced-motion: reduce)').matches</script>",
