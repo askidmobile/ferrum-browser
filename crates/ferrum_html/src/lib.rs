@@ -1503,7 +1503,7 @@ mod tests {
         // its name even where HTML calls the element void; text other than HTML
         // whitespace starts the body of a document, so a `frameset` after it is
         // ignored, and only HTML whitespace is dropped before the first content.
-        // Left out: 1 case(s) that need the adoption agency algorithm (active formatting elements) (not modeled yet).
+        // Left out: 12 case(s) that need the adoption agency algorithm (active formatting elements) (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -1649,7 +1649,7 @@ mod tests {
         // section of their own; after an explicit `</head>` the tags that "in
         // head" takes go back into the head and keep the frameset-ok flag,
         // while `noscript` is dropped.
-        // Left out: 1 document case(s) and as many fragment cases that need foster parenting (not modeled yet).
+        // Left out: 6 case(s) that need foster parenting (not modeled yet): 2 documents and 4 fragments.
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
