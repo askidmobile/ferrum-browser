@@ -2844,22 +2844,7 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
             let Some(nid) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
                 return Ok(JsVal::str(String::new()));
             };
-            let mut s = rt.doc.xml_outer_html(nid);
-            // Chrome 159: XML serialization declares the default namespace
-            // of a root element that has one and no explicit `xmlns`.
-            if let Some(el) = rt.doc.as_element(nid)
-                && let Some(uri) = el.namespace_uri.as_deref()
-                && el.get_attr("xmlns").is_none()
-                && s.starts_with('<')
-                && !s.starts_with("<?")
-                && !s.starts_with("<!")
-            {
-                let name_end = s[1..]
-                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-                    .map_or(s.len(), |i| i + 1);
-                let escaped = ferrum_html::dom::xml_escape_attribute(uri);
-                s.insert_str(name_end, &format!(" xmlns=\"{escaped}\""));
-            }
+            let s = rt.doc.xml_outer_html(nid);
             Ok(JsVal::str(s))
         });
         Ok(JsVal::Object(o))
@@ -11251,6 +11236,104 @@ mod script_idl_tests {
         assert_eq!(actual, "attr ws = \"<x xmlns=\\\"urn:a\\\" a=\\\"p&#9;q&#10;r&#13;s\\\"/>\"\n\"urn:a\\nb\" = \"<x xmlns=\\\"urn:a&#10;b\\\"/>\"\n\"urn:a\\rb\" = \"<x xmlns=\\\"urn:a&#13;b\\\"/>\"");
     }
     // CODEX20-TESTS-END
+
+    // CODEX21-TESTS-START
+    #[test]
+    fn xml_serializer_namespace_declarations_follow_chrome_159() {
+        // Chrome 159 (codex21_159.py): XMLSerializer emits default namespace
+        // declarations on descendants when the namespace changes (including
+        // xmlns="" for the null namespace) and reuses or declares prefixes.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + (e && e.name); } };
+      const H = 'http://www.w3.org/1999/xhtml';
+      const S = 'http://www.w3.org/2000/svg';
+      const M = 'http://www.w3.org/1998/Math/MathML';
+      const mk = (uri, tag) => document.createElementNS(uri, tag);
+      const tree = (root, ...kids) => { for (const k of kids) root.appendChild(k); return root; };
+      const cases = [
+        ['urn-null', tree(mk('urn:root', 'root'), mk(null, 'child'))],
+        ['urn-same', tree(mk('urn:root', 'root'), mk('urn:root', 'child'))],
+        ['urn-other', tree(mk('urn:root', 'root'), mk('urn:other', 'child'))],
+        ['null-root-urn-child', tree(mk(null, 'root'), mk('urn:a', 'child'))],
+        ['null-root-null-child', tree(mk(null, 'root'), mk(null, 'child'))],
+        ['html-html', tree(mk(H, 'div'), mk(H, 'span'))],
+        ['html-svg', tree(mk(H, 'div'), tree(mk(S, 'svg'), mk(S, 'path')))],
+        ['html-math', tree(mk(H, 'div'), tree(mk(M, 'math'), mk(M, 'mi')))],
+        ['svg-html', tree(mk(S, 'svg'), mk(H, 'div'))],
+        ['svg-null', tree(mk(S, 'svg'), mk(null, 'x'))],
+        ['urn-html', tree(mk('urn:a', 'root'), mk(H, 'div'))],
+        ['urn-a-mid-null-leaf-urn', tree(mk('urn:a', 'root'), tree(mk('urn:a', 'mid'), mk(null, 'leaf')))],
+        ['urn-a-null-mid-a-leaf', tree(mk('urn:a', 'root'), tree(mk(null, 'mid'), mk('urn:a', 'leaf')))],
+        ['prefixed-root', mk('urn:a', 'p:x')],
+        ['prefixed-child-same', tree(mk('urn:a', 'p:x'), mk('urn:a', 'p:y'))],
+        ['prefixed-child-other', tree(mk('urn:a', 'p:x'), mk('urn:b', 'q:y'))],
+        ['prefixed-child-null', tree(mk('urn:a', 'p:x'), mk(null, 'z'))],
+        ['prefixed-child-unprefixed-same', tree(mk('urn:a', 'p:x'), mk('urn:a', 'y'))],
+        ['unprefixed-child-prefixed-same', tree(mk('urn:a', 'x'), mk('urn:a', 'p:y'))],
+        ['prefix-same-uri-mixed', tree(mk('urn:a', 'p:x'), mk('urn:a', 'q:y'))],
+        ['html-svg-null', tree(mk(H, 'div'), tree(mk(S, 'svg'), mk(null, 'x')))],
+        ['xml-doc', new DOMParser().parseFromString('<r xmlns="urn:a"><c xmlns=""/><d xmlns="urn:b"><e/></d><f/></r>', 'application/xml')],
+        ['xml-doc-prefix', new DOMParser().parseFromString('<p:r xmlns:p="urn:a"><p:c/><x xmlns="urn:z"/></p:r>', 'application/xml')],
+      ];
+      for (const [name, node] of cases) {
+        out.push(name + ' = ' + ser(node));
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "urn-null = <root xmlns=\"urn:root\"><child xmlns=\"\"/></root>\nurn-same = <root xmlns=\"urn:root\"><child/></root>\nurn-other = <root xmlns=\"urn:root\"><child xmlns=\"urn:other\"/></root>\nnull-root-urn-child = <root><child xmlns=\"urn:a\"/></root>\nnull-root-null-child = <root><child/></root>\nhtml-html = <div xmlns=\"http://www.w3.org/1999/xhtml\"><span></span></div>\nhtml-svg = <div xmlns=\"http://www.w3.org/1999/xhtml\"><svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg></div>\nhtml-math = <div xmlns=\"http://www.w3.org/1999/xhtml\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi/></math></div>\nsvg-html = <svg xmlns=\"http://www.w3.org/2000/svg\"><div xmlns=\"http://www.w3.org/1999/xhtml\"></div></svg>\nsvg-null = <svg xmlns=\"http://www.w3.org/2000/svg\"><x xmlns=\"\"/></svg>\nurn-html = <root xmlns=\"urn:a\"><div xmlns=\"http://www.w3.org/1999/xhtml\"></div></root>\nurn-a-mid-null-leaf-urn = <root xmlns=\"urn:a\"><mid><leaf xmlns=\"\"/></mid></root>\nurn-a-null-mid-a-leaf = <root xmlns=\"urn:a\"><mid xmlns=\"\"><leaf xmlns=\"urn:a\"/></mid></root>\nprefixed-root = <p:x xmlns:p=\"urn:a\"/>\nprefixed-child-same = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\nprefixed-child-other = <p:x xmlns:p=\"urn:a\"><q:y xmlns:q=\"urn:b\"/></p:x>\nprefixed-child-null = <p:x xmlns:p=\"urn:a\"><z/></p:x>\nprefixed-child-unprefixed-same = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\nunprefixed-child-prefixed-same = <x xmlns=\"urn:a\"><y/></x>\nprefix-same-uri-mixed = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\nhtml-svg-null = <div xmlns=\"http://www.w3.org/1999/xhtml\"><svg xmlns=\"http://www.w3.org/2000/svg\"><x xmlns=\"\"/></svg></div>\nxml-doc = <r xmlns=\"urn:a\"><c xmlns=\"\"/><d xmlns=\"urn:b\"><e/></d><f/></r>\nxml-doc-prefix = <p:r xmlns:p=\"urn:a\"><p:c/><x xmlns=\"urn:z\"/></p:r>");
+    }
+
+    #[test]
+    fn xml_serializer_namespace_prefixes_follow_chrome_159() {
+        // Chrome 159 (codex21b_159.py): prefix rebinding, generated nsN
+        // prefixes next to literal xmlns:* attributes, and explicit XMLNS
+        // declarations that suppress a duplicate declaration.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + (e && e.name); } };
+      const H = 'http://www.w3.org/1999/xhtml';
+      const mk = (uri, tag) => document.createElementNS(uri, tag);
+      const add = (p, ...kids) => { for (const k of kids) p.appendChild(k); return p; };
+      const cases = [
+        ['prefix-rebind', add(mk('urn:a', 'p:x'), add(mk('urn:b', 'p:y'), mk('urn:a', 'p:z')))],
+        ['prefix-rebind-unprefixed-leaf', add(mk('urn:a', 'p:x'), add(mk('urn:b', 'p:y'), mk('urn:a', 'z')))],
+        ['prefix-root-custom-child', add(mk('urn:a', 'p:x'), mk('urn:a', 'y'))],
+        ['custom-root-prefixed-child', add(mk('urn:a', 'root'), mk('urn:a', 'p:y'))],
+        ['null-root-prefixed-child', add(mk(null, 'root'), mk('urn:a', 'p:x'))],
+        ['null-root-prefixed-child-null', add(mk(null, 'root'), mk('urn:a', 'p:x'))],
+        ['prefix-attrs', (() => { const e = mk('urn:a', 'p:x'); e.setAttribute('b', '2'); e.setAttribute('a', '1'); return e; })()],
+        ['prefix-child-attrs', add(mk('urn:a', 'p:x'), (() => { const c = mk('urn:b', 'q:y'); c.setAttribute('a', '1'); return c; })())],
+        ['default-child-attrs', add(mk('urn:a', 'root'), (() => { const c = mk('urn:b', 'child'); c.setAttribute('a', '1'); return c; })())],
+        ['null-child-attrs', add(mk('urn:a', 'root'), (() => { const c = mk(null, 'child'); c.setAttribute('a', '1'); return c; })())],
+        ['explicit-prefix-attr', (() => { const e = mk('urn:a', 'p:x'); e.setAttribute('xmlns:p', 'urn:a'); return e; })()],
+        ['explicit-default-attr-child', add(mk('urn:a', 'root'), (() => { const c = mk('urn:a', 'mid'); c.setAttribute('xmlns', 'urn:a'); return add(c, mk('urn:a', 'leaf')); })())],
+        ['explicit-xmlns-prefix-child', add(mk('urn:a', 'p:x'), (() => { const c = mk('urn:b', 'q:y'); c.setAttribute('xmlns:q', 'urn:b'); return add(c, mk('urn:b', 'q:z')); })())],
+        ['html-root-null-child', add(document.createElement('div'), mk(null, 'x'))],
+        ['html-root-prefix-child', add(document.createElement('div'), mk('urn:a', 'p:x'))],
+        ['same-uri-two-prefixes', add(mk('urn:a', 'p:x'), mk('urn:a', 'q:y'))],
+        ['same-uri-two-prefixes-rebind', add(mk('urn:a', 'p:x'), add(mk('urn:b', 'q:y'), mk('urn:a', 'q:z')))],
+        ['empty-uri-element', mk('', 'x')],
+        ['empty-uri-child', add(mk('urn:a', 'root'), mk('', 'x'))],
+      ];
+      for (const [name, node] of cases) out.push(name + ' = ' + ser(node));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "prefix-rebind = <p:x xmlns:p=\"urn:a\"><p:y xmlns:p=\"urn:b\"><p:z xmlns:p=\"urn:a\"/></p:y></p:x>\nprefix-rebind-unprefixed-leaf = <p:x xmlns:p=\"urn:a\"><p:y xmlns:p=\"urn:b\"><z xmlns=\"urn:a\"/></p:y></p:x>\nprefix-root-custom-child = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\ncustom-root-prefixed-child = <root xmlns=\"urn:a\"><y/></root>\nnull-root-prefixed-child = <root><p:x xmlns:p=\"urn:a\"/></root>\nnull-root-prefixed-child-null = <root><p:x xmlns:p=\"urn:a\"/></root>\nprefix-attrs = <p:x xmlns:p=\"urn:a\" b=\"2\" a=\"1\"/>\nprefix-child-attrs = <p:x xmlns:p=\"urn:a\"><q:y xmlns:q=\"urn:b\" a=\"1\"/></p:x>\ndefault-child-attrs = <root xmlns=\"urn:a\"><child xmlns=\"urn:b\" a=\"1\"/></root>\nnull-child-attrs = <root xmlns=\"urn:a\"><child xmlns=\"\" a=\"1\"/></root>\nexplicit-prefix-attr = <ns1:x xmlns:ns1=\"urn:a\" xmlns:p=\"urn:a\"/>\nexplicit-default-attr-child = <root xmlns=\"urn:a\"><mid xmlns=\"urn:a\"><leaf/></mid></root>\nexplicit-xmlns-prefix-child = <p:x xmlns:p=\"urn:a\"><ns1:y xmlns:ns1=\"urn:b\" xmlns:q=\"urn:b\"><ns1:z/></ns1:y></p:x>\nhtml-root-null-child = <div xmlns=\"http://www.w3.org/1999/xhtml\"><x xmlns=\"\"/></div>\nhtml-root-prefix-child = <div xmlns=\"http://www.w3.org/1999/xhtml\"><p:x xmlns:p=\"urn:a\"/></div>\nsame-uri-two-prefixes = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\nsame-uri-two-prefixes-rebind = <p:x xmlns:p=\"urn:a\"><q:y xmlns:q=\"urn:b\"><p:z/></q:y></p:x>\nempty-uri-element = <x/>\nempty-uri-child = <root xmlns=\"urn:a\"><x xmlns=\"\"/></root>");
+    }
+    // CODEX21-TESTS-END
 
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {

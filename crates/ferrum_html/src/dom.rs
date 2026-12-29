@@ -3104,7 +3104,12 @@ impl Document {
             return self.text_content(node);
         }
         let mut out = String::new();
-        self.serialize_children(node,&mut out,0,serializable,roots,xml);
+        if xml {
+            let mut scope = XmlNsScope::default();
+            self.serialize_xml_children(node, &mut out, 0, &mut scope);
+        } else {
+            self.serialize_children(node,&mut out,0,serializable,roots,false);
+        }
         out
     }
 
@@ -3122,7 +3127,8 @@ impl Document {
     /// (Chrome 159).
     pub fn xml_outer_html(&self, node: NodeId) -> String {
         let mut out = String::new();
-        self.serialize_node_depth(node, &mut out, 0, false, &[], true);
+        let mut scope = XmlNsScope::default();
+        self.serialize_xml_node(node, &mut out, 0, &mut scope);
         out
     }
 
@@ -3510,6 +3516,11 @@ impl Document {
         if depth > 512 {
             return;
         }
+        if xml {
+            let mut scope = XmlNsScope::default();
+            self.serialize_xml_children(node, out, depth, &mut scope);
+            return;
+        }
         if !xml
             && (serializable || !roots.is_empty())
             && let Some(root) = self.shadow_root(node)
@@ -3551,6 +3562,11 @@ impl Document {
         xml: bool,
     ) {
         if depth > 512 {
+            return;
+        }
+        if xml {
+            let mut scope = XmlNsScope::default();
+            self.serialize_xml_node(node, out, depth, &mut scope);
             return;
         }
         let Some(n) = self.nodes.get(node.0) else {
@@ -3647,6 +3663,219 @@ impl Document {
                 out.push('>');
             }
         }
+    }
+
+    fn serialize_xml_children(
+        &self,
+        node: NodeId,
+        out: &mut String,
+        depth: usize,
+        scope: &mut XmlNsScope,
+    ) {
+        if depth > 512 {
+            return;
+        }
+        for child in self.children(self.content_target(node)) {
+            self.serialize_xml_node(child, out, depth + 1, scope);
+        }
+    }
+
+    fn serialize_xml_node(
+        &self,
+        node: NodeId,
+        out: &mut String,
+        depth: usize,
+        scope: &mut XmlNsScope,
+    ) {
+        if depth > 512 {
+            return;
+        }
+        let Some(n) = self.nodes.get(node.0) else {
+            return;
+        };
+        match &n.kind {
+            NodeKind::Document | NodeKind::DocumentFragment => {
+                self.serialize_xml_children(node, out, depth, scope);
+            }
+            NodeKind::Doctype(dt) => {
+                out.push_str("<!DOCTYPE ");
+                out.push_str(&dt.name);
+                out.push('>');
+            }
+            NodeKind::Comment(c) => {
+                if let Some(target) = self.pi_target(node) {
+                    out.push_str("<?");
+                    out.push_str(target);
+                    out.push(' ');
+                    out.push_str(c);
+                    out.push_str("?>");
+                } else {
+                    out.push_str("<!--");
+                    out.push_str(c);
+                    out.push_str("-->");
+                }
+            }
+            NodeKind::Text(t) => {
+                if self.is_cdata(node) {
+                    out.push_str("<![CDATA[");
+                    out.push_str(t);
+                    out.push_str("]]>");
+                } else {
+                    escape_text_xml(t, out);
+                }
+            }
+            NodeKind::Element(el) => {
+                let mut child_scope = scope.clone();
+                let mut explicit_default: Option<Option<String>> = None;
+                let mut explicit_prefixes: Vec<String> = Vec::new();
+                let mut literal_prefixes: Vec<String> = Vec::new();
+                for (index, (k, v)) in el.attributes.iter().enumerate() {
+                    let is_xmlns_attr = el
+                        .attr_ns
+                        .get(index)
+                        .and_then(|ns| ns.as_deref())
+                        == Some(XMLNS_NAMESPACE_URI);
+                    if k == "xmlns" {
+                        if is_xmlns_attr {
+                            explicit_default = Some(if v.is_empty() { None } else { Some(v.clone()) });
+                        } else {
+                            literal_prefixes.push(String::from("xmlns"));
+                        }
+                    } else if let Some(prefix) = k.strip_prefix("xmlns:") {
+                        if is_xmlns_attr {
+                            explicit_prefixes.push(prefix.to_owned());
+                            child_scope.bind(prefix, v);
+                        } else {
+                            literal_prefixes.push(prefix.to_owned());
+                        }
+                    }
+                }
+                let ns_uri = el.namespace_uri.as_deref().filter(|uri| !uri.is_empty());
+                let (own_prefix, local_name) = if el.has_prefix {
+                    el.qualified_name
+                        .split_once(':')
+                        .map(|(prefix, local)| (Some(prefix), local))
+                        .unwrap_or((None, el.local_name()))
+                } else {
+                    (None, el.local_name())
+                };
+                let effective_default = if explicit_default.is_some() {
+                    explicit_default.clone().unwrap_or(None)
+                } else {
+                    child_scope.default.clone()
+                };
+                let mut declarations: Vec<String> = Vec::new();
+                let name = match ns_uri {
+                    None => {
+                        if explicit_default.is_none() && child_scope.default.is_some() {
+                            declarations.push(String::from("xmlns=\"\""));
+                            child_scope.default = None;
+                        }
+                        local_name.to_owned()
+                    }
+                    Some(uri) => {
+                        if effective_default.as_deref() == Some(uri) {
+                            local_name.to_owned()
+                        } else if let Some(prefix) =
+                            child_scope.prefix_for(uri).map(str::to_owned)
+                        {
+                            format!("{prefix}:{local_name}")
+                        } else if let Some(prefix) = own_prefix {
+                            let emitted = if literal_prefixes.iter().any(|seen| seen == prefix) {
+                                let mut candidate = String::new();
+                                for number in 1usize.. {
+                                    let name = format!("ns{number}");
+                                    if !literal_prefixes.iter().any(|seen| seen == &name)
+                                        && child_scope
+                                            .prefixes
+                                            .iter()
+                                            .all(|(bound, _)| bound != &name)
+                                    {
+                                        candidate = name;
+                                        break;
+                                    }
+                                }
+                                candidate
+                            } else {
+                                prefix.to_owned()
+                            };
+                            if !explicit_prefixes.iter().any(|seen| seen == &emitted) {
+                                declarations.push(format!(
+                                    "xmlns:{emitted}=\"{}\"",
+                                    xml_escape_attribute(uri)
+                                ));
+                            }
+                            child_scope.bind(&emitted, uri);
+                            format!("{emitted}:{local_name}")
+                        } else {
+                            if explicit_default.is_none() {
+                                declarations.push(format!(
+                                    "xmlns=\"{}\"",
+                                    xml_escape_attribute(uri)
+                                ));
+                            }
+                            child_scope.default = Some(uri.to_owned());
+                            local_name.to_owned()
+                        }
+                    }
+                };
+                if let Some(default) = explicit_default {
+                    child_scope.default = default;
+                }
+                out.push('<');
+                out.push_str(&name);
+                for declaration in &declarations {
+                    out.push(' ');
+                    out.push_str(declaration);
+                }
+                for (k, v) in &el.attributes {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    escape_attribute_xml(v, out);
+                    out.push('"');
+                }
+                let has_children = self
+                    .nodes
+                    .get(self.content_target(node).0)
+                    .is_some_and(|target| target.first_child.is_some());
+                if el.namespace_uri.as_deref() == Some(HTML_NAMESPACE_URI) {
+                    if !has_children && is_void_element(&el.tag_name) {
+                        out.push_str(" />");
+                        return;
+                    }
+                } else if !has_children {
+                    out.push_str("/>");
+                    return;
+                }
+                out.push('>');
+                self.serialize_xml_children(node, out, depth, &mut child_scope);
+                out.push_str("</");
+                out.push_str(&name);
+                out.push('>');
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct XmlNsScope {
+    default: Option<String>,
+    prefixes: Vec<(String, String)>,
+}
+
+impl XmlNsScope {
+    fn prefix_for(&self, uri: &str) -> Option<&str> {
+        self.prefixes
+            .iter()
+            .rev()
+            .find(|(_, bound)| bound == uri)
+            .map(|(prefix, _)| prefix.as_str())
+    }
+
+    fn bind(&mut self, prefix: &str, uri: &str) {
+        self.prefixes.retain(|(bound, _)| bound != prefix);
+        self.prefixes.push((prefix.to_owned(), uri.to_owned()));
     }
 }
 

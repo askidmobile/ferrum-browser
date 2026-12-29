@@ -8447,6 +8447,68 @@ mod tests {
     }
 
     // CODEX20-TESTS-END
+    // CODEX21-TESTS-START
+    #[test]
+    fn codex21_noscript_after_head_tokenizer_state_follows_chrome_159() {
+        // Chrome 159 (codex21_159.py, codex21c_159.py): an after-head
+        // `noscript` opens the implicit body in the tokenizer as it does in
+        // the builder, so a following body `template` clears frameset-ok.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        document!("<head></head><noscript></noscript><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><template></template><frameset><frame></frameset>", "<html><head></head><body><noscript></noscript><template></template></body></html>");
+        document!("<head></head><noscript>x</noscript><frameset><frame></frameset>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("<head></head><noscript></noscript><frameset><frame></frameset>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("<head></head><noscript></noscript><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><frameset></frameset></html>");
+        document!("<head></head><noscript></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><frameset><frame></frameset><textarea>a<b>c</textarea>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("<head></head><noscript><template></template></noscript><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><frameset></frameset></html>");
+        document!("<head></head><noscript></noscript><p>x</p><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><p>x</p><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript><title>t</title></noscript><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript><title>t</title></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head><noscript></noscript></head><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head><noscript></noscript><template></template></head><frameset></frameset></html>");
+        document!("<noscript></noscript><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head><noscript></noscript><template></template></head><frameset></frameset></html>");
+        document!("<head></head> <noscript></noscript><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head> <body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><meta><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><meta><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><link><frameset><frame></frameset>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("<head></head><noscript></noscript><script>/*s*/</script><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><script>/*s*/</script><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><style>a</style><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><style>a</style><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><base href=x><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><base href=\"x\"><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><noscript>x</noscript><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><noscript>x</noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript>a<b>c</b></noscript><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript>a<b>c</b></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><template></template><frameset><noframes>x</noframes><frame></frameset>", "<html><head></head><body><noscript></noscript><template></template><noframes>x</noframes></body></html>");
+        document!("<head></head><noscript></noscript></head><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><frameset><frame></frameset></html>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("<head></head><noscript></noscript><html><template></template><frameset><textarea>a<b>c</textarea></frameset>", "<html><head></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("</head><noscript></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("</head><noscript></noscript><frameset><frame></frameset>", "<html><head></head><frameset><frame></frameset></html>");
+        document!("<noscript></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><noscript></noscript><template></template></head><frameset></frameset></html>");
+        document!("<noscript></noscript><frameset><frame></frameset>", "<html><head><noscript></noscript></head><frameset><frame></frameset></html>");
+        document!("<head><noscript></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><noscript></noscript><template></template></head><frameset></frameset></html>");
+        document!("<head><noscript></noscript></head><noscript></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head><noscript></noscript></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript></head><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><svg></svg><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><svg></svg><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><script>var a=\"<\">&lt;</script><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><script>var a=\"<\">&lt;</script><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><template></template><frameset><textarea>a<b>c</textarea></frameset><template></template>", "<html><head></head><body><noscript></noscript><template></template><textarea>a&lt;b&gt;c</textarea><template></template></body></html>");
+        document!("<head></head><noscript>a<b>c</b></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript>a<b>c</b></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript><template></template></noscript><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript><template></template></noscript><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><div></div><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><div></div><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><br><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><br><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><input type=hidden><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><input type=\"hidden\"><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head><noscript></noscript><input><template></template><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><noscript></noscript><input><template></template><textarea>a&lt;b&gt;c</textarea></body></html>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX21-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

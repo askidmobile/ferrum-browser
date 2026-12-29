@@ -127,6 +127,7 @@ fn open_start_tag<'a>(
     next_form_id: &mut u32,
     template_modes: &mut Vec<bool>,
     template_tables: &mut Vec<bool>,
+    head_closed: bool,
 ) {
     // "After frameset": a document whose frameset is closed takes no start
     // tag but `noframes` (`html` only merges its attributes).
@@ -160,9 +161,12 @@ fn open_start_tag<'a>(
         let template_open = has_open_template(stack);
         // The body of a document opens at the first start tag that "in head"
         // does not handle outside a template, and at a `body` tag. A `noscript`
-        // of the head is raw text and stays a head tag.
+        // of the head is raw text and stays a head tag; after `</head>` it
+        // starts the body (Chrome 159).
+        let head_noscript = name == "noscript" && !head_closed;
         if document
-            && !matches!(name, "html" | "head" | "noscript" | "frameset")
+            && !matches!(name, "html" | "head" | "frameset")
+            && !head_noscript
             && !crate::parser::IN_HEAD_START_TAGS.contains(&name)
             && !template_open
         {
@@ -382,6 +386,7 @@ fn close_end_tag(
     frameset_ok: &mut bool,
     body_open: &mut bool,
     after_frameset: &mut bool,
+    head_closed: &mut bool,
 ) {
     // "In frameset" ignores every end tag but `</frameset>` and `</noframes>`;
     // "after frameset" every one but `</noframes>`.
@@ -400,6 +405,18 @@ fn close_end_tag(
         })
     {
         return;
+    }
+    // After `</head>` a `noscript` starts the body, unlike one in the head
+    // (Chrome 159). Foreign and template end tags do not close the head.
+    if name == "head"
+        && document
+        && !has_open_template(stack)
+        && !stack.last().is_some_and(|top| {
+            top.ns != Namespace::Html
+                && !matches!(top.integration, IntegrationPoint::Html | IntegrationPoint::MathText)
+        })
+    {
+        *head_closed = true;
     }
     // "In foreign content": `</br>` and `</p>` pop every foreign element up to
     // an integration point or HTML content and are reprocessed there (Chrome 159).
@@ -571,6 +588,8 @@ pub(crate) fn tokenize_with_context<'a>(
     // Whether the body of a document has opened: before it a `frameset` is
     // always taken, whatever the flag says (Chrome 159).
     let mut body_open = false;
+    // Whether `</head>` has been seen: an after-head `noscript` opens the body.
+    let mut head_closed = false;
     let mut after_frameset = false;
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -658,6 +677,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 &mut frameset_ok,
                 &mut body_open,
                 &mut after_frameset,
+                &mut head_closed,
             );
             tokens.push(HtmlToken::EndTag(raw_tag.clone()));
             raw_text_end_tag = None;
@@ -891,6 +911,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 &mut frameset_ok,
                 &mut body_open,
                 &mut after_frameset,
+                &mut head_closed,
             );
             tokens.push(HtmlToken::EndTag(tag));
             continue;
@@ -961,6 +982,7 @@ pub(crate) fn tokenize_with_context<'a>(
                 &mut next_form_id,
                 &mut template_modes,
                 &mut template_tables,
+                head_closed,
             );
             if enters_raw {
                 raw_text_end_tag = Some((tokens.len(), name.clone()));
