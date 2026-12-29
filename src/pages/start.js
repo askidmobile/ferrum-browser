@@ -12,7 +12,9 @@
   let x = 0, y = 0, targetX = 0, targetY = 0;
   let frame = 0, last = 0;
   let ctx, shineFrame = 0, shineStart = 0;
-  let sun, mountains, foothills;
+  let orb, mountains, foothills;
+  let clockTimer = 0;
+  let skyScale = 0, peak = 0, highArc = false;
   let travelX = 0, travelY = 0;
 
   // Shared ridge lines in the 1672 x 941 day/night artwork, in source pixels.
@@ -61,22 +63,69 @@
     return canvas;
   }
 
+  // The moon is painted once per moonrise. Its colours follow the UI palette,
+  // but the choice of sun or moon always follows the computer's local clock.
+  function paintMoon(c) {
+    const surface = c.createRadialGradient(117, 113, 0, 117, 113, 113);
+    surface.addColorStop(0, dark ? '#fffef4' : '#f4f8ff');
+    surface.addColorStop(0.65, dark ? '#dfe7f5' : '#becfe2');
+    surface.addColorStop(1, dark ? '#7789ab' : '#627c9e');
+    c.fillStyle = surface;
+    c.fillRect(64, 64, 160, 160);
+    for (const [cx, cy, radius] of [
+      [97, 108, 12], [117, 136, 6], [86, 159, 7], [149, 84, 5],
+      [178, 112, 10], [158, 141, 4], [173, 180, 15], [195, 161, 4],
+      [133, 195, 8], [115, 178, 3], [158, 191, 3], [102, 124, 3]
+    ]) {
+      const shade = c.createLinearGradient(cx, cy - radius, cx, cy + radius);
+      shade.addColorStop(0, 'rgba(65,92,134,0.24)');
+      shade.addColorStop(0.82, 'rgba(81,108,150,0.08)');
+      shade.addColorStop(1, 'rgba(255,255,255,0.28)');
+      c.fillStyle = shade;
+      c.beginPath();
+      c.arc(cx, cy, radius, 0, 2 * Math.PI);
+      c.fill();
+    }
+    // Borrow a little rock grain from the landscape, inside the disc's clip.
+    c.globalAlpha = 0.13;
+    c.drawImage(source, 90, 580, 128, 128, 64, 64, 160, 160);
+  }
+
+  function paintOrb(night) {
+    const name = night ? 'orb moon' : 'orb sun';
+    if (orb.className === name) return;
+    const c = orb.getContext('2d');
+    c.clearRect(0, 0, 288, 288);
+    const glow = c.createRadialGradient(144, 144, 80, 144, 144, 144);
+    const colour = night ? '151,187,238' : '222,52,49';
+    glow.addColorStop(0, 'rgba(' + colour + ',0.14)');
+    glow.addColorStop(1, 'rgba(' + colour + ',0)');
+    c.fillStyle = glow;
+    c.fillRect(0, 0, 288, 288);
+    c.save();
+    c.beginPath();
+    c.arc(144, 144, 80, 0, 2 * Math.PI);
+    c.clip();
+    if (night) {
+      paintMoon(c);
+    } else {
+      // Reuse the unobscured texture of the original red sun.
+      c.drawImage(source, 1283, 621, 100, 66, 64, 64, 160, 160);
+    }
+    c.restore();
+    orb.className = name;
+  }
+
   // Rasterize the masks once. Pointer motion only translates the resulting layers.
   function splitLandscape() {
-    const circle = layer('sun', 160, 160);
-    const disc = circle.getContext('2d');
-    if (!disc) return;
-    disc.beginPath();
-    disc.arc(80, 80, 80, 0, 2 * Math.PI);
-    disc.clip();
-    // Sample only unobscured red texture so the whole disc can rise above the peaks.
-    disc.drawImage(source, 1283, 621, 100, 66, 0, 0, 160, 160);
+    const circle = layer('orb', 288, 288);
+    if (!circle.getContext('2d')) return;
 
     mountains = ridge('mountains', skyline, 520);
     foothills = ridge('foothills', slope, 760);
     if (!mountains || !foothills) return;
-    sun = circle;
-    scene.appendChild(sun);
+    orb = circle;
+    scene.appendChild(orb);
     scene.appendChild(mountains);
     scene.appendChild(foothills);
   }
@@ -88,26 +137,62 @@
     layer.style.height = height + 'px';
   }
 
+  function updateSky() {
+    clearTimeout(clockTimer);
+    clockTimer = 0;
+    if (!orb || document.hidden) return;
+    const now = new Date();
+    // Two twelve-hour arcs starting at 06:00 and 18:00. The night arc
+    // continues smoothly across midnight, without using location data.
+    const sinceDawn = ((now.getHours() + 24 - 6) % 24) * 60 + now.getMinutes();
+    const halfDay = 12 * 60;
+    const phase = (sinceDawn % halfDay) / halfDay;
+    paintOrb(sinceDawn >= halfDay);
+
+    const angle = Math.PI * phase;
+    const elevation = Math.sin(angle);
+    const cx = window.innerWidth * (0.5 - (highArc ? 0.412 : 0.315) * Math.cos(angle));
+    const horizon = (highArc ? 334 : 218 - 50 * phase) * skyScale;
+    const cy = horizon + (peak - horizon) * elevation;
+    const radius = (80 - (highArc ? 34 : 28) * elevation) * skyScale;
+    const half = radius * orb.width / 160;
+    place(orb, cx - half, cy - half, 2 * half, 2 * half);
+
+    // Re-read the wall clock at the next minute boundary to avoid accumulated drift.
+    clockTimer = setTimeout(updateSky, 60000 - now.getSeconds() * 1000 - now.getMilliseconds());
+  }
+
   function layoutScene() {
-    if (!motionEnabled() || source.naturalWidth !== artWidth || source.naturalHeight !== artHeight) {
-      scene.classList.remove('moving');
+    if (source.naturalWidth !== artWidth || source.naturalHeight !== artHeight) {
+      scene.classList.remove('layered');
       return;
     }
-    if (!sun) splitLandscape();
-    if (!sun) return;
+    if (!orb) splitLandscape();
+    if (!orb) return;
     // Keep 52 pixels per side and 24 below the viewport for the nearest plane.
-    const sx = window.innerWidth / (artWidth - 104);
-    const sy = Math.min(sx, window.innerHeight / 840);
+    const w = window.innerWidth, h = window.innerHeight;
+    const sx = w / (artWidth - 104);
+    const sy = Math.min(sx, h / 840);
     travelX = Math.min(62, 46 * sx);
     travelY = Math.min(26, 20 * sy);
     // Extend the mountain plate behind the front slope to hide the original
     // foreground outline even when the layers move apart.
     place(mountains, -52 * sx, -60 * sy, artWidth * sx, 460 * sy);
     place(foothills, -52 * sx, -24 * sy, artWidth * sx, foothills.height * sy);
-    const radius = 80 * sy;
-    place(sun, (1334 - 52) * sx - radius, 228 * sy - radius,
-          2 * radius, 2 * radius);
-    scene.classList.add('moving');
+    // Only trace the high arc when there is room around the search bar, logo
+    // and localised navigation. In a compact window stay above the valley.
+    skyScale = sy;
+    highArc = w >= 1260 && h >= 690 && w >= h * 1.5 &&
+              w / 2 >= document.querySelector('nav').offsetWidth + 286;
+    if (highArc) {
+      peak = 0.9 * h;
+    } else {
+      // Allow for the radius at transit (52), vertical parallax (10) and a 12px gap.
+      const bottom = document.querySelector('.shortcuts').getBoundingClientRect().bottom + window.scrollY;
+      peak = Math.max(230 * sy, Math.min(330 * sy, h - bottom - 12 - 62 * sy));
+    }
+    updateSky();
+    scene.classList.add('layered');
   }
 
   // Mask the light with the original wordmark. The first quarter is the F icon.
@@ -169,7 +254,7 @@
       last = now;
       frame = requestAnimationFrame(animate);
     }
-    translate(sun, Math.round(x * 0.45), Math.round(y * 0.5));
+    translate(orb, Math.round(x * 0.45), Math.round(y * 0.5));
     translate(mountains, Math.round(-x * 0.5), Math.round(-y * 0.5));
     translate(foothills, Math.round(-x), Math.round(-y));
   }
@@ -192,8 +277,8 @@
     x = targetX = 0;
     y = targetY = 0;
     layoutScene();
-    if (sun) {
-      translate(sun, 0, 0);
+    if (orb) {
+      translate(orb, 0, 0);
       translate(mountains, 0, 0);
       translate(foothills, 0, 0);
     }
@@ -206,12 +291,13 @@
 
   source.addEventListener('load', layoutScene);
   window.addEventListener('pointermove', event => {
-    if (!motionEnabled() || !sun || event.pointerType === 'touch') return;
+    if (!motionEnabled() || !orb || event.pointerType === 'touch') return;
     move(offset(event.clientX, window.innerWidth) * travelX,
          offset(event.clientY, window.innerHeight) * travelY);
   });
   document.documentElement.addEventListener('pointerleave', center);
   window.addEventListener('blur', center);
+  window.addEventListener('focus', updateSky);
   window.addEventListener('resize', reset);
   document.addEventListener('visibilitychange', reset);
   reduced.addEventListener('change', reset);

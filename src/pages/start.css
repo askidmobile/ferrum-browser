@@ -28,9 +28,9 @@ body {position:relative;min-height:100vh;color:var(--text);background:var(--sky)
 }
 .background {display:block;width:100%;height:100%;object-fit:cover;object-position:center bottom}
 /* The top half of the original photograph is uninterrupted sky. */
-.scene.moving .background {height:200%;object-position:center top}
+.scene.layered .background {height:200%;object-position:center top}
 .scene canvas {position:absolute;display:none}
-.scene.moving canvas {display:block}
+.scene.layered canvas {display:block}
 nav {position:absolute;z-index:2;right:24px;top:22px;display:flex;align-items:center;gap:2px}
 [dir="rtl"] nav {left:24px;right:auto}
 a {text-decoration:none;color:var(--text)}

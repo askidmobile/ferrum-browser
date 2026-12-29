@@ -71,7 +71,7 @@ fn home_motion_in_auto_reaches_the_desktop_renderer() {
     );
     d.navigate("about:home");
 
-    // The F stripe, the highlight and the sun occupy disjoint regions.
+    // The F stripe and the highlight occupy disjoint regions.
     fn red_center(
         app: &BrowserApp,
         columns: std::ops::Range<usize>,
@@ -94,20 +94,28 @@ fn home_motion_in_auto_reaches_the_desktop_renderer() {
     }
     let mark = |a: &BrowserApp| red_center(a, 225..325, 68..170);
     let letters = |a: &BrowserApp| red_center(a, 325..590, 68..170);
-    let sun = |a: &BrowserApp| red_center(a, 580..780, 300..435);
+    // Track the snowy summit on the left. Unlike the sun or moon, this
+    // landmark is always present, regardless of the local time of day.
+    let summit = |a: &BrowserApp| {
+        let top = a.chrome_layout.webpage_viewport.y as usize;
+        (260..360).find_map(|y| {
+            let row = (top + y) * a.painter.width as usize;
+            (12..96).find(|&x| (a.painter.pixels[row + x] & 255) > 85)
+        })
+    };
     let pointer = |x, y| WindowEvent::MouseMove {
         x,
         y,
         modifiers: Modifiers::default(),
     };
-    d.until(|a| !a.cur_tab().is_loading() && mark(a).is_some() && sun(a).is_some());
+    d.until(|a| !a.cur_tab().is_loading() && mark(a).is_some() && summit(a).is_some());
     let logo = mark(&d.app);
     let y = d.app.chrome_layout.webpage_viewport.y + 119.;
     d.event(pointer(15., y));
-    d.until(|a| sun(a).is_some_and(|x| x < 663));
+    d.until(|a| summit(a).is_some_and(|x| x > 61));
     assert_eq!(mark(&d.app), logo);
     d.event(pointer(805., y));
-    d.until(|a| sun(a).is_some_and(|x| x > 671));
+    d.until(|a| summit(a).is_some_and(|x| x < 52));
     assert_eq!(mark(&d.app), logo);
     assert!(letters(&d.app).is_none());
     d.event(pointer(430., y));
