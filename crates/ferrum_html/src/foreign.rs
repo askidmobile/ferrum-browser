@@ -38,8 +38,9 @@ pub(crate) enum StartTagRule {
 }
 
 /// WHATWG HTML §13.2.6.5 "is an HTML integration point" and "is a MathML
-/// text integration point". Tag and attribute names are ASCII
-/// case-insensitive.
+/// text integration point". Local names are case-sensitive (an SVG element
+/// created as `FOREIGNOBJECT` is not an integration point); the `encoding`
+/// value is ASCII case-insensitive (Chrome 159).
 pub(crate) fn integration_point(
     ns: Namespace,
     tag: &str,
@@ -47,24 +48,16 @@ pub(crate) fn integration_point(
 ) -> IntegrationPoint {
     match ns {
         Namespace::Svg => {
-            if tag.eq_ignore_ascii_case("foreignObject")
-                || tag.eq_ignore_ascii_case("desc")
-                || tag.eq_ignore_ascii_case("title")
-            {
+            if tag == "foreignObject" || tag == "desc" || tag == "title" {
                 IntegrationPoint::Html
             } else {
                 IntegrationPoint::None
             }
         }
         Namespace::MathMl => {
-            if tag.eq_ignore_ascii_case("mi")
-                || tag.eq_ignore_ascii_case("mo")
-                || tag.eq_ignore_ascii_case("mn")
-                || tag.eq_ignore_ascii_case("ms")
-                || tag.eq_ignore_ascii_case("mtext")
-            {
+            if tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms" || tag == "mtext" {
                 IntegrationPoint::MathText
-            } else if tag.eq_ignore_ascii_case("annotation-xml") {
+            } else if tag == "annotation-xml" {
                 let encoding = attrs.iter().find(|(key, _)| key.eq_ignore_ascii_case("encoding"));
                 if encoding.is_some_and(|(_, value)| {
                     value.eq_ignore_ascii_case("text/html")
@@ -83,7 +76,7 @@ pub(crate) fn integration_point(
 }
 
 pub(crate) fn element_integration(el: &ElementData) -> IntegrationPoint {
-    integration_point(el.namespace, &el.tag_name, &el.attributes)
+    integration_point(el.namespace, el.local_name(), &el.attributes)
 }
 
 /// HTML start tags that leave foreign content ("in foreign content" rules).

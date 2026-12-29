@@ -259,8 +259,16 @@ fn open_start_tag<'a>(
     };
     if rule == StartTagRule::Html {
         // Below index 1 sits the sentinel: the context of a fragment, nothing
-        // that decides for a document.
-        let table = table_context(1, stack.len(), entry, Some(context_tag));
+        // that decides for a document. A template context stops being one
+        // once its mode turns into "in body" (Chrome 159).
+        let fallback_context = if context_tag == "template"
+            && template_tables.first() == Some(&false)
+        {
+            ""
+        } else {
+            context_tag
+        };
+        let table = table_context(1, stack.len(), entry, Some(fallback_context));
         // Mirror the tree builders: Chrome ignores a table part without a
         // table; it never opens an element.
         if TABLE_PARTS.contains(&name) && !table.takes(name) {
@@ -309,7 +317,11 @@ fn open_start_tag<'a>(
             Cow::Borrowed(raw)
         }),
         ns,
-        integration: integration_point(ns, name, attrs),
+        integration: if ns == Namespace::Svg {
+            integration_point(ns, &crate::dom::canonical_svg_tag(name), attrs)
+        } else {
+            integration_point(ns, name, attrs)
+        },
         form_id,
     });
 }

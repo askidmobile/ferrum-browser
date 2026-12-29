@@ -8087,6 +8087,57 @@ mod tests {
     }
 
     // CODEX16-TESTS-END
+    // CODEX17-TESTS-START
+    #[test]
+    fn codex17_unmatched_paragraph_and_canonical_integration_follow_chrome_159() {
+        // Chrome 159 (codex17_159.py): an unmatched `</p>` is ignored before
+        // body parsing (initial, head, after head) and in the initial
+        // template mode, while in body it inserts `<p></p>` in the current
+        // element; HTML-parsed `<foreignObject>`, `<desc>`, `<title>` and
+        // MathML `<mi>`, `<mtext>`, `<annotation-xml encoding>` stay HTML
+        // integration points. Not included: 3 unmatched `</p>` cases under
+        // an open table/tbody/tr need foster parenting (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        document!("</p><p>x", "<html><head></head><body><p>x</p></body></html>");
+        document!("<head></p><title>x", "<html><head><title>x</title></head><body></body></html>");
+        document!("<html></p>x", "<html><head></head><body>x</body></html>");
+        document!("<head></head></p><p>x", "<html><head></head><body><p>x</p></body></html>");
+        document!("<body></p>x", "<html><head></head><body><p></p>x</body></html>");
+        document!("<div></p>x", "<html><head></head><body><div><p></p>x</div></body></html>");
+        document!("<table><tr><td></p></td></tr>", "<html><head></head><body><table><tbody><tr><td><p></p></td></tr></tbody></table></body></html>");
+        document!("<select></p></select>", "<html><head></head><body><select><p></p></select></body></html>");
+        document!("<template></p>x</template>", "<html><head><template>x</template></head><body></body></html>");
+        document!("<template><div></div></p>x</template>", "<html><head><template><div></div><p></p>x</template></head><body></body></html>");
+        document!("<svg></p>x</svg>", "<html><head></head><body><svg></svg><p></p>x</body></html>");
+        document!("<math></p>x</math>", "<html><head></head><body><math></math><p></p>x</body></html>");
+        document!("<frameset></p>", "<html><head></head><frameset></frameset></html>");
+        document!("<p>a<button></p>b", "<html><head></head><body><p>a<button><p></p>b</button></p></body></html>");
+        document!("</p>", "<html><head></head><body></body></html>");
+        document!("<head></p>", "<html><head></head><body></body></html>");
+        document!("<table><caption></p>", "<html><head></head><body><table><caption><p></p></caption></table></body></html>");
+        document!("<table><tr><td><svg></p>x</svg>", "<html><head></head><body><table><tbody><tr><td><svg></svg><p></p>x</td></tr></tbody></table></body></html>");
+        document!("x</body></p>", "<html><head></head><body>x<p></p></body></html>");
+        document!("x</html></p>", "<html><head></head><body>x<p></p></body></html>");
+        document!("<p>x</p></p>y", "<html><head></head><body><p>x</p><p></p>y</body></html>");
+        document!("<div><template></p>x</template></div>", "<html><head></head><body><div><template>x</template></div></body></html>");
+        document!("<span><template><div></div></p>x</template></span>", "<html><head></head><body><span><template><div></div><p></p>x</template></span></body></html>");
+        document!("<frameset></frameset></p><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>");
+        document!("<svg><foreignObject><a>x</a></foreignObject><desc><b>y</b></desc><title><i>z</i></title></svg>", "<html><head></head><body><svg><foreignObject><a>x</a></foreignObject><desc><b>y</b></desc><title><i>z</i></title></svg></body></html>");
+        document!("<math><mi><a>x</a></mi><mtext><b>y</b></mtext><annotation-xml encoding=\"TEXT/HTML\"><i>z</i></annotation-xml></math>", "<html><head></head><body><math><mi><a>x</a></mi><mtext><b>y</b></mtext><annotation-xml encoding=\"TEXT/HTML\"><i>z</i></annotation-xml></math></body></html>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX17-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

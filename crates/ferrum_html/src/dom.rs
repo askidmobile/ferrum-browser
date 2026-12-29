@@ -448,7 +448,7 @@ const SVG_MIXED_ATTRS: &[&str] = &[
     "zoomAndPan",
 ];
 
-fn canonical_svg_tag(tag: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn canonical_svg_tag(tag: &str) -> std::borrow::Cow<'_, str> {
     if let Some(&mixed) = SVG_MIXED_TAGS.iter().find(|s| s.eq_ignore_ascii_case(tag)) {
         std::borrow::Cow::Borrowed(mixed)
     } else if tag.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -3452,6 +3452,10 @@ impl Document {
                 let d = self.alloc_node(NodeKind::Document);
                 if let Some(meta) = doc_meta {
                     self.doc_meta.insert(d, meta);
+                }
+                // A cloned inert document keeps scripting disabled (Chrome 159).
+                if self.is_unscripted_document(id) {
+                    self.set_scripting_off(d);
                 }
                 return d;
             }

@@ -10986,6 +10986,104 @@ mod script_idl_tests {
     }
     // CODEX16-TESTS-END
 
+    // CODEX17-TESTS-START
+    #[test]
+    fn template_context_inbody_table_parts_follow_chrome_159() {
+        // Chrome 159 (codex17_159.py): a fragment whose context is a
+        // template parses table parts only while the template is still in its
+        // initial mode; after a non-head start tag (`div`) the context is "in
+        // body" and `td`/`tr`/`col` are ignored, so `<td><svg></td><script>`
+        // keeps the script inside the SVG element and CDATA is text.
+        let mut rt = runtime("<!doctype html><body></body>");
+        for (script, expected) in [
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td><svg></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><svg><script>x</script></svg>\",[[\"http://www.w3.org/2000/svg\",\"x\"]],[[\"http://www.w3.org/2000/svg\",1]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td><svg></svg></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><svg></svg><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[[\"http://www.w3.org/2000/svg\",0]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><tr><td></td></tr><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><col><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><table><tr><td></td></tr></table><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><table><tbody><tr><td></td></tr></tbody></table><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td><svg><desc></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><svg><desc><script><![CDATA[x]]></script></desc></svg>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[[\"http://www.w3.org/2000/svg\",1]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<td><svg></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<td><svg></svg></td><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[[\"http://www.w3.org/2000/svg\",0]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td><svg></svg><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><svg></svg><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[[\"http://www.w3.org/2000/svg\",0]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<body><td><svg></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<svg><script>x</script></svg>\",[[\"http://www.w3.org/2000/svg\",\"x\"]],[[\"http://www.w3.org/2000/svg\",1]]]"),
+        ] {
+            let actual = eval_str(&mut rt, script);
+            assert_eq!(actual, expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn cloned_inert_documents_keep_scripting_disabled_like_chrome_159() {
+        // Chrome 159 (codex17_159.py): a deep clone of a DOMParser or
+        // createHTMLDocument document stays scripting-disabled, so `noscript`
+        // there parses as an element.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const d = document.implementation.createHTMLDocument('');
+      const c = d.cloneNode(true);
+      c.body.innerHTML = '<noscript><b>x</b></noscript>';
+      out.push('impl=' + c.body.innerHTML + '|' + c.body.firstChild.childNodes.length + '|' + c.body.firstChild.firstChild.nodeType);
+      const p = new DOMParser().parseFromString('<!doctype html><body></body>', 'text/html');
+      const pc = p.cloneNode(true);
+      pc.body.innerHTML = '<noscript><b>y</b></noscript>';
+      out.push('domparser=' + pc.body.innerHTML + '|' + pc.body.firstChild.childNodes.length + '|' + pc.body.firstChild.firstChild.nodeType);
+      c.body.innerHTML = '<noscript></noscript>';
+      const n = c.body.firstChild;
+      n.innerHTML = '<b>z</b>';
+      out.push('nested=' + n.innerHTML + '|' + n.childNodes.length + '|' + n.firstChild.nodeType);
+      const s = d.cloneNode(false);
+      out.push('shallow=' + (s.body === null ? 'null' : 'hasbody'));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "impl=<noscript><b>x</b></noscript>|1|1\ndomparser=<noscript><b>y</b></noscript>|1|1\nnested=<b>z</b>|1|1\nshallow=null");
+    }
+
+    #[test]
+    fn fragment_integration_points_use_case_sensitive_local_names_like_chrome_159() {
+        // Chrome 159 (codex17_159.py): SVG foreignObject/desc/title and
+        // MathML mi/mo/mn/ms/mtext/annotation-xml are integration points by
+        // their exact local name; `FOREIGNOBJECT`, `MI` or `ANNOTATION-XML`
+        // created with createElementNS are not. The encoding value stays
+        // ASCII case-insensitive.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const SVG='http://www.w3.org/2000/svg';
+      const MATH='http://www.w3.org/1998/Math/MathML';
+      for (const name of ['foreignObject','FOREIGNOBJECT','foreignobject','desc','DESC','Desc','title','TITLE','Title']) {
+        const e=document.createElementNS(SVG,name);
+        e.innerHTML='<a>x</a>';
+        const c=e.firstChild;
+        out.push('svg:'+name+'='+(c ? c.namespaceURI+'|'+c.localName : 'none')+'|html='+e.innerHTML);
+      }
+      for (const name of ['mi','MI','mtext','MTEXT','desc']) {
+        const e=document.createElementNS(MATH,name);
+        e.innerHTML='<a>x</a>';
+        const c=e.firstChild;
+        out.push('math:'+name+'='+(c ? c.namespaceURI+'|'+c.localName : 'none'));
+      }
+      for (const [name, enc] of [['annotation-xml','text/html'],['annotation-xml','TEXT/HTML'],['ANNOTATION-XML','text/html'],['Annotation-Xml','text/html'],['annotation-xml','application/xhtml+xml'],['annotation-xml','APPLICATION/XHTML+XML']]) {
+        const e=document.createElementNS(MATH,name); e.setAttribute('encoding', enc);
+        e.innerHTML='<a>x</a>'; const c=e.firstChild;
+        out.push('ann:'+name+':'+enc+'='+(c ? c.namespaceURI+'|'+c.localName : 'none'));
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "svg:foreignObject=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:FOREIGNOBJECT=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:foreignobject=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:desc=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:DESC=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:Desc=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:title=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:TITLE=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:Title=http://www.w3.org/2000/svg|a|html=<a>x</a>\nmath:mi=http://www.w3.org/1999/xhtml|a\nmath:MI=http://www.w3.org/1998/Math/MathML|a\nmath:mtext=http://www.w3.org/1999/xhtml|a\nmath:MTEXT=http://www.w3.org/1998/Math/MathML|a\nmath:desc=http://www.w3.org/1998/Math/MathML|a\nann:annotation-xml:text/html=http://www.w3.org/1999/xhtml|a\nann:annotation-xml:TEXT/HTML=http://www.w3.org/1999/xhtml|a\nann:ANNOTATION-XML:text/html=http://www.w3.org/1998/Math/MathML|a\nann:Annotation-Xml:text/html=http://www.w3.org/1998/Math/MathML|a\nann:annotation-xml:application/xhtml+xml=http://www.w3.org/1999/xhtml|a\nann:annotation-xml:APPLICATION/XHTML+XML=http://www.w3.org/1999/xhtml|a");
+    }
+    // CODEX17-TESTS-END
+
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {
         let mut rt = runtime(

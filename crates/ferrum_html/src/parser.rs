@@ -33,7 +33,7 @@ impl<'a> FragmentContext<'a> {
     pub fn element(el: &'a ElementData) -> Self {
         Self {
             namespace: el.namespace,
-            tag_name: &el.tag_name,
+            tag_name: el.local_name(),
             attrs: &el.attributes,
         }
     }
@@ -712,7 +712,13 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     template_tables.pop();
                 }
                 // "In body": without a `p` in button scope, `</p>` inserts `<p></p>`.
-                if name == "p" && closed.is_none() && !fresh {
+                // Before body parsing (or in the initial template mode) the
+                // stray end tag is ignored (Chrome 159).
+                if name == "p"
+                    && closed.is_none()
+                    && !fresh
+                    && (body_open || template_modes.last() == Some(&false))
+                {
                     let parent = *open_stack.last().unwrap_or(&body_id);
                     let p = doc.create_element("p", Namespace::Html, Vec::new());
                     doc.append_from_parser(parent, p);
