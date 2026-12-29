@@ -1175,6 +1175,339 @@ mod tests {
     }
 
     // END-TAG-TESTS-END
+    // CODEX8-TESTS-START
+    #[test]
+    fn codex8_foreign_template_and_frameset_follow_chrome_159() {
+        // Chrome 159 (codex8_159.py): an SVG or MathML element named `template` is no
+        // template element; "in frameset" takes `frame`, `frameset`, `noframes`,
+        // comments and whitespace only, and a `frameset` replaces the body of a
+        // document while the frameset-ok flag is set.
+        // Left out: 1 case(s) that need table insertion modes: a table part inside a template closes the open section (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $doc:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [doc.inner_html(doc.body().unwrap()), fragment.inner_html(fragment.root())];
+                let expected = [$doc.to_owned(), $doc.to_owned()];
+                if actual[0] != expected[0] {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n   vs: {}", $markup, actual[0], expected[0]
+                    ));
+                }
+                if actual[1] != expected[1] {
+                    failures.push(format!(
+                        "{}\n frag: {}\n   vs: {}", $markup, actual[1], expected[1]
+                    ));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ns:expr, $tag:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: $ns,
+                    tag_name: $tag,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $tag, actual, $expected));
+                }
+            };
+        }
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        check!("<svg><template></svg><textarea>a<b>c</textarea>", "<svg><template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></svg><textarea>a<b>c</textarea>", Namespace::Html, "td", "<svg><template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></svg><textarea>a<b>c</textarea>", Namespace::Html, "template", "<svg><template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></svg><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<svg><template></svg><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<svg><template></template></svg><textarea>a</textarea><b>c</b>");
+        check!("<svg><template><g></template></svg><title>a<b>c</title>", "<svg><template><g></g></template></svg><title>a&lt;b&gt;c</title>");
+        in_context!("<svg><template><g></template></svg><title>a<b>c</title>", Namespace::Html, "td", "<svg><template><g></g></template></svg><title>a&lt;b&gt;c</title>");
+        in_context!("<svg><template><g></template></svg><title>a<b>c</title>", Namespace::Html, "template", "<svg><template><g></g></template></svg><title>a&lt;b&gt;c</title>");
+        in_context!("<svg><template><g></template></svg><title>a<b>c</title>", Namespace::Html, "frameset", "");
+        in_context!("<svg><template><g></template></svg><title>a<b>c</title>", Namespace::Svg, "svg", "<svg><template><g></g></template></svg><title>a<b>c</b></title>");
+        check!("<math><template></math><textarea>a<b>c</textarea>", "<math><template></template></math><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<math><template></math><textarea>a<b>c</textarea>", Namespace::Html, "td", "<math><template></template></math><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<math><template></math><textarea>a<b>c</textarea>", Namespace::Html, "template", "<math><template></template></math><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<math><template></math><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<math><template></math><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<math><template></template></math><textarea>a</textarea><b>c</b>");
+        check!("<svg><template></svg><script>a<b>c</script>", "<svg><template></template></svg><script>a<b>c</script>");
+        in_context!("<svg><template></svg><script>a<b>c</script>", Namespace::Html, "td", "<svg><template></template></svg><script>a<b>c</script>");
+        in_context!("<svg><template></svg><script>a<b>c</script>", Namespace::Html, "template", "<svg><template></template></svg><script>a<b>c</script>");
+        in_context!("<svg><template></svg><script>a<b>c</script>", Namespace::Html, "frameset", "");
+        in_context!("<svg><template></svg><script>a<b>c</script>", Namespace::Svg, "svg", "<svg><template></template></svg><script>a</script><b>c</b>");
+        check!("<div><svg><template></div><textarea>a<b>c</textarea>", "<div><svg><template></template></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<div><svg><template></div><textarea>a<b>c</textarea>", Namespace::Html, "td", "<div><svg><template></template></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<div><svg><template></div><textarea>a<b>c</textarea>", Namespace::Html, "template", "<div><svg><template></template></svg></div><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<div><svg><template></div><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<div><svg><template></div><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<div><svg><template></template></svg></div><textarea>a</textarea><b>c</b>");
+        check!("<svg><template><b>x</template><textarea>a<b>c</textarea>", "<svg><template></template></svg><b>x<textarea>a&lt;b&gt;c</textarea></b>");
+        in_context!("<svg><template><b>x</template><textarea>a<b>c</textarea>", Namespace::Html, "td", "<svg><template></template></svg><b>x<textarea>a&lt;b&gt;c</textarea></b>");
+        in_context!("<svg><template><b>x</template><textarea>a<b>c</textarea>", Namespace::Html, "template", "<svg><template></template></svg><b>x<textarea>a&lt;b&gt;c</textarea></b>");
+        in_context!("<svg><template><b>x</template><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<svg><template><b>x</template><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<svg><template></template></svg><b>x<textarea>a&lt;b&gt;c</textarea></b>");
+        check!("<svg><template></template></svg><textarea>a<b>c</textarea>", "<svg><template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></template></svg><textarea>a<b>c</textarea>", Namespace::Html, "td", "<svg><template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></template></svg><textarea>a<b>c</textarea>", Namespace::Html, "template", "<svg><template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></template></svg><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<svg><template></template></svg><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<svg><template></template></svg><textarea>a</textarea><b>c</b>");
+        check!("<svg><desc><template></svg><textarea>a<b>c</textarea>", "<svg><desc><template><textarea>a&lt;b&gt;c</textarea></template></desc></svg>");
+        in_context!("<svg><desc><template></svg><textarea>a<b>c</textarea>", Namespace::Html, "td", "<svg><desc><template><textarea>a&lt;b&gt;c</textarea></template></desc></svg>");
+        in_context!("<svg><desc><template></svg><textarea>a<b>c</textarea>", Namespace::Html, "template", "<svg><desc><template><textarea>a&lt;b&gt;c</textarea></template></desc></svg>");
+        in_context!("<svg><desc><template></svg><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<svg><desc><template></svg><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<svg><desc><template><textarea>a&lt;b&gt;c</textarea></template></desc></svg>");
+        check!("<svg><template><template></template></svg><textarea>a<b>c</textarea>", "<svg><template><template></template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template><template></template></svg><textarea>a<b>c</textarea>", Namespace::Html, "td", "<svg><template><template></template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template><template></template></svg><textarea>a<b>c</textarea>", Namespace::Html, "template", "<svg><template><template></template></template></svg><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template><template></template></svg><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<svg><template><template></template></svg><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<svg><template><template></template></template></svg><textarea>a</textarea><b>c</b>");
+        check!("<svg><foreignObject><template></foreignObject><textarea>a<b>c</textarea>", "<svg><foreignObject><template><textarea>a&lt;b&gt;c</textarea></template></foreignObject></svg>");
+        in_context!("<svg><foreignObject><template></foreignObject><textarea>a<b>c</textarea>", Namespace::Html, "td", "<svg><foreignObject><template><textarea>a&lt;b&gt;c</textarea></template></foreignObject></svg>");
+        in_context!("<svg><foreignObject><template></foreignObject><textarea>a<b>c</textarea>", Namespace::Html, "template", "<svg><foreignObject><template><textarea>a&lt;b&gt;c</textarea></template></foreignObject></svg>");
+        in_context!("<svg><foreignObject><template></foreignObject><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<svg><foreignObject><template></foreignObject><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<svg><foreignObject><template><textarea>a&lt;b&gt;c</textarea></template></foreignObject></svg>");
+        check!("<svg><template></svg></p><textarea>a<b>c</textarea>", "<svg><template></template></svg><p></p><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></svg></p><textarea>a<b>c</textarea>", Namespace::Html, "td", "<svg><template></template></svg><p></p><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></svg></p><textarea>a<b>c</textarea>", Namespace::Html, "template", "<svg><template></template></svg><p></p><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<svg><template></svg></p><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<svg><template></svg></p><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<svg><template></template></svg><p></p><textarea>a</textarea><b>c</b>");
+        check!("<svg><g><template></g><textarea>a<b>c</textarea>", "<svg><g><template></template></g><textarea>a</textarea></svg><b>c</b>");
+        in_context!("<svg><g><template></g><textarea>a<b>c</textarea>", Namespace::Html, "td", "<svg><g><template></template></g><textarea>a</textarea></svg><b>c</b>");
+        in_context!("<svg><g><template></g><textarea>a<b>c</textarea>", Namespace::Html, "template", "<svg><g><template></template></g><textarea>a</textarea></svg><b>c</b>");
+        in_context!("<svg><g><template></g><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "");
+        in_context!("<svg><g><template></g><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<svg><g><template></template></g><textarea>a</textarea></svg><b>c</b>");
+        check!("<frameset><frame src=a></frameset>", "");
+        in_context!("<frameset><frame src=a></frameset>", Namespace::Html, "td", "");
+        in_context!("<frameset><frame src=a></frameset>", Namespace::Html, "template", "");
+        in_context!("<frameset><frame src=a></frameset>", Namespace::Html, "frameset", "<frameset><frame src=\"a\"></frameset>");
+        in_context!("<frameset><frame src=a></frameset>", Namespace::Svg, "svg", "<frameset><frame src=\"a\"></frame></frameset>");
+        check!("<frameset><frame src=a><p>x", "<p>x</p>");
+        in_context!("<frameset><frame src=a><p>x", Namespace::Html, "td", "<p>x</p>");
+        in_context!("<frameset><frame src=a><p>x", Namespace::Html, "template", "<p>x</p>");
+        in_context!("<frameset><frame src=a><p>x", Namespace::Html, "frameset", "<frameset><frame src=\"a\"></frameset>");
+        in_context!("<frameset><frame src=a><p>x", Namespace::Svg, "svg", "<frameset><frame src=\"a\"></frame></frameset><p>x</p>");
+        check!("<frameset><div>x</div><frame src=b>", "<div>x</div>");
+        in_context!("<frameset><div>x</div><frame src=b>", Namespace::Html, "td", "<div>x</div>");
+        in_context!("<frameset><div>x</div><frame src=b>", Namespace::Html, "template", "<div>x</div>");
+        in_context!("<frameset><div>x</div><frame src=b>", Namespace::Html, "frameset", "<frameset><frame src=\"b\"></frameset>");
+        in_context!("<frameset><div>x</div><frame src=b>", Namespace::Svg, "svg", "<frameset></frameset><div>x</div><frame src=\"b\"></frame>");
+        check!("<frameset><textarea>a<b>c</textarea>", "<textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<frameset><textarea>a<b>c</textarea>", Namespace::Html, "td", "<textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<frameset><textarea>a<b>c</textarea>", Namespace::Html, "template", "<textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<frameset><textarea>a<b>c</textarea>", Namespace::Html, "frameset", "<frameset></frameset>");
+        in_context!("<frameset><textarea>a<b>c</textarea>", Namespace::Svg, "svg", "<frameset><textarea>a</textarea></frameset><b>c</b>");
+        check!("<frameset><script>a<b>c</script>", "<script>a<b>c</script>");
+        in_context!("<frameset><script>a<b>c</script>", Namespace::Html, "td", "<script>a<b>c</script>");
+        in_context!("<frameset><script>a<b>c</script>", Namespace::Html, "template", "<script>a<b>c</script>");
+        in_context!("<frameset><script>a<b>c</script>", Namespace::Html, "frameset", "<frameset></frameset>");
+        in_context!("<frameset><script>a<b>c</script>", Namespace::Svg, "svg", "<frameset><script>a</script></frameset><b>c</b>");
+        check!("<frameset><style>a</style>x", "<style>a</style>x");
+        in_context!("<frameset><style>a</style>x", Namespace::Html, "td", "<style>a</style>x");
+        in_context!("<frameset><style>a</style>x", Namespace::Html, "template", "<style>a</style>x");
+        in_context!("<frameset><style>a</style>x", Namespace::Html, "frameset", "<frameset></frameset>");
+        in_context!("<frameset><style>a</style>x", Namespace::Svg, "svg", "<frameset><style>a</style>x</frameset>");
+        check!("<frameset><title>a<b>c</title>", "<title>a&lt;b&gt;c</title>");
+        in_context!("<frameset><title>a<b>c</title>", Namespace::Html, "td", "<title>a&lt;b&gt;c</title>");
+        in_context!("<frameset><title>a<b>c</title>", Namespace::Html, "template", "<title>a&lt;b&gt;c</title>");
+        in_context!("<frameset><title>a<b>c</title>", Namespace::Html, "frameset", "<frameset></frameset>");
+        in_context!("<frameset><title>a<b>c</title>", Namespace::Svg, "svg", "<frameset><title>a<b>c</b></title></frameset>");
+        check!("<frameset><!--c--><frame src=a>", "<!--c-->");
+        in_context!("<frameset><!--c--><frame src=a>", Namespace::Html, "td", "<!--c-->");
+        in_context!("<frameset><!--c--><frame src=a>", Namespace::Html, "template", "<!--c-->");
+        in_context!("<frameset><!--c--><frame src=a>", Namespace::Html, "frameset", "<frameset><!--c--><frame src=\"a\"></frameset>");
+        in_context!("<frameset><!--c--><frame src=a>", Namespace::Svg, "svg", "<frameset><!--c--><frame src=\"a\"></frame></frameset>");
+        check!("<frameset><noframes>a<b>c</noframes>", "<noframes>a<b>c</noframes>");
+        in_context!("<frameset><noframes>a<b>c</noframes>", Namespace::Html, "td", "<noframes>a<b>c</noframes>");
+        in_context!("<frameset><noframes>a<b>c</noframes>", Namespace::Html, "template", "<noframes>a<b>c</noframes>");
+        in_context!("<frameset><noframes>a<b>c</noframes>", Namespace::Html, "frameset", "<frameset><noframes>a<b>c</noframes></frameset>");
+        in_context!("<frameset><noframes>a<b>c</noframes>", Namespace::Svg, "svg", "<frameset><noframes>a</noframes></frameset><b>c</b>");
+        check!("<frameset></frameset><frame src=a>", "");
+        in_context!("<frameset></frameset><frame src=a>", Namespace::Html, "td", "");
+        in_context!("<frameset></frameset><frame src=a>", Namespace::Html, "template", "");
+        in_context!("<frameset></frameset><frame src=a>", Namespace::Html, "frameset", "<frameset></frameset><frame src=\"a\">");
+        in_context!("<frameset></frameset><frame src=a>", Namespace::Svg, "svg", "<frameset></frameset><frame src=\"a\"></frame>");
+        check!("<frame src=a></frameset>", "");
+        in_context!("<frame src=a></frameset>", Namespace::Html, "td", "");
+        in_context!("<frame src=a></frameset>", Namespace::Html, "template", "");
+        in_context!("<frame src=a></frameset>", Namespace::Html, "frameset", "<frame src=\"a\">");
+        in_context!("<frame src=a></frameset>", Namespace::Svg, "svg", "<frame src=\"a\"></frame>");
+        check!("<frameset><frameset><frame src=a></frameset><frame src=b>", "");
+        in_context!("<frameset><frameset><frame src=a></frameset><frame src=b>", Namespace::Html, "td", "");
+        in_context!("<frameset><frameset><frame src=a></frameset><frame src=b>", Namespace::Html, "template", "");
+        in_context!("<frameset><frameset><frame src=a></frameset><frame src=b>", Namespace::Html, "frameset", "<frameset><frameset><frame src=\"a\"></frameset><frame src=\"b\"></frameset>");
+        in_context!("<frameset><frameset><frame src=a></frameset><frame src=b>", Namespace::Svg, "svg", "<frameset><frameset><frame src=\"a\"></frame></frameset><frame src=\"b\"></frame></frameset>");
+        check!("<frameset><html x=1>", "");
+        in_context!("<frameset><html x=1>", Namespace::Html, "td", "");
+        in_context!("<frameset><html x=1>", Namespace::Html, "template", "");
+        in_context!("<frameset><html x=1>", Namespace::Html, "frameset", "<frameset></frameset>");
+        in_context!("<frameset><html x=1>", Namespace::Svg, "svg", "<frameset><html x=\"1\"></html></frameset>");
+        check!("<frameset><col>", "");
+        in_context!("<frameset><col>", Namespace::Html, "td", "");
+        in_context!("<frameset><col>", Namespace::Html, "template", "");
+        in_context!("<frameset><col>", Namespace::Html, "frameset", "<frameset></frameset>");
+        in_context!("<frameset><col>", Namespace::Svg, "svg", "<frameset><col></col></frameset>");
+        check!("<frameset><frame src=a></frameset><frame src=b>", "");
+        in_context!("<frameset><frame src=a></frameset><frame src=b>", Namespace::Html, "td", "");
+        in_context!("<frameset><frame src=a></frameset><frame src=b>", Namespace::Html, "template", "");
+        in_context!("<frameset><frame src=a></frameset><frame src=b>", Namespace::Html, "frameset", "<frameset><frame src=\"a\"></frameset><frame src=\"b\">");
+        in_context!("<frameset><frame src=a></frameset><frame src=b>", Namespace::Svg, "svg", "<frameset><frame src=\"a\"></frame></frameset><frame src=\"b\"></frame>");
+        check!("<frameset> <frame src=a>", " ");
+        in_context!("<frameset> <frame src=a>", Namespace::Html, "td", " ");
+        in_context!("<frameset> <frame src=a>", Namespace::Html, "template", " ");
+        in_context!("<frameset> <frame src=a>", Namespace::Html, "frameset", "<frameset> <frame src=\"a\"></frameset>");
+        in_context!("<frameset> <frame src=a>", Namespace::Svg, "svg", "<frameset> <frame src=\"a\"></frame></frameset>");
+        check!("<form><svg><template><form>x", "<form><svg><template><form>x</form></template></svg></form>");
+        in_context!("<form><svg><template><form>x", Namespace::Html, "td", "<form><svg><template><form>x</form></template></svg></form>");
+        in_context!("<form><svg><template><form>x", Namespace::Html, "template", "<form><svg><template><form>x</form></template></svg></form>");
+        in_context!("<form><svg><template><form>x", Namespace::Html, "frameset", "");
+        in_context!("<form><svg><template><form>x", Namespace::Svg, "svg", "<form><svg><template><form>x</form></template></svg></form>");
+        check!("<form><svg><template></form><p>x", "<form><svg><template></template></svg></form><p>x</p>");
+        in_context!("<form><svg><template></form><p>x", Namespace::Html, "td", "<form><svg><template></template></svg></form><p>x</p>");
+        in_context!("<form><svg><template></form><p>x", Namespace::Html, "template", "<form><svg><template></template></svg></form><p>x</p>");
+        in_context!("<form><svg><template></form><p>x", Namespace::Html, "frameset", "");
+        in_context!("<form><svg><template></form><p>x", Namespace::Svg, "svg", "<form><svg><template></template></svg></form><p>x</p>");
+        check!("<frameset><textarea><frame src=a></textarea>", "<textarea>&lt;frame src=a&gt;</textarea>");
+        in_context!("<frameset><textarea><frame src=a></textarea>", Namespace::Html, "td", "<textarea>&lt;frame src=a&gt;</textarea>");
+        in_context!("<frameset><textarea><frame src=a></textarea>", Namespace::Html, "template", "<textarea>&lt;frame src=a&gt;</textarea>");
+        in_context!("<frameset><textarea><frame src=a></textarea>", Namespace::Html, "frameset", "<frameset><frame src=\"a\"></frameset>");
+        in_context!("<frameset><textarea><frame src=a></textarea>", Namespace::Svg, "svg", "<frameset><textarea><frame src=\"a\"></frame></textarea></frameset>");
+        check!("<frameset><script><frame src=a></script>", "<script><frame src=a></script>");
+        in_context!("<frameset><script><frame src=a></script>", Namespace::Html, "td", "<script><frame src=a></script>");
+        in_context!("<frameset><script><frame src=a></script>", Namespace::Html, "template", "<script><frame src=a></script>");
+        in_context!("<frameset><script><frame src=a></script>", Namespace::Html, "frameset", "<frameset><frame src=\"a\"></frameset>");
+        in_context!("<frameset><script><frame src=a></script>", Namespace::Svg, "svg", "<frameset><script><frame src=\"a\"></frame></script></frameset>");
+        check!("<form><svg><template></form><g>x", "<form><svg><template><g>x</g></template></svg></form>");
+        in_context!("<form><svg><template></form><g>x", Namespace::Html, "td", "<form><svg><template><g>x</g></template></svg></form>");
+        in_context!("<form><svg><template></form><g>x", Namespace::Html, "template", "<form><svg><template><g>x</g></template></svg></form>");
+        in_context!("<form><svg><template></form><g>x", Namespace::Html, "frameset", "");
+        in_context!("<form><svg><template></form><g>x", Namespace::Svg, "svg", "<form><svg><template></template></svg></form><g>x</g>");
+        check!("<frameset>a b<frame src=a>", "a b");
+        in_context!("<frameset>a b<frame src=a>", Namespace::Html, "td", "a b");
+        in_context!("<frameset>a b<frame src=a>", Namespace::Html, "template", "a b");
+        in_context!("<frameset>a b<frame src=a>", Namespace::Html, "frameset", "<frameset> <frame src=\"a\"></frameset>");
+        in_context!("<frameset>a b<frame src=a>", Namespace::Svg, "svg", "<frameset>a b<frame src=\"a\"></frame></frameset>");
+        check!("<frameset><!doctype html><frame src=a>", "");
+        in_context!("<frameset><!doctype html><frame src=a>", Namespace::Html, "td", "");
+        in_context!("<frameset><!doctype html><frame src=a>", Namespace::Html, "template", "");
+        in_context!("<frameset><!doctype html><frame src=a>", Namespace::Html, "frameset", "<frameset><frame src=\"a\"></frameset>");
+        in_context!("<frameset><!doctype html><frame src=a>", Namespace::Svg, "svg", "<frameset><frame src=\"a\"></frame></frameset>");
+        check!("<template><frameset><col>", "<template></template>");
+        in_context!("<template><frameset><col>", Namespace::Html, "td", "<template></template>");
+        in_context!("<template><frameset><col>", Namespace::Html, "template", "<template></template>");
+        in_context!("<template><frameset><col>", Namespace::Html, "frameset", "<frameset></frameset>");
+        in_context!("<template><frameset><col>", Namespace::Svg, "svg", "<template><frameset><col></col></frameset></template>");
+        check!("<template><div><col>", "<template><div></div></template>");
+        in_context!("<template><div><col>", Namespace::Html, "td", "<template><div></div></template>");
+        in_context!("<template><div><col>", Namespace::Html, "template", "<template><div></div></template>");
+        in_context!("<template><div><col>", Namespace::Html, "frameset", "");
+        in_context!("<template><div><col>", Namespace::Svg, "svg", "<template></template><div></div>");
+        check!("<template><div><tr>", "<template><div></div></template>");
+        in_context!("<template><div><tr>", Namespace::Html, "td", "<template><div></div></template>");
+        in_context!("<template><div><tr>", Namespace::Html, "template", "<template><div></div></template>");
+        in_context!("<template><div><tr>", Namespace::Html, "frameset", "");
+        in_context!("<template><div><tr>", Namespace::Svg, "svg", "<template></template><div></div>");
+        check!("<template><script>1</script><col>", "<template><script>1</script><col></template>");
+        in_context!("<template><script>1</script><col>", Namespace::Html, "td", "<template><script>1</script><col></template>");
+        in_context!("<template><script>1</script><col>", Namespace::Html, "template", "<template><script>1</script><col></template>");
+        in_context!("<template><script>1</script><col>", Namespace::Html, "frameset", "");
+        in_context!("<template><script>1</script><col>", Namespace::Svg, "svg", "<template><script>1</script><col></col></template>");
+        document!("<frameset><frame src=a></frameset>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<frameset><frame src=a><p>x", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<frameset><div>x</div><frame src=b", "<html><head></head><frameset></frameset></html>");
+        document!("<html><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<head></head><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<title>t</title><frameset><frame src=a>", "<html><head><title>t</title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<script>1</script><frameset><frame src=a>", "<html><head><script>1</script></head><frameset><frame src=\"a\"></frameset></html>");
+        document!(" x<frameset><frame src=a>", "<html><head></head><body>x</body></html>");
+        document!("<!--c--><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<frameset><noframes>a<b>c</noframes>", "<html><head></head><frameset><noframes>a<b>c</noframes></frameset></html>");
+        document!("<frameset></frameset>x", "<html><head></head><frameset></frameset></html>");
+        document!("<frameset><frame src=a></frameset><frame src=b>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<body><frameset><frame src=a>", "<html><head></head><body></body></html>");
+        document!("<frameset><body>x", "<html><head></head><frameset></frameset></html>");
+        document!("<frameset><p>x</frameset><p>y", "<html><head></head><frameset></frameset></html>");
+        document!("<frameset><frame src=a></frameset><!--c-->", "<html><head></head><frameset><frame src=\"a\"></frameset><!--c--></html>");
+        document!(" <frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<html><head><title>t</title></head><frameset><frame src=a></frameset></html>", "<html><head><title>t</title></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<frameset></frameset> x", "<html><head></head><frameset></frameset> </html>");
+        document!("<frameset><!doctype html><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<frameset>a b<frame src=a>", "<html><head></head><frameset> <frame src=\"a\"></frameset></html>");
+        document!("<frameset></frameset><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>");
+        document!("<frameset></frameset><body>x", "<html><head></head><frameset></frameset></html>");
+        document!("<frameset></frameset><frame src=b>", "<html><head></head><frameset></frameset></html>");
+        document!("<frameset><frameset></frameset><frame src=b>", "<html><head></head><frameset><frameset></frameset><frame src=\"b\"></frameset></html>");
+        document!("<frameset><noframes>a<b>c</noframes><frame src=b>", "<html><head></head><frameset><noframes>a<b>c</noframes><frame src=\"b\"></frameset></html>");
+        document!(" x", "<html><head></head><body>x</body></html>");
+        document!("\n x", "<html><head></head><body>x</body></html>");
+        document!("<noscript></noscript><frameset><frame src=a>", "<html><head><noscript></noscript></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<frameset></frameset><!--c-->", "<html><head></head><frameset></frameset><!--c--></html>");
+        document!("<frameset><html x=1><frame src=a>", "<html x=\"1\"><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template></template><frameset><frame src=a>", "<html><head><template></template></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<template><frameset><frame src=a>", "<html><head><template></template></head><body></body></html>");
+        document!("<head><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<frameset><script>a<b>c</script><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        in_context!("<tr><td>cell</td></tr>", Namespace::Html, "template", "<tr><td>cell</td></tr>");
+        in_context!("<td>x", Namespace::Html, "template", "<td>x</td>");
+        in_context!("<caption>c", Namespace::Html, "template", "<caption>c</caption>");
+        in_context!("<col>", Namespace::Html, "template", "<col>");
+        in_context!("<colgroup><col>", Namespace::Html, "template", "<colgroup><col></colgroup>");
+        in_context!("<tbody><tr><td>x", Namespace::Html, "template", "<tbody><tr><td>x</td></tr></tbody>");
+        in_context!("<body>x", Namespace::Html, "template", "x");
+        in_context!("<frameset>", Namespace::Html, "template", "");
+        in_context!("<frame>", Namespace::Html, "template", "");
+        in_context!("<html x=1>y", Namespace::Html, "template", "y");
+        in_context!("<head>", Namespace::Html, "template", "");
+        in_context!("<script>1</script>", Namespace::Html, "template", "<script>1</script>");
+        in_context!("<p>a<div>b", Namespace::Html, "template", "<p>a</p><div>b</div>");
+        in_context!("<table><tr><td>x", Namespace::Html, "template", "<table><tbody><tr><td>x</td></tr></tbody></table>");
+        in_context!("<template><tr>", Namespace::Html, "template", "<template><tr></tr></template>");
+        in_context!("<option>x", Namespace::Html, "template", "<option>x</option>");
+        in_context!("<li>x", Namespace::Html, "template", "<li>x</li>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn template_inner_html_parses_in_the_template_context_like_chrome_159() {
+        // Chrome 159 (codex8_159.py): `template.innerHTML` parses with the template
+        // as the context element, so table parts are kept.
+        // Left out: 1 case(s) that need table insertion modes: text in "in row" is inserted after the row closes (not modeled yet).
+        for (html, expected) in [
+            ("<tr><td>cell</td></tr>", "<tr><td>cell</td></tr>"),
+            ("<td>x", "<td>x</td>"),
+            ("<caption>c", "<caption>c</caption>"),
+            ("<col>", "<col>"),
+            ("<colgroup><col>", "<colgroup><col></colgroup>"),
+            ("<tbody><tr><td>x", "<tbody><tr><td>x</td></tr></tbody>"),
+            ("<body>x", "x"),
+            ("<frameset>", ""),
+            ("<frame>", ""),
+            ("<html x=1>y", "y"),
+            ("<head>", ""),
+            ("<script>1</script>", "<script>1</script>"),
+            ("<p>a<div>b", "<p>a</p><div>b</div>"),
+            ("<table><tr><td>x", "<table><tbody><tr><td>x</td></tr></tbody></table>"),
+            ("<template><tr>", "<template><tr></tr></template>"),
+            ("<option>x", "<option>x</option>"),
+            ("<li>x", "<li>x</li>"),
+        ] {
+            let mut doc = Document::new();
+            let template = doc.create_element("template", Namespace::Html, Vec::new());
+            doc.set_inner_html(template, html);
+            assert_eq!(doc.inner_html(template), expected, "{html}");
+        }
+    }
+
+    // CODEX8-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");

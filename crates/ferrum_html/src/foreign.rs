@@ -407,6 +407,10 @@ pub(crate) fn auto_close_html<'a>(
 pub(crate) const TABLE_PARTS: &[&str] =
     &["caption", "col", "colgroup", "tbody", "tfoot", "thead", "td", "th", "tr"];
 
+/// The name `table_context` sees for a template whose "in template" mode
+/// turned into "in body": table parts below it are ignored there.
+pub(crate) const TEMPLATE_IN_BODY: &str = "template (in body)";
+
 /// Where a table part may be inserted. Elements found on the stack are
 /// closed by the token; a fragment context cannot be closed and so takes
 /// fewer parts (Chrome 159, `table_fragment_159.py`).
@@ -454,6 +458,7 @@ pub(crate) fn table_context<'a>(
             Some((ns, _)) if ns != Namespace::Html => return TableContext::None,
             Some((_, "select")) => return TableContext::None,
             Some((_, "template")) => return TableContext::Template,
+            Some((_, TEMPLATE_IN_BODY)) => return TableContext::None,
             Some((_, "table")) => return TableContext::Table,
             Some((_, "tbody" | "thead" | "tfoot" | "tr" | "td" | "th")) => {
                 return TableContext::Inside;
