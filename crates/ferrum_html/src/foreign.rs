@@ -505,12 +505,20 @@ pub(crate) fn table_context<'a>(
 ///
 /// The tokenizer must stop at exactly the same boundaries as the tree builder
 /// or it may parse subsequent HTML script data as CDATA.
+/// Formatting elements. Chrome 159 runs the adoption agency for their end
+/// tags, which closes the element through open blocks but is stopped by a
+/// table; an ordinary tag is ignored at a special element instead.
+const FORMATTING_TAGS: &[&str] = &[
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+
 pub(crate) fn matching_end_tag<'a>(
     open: impl Iterator<Item = (usize, Namespace, &'a str)>,
     tag: &str,
 ) -> Option<usize> {
     let (html_scope, foreign_scope) = match tag {
         "template" => (&[][..], false),
+        _ if FORMATTING_TAGS.contains(&tag) => (TABLE_SCOPE_HTML, true),
         "table" | "caption" | "colgroup" | "col" | "tr" | "td" | "th" => {
             (TABLE_SCOPE_HTML, false)
         }

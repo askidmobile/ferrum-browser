@@ -142,7 +142,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 doc.append_from_parser(parent, cid);
             }
             HtmlToken::Text(t) => {
-                if t.trim().is_empty() && open_stack.len() <= 1 && !after_frameset {
+                if t.trim_ascii().is_empty() && open_stack.len() <= 1 && !after_frameset {
                     continue;
                 }
                 before_head = false;
@@ -160,9 +160,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                 }
                 // The first content closes an implied head too, and "before
                 // head" drops the whitespace in front of it (Chrome 159).
-                let t = if !t.trim().is_empty() && in_head && open_stack.len() == 1 {
+                let t = if !t.trim_ascii().is_empty() && in_head && open_stack.len() == 1 {
                     in_head = false;
-                    t.trim_start().to_owned()
+                    t.trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .to_owned()
                 } else {
                     t
                 };
@@ -412,6 +413,16 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     pop_foreign_for_end_tag(doc, &mut open_stack);
                 }
                 let fresh = in_fresh_template(doc, &open_stack, &template_modes, false);
+                // "In foreign content": an end tag closes the foreign element
+                // of that name, whatever the name means in HTML (Chrome 159).
+                // `</br>` leaves foreign content first and acts as a `<br>`.
+                if is_void_element(&name)
+                    && name != "br"
+                    && current_adjusted(doc, &open_stack, None).0 != Namespace::Html
+                {
+                    let _ = close_matching_tag(doc, &mut open_stack, &name, 1);
+                    continue;
+                }
                 if is_void_element(&name) {
                     // `</br>` acts as a `<br>` start tag (Chrome 159).
                     if name == "br" && !fresh {
@@ -649,6 +660,16 @@ pub(crate) fn fragment_roots(
                     &template_modes,
                     context.namespace == Namespace::Html && context.tag_name == "template",
                 );
+                // "In foreign content": an end tag closes the foreign element
+                // of that name, whatever the name means in HTML (Chrome 159).
+                // `</br>` leaves foreign content first and acts as a `<br>`.
+                if is_void_element(&name)
+                    && name != "br"
+                    && current_adjusted(doc, &open_stack, Some(context)).0 != Namespace::Html
+                {
+                    let _ = close_matching_tag(doc, &mut open_stack, &name, 1);
+                    continue;
+                }
                 if is_void_element(&name) {
                     if name == "br" && !fresh {
                         let parent = *open_stack.last().unwrap();

@@ -305,8 +305,15 @@ fn close_end_tag(
             stack.pop();
         }
     }
-    // The tree builders ignore end tags of void elements.
+    // The tree builders ignore end tags of void elements, but "in foreign
+    // content" an end tag closes the foreign element of that name, whatever
+    // the name means in HTML (Chrome 159).
     if is_void_element(name) {
+        if stack.last().is_some_and(|top| top.ns != Namespace::Html)
+            && let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name)
+        {
+            stack.truncate(pos);
+        }
         return;
     }
     if name == "form" {
@@ -542,6 +549,11 @@ pub(crate) fn tokenize_with_context<'a>(
                     })
                 {
                     foreign.pop();
+                }
+                // Text other than HTML whitespace starts the body of a
+                // document: the frameset-ok flag falls (Chrome 159).
+                if document && !decoded.trim_ascii().is_empty() {
+                    frameset_ok = false;
                 }
                 tokens.push(HtmlToken::Text(decoded));
             }
