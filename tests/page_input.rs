@@ -3568,16 +3568,90 @@ fn menu_owns_keyboard_and_mouse_even_when_actions_close_it() {
     assert_eq!(p.eval("received.join(',')"), "keydown,keyup");
 }
 
+fn home_bounds(page: &Page, class: &str) -> ferrum_layout::Rect {
+    let tab = page.app.cur_tab();
+    let doc = tab.doc().unwrap();
+    let id = *doc
+        .get_elements_by_class_name(doc.root(), class)
+        .first()
+        .unwrap_or_else(|| panic!("missing start page layer {class}"));
+    tab.layout.as_ref().unwrap().node_bounds[&id]
+}
+
+// Control the document's local Date fields only. Leave the OS clock and the
+// renderer's monotonic timer clock alone.
+fn home_time(page: &mut Page, hour: u8, minute: u8) {
+    page.eval(&format!(
+        "Date.prototype.getHours=()=>{hour};Date.prototype.getMinutes=()=>{minute};
+         Date.prototype.getSeconds=()=>15;Date.prototype.getMilliseconds=()=>0;"
+    ));
+    let js = page.app.cur_tab_mut().js.as_mut().unwrap();
+    assert_eq!(js.timers.len(), 1);
+    js.timers.values_mut().next().unwrap().fire_at_ms = 0.;
+    page.load();
+}
+
+#[test]
+fn start_page_follows_local_clock_across_sunrise_midnight_and_hidden_tabs() {
+    use ferrum_browser::storage::ReducedMotionPreference;
+
+    fn sample(page: &mut Page, hour: u8, minute: u8, kind: &str) -> (f32, f32) {
+        home_time(page, hour, minute);
+        let rect = home_bounds(page, kind);
+        assert_eq!(rect, home_bounds(page, "orb"));
+        let js = page.app.cur_tab().js.as_ref().unwrap();
+        assert_eq!(js.timers.len(), 1);
+        assert!(js.raf_queue.is_empty());
+        let delay = js.timers.values().next().unwrap().fire_at_ms - js.now_ms();
+        assert!((40_000.0..=45_001.0).contains(&delay), "delay={delay}");
+        (rect.x + rect.width / 2., rect.y + rect.height / 2.)
+    }
+    fn center_pixel(page: &Page, (x, y): (f32, f32)) -> u32 {
+        let vp = page.app.chrome_layout.webpage_viewport;
+        let painter = &page.app.painter;
+        painter.pixels[(vp.y + y) as usize * painter.width as usize + (vp.x + x) as usize]
+    }
+
+    let mut page = Page::open("about:home");
+    page.app.set_reduced_motion(ReducedMotionPreference::Reduce);
+    page.load();
+    let logo = home_bounds(&page, "logo");
+    let dawn = sample(&mut page, 6, 0, "sun");
+    let noon = sample(&mut page, 12, 0, "sun");
+    let red = center_pixel(&page, noon);
+    assert!((red >> 16) & 255 > ((red >> 8) & 255) + 80);
+    let dusk = sample(&mut page, 17, 59, "sun");
+    assert!(dawn.0 < noon.0 && noon.0 < dusk.0);
+    assert!(noon.1 < dawn.1 && noon.1 < dusk.1);
+    assert_eq!(sample(&mut page, 18, 0, "moon"), dawn);
+    let before = sample(&mut page, 23, 59, "moon");
+    let midnight = sample(&mut page, 0, 0, "moon");
+    assert_eq!(midnight, noon);
+    let silver = center_pixel(&page, midnight);
+    assert!(silver & 255 > 170 && (silver >> 8) & 255 > 160);
+    assert!(before.0 < midnight.0 && midnight.0 - before.0 < 3.);
+    assert_eq!(sample(&mut page, 5, 59, "moon"), dusk);
+    assert_eq!(home_bounds(&page, "logo"), logo);
+
+    page.app
+        .open_new_tab(ferrum_net::Url::parse("about:blank").unwrap(), true);
+    page.load();
+    let hidden = page.app.tabs[0].js.as_mut().unwrap();
+    assert!(hidden.timers.is_empty());
+    hidden
+        .eval_script("Date.prototype.getHours=()=>12;Date.prototype.getMinutes=()=>0")
+        .unwrap();
+    page.app.close_tab(1);
+    page.load();
+    assert_eq!(home_bounds(&page, "sun"), home_bounds(&page, "orb"));
+    assert_eq!(page.app.cur_tab().js.as_ref().unwrap().timers.len(), 1);
+}
+
 #[test]
 fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
     use ferrum_browser::storage::ReducedMotionPreference;
+    use home_bounds as bounds;
 
-    fn bounds(page: &Page, class: &str) -> ferrum_layout::Rect {
-        let tab = page.app.cur_tab();
-        let doc = tab.doc().unwrap();
-        let id = doc.get_elements_by_class_name(doc.root(), class)[0];
-        tab.layout.as_ref().unwrap().node_bounds[&id]
-    }
     fn pointer(page: &mut Page, x: f32, y: f32) {
         page.app.handle_event(
             WindowEvent::MouseMove {
@@ -3608,6 +3682,7 @@ fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
     let mut page = Page::open("about:home");
     page.app.set_reduced_motion(ReducedMotionPreference::Off);
     page.load();
+    home_time(&mut page, 9, 30);
     let vp = page.app.chrome_layout.webpage_viewport;
     let sky = bounds(&page, "background");
     let sun = bounds(&page, "sun");
@@ -3645,7 +3720,8 @@ fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
     pointer(&mut page, vp.right() - 1., vp.bottom() - 1.);
     assert!(page.app.cur_tab().js.as_ref().unwrap().raf_queue.is_empty());
     assert_eq!(bounds(&page, "logo"), logo);
-    assert_eq!(bounds(&page, "background"), bounds(&page, "scene"));
+    assert_eq!(bounds(&page, "sun"), sun);
+    assert_eq!(bounds(&page, "mountains"), mountains);
 
     // Reproduce Auto on a Windows session requesting reduced motion, even
     // when the test host has system animations enabled. Only artwork opts in.
@@ -3654,6 +3730,7 @@ fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
     page.load();
     page.app.cur_tab_mut().set_reduced_motion(true);
     page.load();
+    home_time(&mut page, 9, 30);
     assert_eq!(
         page.eval("matchMedia('(prefers-reduced-motion: reduce)').matches"),
         "true"
