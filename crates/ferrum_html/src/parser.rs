@@ -64,22 +64,24 @@ pub fn parse_inert_subdocument(doc: &mut Document, source: &str) -> NodeId {
 }
 
 fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: bool) {
+    // Input stream preprocessing: CRLF and lone CR become LF before
+    // tokenizing. Script positions are measured in the same normalized text,
+    // so their byte offsets and line/column numbers stay consistent.
+    let normalized = crate::tokenizer::normalize_newlines(source);
+    let source: &str = normalized.as_ref();
     // Keep offsets from the tokenizer: searching for script text is ambiguous
     // with repeated scripts, comments and escaped markup. Scan each byte once.
     let mut positions = std::collections::HashMap::new();
     let (mut offset, mut line, mut column) = (0, 1u32, 1u32);
     let (tokens, unterminated) = tokenize_with_script_offsets(source, Namespace::Html, scripting, |index, end| {
-        let mut cr = false;
         for ch in source[offset..end].chars() {
             match ch {
-                '\n' if cr => {}
-                '\r' | '\n' => {
+                '\n' => {
                     line += 1;
                     column = 1;
                 }
                 _ => column += ch.len_utf16() as u32,
             }
-            cr = ch == '\r';
         }
         offset = end;
         positions.insert(index, (line, column));
@@ -812,6 +814,10 @@ pub(crate) fn fragment_roots(
     context: FragmentContext<'_>,
     scripting: bool,
 ) -> Vec<NodeId> {
+    // Input stream preprocessing: CRLF and lone CR become LF before parsing,
+    // both for raw-text fragment contexts and for the tokenizer.
+    let normalized = crate::tokenizer::normalize_newlines(source);
+    let source: &str = normalized.as_ref();
     // A raw-text context element starts the fragment tokenizer in its raw
     // state: `textarea`/`title` in RCDATA (entities decoded, NUL dropped),
     // `style`, `xmp`, `iframe`, `noembed`, `noframes`, `script`, `plaintext`
