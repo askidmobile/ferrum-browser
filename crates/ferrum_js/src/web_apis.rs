@@ -2844,7 +2844,7 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
             let Some(nid) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
                 return Ok(JsVal::str(String::new()));
             };
-            let mut s = rt.doc.outer_html(nid);
+            let mut s = rt.doc.xml_outer_html(nid);
             // Chrome 159: XML serialization declares the default namespace
             // of a root element that has one and no explicit `xmlns`.
             if let Some(el) = rt.doc.as_element(nid)
@@ -11083,6 +11083,55 @@ mod script_idl_tests {
         assert_eq!(actual, "svg:foreignObject=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:FOREIGNOBJECT=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:foreignobject=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:desc=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:DESC=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:Desc=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:title=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:TITLE=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:Title=http://www.w3.org/2000/svg|a|html=<a>x</a>\nmath:mi=http://www.w3.org/1999/xhtml|a\nmath:MI=http://www.w3.org/1998/Math/MathML|a\nmath:mtext=http://www.w3.org/1999/xhtml|a\nmath:MTEXT=http://www.w3.org/1998/Math/MathML|a\nmath:desc=http://www.w3.org/1998/Math/MathML|a\nann:annotation-xml:text/html=http://www.w3.org/1999/xhtml|a\nann:annotation-xml:TEXT/HTML=http://www.w3.org/1999/xhtml|a\nann:ANNOTATION-XML:text/html=http://www.w3.org/1998/Math/MathML|a\nann:Annotation-Xml:text/html=http://www.w3.org/1998/Math/MathML|a\nann:annotation-xml:application/xhtml+xml=http://www.w3.org/1999/xhtml|a\nann:annotation-xml:APPLICATION/XHTML+XML=http://www.w3.org/1999/xhtml|a");
     }
     // CODEX17-TESTS-END
+
+    // CODEX18-TESTS-START
+    #[test]
+    fn xml_serializer_escaping_follows_chrome_159() {
+        // Chrome 159 (codex18_159.py): XML serialization keeps U+00A0,
+        // quotes in text and other characters literal, escapes only `& < >`
+        // in text and `" & < >` in attributes, and XMLSerializer uses it
+        // even for HTML elements (with the xmlns declaration).
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = (xml, mime) => new XMLSerializer().serializeToString(new DOMParser().parseFromString(xml, mime));
+      const xmls = [
+        ['x1', '<r>&#160;</r>', 'application/xml'],
+        ['x2', '<r a="&#160;">x</r>', 'application/xml'],
+        ['x3', '<r>&#xA0;&amp;&lt;&gt;&quot;&apos;</r>', 'application/xml'],
+        ['x4', '<r a="&quot;&apos;&amp;&lt;&gt;&#160;">x</r>', 'application/xml'],
+        ['x5', '<r>\u00a0</r>', 'application/xml'],
+        ['x6', '<r a="\u00a0">x</r>', 'application/xml'],
+        ['x7', '<r>&#169;&#x1F600;</r>', 'application/xml'],
+        ['x8', '<r a="&#169;&#x1F600;">x</r>', 'application/xml'],
+        ['x9', '<r>&lt;&gt;&amp;&quot;&apos;</r>', 'text/xml'],
+      ];
+      for (const [name, doc, mime] of xmls) {
+        try { out.push(name + '=' + JSON.stringify(ser(doc, mime))); } catch (e) { out.push(name + '=ERR:' + e.name); }
+      }
+      const xd = new DOMParser().parseFromString('<r>&#160;</r>', 'application/xml');
+      out.push('x1-outer=' + JSON.stringify(xd.documentElement.outerHTML));
+      out.push('x1-text=' + JSON.stringify(xd.documentElement.textContent));
+      const div = document.createElement('div');
+      div.textContent = '\u00a0';
+      div.setAttribute('a', '\u00a0&<>"');
+      out.push('html-ser=' + JSON.stringify(new XMLSerializer().serializeToString(div)));
+      out.push('html-inner=' + JSON.stringify(div.innerHTML));
+      out.push('html-outer=' + JSON.stringify(div.outerHTML));
+      const xmlWithNbsp = new DOMParser().parseFromString('<r a="&#160;">&#160;</r>', 'application/xml');
+      const txt = xmlWithNbsp.createTextNode('\u00a0');
+      xmlWithNbsp.documentElement.appendChild(txt);
+      out.push('xml-nodes=' + JSON.stringify(new XMLSerializer().serializeToString(xmlWithNbsp)));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "x1=\"<r> </r>\"\nx2=\"<r a=\\\" \\\">x</r>\"\nx3=\"<r> &amp;&lt;&gt;\\\"'</r>\"\nx4=\"<r a=\\\"&quot;'&amp;&lt;&gt; \\\">x</r>\"\nx5=\"<r> </r>\"\nx6=\"<r a=\\\" \\\">x</r>\"\nx7=\"<r>©😀</r>\"\nx8=\"<r a=\\\"©😀\\\">x</r>\"\nx9=\"<r>&lt;&gt;&amp;\\\"'</r>\"\nx1-outer=\"<r> </r>\"\nx1-text=\" \"\nhtml-ser=\"<div xmlns=\\\"http://www.w3.org/1999/xhtml\\\" a=\\\" &amp;&lt;&gt;&quot;\\\"> </div>\"\nhtml-inner=\"&nbsp;\"\nhtml-outer=\"<div a=\\\"&nbsp;&amp;&lt;&gt;&quot;\\\">&nbsp;</div>\"\nxml-nodes=\"<r a=\\\" \\\">  </r>\"");
+    }
+    // CODEX18-TESTS-END
 
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {

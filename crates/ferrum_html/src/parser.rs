@@ -680,9 +680,15 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                             pop_to_node(&mut open_stack, head_id);
                             in_head = false;
                             before_head = false;
-                            frameset_ok = false;
                             open_stack.push(body_id);
                             body_open = true;
+                        }
+                        // A synthetic `br` start tag clears frameset-ok like a
+                        // real one, unless it is template contents.
+                        let in_template =
+                            open_stack.iter().any(|&id| doc.template_contents(id).is_some());
+                        if !in_template {
+                            frameset_ok = false;
                         }
                         let parent = *open_stack.last().unwrap_or(&body_id);
                         let br = doc.create_element("br", Namespace::Html, Vec::new());

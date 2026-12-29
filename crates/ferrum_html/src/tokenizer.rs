@@ -275,8 +275,20 @@ fn open_start_tag<'a>(
             return;
         }
         // Implied end tags and table parts of the tree builders: the same
-        // elements have to stay open here as there.
-        let (len, implied) = crate::foreign::auto_close_html(name, 1, stack.len(), entry, table);
+        // elements have to stay open here as there. Auto-closure needs the
+        // real element names, so a template is a boundary even after its
+        // table-context lookup name changed (Chrome 159).
+        let (len, implied) = crate::foreign::auto_close_html(
+            name,
+            1,
+            stack.len(),
+            |index| {
+                stack.get(index).and_then(|open| {
+                    open.name.as_deref().map(|name| (open.ns, name))
+                })
+            },
+            table,
+        );
         stack.truncate(len);
         for part in [
             (implied.columns.is_some(), "colgroup"),
@@ -362,6 +374,8 @@ fn close_end_tag(
     template_context: bool,
     context_tag: &str,
     document: bool,
+    frameset_ok: &mut bool,
+    body_open: &mut bool,
     after_frameset: &mut bool,
 ) {
     // "In frameset" ignores every end tag but `</frameset>` and `</noframes>`;
@@ -397,6 +411,12 @@ fn close_end_tag(
     // content" an end tag closes the foreign element of that name, whatever
     // the name means in HTML (Chrome 159).
     if is_void_element(name) {
+        if name == "br" && document && !has_open_template(stack) {
+            // `</br>` acts as a `br` start tag: in a document it opens the
+            // body and clears frameset-ok (Chrome 159).
+            *body_open = true;
+            *frameset_ok = false;
+        }
         if stack.last().is_some_and(|top| top.ns != Namespace::Html)
             && let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name)
         {
@@ -630,6 +650,8 @@ pub(crate) fn tokenize_with_context<'a>(
                 template_context,
                 context_tag,
                 document,
+                &mut frameset_ok,
+                &mut body_open,
                 &mut after_frameset,
             );
             tokens.push(HtmlToken::EndTag(raw_tag.clone()));
@@ -861,6 +883,8 @@ pub(crate) fn tokenize_with_context<'a>(
                 template_context,
                 context_tag,
                 document,
+                &mut frameset_ok,
+                &mut body_open,
                 &mut after_frameset,
             );
             tokens.push(HtmlToken::EndTag(tag));

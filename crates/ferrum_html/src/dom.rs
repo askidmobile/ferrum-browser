@@ -3097,20 +3097,50 @@ impl Document {
 
     pub fn get_html(&self,node:NodeId,serializable:bool,roots:&[NodeId])->String{
         let node=self.content_target(node);
-        if self.as_element(node).is_some_and(|e| {
+        let xml = self.serialize_as_xml(node);
+        if !xml && self.as_element(node).is_some_and(|e| {
             e.namespace == Namespace::Html && crate::tokenizer::raw_text_element(&e.tag_name)
         }) {
             return self.text_content(node);
         }
         let mut out = String::new();
-        self.serialize_children(node,&mut out,0,serializable,roots);
+        self.serialize_children(node,&mut out,0,serializable,roots,xml);
         out
     }
 
     pub fn outer_html(&self, node: NodeId) -> String {
+        if self.serialize_as_xml(node) {
+            return self.xml_outer_html(node);
+        }
         let mut out = String::new();
         self.serialize_node(node, &mut out);
         out
+    }
+
+    /// XML serialization of a node, whatever its document: literal U+00A0,
+    /// quotes escaped in attributes only, no HTML void or raw-text shortcuts
+    /// (Chrome 159).
+    pub fn xml_outer_html(&self, node: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize_node_depth(node, &mut out, 0, false, &[], true);
+        out
+    }
+
+    /// A node of an XML document (not an HTML document) is serialized with
+    /// the XML rules.
+    fn serialize_as_xml(&self, node: NodeId) -> bool {
+        let mut cur = node;
+        for _ in 0..10000 {
+            let Some(n) = self.nodes.get(cur.0) else { return false; };
+            if matches!(n.kind, NodeKind::Document) {
+                return !self.is_html_doc(cur);
+            }
+            match n.parent {
+                Some(parent) => cur = parent,
+                None => return !self.is_html_doc(n.owner_doc),
+            }
+        }
+        false
     }
 
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
@@ -3466,28 +3496,60 @@ impl Document {
     }
 
     fn serialize_node(&self, node: NodeId, out: &mut String) {
-        self.serialize_node_depth(node, out, 0,false,&[]);
+        self.serialize_node_depth(node, out, 0, false, &[], false);
     }
-    fn serialize_children(&self,node:NodeId,out:&mut String,depth:usize,serializable:bool,roots:&[NodeId]) {
-        if depth>512 {return}
-        if (serializable || !roots.is_empty()) && let Some(root)=self.shadow_root(node)
-            && let Some(info)=self.shadow(root) && (info.serializable && serializable || roots.contains(&root)) {
+    fn serialize_children(
+        &self,
+        node: NodeId,
+        out: &mut String,
+        depth: usize,
+        serializable: bool,
+        roots: &[NodeId],
+        xml: bool,
+    ) {
+        if depth > 512 {
+            return;
+        }
+        if !xml
+            && (serializable || !roots.is_empty())
+            && let Some(root) = self.shadow_root(node)
+            && let Some(info) = self.shadow(root)
+            && (info.serializable && serializable || roots.contains(&root))
+        {
             out.push_str("<template shadowrootmode=\"");
-            out.push_str(if info.closed {"closed"}else{"open"});
+            out.push_str(if info.closed { "closed" } else { "open" });
             out.push('"');
-            for (flag,name) in [(info.delegates_focus,"shadowrootdelegatesfocus"),(info.serializable,"shadowrootserializable"),(info.clonable,"shadowrootclonable")] {
-                if flag {out.push(' ');out.push_str(name);out.push_str("=\"\"");}
+            for (flag, name) in [
+                (info.delegates_focus, "shadowrootdelegatesfocus"),
+                (info.serializable, "shadowrootserializable"),
+                (info.clonable, "shadowrootclonable"),
+            ] {
+                if flag {
+                    out.push(' ');
+                    out.push_str(name);
+                    out.push_str("=\"\"");
+                }
             }
-            if info.manual {out.push_str(" shadowrootslotassignment=\"manual\"");}
+            if info.manual {
+                out.push_str(" shadowrootslotassignment=\"manual\"");
+            }
             out.push('>');
-            self.serialize_children(root,out,depth+1,serializable,roots);
+            self.serialize_children(root, out, depth + 1, serializable, roots, xml);
             out.push_str("</template>");
         }
         for child in self.children(self.content_target(node)) {
-            self.serialize_node_depth(child,out,depth+1,serializable,roots)
+            self.serialize_node_depth(child, out, depth + 1, serializable, roots, xml)
         }
     }
-    fn serialize_node_depth(&self, node: NodeId, out: &mut String, depth: usize,serializable:bool,roots:&[NodeId]) {
+    fn serialize_node_depth(
+        &self,
+        node: NodeId,
+        out: &mut String,
+        depth: usize,
+        serializable: bool,
+        roots: &[NodeId],
+        xml: bool,
+    ) {
         if depth > 512 {
             return;
         }
@@ -3496,7 +3558,7 @@ impl Document {
         };
         match &n.kind {
             NodeKind::Document | NodeKind::DocumentFragment => {
-                self.serialize_children(node,out,depth,serializable,roots);
+                self.serialize_children(node, out, depth, serializable, roots, xml);
             }
             NodeKind::Doctype(dt) => {
                 out.push_str("<!DOCTYPE ");
@@ -3523,8 +3585,10 @@ impl Document {
                     out.push_str("<![CDATA[");
                     out.push_str(t);
                     out.push_str("]]>");
-                } else if self.literal_text_parent(node) {
+                } else if !xml && self.literal_text_parent(node) {
                     out.push_str(t);
+                } else if xml {
+                    escape_text_xml(t, out);
                 } else {
                     escape_text(t, out);
                 }
@@ -3543,18 +3607,28 @@ impl Document {
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");
-                    escape_attribute(v, out);
+                    if xml {
+                        escape_attribute_xml(v, out);
+                    } else {
+                        escape_attribute(v, out);
+                    }
                     out.push('"');
                 }
-                if el.namespace == Namespace::Html && is_void_element(&el.tag_name) {
+                if !xml
+                    && el.namespace == Namespace::Html
+                    && is_void_element(&el.tag_name)
+                {
                     out.push('>');
                     return;
                 }
                 out.push('>');
-                if el.namespace == Namespace::Html && crate::tokenizer::raw_text_element(&el.tag_name) {
+                if !xml
+                    && el.namespace == Namespace::Html
+                    && crate::tokenizer::raw_text_element(&el.tag_name)
+                {
                     out.push_str(&self.text_content(node));
                 } else {
-                    self.serialize_children(node,out,depth,serializable,roots);
+                    self.serialize_children(node, out, depth, serializable, roots, xml);
                 }
                 out.push_str("</");
                 out.push_str(name);
@@ -3587,6 +3661,31 @@ fn escape_attribute(text: &str, out: &mut String) {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '\u{a0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// XML serialization keeps U+00A0 literal and escapes `"` only in attribute
+/// values (Chrome 159).
+fn escape_text_xml(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn escape_attribute_xml(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             _ => out.push(ch),
         }
     }

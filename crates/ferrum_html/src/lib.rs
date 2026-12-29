@@ -8138,6 +8138,110 @@ mod tests {
     }
 
     // CODEX17-TESTS-END
+    // CODEX18-TESTS-START
+    #[test]
+    fn codex18_synthetic_br_and_template_auto_close_boundaries_follow_chrome_159() {
+        // Chrome 159 (codex18_159.py): `</br>` acts as a `br` start tag
+        // everywhere outside frameset content: it opens the body, clears
+        // frameset-ok even when the body is already open (so a following
+        // `frameset` is rejected), and inside template contents it adds only
+        // `br`. A template stays a boundary while `auto_close_html` closes
+        // implied elements, even after its table-context name changed, so a
+        // following `textarea` remains HTML raw text. Not included: 1 case
+        // under an open `table` needs foster parenting (not modeled yet).
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        macro_rules! in_context {
+            ($markup:expr, $ctx:expr, $expected:expr) => {
+                let context = FragmentContext {
+                    namespace: Namespace::Html,
+                    tag_name: $ctx,
+                    attrs: &[],
+                };
+                let fragment = parse_fragment_with_context($markup, context);
+                let actual = fragment.inner_html(fragment.root());
+                if actual != $expected {
+                    failures.push(format!("{} [{}]\n  got: {}\n   vs: {}", $markup, $ctx, actual, $expected));
+                }
+            };
+        }
+        macro_rules! inner_html_of {
+            ($markup:expr, $expected:expr) => {{
+                let mut doc = Document::new();
+                let template = doc.create_element("template", Namespace::Html, Vec::new());
+                doc.set_inner_html(template, $markup);
+                let actual = doc.inner_html(template);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} [innerHTML of a template]\n  got: {}\n   vs: {}", $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        document!("</br><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><br><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></br><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><br><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<head></head></br><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><br><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<div></br><frameset><textarea>a<b>c</textarea>", "<html><head></head><body><div><br><textarea>a&lt;b&gt;c</textarea></div></body></html>");
+        document!("<span></br><frameset><frame src=a>", "<html><head></head><body><span><br></span></body></html>");
+        document!("<p></br><frameset><frame src=a>", "<html><head></head><body><p><br></p></body></html>");
+        document!("<br><frameset><frame src=a>", "<html><head></head><body><br></body></html>");
+        document!("<div><br><frameset><frame src=a>", "<html><head></head><body><div><br></div></body></html>");
+        document!("</br><p>x", "<html><head></head><body><br><p>x</p></body></html>");
+        document!("<frameset></br>", "<html><head></head><frameset></frameset></html>");
+        document!("<template></br><textarea>a<b>c</textarea></template>", "<html><head><template><textarea>a&lt;b&gt;c</textarea></template></head><body></body></html>");
+        document!("<template><div></div></br><textarea>a<b>c</textarea></template>", "<html><head><template><div></div><br><textarea>a&lt;b&gt;c</textarea></template></head><body></body></html>");
+        document!("<svg></br><textarea>a<b>c</textarea>", "<html><head></head><body><svg></svg><br><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<body></br><frameset><frame src=a>", "<html><head></head><body><br></body></html>");
+        document!("x</br>y", "<html><head></head><body>x<br>y</body></html>");
+        document!("<head></br>x", "<html><head></head><body><br>x</body></html>");
+        document!("</br>x", "<html><head></head><body><br>x</body></html>");
+        document!("<html></br><frameset><frame src=a>", "<html><head></head><body><br></body></html>");
+        document!("<div></br><noframes>a<b>c</noframes>", "<html><head></head><body><div><br><noframes>a<b>c</noframes></div></body></html>");
+        document!("<noscript></br><textarea>a<b>c</textarea></noscript>", "<html><head><noscript></br><textarea>a<b>c</textarea></noscript></head><body></body></html>");
+        document!("<p><template><div></div><svg></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><svg></svg></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template><div></div></p><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><p></p><textarea>a&lt;b&gt;c</textarea></template></p></body></html>");
+        document!("<template><div></div><svg></template><textarea>a<b>c</textarea>", "<html><head><template><div></div><svg></svg></template></head><body><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<p><template><div></div><table></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><table></table></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template><div></div><li><div></div></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><li><div></div></li></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template><div></div><h1>t</template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><h1>t</h1></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template>x</p><textarea>a<b>c</textarea>", "<html><head></head><body><p><template>x<textarea>a&lt;b&gt;c</textarea></template></p></body></html>");
+        document!("<p><template><div></div><span></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><span></span></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template><div></div></p><svg><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><p></p><svg><textarea>a</textarea></svg><b>c</b></template></p></body></html>");
+        document!("<div><p><template><div></div><dl></template><textarea>a<b>c</textarea>", "<html><head></head><body><div><p><template><div></div><dl></dl></template><textarea>a&lt;b&gt;c</textarea></p></div></body></html>");
+        document!("<p><template><div></div><button></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><button></button></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template><div></div><table><tr><td></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><table><tbody><tr><td></td></tr></tbody></table></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template><div></div><select></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><select></select></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<ul><li><template><div></div><li></template><textarea>a<b>c</textarea>", "<html><head></head><body><ul><li><template><div></div><li></li></template><textarea>a&lt;b&gt;c</textarea></li></ul></body></html>");
+        document!("<p><template><div></div><div></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div><div></div></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        document!("<p><template><div></div></template><textarea>a<b>c</textarea>", "<html><head></head><body><p><template><div></div></template><textarea>a&lt;b&gt;c</textarea></p></body></html>");
+        in_context!("</br><textarea>a<b>c</textarea>", "div", "<br><textarea>a&lt;b&gt;c</textarea>");
+        inner_html_of!("</br><textarea>a<b>c</textarea>", "<textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<div></br><textarea>a<b>c</textarea>", "div", "<div><br><textarea>a&lt;b&gt;c</textarea></div>");
+        inner_html_of!("<div></br><textarea>a<b>c</textarea>", "<div><br><textarea>a&lt;b&gt;c</textarea></div>");
+        in_context!("</br><frameset><textarea>a<b>c</textarea>", "div", "<br><textarea>a&lt;b&gt;c</textarea>");
+        inner_html_of!("</br><frameset><textarea>a<b>c</textarea>", "<textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<head></br><textarea>a<b>c</textarea>", "div", "<br><textarea>a&lt;b&gt;c</textarea>");
+        inner_html_of!("<head></br><textarea>a<b>c</textarea>", "<br><textarea>a&lt;b&gt;c</textarea>");
+        in_context!("<p><template><div></div><svg></template><textarea>a<b>c</textarea>", "div", "<p><template><div></div><svg></svg></template><textarea>a&lt;b&gt;c</textarea></p>");
+        inner_html_of!("<p><template><div></div><svg></template><textarea>a<b>c</textarea>", "<p><template><div></div><svg></svg></template><textarea>a&lt;b&gt;c</textarea></p>");
+        in_context!("<p><template><div></div></p><textarea>a<b>c</textarea>", "div", "<p><template><div></div><p></p><textarea>a&lt;b&gt;c</textarea></template></p>");
+        inner_html_of!("<p><template><div></div></p><textarea>a<b>c</textarea>", "<p><template><div></div><p></p><textarea>a&lt;b&gt;c</textarea></template></p>");
+        in_context!("<template><div></div><svg></template><textarea>a<b>c</textarea>", "div", "<template><div></div><svg></svg></template><textarea>a&lt;b&gt;c</textarea>");
+        inner_html_of!("<template><div></div><svg></template><textarea>a<b>c</textarea>", "<template><div></div><svg></svg></template><textarea>a&lt;b&gt;c</textarea>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX18-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");
