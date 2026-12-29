@@ -447,9 +447,6 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         |index| table_entry(doc, &open_stack, index, false, &template_tables),
                         None,
                     );
-                    if TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name) {
-                        continue;
-                    }
 
                     if !in_template && in_head {
                         let allowed_in_head = HEAD_ONLY_TAGS.contains(&name.as_str())
@@ -507,6 +504,14 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         }
                         open_stack.push(body_id);
                         body_open = true;
+                    }
+
+                    // A table part without a table is ignored after the head
+                    // has given way to the body: `<td><title>t` puts the title
+                    // in the body, and `<td><template>` clears frameset-ok
+                    // (Chrome 159).
+                    if TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name) {
+                        continue;
                     }
 
                     // "In body": a nested `form` is ignored unless a template

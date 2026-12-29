@@ -202,10 +202,13 @@ fn open_start_tag<'a>(
             }
         } else if name == "frame" {
             return;
-        } else if name == "frameset"
-            && (!document || !(*frameset_ok || !*body_open) || has_open_template(stack))
-        {
-            return;
+        } else if name == "frameset" {
+            if !document || !(*frameset_ok || !*body_open) || has_open_template(stack) {
+                return;
+            }
+            // The tree builder drops every element the replaced body left
+            // open, below the new frameset (Chrome 159).
+            stack.truncate(1);
         }
     }
     // The `select` rules of the tree builders (Chrome 159): a fragment of

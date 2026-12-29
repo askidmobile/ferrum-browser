@@ -3132,6 +3132,19 @@ impl Document {
             self.append_child(node, child);
         }
         self.end_children(node);
+        // A textarea whose value is not dirty takes its new text as the value
+        // and drops its selection, like `textContent` (Chrome 159).
+        if self.as_element(host).is_some_and(|el| {
+            el.namespace == Namespace::Html && el.tag_name == "textarea"
+        }) {
+            let text = self.text_content(host);
+            if let Some(el) = self.as_element_mut(host)
+                && !el.dirty_value
+            {
+                el.input_value = text;
+                el.selection = None;
+            }
+        }
         self.mark_tree_mutated(node);
     }
 

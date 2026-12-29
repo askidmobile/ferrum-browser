@@ -4412,12 +4412,28 @@ fn run_inline_written_script(rt: &mut JsRuntime, target_realm: u16, nid: NodeId)
     });
 }
 
+/// Parses markup written by `document.write()` from a parser script in the
+/// context of the element the nodes are inserted into, so table parts stay
+/// rows and cells where the script runs inside a table (Chrome 159).
+fn write_markup_fragment(
+    rt: &JsRuntime,
+    html: &str,
+    insert_target: Option<(NodeId, Option<NodeId>)>,
+) -> ferrum_html::Document {
+    let context_el = insert_target.and_then(|(parent, _)| rt.doc.as_element(parent).cloned());
+    let context = match &context_el {
+        Some(el) => ferrum_html::FragmentContext::element(el),
+        None => ferrum_html::FragmentContext::new(Namespace::Html),
+    };
+    ferrum_html::parse_fragment_with_context(html, context)
+}
+
 fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
     if html.is_empty() {
         return;
     }
-    let frag = ferrum_html::parse_fragment(html, Namespace::Html);
     let insert_target = write_insert_target(rt, sid);
+    let frag = write_markup_fragment(rt, html, insert_target);
     let mut inserted = Vec::new();
     for c in frag.children(frag.root()) {
         let imp = rt.doc.import_subtree(&frag, c);
@@ -4510,9 +4526,9 @@ fn insert_main_write(rt: &mut JsRuntime, html: &str) {
     if html.is_empty() {
         return;
     }
-    let frag = ferrum_html::parse_fragment(html, Namespace::Html);
     let active_sid = rt.current_script;
     let insert_target = active_sid.and_then(|sid| write_insert_target(rt, sid));
+    let frag = write_markup_fragment(rt, html, insert_target);
     let mut inserted = Vec::new();
     for c in frag.children(frag.root()) {
         let imp = rt.doc.import_subtree(&frag, c);
@@ -10861,6 +10877,114 @@ mod script_idl_tests {
         );
     }
     // CODEX15F-TESTS-END
+
+    // CODEX16-TESTS-START
+    #[test]
+    fn textarea_inner_html_syncs_value_and_selection_follow_chrome_159() {
+        // Chrome 159 (codex16_159.py): assigning `innerHTML` of a textarea
+        // replaces its text and, while the value is not dirty, makes that text
+        // the value and resets the selection; a dirty value and its selection
+        // stay as they are.
+        let mut rt = runtime("<!doctype html><body><textarea id=t>old</textarea></body>");
+        let result = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const t = document.getElementById('t');
+      out.push('start=' + [t.value, t.textContent, t.selectionStart, t.selectionEnd].join('|'));
+      t.innerHTML = 'new&amp;value';
+      out.push('innerHTML=' + [t.value, t.textContent, t.innerHTML, t.selectionStart, t.selectionEnd].join('|'));
+      t.selectionStart = 2; t.selectionEnd = 5;
+      t.innerHTML = '<b>x</b>';
+      out.push('afterSel=' + [t.value, t.textContent, t.innerHTML, t.selectionStart, t.selectionEnd].join('|'));
+      const c = document.createElement('textarea');
+      c.innerHTML = 'a&amp;b';
+      out.push('created=' + [c.value, c.textContent, c.selectionStart, c.selectionEnd].join('|'));
+      c.value = 'dirty';
+      c.selectionStart = 1; c.selectionEnd = 3;
+      c.innerHTML = 'other';
+      out.push('dirty=' + [c.value, c.textContent, c.innerHTML, c.selectionStart, c.selectionEnd].join('|'));
+      const d = document.createElement('textarea');
+      d.innerHTML = 'one';
+      d.value = 'one';
+      d.selectionStart = 1; d.selectionEnd = 2;
+      d.innerHTML = 'two';
+      out.push('sameValue=' + [d.value, d.selectionStart, d.selectionEnd].join('|'));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(result, "start=old|old|0|0\ninnerHTML=new&value|new&value|new&amp;value|0|0\nafterSel=<b>x</b>|<b>x</b>|&lt;b&gt;x&lt;/b&gt;|0|0\ncreated=a&b|a&b|0|0\ndirty=dirty|other|other|1|3\nsameValue=one|1|2");
+    }
+
+    #[test]
+    fn written_table_markup_keeps_insertion_context_like_chrome_159() {
+        // Chrome 159 (codex16_159.py, codex16b_159.py): `document.write()`
+        // from a script inside a table (or a child document) is parsed in the
+        // context of the element the nodes go into, so rows, cells, columns
+        // and captions are kept. Cases with a single write are checked; text
+        // and flow content written into a table (foster parenting) and writes
+        // that reopen a table part from a previous write stay out.
+        fn first_script(doc: &ferrum_html::Document) -> ferrum_html::NodeId {
+            let mut stack = vec![doc.root()];
+            while let Some(id) = stack.pop() {
+                if doc.as_element(id).is_some_and(|el| {
+                    el.namespace == ferrum_html::Namespace::Html && el.tag_name == "script"
+                }) {
+                    return id;
+                }
+                stack.extend(doc.children(id));
+            }
+            panic!("no script element");
+        }
+        let cases = [
+            ("<table><script>document.write('<tr><td>cell</td></tr>')</script></table>", "<tr><td>cell</td></tr>", "<table><script>document.write('<tr><td>cell</td></tr>')</script><tbody><tr><td>cell</td></tr></tbody></table>"),
+            ("<table><tbody><script>document.write('<tr><td>c</td></tr>')</script></tbody></table>", "<tr><td>c</td></tr>", "<table><tbody><script>document.write('<tr><td>c</td></tr>')</script><tr><td>c</td></tr></tbody></table>"),
+            ("<table><tr><script>document.write('<td>x</td>')</script></tr></table>", "<td>x</td>", "<table><tbody><tr><script>document.write('<td>x</td>')</script><td>x</td></tr></tbody></table>"),
+            ("<table><tr><td><script>document.write('<b>x</b>')</script></td></tr></table>", "<b>x</b>", "<table><tbody><tr><td><script>document.write('<b>x</b>')</script><b>x</b></td></tr></tbody></table>"),
+            ("<table><colgroup><script>document.write('<col>')</script></colgroup></table>", "<col>", "<table><colgroup></colgroup><script>document.write('<col>')</script><colgroup><col></colgroup></table>"),
+            ("<table><caption><script>document.write('<b>x</b>')</script></caption></table>", "<b>x</b>", "<table><caption><script>document.write('<b>x</b>')</script><b>x</b></caption></table>"),
+            ("<table><script>document.write('<td>c</td>')</script></table>", "<td>c</td>", "<table><script>document.write('<td>c</td>')</script><tbody><tr><td>c</td></tr></tbody></table>"),
+            ("<table><tr><script>document.write('<td>a</td><td>b</td>')</script></tr></table>", "<td>a</td><td>b</td>", "<table><tbody><tr><script>document.write('<td>a</td><td>b</td>')</script><td>a</td><td>b</td></tr></tbody></table>"),
+            ("<table><script>document.write('<tbody><tr><td>x</td></tr></tbody>')</script></table>", "<tbody><tr><td>x</td></tr></tbody>", "<table><script>document.write('<tbody><tr><td>x</td></tr></tbody>')</script><tbody><tr><td>x</td></tr></tbody></table>"),
+            ("<div><script>document.write('<td>x</td>')</script></div>", "<td>x</td>", "<div><script>document.write('<td>x</td>')</script>x</div>"),
+            ("<select><script>document.write('<option>x</option>')</script></select>", "<option>x</option>", "<select><script>document.write('<option>x</option>')</script><option>x</option></select>"),
+            ("<table><script>document.write('<tr><td>a</td></tr>')</script>", "<tr><td>a</td></tr>", "<table><script>document.write('<tr><td>a</td></tr>')</script><tbody><tr><td>a</td></tr></tbody></table>"),
+            ("<table><tbody><tr><td><table><script>document.write('<tr><td>in</td></tr>')</script></table></td></tr></tbody></table>", "<tr><td>in</td></tr>", "<table><tbody><tr><td><table><script>document.write('<tr><td>in</td></tr>')</script><tbody><tr><td>in</td></tr></tbody></table></td></tr></tbody></table>"),
+            ("<table><script>document.write('<caption>c</caption>')</script></table>", "<caption>c</caption>", "<table><script>document.write('<caption>c</caption>')</script><caption>c</caption></table>"),
+            ("<table><script>document.write('<colgroup><col></colgroup>')</script></table>", "<colgroup><col></colgroup>", "<table><script>document.write('<colgroup><col></colgroup>')</script><colgroup><col></colgroup></table>"),
+            ("<table><script>document.write('<thead><tr><th>h</th></tr></thead>')</script></table>", "<thead><tr><th>h</th></tr></thead>", "<table><script>document.write('<thead><tr><th>h</th></tr></thead>')</script><thead><tr><th>h</th></tr></thead></table>"),
+            ("<table><tr><td></td></tr><script>document.write('<tr><td>b</td></tr>')</script></table>", "<tr><td>b</td></tr>", "<table><tbody><tr><td></td></tr><script>document.write('<tr><td>b</td></tr>')</script><tr><td>b</td></tr></tbody></table>"),
+            ("<table><tbody></tbody><script>document.write('<tr><td>c</td></tr>')</script></table>", "<tr><td>c</td></tr>", "<table><tbody></tbody><script>document.write('<tr><td>c</td></tr>')</script><tbody><tr><td>c</td></tr></tbody></table>"),
+            ("<table><script>document.write('<template><tr><td>t</td></tr></template>')</script></table>", "<template><tr><td>t</td></tr></template>", "<table><script>document.write('<template><tr><td>t</td></tr></template>')</script><template><tr><td>t</td></tr></template></table>"),
+            ("<table><script>document.write('<!--c--><tr><td>a</td></tr>')</script></table>", "<!--c--><tr><td>a</td></tr>", "<table><script>document.write('<!--c--><tr><td>a</td></tr>')</script><!--c--><tbody><tr><td>a</td></tr></tbody></table>"),
+            ("<table><script>document.write('<col>')</script></table>", "<col>", "<table><script>document.write('<col>')</script><colgroup><col></colgroup></table>"),
+            ("<table><script>document.write('<caption>c')</script></table>", "<caption>c", "<table><script>document.write('<caption>c')</script><caption>c</caption></table>"),
+        ];
+        for (page, written, expected) in cases {
+            let html = format!("<!doctype html><body>{}", page);
+            let mut rt = runtime(&html);
+            let sid = first_script(&rt.doc);
+            let saved = rt.push_current_script(Some(sid));
+            super::insert_main_write(&mut rt, written);
+            rt.pop_current_script(saved);
+            let body = rt.doc.body().unwrap();
+            let actual = rt.doc.inner_html(body);
+            assert_eq!(actual, expected, "main write {page}");
+        }
+        for (page, written, expected) in cases {
+            let html = format!("<!doctype html><body>{}", page);
+            let mut rt = runtime(&html);
+            let sid = first_script(&rt.doc);
+            let doc_nid = rt.doc.root();
+            super::insert_child_write(&mut rt, doc_nid, sid, written);
+            let body = rt.doc.body().unwrap();
+            let actual = rt.doc.inner_html(body);
+            assert_eq!(actual, expected, "child write {page}");
+        }
+    }
+    // CODEX16-TESTS-END
 
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {

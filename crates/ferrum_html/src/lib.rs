@@ -8012,6 +8012,81 @@ mod tests {
     }
 
     // CODEX15F-TESTS-END
+    // CODEX16-TESTS-START
+    #[test]
+    fn codex16_frameset_replacement_and_stray_table_parts_follow_chrome_159() {
+        // Chrome 159 (codex16_159.py): a `frameset` that replaces the body
+        // drops every element the body left open, in the tree builder and in
+        // the tokenizer stack; a stray table part before the body starts body
+        // parsing (the head gives way) yet stays ignored, so the following
+        // `title` goes to the body and a `template` clears frameset-ok.
+        let mut failures = Vec::new();
+        macro_rules! document {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html>{}", $markup));
+                let html = doc.document_element().unwrap();
+                let actual = doc.outer_html(html);
+                if actual != $expected {
+                    failures.push(format!("{} (document)\n  got: {}\n   vs: {}", $markup, actual, $expected));
+                }
+            };
+        }
+        document!("<div><frameset></frameset><svg><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>");
+        document!("<div><frameset></frameset><textarea>a<b>c</textarea>", "<html><head></head><frameset></frameset></html>");
+        document!("<div><frameset><frame src=a></frameset><textarea>a<b>c</textarea>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<p><frameset></frameset><title>a<b>c</title>", "<html><head></head><frameset></frameset></html>");
+        document!("<div>x<frameset></frameset><svg><desc><textarea>a<b>c</textarea></desc></svg>", "<html><head></head><body><div>x<svg><desc><textarea>a&lt;b&gt;c</textarea></desc></svg></div></body></html>");
+        document!("<span><b><frameset></frameset><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>");
+        document!("<div><template></template><frameset></frameset><noframes>a<b>c</noframes>", "<html><head></head><body><div><template></template><noframes>a<b>c</noframes></div></body></html>");
+        document!("<table><tr><td></td></tr></table><frameset></frameset><noframes>a<b>c</noframes>", "<html><head></head><body><table><tbody><tr><td></td></tr></tbody></table><noframes>a<b>c</noframes></body></html>");
+        document!("<div><frameset></frameset><noscript><b>x</b></noscript>", "<html><head></head><frameset></frameset></html>");
+        document!("<div><frameset></frameset><script>/*a<b>*/</script>", "<html><head></head><frameset></frameset></html>");
+        document!("<div><frameset></frameset><style>/*a<b>*/</style>", "<html><head></head><frameset></frameset></html>");
+        document!("<div><frameset></frameset><xmp>a<b>c</xmp>", "<html><head></head><frameset></frameset></html>");
+        document!("<div><frameset></frameset><plaintext>a<b>c", "<html><head></head><frameset></frameset></html>");
+        document!("<div><frameset></frameset><frameset><frame src=b>", "<html><head></head><frameset></frameset></html>");
+        document!("<svg><g><frameset></frameset><noframes>a<b>c</noframes>", "<html><head></head><body><svg><g><frameset></frameset><noframes>a</noframes></g></svg><b>c</b></body></html>");
+        document!("<select><frameset></frameset><noframes>a<b>c</noframes>", "<html><head></head><body><select><noframes>a<b>c</noframes></select></body></html>");
+        document!("<div><frameset></frameset><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>");
+        document!("<div><frameset></frameset><html><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>");
+        document!("<div><frameset></frameset></html><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>");
+        document!("<td></td><title>t</title><p>x", "<html><head></head><body><title>t</title><p>x</p></body></html>");
+        document!("<td><template>x</template><frameset><frame src=a>", "<html><head></head><body><template>x</template></body></html>");
+        document!("<td><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<td><p>x", "<html><head></head><body><p>x</p></body></html>");
+        document!("<td><textarea>a<b>c</textarea>", "<html><head></head><body><textarea>a&lt;b&gt;c</textarea></body></html>");
+        document!("<tr>x", "<html><head></head><body>x</body></html>");
+        document!("<tr><template>x</template><frameset><frame src=a>", "<html><head></head><body><template>x</template></body></html>");
+        document!("<tr><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<col><title>t", "<html><head></head><body><title>t</title></body></html>");
+        document!("<col><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<tbody><frameset><frame src=a>", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<thead><title>t", "<html><head></head><body><title>t</title></body></html>");
+        document!("<td><head></head><title>t", "<html><head></head><body><title>t</title></body></html>");
+        document!("<td><style>x</style><p>", "<html><head></head><body><style>x</style><p></p></body></html>");
+        document!("<td><script>/*a*/</script><title>t", "<html><head></head><body><script>/*a*/</script><title>t</title></body></html>");
+        document!("<td><!--c--><p>x", "<html><head></head><body><!--c--><p>x</p></body></html>");
+        document!("<td> <p>x", "<html><head></head><body> <p>x</p></body></html>");
+        document!("<td><html lang=en><p>x", "<html lang=\"en\"><head></head><body><p>x</p></body></html>");
+        document!("<td><body class=b><p>x", "<html><head></head><body class=\"b\"><p>x</p></body></html>");
+        document!("<td><meta charset=x><title>t", "<html><head></head><body><meta charset=\"x\"><title>t</title></body></html>");
+        document!("<td><link rel=x><title>t", "<html><head></head><body><link rel=\"x\"><title>t</title></body></html>");
+        document!("<td><base href=x><title>t", "<html><head></head><body><base href=\"x\"><title>t</title></body></html>");
+        document!("<td><noscript><b>x</b></noscript>", "<html><head></head><body><noscript><b>x</b></noscript></body></html>");
+        document!("<td><noframes>a<b>c</noframes>", "<html><head></head><body><noframes>a<b>c</noframes></body></html>");
+        document!("<head></head><td><title>t</title><p>x", "<html><head></head><body><title>t</title><p>x</p></body></html>");
+        document!("<td><td><title>t", "<html><head></head><body><title>t</title></body></html>");
+        document!("<caption><title>t", "<html><head></head><body><title>t</title></body></html>");
+        document!("<colgroup><title>t", "<html><head></head><body><title>t</title></body></html>");
+        document!("<template><td><title>t</template>", "<html><head><template><td><title>t&lt;/template&gt;</title></td></template></head><body></body></html>");
+        document!("<svg><desc><td><title>t</svg>", "<html><head></head><body><svg><desc><title>t&lt;/svg&gt;</title></desc></svg></body></html>");
+        document!("<math><mtext><td><title>t</math>", "<html><head></head><body><math><mtext><title>t&lt;/math&gt;</title></mtext></math></body></html>");
+        document!("<frameset><frame src=a><td><title>t", "<html><head></head><frameset><frame src=\"a\"></frameset></html>");
+        document!("<td><frameset><frame src=a></frameset><noframes>a<b>c</noframes>", "<html><head></head><frameset><frame src=\"a\"></frameset><noframes>a<b>c</noframes></html>");
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    // CODEX16-TESTS-END
     #[test]
     fn svg_script_keeps_the_source_location_of_its_text() {
         let doc = parse_html("<svg>\n<script>throw Error()</script></svg>");
