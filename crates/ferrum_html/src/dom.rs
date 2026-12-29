@@ -2245,9 +2245,15 @@ impl Document {
         self.child_ids(html).find(|&id| self.as_element(id).is_some_and(|e| e.tag_name == "head"))
     }
 
+    /// The body element: the first `body` in the document, or else its
+    /// `frameset` (the two `document.body` returns).
     pub fn body(&self) -> Option<NodeId> {
         let html = self.document_element()?;
-        self.child_ids(html).find(|&id| self.as_element(id).is_some_and(|e| e.tag_name == "body"))
+        let is = |tag: &str| {
+            self.child_ids(html)
+                .find(|&id| self.as_element(id).is_some_and(|e| e.namespace == Namespace::Html && e.tag_name == tag))
+        };
+        is("body").or_else(|| is("frameset"))
     }
 
     fn title_node(&self, root: NodeId, doc_element: NodeId) -> Option<NodeId> {
@@ -3104,19 +3110,22 @@ impl Document {
     }
 
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
+        // The children of a template go into its content, but the fragment
+        // context is the template itself (Chrome 159).
+        let host=node;
         let node=self.content_target(node);
-        if let Some(e) = self.as_element(node)
+        if let Some(e) = self.as_element(host)
             && e.namespace == Namespace::Html
         {
             if crate::tokenizer::raw_text_element(&e.tag_name) {
-                self.set_text_content(node, html);
+                self.set_text_content(host, html);
                 return;
             } else if matches!(e.tag_name.as_str(), "title" | "textarea") {
-                self.set_text_content(node, &crate::entities::decode_entities(html));
+                self.set_text_content(host, &crate::entities::decode_entities(html));
                 return;
             }
         }
-        let context_el = self.as_element(node).cloned();
+        let context_el = self.as_element(host).cloned();
         let context = match &context_el {
             Some(el) => crate::parser::FragmentContext::element(el),
             None => crate::parser::FragmentContext::new(Namespace::Html),

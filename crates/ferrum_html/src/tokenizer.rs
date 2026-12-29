@@ -67,6 +67,34 @@ fn in_foreign_context(stack: &[OpenElement]) -> bool {
     stack.last().is_some_and(|top| top.ns != Namespace::Html)
 }
 
+/// Whether the template at `index` still takes table parts: "in template"
+/// turns into "in body" at its first start tag that neither "in head" nor a
+/// table part handles (Chrome 159).
+fn template_takes_parts(stack: &[OpenElement], index: usize, template_tables: &[bool]) -> bool {
+    let ordinal = stack[..=index]
+        .iter()
+        .filter(|open| open.ns == Namespace::Html && open.name.as_deref() == Some("template"))
+        .count();
+    template_tables.get(ordinal.wrapping_sub(1)).copied().unwrap_or(true)
+}
+
+/// True when an HTML `template` is open: a foreign element of that name is
+/// not a template element.
+fn has_open_template(stack: &[OpenElement]) -> bool {
+    stack
+        .iter()
+        .any(|open| open.ns == Namespace::Html && open.name.as_deref() == Some("template"))
+}
+
+/// "In frameset": the current node is an HTML `frameset`, or the context
+/// element of a fragment is one.
+fn in_frameset(stack: &[OpenElement], context_tag: &str) -> bool {
+    stack.last().is_some_and(|top| {
+        (top.name.is_none() && context_tag == "frameset")
+            || (top.ns == Namespace::Html && top.name.as_deref() == Some("frameset"))
+    })
+}
+
 fn open_start_tag<'a>(
     stack: &mut Vec<OpenElement<'a>>,
     name: &str,
@@ -74,16 +102,32 @@ fn open_start_tag<'a>(
     attrs: &[(String, String)],
     self_closing: bool,
     context_tag: &str,
+    document: bool,
+    frameset_ok: &mut bool,
     form_pointer: &mut Option<u32>,
     next_form_id: &mut u32,
     template_modes: &mut Vec<bool>,
+    template_tables: &mut Vec<bool>,
 ) {
+    // The frameset-ok flag of a document falls at the first content that
+    // "in head" does not handle or at a `body` tag.
+    if document
+        && !matches!(name, "head" | "html" | "noscript" | "frameset")
+        && !crate::parser::IN_HEAD_START_TAGS.contains(&name)
+    {
+        *frameset_ok = false;
+    }
     // "In template" ends at the first start tag that "in head" does not
     // handle, as in the tree builders.
     if !crate::parser::IN_HEAD_START_TAGS.contains(&name)
         && let Some(mode) = template_modes.last_mut()
+        && *mode
     {
         *mode = false;
+        // The mode turns into "in body" unless a table part switched it.
+        if let Some(table) = template_tables.last_mut() {
+            *table = TABLE_PARTS.contains(&name);
+        }
     }
     let mut rule = current_start_tag_rule(stack, name, attrs);
     if rule == StartTagRule::Breakout {
@@ -104,9 +148,24 @@ fn open_start_tag<'a>(
     if rule == StartTagRule::Html
         && name == "form"
         && form_pointer.is_some()
-        && !stack.iter().any(|open| open.name.as_deref() == Some("template"))
+        && !has_open_template(stack)
     {
         return;
+    }
+    // "In frameset" takes `frame`, `frameset` and `noframes`; anywhere else
+    // a `frame` needs a frameset, and a `frameset` replaces the body of a
+    // document only while the frameset-ok flag is set (Chrome 159).
+    if rule == StartTagRule::Html {
+        if in_frameset(stack, context_tag) {
+            if !matches!(name, "frame" | "frameset" | "noframes") {
+                return;
+            }
+            if name == "frameset" {
+                *frameset_ok = false;
+            }
+        } else if name == "frame" || (name == "frameset" && !(document && *frameset_ok)) {
+            return;
+        }
     }
     let ns = match rule {
         StartTagRule::Html => html_start_tag_namespace(name),
@@ -117,20 +176,28 @@ fn open_start_tag<'a>(
         StartTagRule::Breakout => unreachable!(),
     };
     let entry = |index: usize| {
-        stack
-            .get(index)
-            .and_then(|open| open.name.as_deref().map(|name| (open.ns, name)))
+        stack.get(index).and_then(|open| {
+            open.name.as_deref().map(|name| {
+                // A template whose mode turned into "in body" is no table context.
+                let name = if name == "template"
+                    && open.ns == Namespace::Html
+                    && !template_takes_parts(stack, index, template_tables)
+                {
+                    crate::foreign::TEMPLATE_IN_BODY
+                } else {
+                    name
+                };
+                (open.ns, name)
+            })
+        })
     };
     if rule == StartTagRule::Html {
         // Below index 1 sits the sentinel: the context of a fragment, nothing
         // that decides for a document.
         let table = table_context(1, stack.len(), entry, Some(context_tag));
-        // Mirror the tree builders: Chrome ignores these in HTML content
-        // (`frame` unless a frameset is open) and a table part without a
-        // table, and they never open an element.
-        if (name == "frame" && !stack.iter().any(|open| open.name.as_deref() == Some("frameset")))
-            || (TABLE_PARTS.contains(&name) && !table.takes(name))
-        {
+        // Mirror the tree builders: Chrome ignores a table part without a
+        // table; it never opens an element.
+        if TABLE_PARTS.contains(&name) && !table.takes(name) {
             return;
         }
         // Implied end tags and table parts of the tree builders: the same
@@ -161,12 +228,13 @@ fn open_start_tag<'a>(
     if name == "form" && ns == Namespace::Html {
         form_id = *next_form_id;
         *next_form_id += 1;
-        if !stack.iter().any(|open| open.name.as_deref() == Some("template")) {
+        if !has_open_template(stack) {
             *form_pointer = Some(form_id);
         }
     }
-    if name == "template" {
+    if name == "template" && ns == Namespace::Html {
         template_modes.push(true);
+        template_tables.push(true);
     }
     stack.push(OpenElement {
         name: Some(if raw.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -196,8 +264,14 @@ fn close_end_tag(
     name: &str,
     form_pointer: &mut Option<u32>,
     template_modes: &mut Vec<bool>,
+    template_tables: &mut Vec<bool>,
     template_context: bool,
+    context_tag: &str,
 ) {
+    // "In frameset" ignores every end tag but `</frameset>` and `</noframes>`.
+    if in_frameset(stack, context_tag) && !matches!(name, "frameset" | "noframes") {
+        return;
+    }
     // "In template" ignores every end tag but `</template>`; with only the
     // sentinel left, the current node is the fragment's context element.
     if template_modes.last() == Some(&true)
@@ -227,7 +301,7 @@ fn close_end_tag(
         // With a template open `</form>` is the generic walk and the pointer
         // stays; otherwise "in body" nulls the pointer and removes its
         // element from the stack, keeping what is open above it.
-        if !stack.iter().any(|open| open.name.as_deref() == Some("template")) {
+        if !has_open_template(stack) {
             let pointer = form_pointer.take();
             if let Some(index) = pointer.and_then(|id| stack.iter().rposition(|open| open.form_id == id))
                 && crate::foreign::scope_contains(open_entries(stack), index)
@@ -239,8 +313,9 @@ fn close_end_tag(
     }
     if let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name) {
         // "Close the template": the insertion mode of that template goes with it.
-        if stack[pos].name.as_deref() == Some("template") {
+        if stack[pos].ns == Namespace::Html && stack[pos].name.as_deref() == Some("template") {
             template_modes.pop();
+            template_tables.pop();
         }
         stack.truncate(pos);
     }
@@ -316,15 +391,19 @@ pub(crate) fn tokenize_with_script_offsets(
     context_ns: Namespace,
     script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
-    tokenize_with_context(input, FragmentContext::new(context_ns), script)
+    tokenize_with_context(input, FragmentContext::new(context_ns), true, script)
 }
 
+/// `document` tells a document from a fragment: only a document has the
+/// frameset-ok flag, and only a fragment has a context element.
 pub(crate) fn tokenize_with_context<'a>(
     input: &'a str,
     context: FragmentContext<'_>,
+    document: bool,
     mut script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
     let mut tokens = Vec::new();
+    let mut frameset_ok = document;
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut raw_text_end_tag: Option<(usize, String)> = None;
@@ -338,6 +417,8 @@ pub(crate) fn tokenize_with_context<'a>(
             Vec::new()
         };
     let template_context = !template_modes.is_empty();
+    // Per template: whether its mode still takes table parts.
+    let mut template_tables = template_modes.clone();
     let mut foreign: Vec<OpenElement> = Vec::new();
     // The sentinel below every open element: the document's `html`/`body` or
     // the fragment's context element. It has no matching tag in the input.
@@ -398,7 +479,9 @@ pub(crate) fn tokenize_with_context<'a>(
                 raw_tag,
                 &mut form_pointer,
                 &mut template_modes,
+                &mut template_tables,
                 template_context,
+                context_tag,
             );
             tokens.push(HtmlToken::EndTag(raw_tag.clone()));
             raw_text_end_tag = None;
@@ -520,7 +603,9 @@ pub(crate) fn tokenize_with_context<'a>(
                 &tag,
                 &mut form_pointer,
                 &mut template_modes,
+                &mut template_tables,
                 template_context,
+                context_tag,
             );
             tokens.push(HtmlToken::EndTag(tag));
             continue;
@@ -547,8 +632,11 @@ pub(crate) fn tokenize_with_context<'a>(
             };
             i = after;
             // In HTML, a trailing slash does not close non-void elements.
+            // "In frameset" ignores `script`, `style`, `title` and `textarea`
+            // like any other tag, so they never switch to raw text there.
             let enters_raw = (raw_text_element(&name) || matches!(name.as_str(), "textarea" | "title"))
-                && current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign;
+                && current_start_tag_rule(&foreign, &name, &attrs) != StartTagRule::Foreign
+                && (name == "noframes" || !in_frameset(&foreign, context_tag));
             open_start_tag(
                 &mut foreign,
                 &name,
@@ -556,9 +644,12 @@ pub(crate) fn tokenize_with_context<'a>(
                 &attrs,
                 self_closing,
                 context_tag,
+                document,
+                &mut frameset_ok,
                 &mut form_pointer,
                 &mut next_form_id,
                 &mut template_modes,
+                &mut template_tables,
             );
             if enters_raw {
                 raw_text_end_tag = Some((tokens.len(), name.clone()));
