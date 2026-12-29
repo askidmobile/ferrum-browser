@@ -144,11 +144,14 @@ fn is_mathml_text_exception(name: &str) -> bool {
     name.eq_ignore_ascii_case("mglyph") || name.eq_ignore_ascii_case("malignmark")
 }
 
-/// HTML start tags that imply `</p>` ("in body", before `address` … `ul`).
+/// HTML start tags that imply `</p>` ("in body", before `address` … `ul`,
+/// `hr`, `pre`, `listing`, `xmp`, `plaintext`, and after the walk of `li`,
+/// `dd` and `dt`; Chrome 159).
 pub(crate) const P_CLOSERS: &[&str] = &[
-    "address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset",
-    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
-    "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul",
+    "address", "article", "aside", "blockquote", "center", "dd", "details", "dialog", "dir",
+    "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "hgroup", "hr", "li", "listing", "main", "menu", "nav", "ol",
+    "p", "plaintext", "pre", "search", "section", "summary", "table", "ul", "xmp",
 ];
 
 /// WHATWG "special category": HTML elements that stop the searches for an
@@ -166,16 +169,24 @@ pub(crate) const SPECIAL_HTML: &[&str] = &[
 ];
 
 /// Default scope plus `body`: HTML elements an end tag cannot look past for
-/// its target (Chrome 159: `</div>` does not close a `div` through `object`).
+/// its target (Chrome 159: `</div>` does not close a `div` through `object`;
+/// `select` is a scope element too, so nothing inside one closes what lies
+/// outside it).
 pub(crate) const SCOPE_HTML: &[&str] = &[
     "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "body",
+    "select",
 ];
 
 /// Button scope: what stops the search for a `p` to close.
 const BUTTON_SCOPE_HTML: &[&str] = &[
     "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "body",
-    "button",
+    "select", "button",
 ];
+
+/// The elements whose end tags stay implied: "generate implied end tags"
+/// pops the current node while it is one of them.
+pub(crate) const IMPLIED_END_TAGS: &[&str] =
+    &["dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc"];
 
 /// Table scope: the only HTML boundaries of `</table>`, `</caption>`,
 /// `</colgroup>`, `</tr>`, `</td>` and `</th>`.
@@ -197,12 +208,14 @@ fn is_foreign_scope(namespace: Namespace, name: &str) -> bool {
 
 /// End tags that look for their target through other special elements ("has
 /// an element in scope"); every other end tag stops at a special element.
+/// `search` and `select` are in the same "in body" list as the blocks
+/// (Chrome 159).
 const SCOPED_END_TAGS: &[&str] = &[
     "address", "article", "aside", "blockquote", "button", "center", "details", "dialog", "dir",
     "div", "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "listing",
     "main", "menu", "nav", "ol", "pre", "section", "summary", "ul", "form", "p", "li", "dd",
     "dt", "h1", "h2", "h3", "h4", "h5", "h6", "applet", "marquee", "object", "rb", "rp", "rt",
-    "rtc", "tbody", "tfoot", "thead",
+    "rtc", "tbody", "tfoot", "thead", "search", "select",
 ];
 
 /// Table parts an HTML start tag implies. The tree builder creates them; the
@@ -343,7 +356,10 @@ pub(crate) fn auto_close_html<'a>(
                 }
             }
         }
-        "option" => {
+        // Without a `select` in scope, an `option` or `optgroup` only closes
+        // a current `option` (Chrome 159); with one, the caller has already
+        // generated the implied end tags.
+        "option" | "optgroup" => {
             if len > min_depth && html(len - 1) == Some("option") {
                 len -= 1;
             }
@@ -600,6 +616,19 @@ pub(crate) fn scope_contains<'a>(
         }
     }
     false
+}
+
+/// The open `select` that the start tags `select`, `input`, `hr`, `option`
+/// and `optgroup` look for ("in body", Chrome 159): the innermost one when no
+/// scope boundary lies above it. Its index, or None.
+pub(crate) fn open_select<'a>(
+    open: impl Iterator<Item = (usize, Namespace, &'a str)> + Clone,
+) -> Option<usize> {
+    let target = open
+        .clone()
+        .find(|&(_, namespace, name)| namespace == Namespace::Html && name == "select")?
+        .0;
+    scope_contains(open, target).then_some(target)
 }
 
 /// HTML void elements never take children; foreign elements are leaves only

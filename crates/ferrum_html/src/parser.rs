@@ -360,8 +360,14 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                                 {
                                     fields.raw_text_unterminated = true;
                                 }
-                                if !is_void_element(&name) && !self_closing {
+                                // An HTML element ignores the self-closing
+                                // flag, and a template opens its modes.
+                                if !is_leaf_element(Namespace::Html, &name, self_closing) {
                                     open_stack.push(el);
+                                    if name == "template" {
+                                        template_modes.push(true);
+                                        template_tables.push(true);
+                                    }
                                 }
                             }
                             continue;
@@ -373,6 +379,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
                     // "In body": a nested `form` is ignored unless a template
                     // is open, before any implied end tag.
                     if name == "form" && form_pointer.is_some() && !in_template {
+                        continue;
+                    }
+                    // The start tags that look for an open `select`.
+                    if select_start_tag(doc, &mut open_stack, &name, false) {
                         continue;
                     }
                     apply_auto_close_rules(
@@ -654,6 +664,16 @@ pub(crate) fn fragment_roots(
                     if name == "form" && form_pointer.is_some() && !template_is_open(doc, &open_stack) {
                         continue;
                     }
+                    // The start tags that look for an open `select`; a
+                    // fragment of a `select` is "in" one for its own tag.
+                    if select_start_tag(
+                        doc,
+                        &mut open_stack,
+                        &name,
+                        context.namespace == Namespace::Html && context.tag_name == "select",
+                    ) {
+                        continue;
+                    }
                     apply_auto_close_rules(doc, &mut open_stack, &name, table, |doc, parent, el| {
                         append(doc, parent, el)
                     });
@@ -806,16 +826,54 @@ fn pop_foreign_for_end_tag(doc: &Document, stack: &mut Vec<NodeId>) {
 }
 
 /// "Generate implied end tags": the current node is popped while it is one of
-/// the elements that an end tag may leave implied.
-fn generate_implied_end_tags(doc: &Document, stack: &mut Vec<NodeId>) {
+/// the elements that an end tag may leave implied, except `except`.
+fn generate_implied_end_tags(doc: &Document, stack: &mut Vec<NodeId>, except: Option<&str>) {
     while stack.last().and_then(|&id| doc.as_element(id)).is_some_and(|el| {
         el.namespace == Namespace::Html
-            && matches!(
-                el.tag_name.as_str(),
-                "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc"
-            )
+            && crate::foreign::IMPLIED_END_TAGS.contains(&el.tag_name.as_str())
+            && Some(el.tag_name.as_str()) != except
     }) {
         stack.pop();
+    }
+}
+
+/// The start tags that look for an open `select` ("in body", Chrome 159): a
+/// `select` closes it and is dropped, an `input` closes it and is inserted
+/// where the select was, `hr`, `optgroup` and `option` close the implied end
+/// tags above it. A fragment whose context element is a `select` drops a
+/// `select` start tag. Returns true for a dropped token.
+fn select_start_tag(
+    doc: &Document,
+    stack: &mut Vec<NodeId>,
+    name: &str,
+    context_select: bool,
+) -> bool {
+    if !matches!(name, "select" | "input" | "hr" | "optgroup" | "option") {
+        return false;
+    }
+    let open = (1..stack.len())
+        .rev()
+        .filter_map(|index| open_tag(doc, stack, index).map(|(ns, tag)| (index, ns, tag)));
+    let select = crate::foreign::open_select(open);
+    match (name, select) {
+        ("select", None) => context_select,
+        (_, None) => false,
+        ("select", Some(index)) => {
+            stack.truncate(index);
+            true
+        }
+        ("input", Some(index)) => {
+            stack.truncate(index);
+            false
+        }
+        ("option", Some(_)) => {
+            generate_implied_end_tags(doc, stack, Some("optgroup"));
+            false
+        }
+        (_, Some(_)) => {
+            generate_implied_end_tags(doc, stack, None);
+            false
+        }
     }
 }
 
@@ -871,7 +929,7 @@ fn remove_form_from_stack(doc: &Document, stack: &mut Vec<NodeId>, form: NodeId)
     if !crate::foreign::scope_contains(open, index) {
         return;
     }
-    generate_implied_end_tags(doc, stack);
+    generate_implied_end_tags(doc, stack, None);
     if let Some(index) = stack.iter().rposition(|&id| id == form) {
         stack.remove(index);
     }

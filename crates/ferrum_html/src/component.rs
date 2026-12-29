@@ -73,6 +73,36 @@ impl Document {
     pub(crate) fn content_target(&self, id: NodeId) -> NodeId {
         self.template_contents(id).unwrap_or(id)
     }
+    /// True when `node` lies inside the contents of a template. The serializer
+    /// writes the text of a `plaintext`, and of a `noscript` outside template
+    /// contents, as it is (Chrome 159).
+    pub(crate) fn literal_text_parent(&self, node: NodeId) -> bool {
+        let Some(parent) = self.nodes.get(node.0).and_then(|n| n.parent) else {
+            return false;
+        };
+        let Some(el) = self.as_element(parent) else {
+            return false;
+        };
+        if el.namespace != crate::Namespace::Html {
+            return false;
+        }
+        if el.tag_name == "plaintext" {
+            return true;
+        }
+        el.tag_name == "noscript" && !self.in_template_contents(parent)
+    }
+    /// True when `node` is inside the contents of a template, whose document
+    /// has scripting off: a `noscript` there keeps its markup (Chrome 159).
+    fn in_template_contents(&self, node: NodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if self.components.hosts.contains_key(&id) {
+                return true;
+            }
+            current = self.nodes[id.0].parent;
+        }
+        false
+    }
     /// Validity of insertions additionally accounts for host links (DOM
     /// 'host-including inclusive ancestor'). A normal parent walk must not
     /// expose template contents or a shadow root as children of a host.
