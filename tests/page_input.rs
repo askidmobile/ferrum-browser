@@ -3327,6 +3327,10 @@ fn start_page_preserves_ordered_get_fields_and_accepts_native_enter_without_js()
         });
         let template = format!("{base}/results?lang=ru&q={{query}}&src=a%26b&lang=fr");
         let mut p = with_search(&template, scripting);
+        if !scripting {
+            let doc = p.app.cur_tab().doc().unwrap();
+            assert!(doc.get_elements_by_tag_name(doc.root(), "script").is_empty());
+        }
         click_node(&mut p, "term");
         p.type_text("ё +&a");
         if scripting {
@@ -3395,12 +3399,18 @@ fn start_and_address_bar_reject_unusable_or_unsafe_search_providers() {
         );
         let p = with_search(template, true);
         let d = p.app.cur_tab().doc().unwrap();
-        for tag in ["form", "script"] {
-            assert!(
-                d.get_elements_by_tag_name(d.root(), tag).is_empty(),
-                "{template}"
-            );
-        }
+        assert!(
+            d.get_elements_by_tag_name(d.root(), "form").is_empty(),
+            "{template}"
+        );
+        // Only the fixed, provider-independent artwork script may remain.
+        let scripts = d.get_elements_by_tag_name(d.root(), "script");
+        assert_eq!(scripts.len(), 1, "{template}");
+        assert!(d.get_attribute(scripts[0], "src").is_none());
+        assert_eq!(
+            d.text_content(scripts[0]),
+            include_str!("../src/pages/start.js")
+        );
     }
 }
 
@@ -3556,6 +3566,76 @@ fn menu_owns_keyboard_and_mouse_even_when_actions_close_it() {
     p.key(Key::Char('a'), 65, none, Some('a'));
     assert_eq!(p.eval("document.getElementById('q').value"), "a");
     assert_eq!(p.eval("received.join(',')"), "keydown,keyup");
+}
+
+#[test]
+fn start_page_parallax_moves_only_artwork_and_respects_reduced_motion() {
+    use ferrum_browser::storage::ReducedMotionPreference;
+
+    fn bounds(page: &Page, class: &str) -> ferrum_layout::Rect {
+        let tab = page.app.cur_tab();
+        let doc = tab.doc().unwrap();
+        let id = doc.get_elements_by_class_name(doc.root(), class)[0];
+        tab.layout.as_ref().unwrap().node_bounds[&id]
+    }
+    fn pointer(page: &mut Page, x: f32, y: f32) {
+        page.app.handle_event(
+            WindowEvent::MouseMove {
+                x,
+                y,
+                modifiers: Modifiers::default(),
+            },
+            &mut page.window,
+        );
+    }
+    fn settle(page: &mut Page) {
+        let start = Instant::now();
+        loop {
+            page.load();
+            let frames = &page.app.cur_tab().js.as_ref().unwrap().raf_queue;
+            if frames.is_empty() {
+                break;
+            }
+            assert_eq!(frames.len(), 1);
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "parallax did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    let mut page = Page::open("about:home");
+    page.app.set_reduced_motion(ReducedMotionPreference::Off);
+    page.load();
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let background = bounds(&page, "background");
+    let logo = bounds(&page, "logo");
+    let query = bounds(&page, "query");
+    let shortcuts = bounds(&page, "shortcuts");
+
+    // Multiple samples before the next frame should use only the last position.
+    pointer(&mut page, vp.x + 1., vp.y + 1.);
+    pointer(&mut page, vp.right() - 1., vp.bottom() - 1.);
+    settle(&mut page);
+    let moved = bounds(&page, "background");
+    assert!(moved.x < background.x && moved.y < background.y);
+    assert!(moved.right() >= vp.width && moved.bottom() >= vp.height);
+    assert!(bounds(&page, "logo").x > logo.x && bounds(&page, "logo").y > logo.y);
+    assert_eq!(bounds(&page, "query"), query);
+    assert_eq!(bounds(&page, "shortcuts"), shortcuts);
+    pointer(&mut page, -1., -1.);
+    settle(&mut page);
+    assert_eq!(bounds(&page, "background"), background);
+    assert_eq!(bounds(&page, "logo"), logo);
+
+    pointer(&mut page, vp.x + 1., vp.y + 1.);
+    page.app.set_reduced_motion(ReducedMotionPreference::Reduce);
+    page.load();
+    pointer(&mut page, vp.right() - 1., vp.bottom() - 1.);
+    assert!(page.app.cur_tab().js.as_ref().unwrap().raf_queue.is_empty());
+    assert_eq!(bounds(&page, "logo"), logo);
+    assert_eq!(bounds(&page, "background"), bounds(&page, "scene"));
 }
 
 #[test]
