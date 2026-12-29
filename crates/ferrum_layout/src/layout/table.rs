@@ -1263,7 +1263,7 @@ impl Model {
         let mut target = if style.width.is_auto() {
             grid.max.min(assignable_room).max(grid.min)
         } else {
-            assignable_room
+            assignable_room.max(grid.min)
         };
         for &cap in &self.captions {
             target = target.max(
@@ -2295,6 +2295,7 @@ mod tests {
             <table id="t7" style="table-layout:fixed;width:400px;border-spacing:0"><tr><td id="t7a" style="width:25%">a</td><td id="t7b" style="width:75%">b</td><td id="t7c">c</td></tr></table>
             <table id="t8" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:0%"><col><tr><td id="t8a" style="width:100px">a</td><td id="t8b">b</td></tr></table>
             <table id="t9" style="table-layout:fixed;width:400px;border-spacing:0"><col style="width:25%"><col><tr><td id="t9a" colspan="2" style="width:100%">a</td></tr><tr><td id="t9b">b</td><td id="t9c">c</td></tr></table>
+            <table id="t10" style="table-layout:fixed;width:100px;border-spacing:0"><colgroup><col style="width:300px"><col style="width:300px"></colgroup><tr><td id="t10a" style="padding:0">a</td><td id="t10b" style="padding:0">b</td></tr></table>
             </body>"#,
             |b| {
                 let close = |got: f32, want: f32, what: &str| {
@@ -2330,6 +2331,9 @@ mod tests {
                 close(b("t9a").width, 400., "t9 spanning full-width cell");
                 close(b("t9b").width, 133.33, "t9 first spanned column");
                 close(b("t9c").width, 266.67, "t9 second spanned column");
+                close(b("t10").width, 600., "t10 fixed table expands to column minimum");
+                close(b("t10a").width, 300., "t10 first fixed col");
+                close(b("t10b").width, 300., "t10 second fixed col");
             },
         );
     }

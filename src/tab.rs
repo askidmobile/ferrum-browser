@@ -9132,16 +9132,19 @@ impl Tab {
         if ferrum_js::Interrupt::requested() {
             return;
         }
+        let stream_token = js.begin_written_script_write(nid);
         if !js.script_can_execute_in_current_doc(nid) {
             if !ferrum_js::Interrupt::requested() {
                 js.finish_child_external_script(nid);
             }
+            js.finish_written_script_write(stream_token);
             return;
         }
         let Some(prev_realm) = js.enter_script_node_realm(nid) else {
             if !ferrum_js::Interrupt::requested() {
                 js.finish_child_external_script(nid);
             }
+            js.finish_written_script_write(stream_token);
             return;
         };
         match ready {
@@ -9226,6 +9229,7 @@ impl Tab {
         if !ferrum_js::Interrupt::requested() {
             js.finish_child_external_script(nid);
         }
+        js.finish_written_script_write(stream_token);
     }
 
     /// Executes ready parser-inserted blocking, deferred, and ordered dynamic `<script>` elements

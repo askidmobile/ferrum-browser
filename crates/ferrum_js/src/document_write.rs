@@ -39,6 +39,14 @@ pub(crate) struct WriteStream {
     /// The last text node of `written` that can still grow: its pre-order
     /// index and the byte length of its text already inserted.
     pub(crate) text_inserted: Option<(usize, usize)>,
+    /// Root html/head/body attributes already supplied by parsed start tags.
+    /// Script removals of these names are not undone by later merges.
+    pub(crate) root_attrs_seen: Vec<(NodeId, String)>,
+    /// A queued external classic script the parser is paused on: its live node
+    /// and the byte offset where `document.write()` from it must splice.
+    pub(crate) paused_script: Option<(NodeId, usize)>,
+    /// `document.close()` was called while a merge or queued script was active.
+    pub(crate) close_requested: bool,
 }
 
 impl WriteStream {
@@ -54,6 +62,9 @@ impl WriteStream {
             splice_stack: Vec::new(),
             compat_committed: false,
             text_inserted: None,
+            root_attrs_seen: Vec::new(),
+            paused_script: None,
+            close_requested: false,
         }
     }
 }
@@ -121,6 +132,7 @@ fn is_raw_text_tag(name: &str) -> bool {
             | "iframe"
             | "textarea"
             | "title"
+            | "noscript"
     )
 }
 
@@ -484,7 +496,7 @@ fn update_stream_compat(
 // Script activation
 // ============================================================================
 
-fn activate_root_blocking_script(rt: &mut JsRuntime, nid: NodeId) {
+fn activate_root_blocking_script(rt: &mut JsRuntime, nid: NodeId) -> bool {
     if let Some(raw_src) = rt.doc.get_attribute(nid, "src") {
         rt.record_script_prepared(nid);
         let src = raw_src.trim();
@@ -500,7 +512,7 @@ fn activate_root_blocking_script(rt: &mut JsRuntime, nid: NodeId) {
                     },
                 );
             }
-            return;
+            return false;
         }
         let Ok(url) = rt.document_base_url.join(src) else {
             let _ = dispatch_dom_event(
@@ -512,7 +524,7 @@ fn activate_root_blocking_script(rt: &mut JsRuntime, nid: NodeId) {
                     ..Default::default()
                 },
             );
-            return;
+            return false;
         };
         let nonce = rt.doc.get_attribute(nid, "nonce");
         let integrity = rt.doc.get_attribute(nid, "integrity").unwrap_or_default();
@@ -536,7 +548,7 @@ fn activate_root_blocking_script(rt: &mut JsRuntime, nid: NodeId) {
                     ..Default::default()
                 },
             );
-            return;
+            return false;
         }
         if rt.written_scripts.len() < 128 {
             let req = rt.element_request(nid, url, ferrum_net::ResourceKind::Script, true);
@@ -545,17 +557,19 @@ fn activate_root_blocking_script(rt: &mut JsRuntime, nid: NodeId) {
                     node: nid,
                     request: req,
                 });
+            return true;
         }
+        false
     } else if !rt.written_scripts.is_empty() {
         let code = rt.doc.child_text_content(nid);
         if code.is_empty() {
             rt.created_scripts.insert(nid);
-            return;
+            return false;
         }
         rt.record_script_prepared(nid);
         let nonce = rt.doc.get_attribute(nid, "nonce");
         let Ok(code) = crate::trusted::prepare(rt, nid, code) else {
-            return;
+            return false;
         };
         if rt
             .csp
@@ -568,14 +582,16 @@ fn activate_root_blocking_script(rt: &mut JsRuntime, nid: NodeId) {
                     text: String::from("Blocked inline script by Content-Security-Policy"),
                 });
             }
-            return;
+            return false;
         }
         if rt.written_scripts.len() < 128 {
             rt.written_scripts
                 .push_back(crate::vm::PendingWrittenScript::Inline { node: nid, code });
         }
+        false
     } else {
         crate::web_apis::run_inline_written_script(rt, 0, nid);
+        false
     }
 }
 
@@ -637,19 +653,20 @@ fn activate_new_script(
     rt: &mut JsRuntime,
     doc_nid: NodeId,
     nid: NodeId,
-) {
+) -> bool {
     if rt.doc.as_element(nid).is_some_and(|el| el.raw_text_unterminated) {
-        return;
+        return false;
     }
     if crate::web_apis::is_blocking_written_classic_script(rt, nid) {
         if doc_nid == rt.doc.root() {
-            activate_root_blocking_script(rt, nid);
-        } else {
-            activate_child_blocking_script(rt, doc_nid, nid);
+            return activate_root_blocking_script(rt, nid);
         }
+        activate_child_blocking_script(rt, doc_nid, nid);
+        false
     } else {
         rt.created_scripts.insert(nid);
         crate::web_apis::prepare_created_script(rt, nid);
+        false
     }
 }
 
@@ -663,6 +680,9 @@ enum MergeOutcome {
     Restart,
     Broken,
     Gone,
+    /// The parser stopped at a queued external script and waits for the host
+    /// to execute it (Chrome 159 blocks the parser on classic scripts).
+    Paused,
 }
 
 fn stream_changed(
@@ -841,40 +861,58 @@ fn prefix_has_meaningful_content(prefix: &str) -> bool {
 
 fn merge_root_attributes(
     rt: &mut JsRuntime,
+    doc_nid: NodeId,
+    generation: u64,
     temp: &Document,
     temp_nodes: &[TempNode],
     old_written: &[NodeId],
 ) {
     let mut updates = Vec::new();
-    for (index, &live_id) in old_written.iter().enumerate() {
-        let Some(tn) = temp_nodes.get(index) else {
-            break;
+    let mut newly_seen = Vec::new();
+    {
+        let Some(stream) = rt.open_doc_buffers.get(&doc_nid) else {
+            return;
         };
-        let Some(temp_el) = temp.as_element(tn.id) else {
-            continue;
-        };
-        let Some(live_el) = rt.doc.as_element(live_id) else {
-            continue;
-        };
-        if live_el.namespace != Namespace::Html
-            || !matches!(live_el.tag_name.as_str(), "html" | "head" | "body")
-        {
-            continue;
+        if stream.generation != generation {
+            return;
         }
-        let missing: Vec<(String, String)> = temp_el
-            .attributes
-            .iter()
-            .filter(|(key, _)| live_el.get_attr(key).is_none())
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            updates.push((live_id, missing));
+        for (index, &live_id) in old_written.iter().enumerate() {
+            let Some(tn) = temp_nodes.get(index) else {
+                break;
+            };
+            let Some(temp_el) = temp.as_element(tn.id) else {
+                continue;
+            };
+            let Some(live_el) = rt.doc.as_element(live_id) else {
+                continue;
+            };
+            if live_el.namespace != Namespace::Html
+                || !matches!(live_el.tag_name.as_str(), "html" | "head" | "body")
+            {
+                continue;
+            }
+            for (key, value) in &temp_el.attributes {
+                if stream
+                    .root_attrs_seen
+                    .iter()
+                    .any(|(id, seen)| *id == live_id && seen == key)
+                {
+                    continue;
+                }
+                newly_seen.push((live_id, key.clone()));
+                if live_el.get_attr(key).is_none() {
+                    updates.push((live_id, key.clone(), value.clone()));
+                }
+            }
         }
     }
-    for (id, attrs) in updates {
-        for (key, value) in attrs {
-            rt.doc.set_attribute(id, &key, &value);
-        }
+    for (id, key, value) in updates {
+        rt.doc.set_attribute(id, &key, &value);
+    }
+    if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+        && stream.generation == generation
+    {
+        stream.root_attrs_seen.extend(newly_seen);
     }
 }
 
@@ -923,7 +961,7 @@ fn attempt_merge_inner(
         return MergeOutcome::Broken;
     }
 
-    merge_root_attributes(rt, &temp, &temp_nodes, &old_written);
+    merge_root_attributes(rt, doc_nid, generation, &temp, &temp_nodes, &old_written);
     let (_, script_ends) = scan_html(prefix, 0);
     let mut pending_script: Option<(usize, NodeId, Option<usize>)> = None;
     // The start tag may have been exposed by an earlier write. Reuse its
@@ -956,12 +994,21 @@ fn attempt_merge_inner(
             stream.splice_stack.push(span);
             pushed = true;
         }
-        activate_new_script(rt, doc_nid, live_script);
+        let queued_external = activate_new_script(rt, doc_nid, live_script);
         if pushed
             && let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
             && stream.generation == generation
         {
             stream.splice_stack.pop();
+        }
+        if queued_external
+            && let Some(span) = span
+            && let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
+            && stream.generation == generation
+        {
+            stream.paused_script = Some((live_script, span));
+            stream.consumed = span;
+            return Some(MergeOutcome::Paused);
         }
         stream_changed(rt, doc_nid, generation, baseline)
     };
@@ -988,6 +1035,21 @@ fn attempt_merge_inner(
         {
             stream.written.push(live_id);
             stream.text_inserted = text_inserted;
+            if tn.kind == TempKind::Element
+                && let Some(el) = temp.as_element(tn.id)
+                && el.namespace == Namespace::Html
+                && matches!(el.tag_name.as_str(), "html" | "head" | "body")
+            {
+                for (key, _) in &el.attributes {
+                    if !stream
+                        .root_attrs_seen
+                        .iter()
+                        .any(|(id, seen)| *id == live_id && seen == key)
+                    {
+                        stream.root_attrs_seen.push((live_id, key.clone()));
+                    }
+                }
+            }
         }
         if !tn.inside_template {
             if tn.kind == TempKind::Element && is_script_element_in(&temp, tn.id) {
@@ -1065,7 +1127,7 @@ fn attempt_merge_nested(
 
 fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
     loop {
-        let Some((generation, html, consumed, broken, merging, written_empty)) =
+        let Some((generation, html, consumed, broken, merging, written_empty, close_requested, paused)) =
             rt.open_doc_buffers.get(&doc_nid).map(|stream| {
                 (
                     stream.generation,
@@ -1074,12 +1136,21 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
                     stream.broken,
                     stream.merging,
                     stream.written.is_empty(),
+                    stream.close_requested,
+                    stream.paused_script.is_some(),
                 )
             })
         else {
             return;
         };
-        if merging || broken {
+        let final_close = final_close || close_requested;
+        if merging || paused {
+            return;
+        }
+        if broken {
+            if final_close {
+                finish_closed_stream(rt, doc_nid, generation);
+            }
             return;
         }
         let p = if final_close {
@@ -1098,7 +1169,10 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
             return;
         }
         match attempt_merge(rt, doc_nid, generation, prefix, final_close) {
-            MergeOutcome::Done if final_close => return,
+            MergeOutcome::Done if final_close => {
+                finish_closed_stream(rt, doc_nid, generation);
+                return;
+            }
             MergeOutcome::Done | MergeOutcome::Restart => continue,
             MergeOutcome::Broken => {
                 if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid)
@@ -1106,9 +1180,12 @@ fn pump_stream(rt: &mut JsRuntime, doc_nid: NodeId, final_close: bool) {
                 {
                     stream.broken = true;
                 }
+                if final_close {
+                    finish_closed_stream(rt, doc_nid, generation);
+                }
                 return;
             }
-            MergeOutcome::Gone => return,
+            MergeOutcome::Paused | MergeOutcome::Gone => return,
         }
     }
 }
@@ -1240,7 +1317,7 @@ fn pump_nested(rt: &mut JsRuntime, doc_nid: NodeId, generation: u64) {
                 }
                 return;
             }
-            MergeOutcome::Gone => return,
+            MergeOutcome::Gone | MergeOutcome::Paused => return,
         }
     }
 }
@@ -1333,7 +1410,7 @@ fn activate_fallback_roots(rt: &mut JsRuntime, doc_nid: NodeId, roots: Vec<NodeI
         }
         for nid in nodes {
             if is_script_element_in(&rt.doc, nid) {
-                activate_new_script(rt, doc_nid, nid);
+                let _ = activate_new_script(rt, doc_nid, nid);
             }
         }
     }
@@ -1342,21 +1419,27 @@ fn activate_fallback_roots(rt: &mut JsRuntime, doc_nid: NodeId, roots: Vec<NodeI
 /// Entry point for `document.close()`.
 pub(crate) fn close_document(rt: &mut JsRuntime, doc_nid: NodeId) {
     rt.doc.set_write_stream_open(doc_nid, false);
-    let Some(initial_generation) = rt
-        .open_doc_buffers
-        .get(&doc_nid)
-        .map(|stream| stream.generation)
-    else {
-        return;
-    };
-    pump_stream(rt, doc_nid, true);
     if rt
         .open_doc_buffers
         .get(&doc_nid)
-        .is_some_and(|stream| stream.generation != initial_generation)
+        .is_some_and(|stream| stream.merging || stream.paused_script.is_some())
     {
-        // A script called document.open() while close parsed the final tail;
-        // leave the freshly opened stream alone.
+        // A script of this stream is running right now or the parser is
+        // paused on a queued external script: finish closing when it returns.
+        if let Some(stream) = rt.open_doc_buffers.get_mut(&doc_nid) {
+            stream.close_requested = true;
+        }
+        return;
+    }
+    pump_stream(rt, doc_nid, true);
+}
+
+fn finish_closed_stream(rt: &mut JsRuntime, doc_nid: NodeId, initial_generation: u64) {
+    if rt
+        .open_doc_buffers
+        .get(&doc_nid)
+        .is_none_or(|stream| stream.generation != initial_generation)
+    {
         return;
     }
     let Some(stream) = rt.open_doc_buffers.remove(&doc_nid) else {
@@ -1404,6 +1487,44 @@ pub(crate) fn close_document(rt: &mut JsRuntime, doc_nid: NodeId) {
 }
 
 impl JsRuntime {
+    /// Restores the paused stream insertion point while a queued written
+    /// external classic script executes. Returns a token for finishing it.
+    pub fn begin_written_script_write(&mut self, script_nid: NodeId) -> Option<(NodeId, u64)> {
+        for (&doc_nid, stream) in self.open_doc_buffers.iter_mut() {
+            if let Some((paused_nid, span)) = stream.paused_script
+                && paused_nid == script_nid
+            {
+                stream.merging = true;
+                stream.splice_stack.push(span);
+                return Some((doc_nid, stream.generation));
+            }
+        }
+        None
+    }
+
+    /// Resumes a stream paused on a queued external script after it ran.
+    pub fn finish_written_script_write(&mut self, token: Option<(NodeId, u64)>) {
+        let Some((doc_nid, generation)) = token else {
+            return;
+        };
+        let mut close_now = false;
+        if let Some(stream) = self.open_doc_buffers.get_mut(&doc_nid)
+            && stream.generation == generation
+        {
+            stream.splice_stack.pop();
+            stream.merging = false;
+            stream.paused_script = None;
+            close_now = stream.close_requested;
+        }
+        if self
+            .open_doc_buffers
+            .get(&doc_nid)
+            .is_some_and(|stream| stream.generation == generation)
+        {
+            pump_stream(self, doc_nid, close_now);
+        }
+    }
+
     /// Delivers the deferred root `document.close()` lifecycle after the
     /// written script queue has drained. Returns true when events fired.
     pub fn finish_pending_root_close(&mut self) -> bool {
@@ -1984,6 +2105,94 @@ mod tests {
         let v = rt2.eval_script("[document.documentElement.lang, document.documentElement.dir, document.body.className].join('|')").unwrap();
         assert_eq!(rt2.val_to_string(&v), "de|rtl|a");
         close_document(&mut rt2, root);
+    }
+
+    #[test]
+    fn reopened_root_attribute_removals_stay_removed_like_chrome_159() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(&mut rt, root, "<body class=theme><p>one</p>");
+        let v = rt.eval_script("document.body.className").unwrap();
+        assert_eq!(rt.val_to_string(&v), "theme");
+        let _ = rt.eval_script("document.body.removeAttribute('class')");
+        close_document(&mut rt, root);
+        let v = rt.eval_script("document.body.className").unwrap();
+        assert_eq!(rt.val_to_string(&v), "");
+
+        open_document(&mut rt, root);
+        write_markup(
+            &mut rt,
+            root,
+            "<!doctype html><html lang=ru><head data-h=1></head><body class=theme>",
+        );
+        let _ = rt.eval_script(
+            "document.documentElement.removeAttribute('lang'); document.head.removeAttribute('data-h'); document.body.removeAttribute('class')",
+        );
+        close_document(&mut rt, root);
+        let v = rt
+            .eval_script(
+                "[document.documentElement.lang, document.head.getAttribute('data-h'), document.body.className].join(',')",
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&v), ",,");
+    }
+
+    #[test]
+    fn stream_scanner_treats_noscript_as_raw_text_like_chrome_159() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(
+            &mut rt,
+            root,
+            r#"<noscript><script>ignored</script></noscript><script>window.a=1; document.write("<p id=w>w</p>")</script><p id=tail>t</p>"#,
+        );
+        close_document(&mut rt, root);
+        let v = rt
+            .eval_script(
+                "[document.body.innerHTML, window.a, [...document.body.querySelectorAll('*')].map(e=>e.id||e.tagName.toLowerCase()).join(','), document.querySelector('noscript').children.length, document.querySelectorAll('head script').length, document.readyState].join('|')",
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&v),
+            "<p id=\"w\">w</p><p id=\"tail\">t</p>|1|w,tail|0|1|complete"
+        );
+    }
+
+    #[test]
+    fn close_called_by_stream_script_finishes_remaining_markup_like_chrome_159() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(
+            &mut rt,
+            root,
+            "<script>document.close()</script><p id=tail>tail</p>",
+        );
+        let v = rt
+            .eval_script(
+                "JSON.stringify({body:document.body.innerHTML, rs:document.readyState, tail:!!document.getElementById('tail')})",
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&v),
+            r#"{"body":"<p id=\"tail\">tail</p>","rs":"complete","tail":true}"#
+        );
+
+        open_document(&mut rt, root);
+        write_markup(
+            &mut rt,
+            root,
+            r#"<script>window.log=[]; document.addEventListener("DOMContentLoaded",()=>log.push("dcl:"+document.readyState)); document.close(); log.push("after-close:"+document.readyState);</script><p id=tail>tail</p>"#,
+        );
+        let v = rt
+            .eval_script("JSON.stringify({body:document.body.innerHTML, log:window.log, rs:document.readyState})")
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&v),
+            r#"{"body":"<p id=\"tail\">tail</p>","log":["after-close:loading","dcl:interactive"],"rs":"complete"}"#
+        );
     }
 
     #[test]

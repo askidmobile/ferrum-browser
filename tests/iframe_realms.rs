@@ -9044,12 +9044,43 @@ fn reopened_root_document_runs_written_scripts() {
             return [document.readyState, document.compatMode, document.getElementById('old') === null, !!document.getElementById('nw'), window.inlineRan].join('|');
         })()"##
         ),
-        "loading|BackCompat|true|true|"
+        "loading|BackCompat|true|false|"
     );
     page.tick();
     assert_eq!(
         page.eval("[window.externalRan, window.inlineRan, window.externalDcl].join('|')"),
-        "loading/BackCompat/true|true/loading/BackCompat|1"
+        "loading/BackCompat/false|true/loading/BackCompat|1"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn written_external_script_writes_at_its_stream_position_like_chrome_159() {
+    let (base, root_srv) = server(3, move |req| {
+        if req.contains("GET /app.js") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.appLog = { before: document.body ? document.body.innerHTML : null, tail: !!document.getElementById('tail'), rs: document.readyState }; document.write('<p id="injected">injected</p>'); window.appLog.after = document.body ? document.body.innerHTML : null; window.appLog.tailAfter = !!document.getElementById('tail');"#,
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="old">old</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval(
+            r##"(function(){ document.open(); document.write('<script src="app.js"></script><p id="tail">tail</p>'); document.close(); return [document.readyState, document.body === null, !!document.getElementById('tail'), String(window.appLog)].join('|'); })()"##
+        ),
+        "loading|true|false|undefined"
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("[window.appLog.before === null, window.appLog.tail, window.appLog.rs, window.appLog.after, window.appLog.tailAfter, document.body.innerHTML, document.readyState].join('|')"),
+        "true|false|loading|<p id=\"injected\">injected</p>|false|<p id=\"injected\">injected</p><p id=\"tail\">tail</p>|complete"
     );
     root_srv.join().unwrap();
 }
