@@ -604,3 +604,56 @@ fn codex_r2_live_iframe_control_writes_forward_to_child() {
         "B,C,B,0.7,2,0.73,0.1,0.2"
     );
 }
+
+#[test]
+fn codex_r3_pseudo_opacity_output_coercion_and_html_float_match_chrome_159() {
+    let html = r#"<!doctype html><html><head><style>
+      #p2 { position:absolute; left:10px; top:10px; width:100px; height:20px; appearance:none; }
+      #p2::-webkit-progress-value { opacity: 0.5; }
+      #p3 { position:absolute; left:10px; top:40px; width:100px; height:20px; appearance:none; }
+      #p3::-webkit-progress-bar { opacity: 0.5; }
+      #m1 { position:absolute; left:10px; top:70px; width:100px; height:20px; }
+      #m1::-webkit-meter-optimum-value { opacity: 0.5; }
+      #pf { position:absolute; left:10px; top:100px; width:100px; height:20px; appearance:none; }
+    </style></head><body style="margin:0;background:#ffffff">
+    <progress id="p2" value="0.5"></progress>
+    <progress id="p3" value="0.5"></progress>
+    <meter id="m1" value="0.5"></meter>
+    <progress id="pf" value="0.5foo" max="2bar"></progress>
+    <meter id="mf" value="0.5foo" min="-1bar" max="2baz" low="0.2x" high="1.5y" optimum="1z"></meter>
+    <output id="o">init</output>
+    </body></html>"#;
+    let mut p = Page::new(html);
+    assert_eq!(
+        p.eval(
+            r#"(function(){
+              var o=document.getElementById('o'), res=[];
+              try { o.value={toString:function(){throw new Error('boom1');}}; res.push('NO_THROW'); }
+              catch(e){ res.push('THROW:'+e.message+'|'+o.value+'|'+o.defaultValue); }
+              try { o.defaultValue={toString:function(){throw new Error('boom2');}}; res.push('NO_THROW'); }
+              catch(e){ res.push('THROW:'+e.message+'|'+o.value+'|'+o.defaultValue); }
+              try { o.value=Symbol('x'); res.push('NO_THROW'); }
+              catch(e){ res.push('THROW:'+e.name+'|'+o.value); }
+              try { o.htmlFor={toString:function(){throw new Error('boom3');}}; res.push('NO_THROW'); }
+              catch(e){ res.push('THROW:'+e.message); }
+              var pf=document.getElementById('pf'), mf=document.getElementById('mf');
+              res.push([pf.value,pf.max,pf.position,mf.value,mf.min,mf.max,mf.low,mf.high,mf.optimum].join(','));
+              return res.join(';');
+            })()"#
+        ),
+        "THROW:boom1|init|init;THROW:boom2|init|init;THROW:TypeError|init;THROW:boom3;0.5,2,0.25,0.5,-1,2,0.2,1.5,1"
+    );
+    let at = |p: &Page, id: &str, dx: f32, dy: f32| -> (u8, u8, u8) {
+        let vp = p.vp();
+        let r = p.elem_rect(id);
+        p.pixel_rgb(vp.x + r.x + dx, vp.y + r.y + dy)
+    };
+    assert_eq!(at(&p, "p2", 25.0, 10.0), (64, 128, 64));
+    assert_eq!(at(&p, "p2", 75.0, 10.0), (128, 128, 128));
+    assert_eq!(at(&p, "p3", 75.0, 10.0), (192, 192, 192));
+    assert_eq!(at(&p, "m1", 25.0, 10.0), (128, 182, 128));
+    assert_eq!(at(&p, "m1", 75.0, 10.0), (239, 239, 239));
+    // `<progress value="0.5foo" max="2bar">` paints a non-empty green fill at 10% (position 0.25).
+    assert_eq!(at(&p, "pf", 10.0, 10.0), (0, 128, 0));
+    assert_eq!(at(&p, "pf", 75.0, 10.0), (128, 128, 128));
+}

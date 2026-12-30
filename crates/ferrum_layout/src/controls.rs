@@ -709,6 +709,10 @@ pub(crate) fn paint_progress(
             Some(s) => (Some(s), false),
             None => (None, false),
         };
+        let bar_opacity = opacity * bar_style.map_or(1.0, |s| s.opacity);
+        let value_opacity = bar_opacity * value_style.map_or(1.0, |s| s.opacity);
+        let bar_a = (255.0 * bar_opacity).round().clamp(0.0, 255.0) as u8;
+        let val_a = (255.0 * value_opacity).round().clamp(0.0, 255.0) as u8;
         let bar_rect = rect;
         let bar_radii = bar_style
             .filter(|s| style_has_background(s))
@@ -720,7 +724,7 @@ pub(crate) fn paint_progress(
                 params,
                 bar_rect,
                 bar_radii,
-                opacity * bs.opacity,
+                bar_opacity,
                 bs,
             );
         } else {
@@ -730,7 +734,7 @@ pub(crate) fn paint_progress(
                 rect.width,
                 rect.height,
                 [0.0; 4],
-                [128, 128, 128, a],
+                [128, 128, 128, bar_a],
             );
         }
         let (fill_x, fill_w) = if indeterminate {
@@ -766,7 +770,7 @@ pub(crate) fn paint_progress(
                     params,
                     fill_rect,
                     value_radii,
-                    opacity * vs.opacity,
+                    value_opacity,
                     vs,
                 );
             } else {
@@ -776,7 +780,7 @@ pub(crate) fn paint_progress(
                     fill_rect.width,
                     fill_rect.height,
                     [0.0; 4],
-                    [0, 128, 0, a],
+                    [0, 128, 0, val_a],
                 );
             }
             painter.pop_clip();
@@ -786,7 +790,7 @@ pub(crate) fn paint_progress(
                     vs,
                     fill_rect,
                     value_radii,
-                    opacity * vs.opacity,
+                    value_opacity,
                     z,
                 );
             }
@@ -798,7 +802,7 @@ pub(crate) fn paint_progress(
                 bs,
                 bar_rect,
                 radii,
-                opacity * bs.opacity,
+                bar_opacity,
                 z,
             );
         }
@@ -891,7 +895,6 @@ pub(crate) fn paint_meter(
     let fallback = control_author_styled(style);
     let dark = style.dark_color_scheme;
     let rtl = style.direction_rtl;
-    let a = (255.0 * opacity).round().clamp(0.0, 255.0) as u8;
     let spec = el.meter_spec();
     let quality = spec.quality();
     let pseudo = style.meter_webkit.as_deref();
@@ -913,6 +916,10 @@ pub(crate) fn paint_meter(
         Some(s) => (Some(s), false),
         None => (None, false),
     };
+    let bar_opacity = opacity * bar_style.map_or(1.0, |s| s.opacity);
+    let value_opacity = bar_opacity * value_style.map_or(1.0, |s| s.opacity);
+    let bar_a = (255.0 * bar_opacity).round().clamp(0.0, 255.0) as u8;
+    let val_a = (255.0 * value_opacity).round().clamp(0.0, 255.0) as u8;
     let (bar_y, bar_h, radii) = bar_geometry(rect);
     let bar_rect = Rect {
         x: rect.x,
@@ -941,11 +948,11 @@ pub(crate) fn paint_meter(
                 params,
                 bar_rect,
                 bar_radii,
-                opacity * bs.opacity,
+                bar_opacity,
                 bs,
             );
         } else {
-            fill_fallback_gradient(painter, bar_rect, square, a, |t| {
+            fill_fallback_gradient(painter, bar_rect, square, bar_a, |t| {
                 sample_stops(&FALLBACK_METER_TRACK, t)
             });
         }
@@ -961,11 +968,11 @@ pub(crate) fn paint_meter(
                     params,
                     fill_rect,
                     value_radii,
-                    opacity * vs.opacity,
+                    value_opacity,
                     vs,
                 );
             } else {
-                fill_fallback_gradient(painter, fill_rect, square, a, |t| {
+                fill_fallback_gradient(painter, fill_rect, square, val_a, |t| {
                     meter_fallback_fill(quality, t)
                 });
             }
@@ -976,7 +983,7 @@ pub(crate) fn paint_meter(
                     vs,
                     fill_rect,
                     value_radii,
-                    opacity * vs.opacity,
+                    value_opacity,
                     z,
                 );
             }
@@ -988,7 +995,7 @@ pub(crate) fn paint_meter(
                 bs,
                 bar_rect,
                 radii,
-                opacity * bs.opacity,
+                bar_opacity,
                 z,
             );
         }
@@ -996,19 +1003,19 @@ pub(crate) fn paint_meter(
     }
 
     let native_track = if dark {
-        [59, 59, 59, a]
+        [59, 59, 59, bar_a]
     } else {
-        [239, 239, 239, a]
+        [239, 239, 239, bar_a]
     };
     let native_fill = match quality {
         ferrum_html::MeterQuality::Optimum => {
-            if dark { [116, 179, 116, a] } else { [16, 124, 16, a] }
+            if dark { [116, 179, 116, val_a] } else { [16, 124, 16, val_a] }
         }
         ferrum_html::MeterQuality::EvenLessGood => {
-            if dark { [233, 143, 109, a] } else { [216, 59, 1, a] }
+            if dark { [233, 143, 109, val_a] } else { [216, 59, 1, val_a] }
         }
         _ => {
-            if dark { [242, 200, 18, a] } else { [255, 185, 0, a] }
+            if dark { [242, 200, 18, val_a] } else { [255, 185, 0, val_a] }
         }
     };
     let bar_bg_authored = bar_style.is_some_and(style_has_background);
@@ -1023,7 +1030,7 @@ pub(crate) fn paint_meter(
             params,
             bar_rect,
             r,
-            opacity * bs.opacity,
+            bar_opacity,
             bs,
         );
     } else {
@@ -1037,7 +1044,7 @@ pub(crate) fn paint_meter(
                 params,
                 fill_rect,
                 [0.0; 4],
-                opacity * vs.opacity,
+                value_opacity,
                 vs,
             );
         } else {
@@ -1050,7 +1057,7 @@ pub(crate) fn paint_meter(
                 vs,
                 fill_rect,
                 [0.0; 4],
-                opacity * vs.opacity,
+                value_opacity,
                 z,
             );
         }
@@ -1067,15 +1074,15 @@ pub(crate) fn paint_meter(
             || bs.border_bottom_width > 0.0
             || bs.border_left_width > 0.0
         {
-            paint_pseudo_border(painter, bs, bar_rect, r, opacity * bs.opacity, z);
+            paint_pseudo_border(painter, bs, bar_rect, r, bar_opacity, z);
             author_border = true;
         }
     }
     if !bar_bg_authored && !author_border {
         let border = if dark {
-            [133, 133, 133, a]
+            [133, 133, 133, bar_a]
         } else {
-            [203, 203, 203, a]
+            [203, 203, 203, bar_a]
         };
         let bw = z.min(bar_h * 0.5);
         painter.stroke_rounded_border(

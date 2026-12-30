@@ -18,6 +18,63 @@ fn parse_finite_f64(raw: Option<&str>) -> Option<f64> {
     raw?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Parses a floating-point attribute prefix per HTML §2.3.4.4
+/// ("rules for parsing floating-point number values").
+fn parse_html_f64(raw: Option<&str>) -> Option<f64> {
+    let s = raw?;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len()
+        && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+    {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut int_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        int_digits += 1;
+    }
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+                frac_digits += 1;
+            }
+        } else if int_digits == 0 {
+            return None;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    let mut end = i;
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+            j += 1;
+        }
+        let mut exp_digits = 0usize;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+            exp_digits += 1;
+        }
+        if exp_digits > 0 {
+            end = j;
+        }
+    }
+    s[start..end]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| if v == 0.0 { 0.0 } else { v })
+}
+
 /// Rounds halfway ties toward `+infinity` (HTML §4.10.5.1.13 chooses the greater valid step).
 fn round_half_up(x: f64) -> f64 {
     let f = x.floor();
@@ -345,7 +402,7 @@ impl MeterSpec {
 impl ElementData {
     /// Sanitized `max` IDL value for `<progress>` (default 1, only > 0).
     pub fn progress_max(&self) -> f64 {
-        parse_finite_f64(self.get_attr("max"))
+        parse_html_f64(self.get_attr("max"))
             .filter(|&v| v > 0.0)
             .unwrap_or(1.0)
     }
@@ -361,7 +418,7 @@ impl ElementData {
         match self.get_attr("value") {
             None => 0.0,
             Some(raw) => {
-                let parsed = parse_finite_f64(Some(raw)).unwrap_or(0.0);
+                let parsed = parse_html_f64(Some(raw)).unwrap_or(0.0);
                 parsed.max(0.0).min(self.progress_max())
             }
         }
@@ -377,28 +434,28 @@ impl ElementData {
 
     /// Sanitized `<meter>` parameters matching Chrome 159 getters.
     pub fn meter_spec(&self) -> MeterSpec {
-        let min = parse_finite_f64(self.get_attr("min")).unwrap_or(0.0);
-        let mut max = parse_finite_f64(self.get_attr("max")).unwrap_or(1.0);
+        let min = parse_html_f64(self.get_attr("min")).unwrap_or(0.0);
+        let mut max = parse_html_f64(self.get_attr("max")).unwrap_or(1.0);
         if max < min {
             max = min;
         }
-        let low = parse_finite_f64(self.get_attr("low"))
+        let low = parse_html_f64(self.get_attr("low"))
             .unwrap_or(min)
             .clamp(min, max);
-        let mut high = parse_finite_f64(self.get_attr("high"))
+        let mut high = parse_html_f64(self.get_attr("high"))
             .unwrap_or(max)
             .clamp(min, max);
         if high < low {
             high = low;
         }
         let midpoint = min * 0.5 + max * 0.5;
-        let optimum = parse_finite_f64(self.get_attr("optimum"))
+        let optimum = parse_html_f64(self.get_attr("optimum"))
             .unwrap_or(midpoint)
             .clamp(min, max);
         // HTML meter algorithm: a missing or unparseable `value` defaults to
         // zero before clamping into [min, max] (Chrome 159: `min=-1 max=1`
         // reports value 0 and paints half-filled, not an empty gauge).
-        let value = parse_finite_f64(self.get_attr("value"))
+        let value = parse_html_f64(self.get_attr("value"))
             .unwrap_or(0.0)
             .clamp(min, max);
         MeterSpec {
@@ -908,5 +965,68 @@ mod tests {
         assert_eq!(sh.format(sh.sanitize(0.99)), "0.5");
         assert_eq!(sh.format(sh.sanitize(1.0)), "1.5");
         assert_eq!(sh.format(sh.sanitize(1.01)), "1.5");
+    }
+
+    #[test]
+    fn html_floating_point_parsing_for_progress_and_meter_matches_chrome_159() {
+        let cases: &[(&str, f64, f64, f64)] = &[
+            ("0.5foo", 0.5, 0.5, 0.5),
+            (" 0.5foo", 0.5, 0.5, 0.5),
+            ("+0.5foo", 0.5, 0.5, 0.5),
+            (".5foo", 0.5, 0.5, 0.5),
+            ("+.5foo", 0.5, 0.5, 0.5),
+            ("-.5foo", 0.0, 1.0, -0.5),
+            ("1e2foo", 100.0, 100.0, 100.0),
+            ("1e+2foo", 100.0, 100.0, 100.0),
+            ("1e-2foo", 0.01, 0.01, 0.01),
+            ("1efoo", 1.0, 1.0, 1.0),
+            ("1e+foo", 1.0, 1.0, 1.0),
+            ("1.foo", 1.0, 1.0, 1.0),
+            ("0.5e", 0.5, 0.5, 0.5),
+            ("0.5E", 0.5, 0.5, 0.5),
+            ("0.5e-", 0.5, 0.5, 0.5),
+            ("0.5e+1.5", 5.0, 5.0, 5.0),
+            ("\t\n\r\x0c 0.5", 0.5, 0.5, 0.5),
+            ("\u{00a0}0.5", 0.0, 1.0, 0.0),
+            ("\u{000b}0.5", 0.0, 1.0, 0.0),
+            ("Infinity", 0.0, 1.0, 0.0),
+            ("NaN", 0.0, 1.0, 0.0),
+            ("1e999", 0.0, 1.0, 0.0),
+            ("-1e999", 0.0, 1.0, 0.0),
+            ("", 0.0, 1.0, 0.0),
+            ("foo", 0.0, 1.0, 0.0),
+            ("0x10", 0.0, 1.0, 0.0),
+            ("-0.5foo", 0.0, 1.0, -0.5),
+            ("+foo", 0.0, 1.0, 0.0),
+            ("-foo", 0.0, 1.0, 0.0),
+            (".foo", 0.0, 1.0, 0.0),
+            ("  .5e2x", 50.0, 50.0, 50.0),
+            ("0.5e-2x", 0.005, 0.005, 0.005),
+        ];
+        for &(raw, exp_pv, exp_pmax, exp_mv) in cases {
+            let mut doc = parse_html(
+                r#"<progress id="p" max="1000"></progress><meter id="m" min="-10" max="1000"></meter>"#,
+            );
+            let p_id = doc.get_element_by_id("p").unwrap();
+            let m_id = doc.get_element_by_id("m").unwrap();
+            doc.set_attribute(p_id, "value", raw);
+            assert_eq!(
+                doc.as_element(p_id).unwrap().progress_value(),
+                exp_pv,
+                "progress value for {raw:?}"
+            );
+            doc.set_attribute(p_id, "max", raw);
+            assert_eq!(
+                doc.as_element(p_id).unwrap().progress_max(),
+                exp_pmax,
+                "progress max for {raw:?}"
+            );
+            doc.set_attribute(m_id, "value", raw);
+            assert_eq!(
+                doc.as_element(m_id).unwrap().meter_spec().value,
+                exp_mv,
+                "meter value for {raw:?}"
+            );
+        }
     }
 }

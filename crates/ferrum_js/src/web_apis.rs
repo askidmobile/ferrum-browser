@@ -7861,12 +7861,12 @@ pub fn set_dom_node_prop(
     if let Some(tag) = rt.doc.as_element(nid).map(|e| e.tag_name.clone()) {
         match (tag.as_str(), key) {
             ("output", "value") => {
-                let s = rt.val_to_string(&val);
+                let s = rt.checked_text(&val)?.to_string();
                 crate::forms::set_output_value(rt, nid, &s);
                 return Ok(true);
             }
             ("output", "defaultValue") => {
-                let s = rt.val_to_string(&val);
+                let s = rt.checked_text(&val)?.to_string();
                 crate::forms::set_output_default_value(rt, nid, &s);
                 return Ok(true);
             }
@@ -8367,7 +8367,7 @@ pub fn set_dom_node_prop(
             Ok(true)
         }
         "htmlFor" => {
-            let s = rt.val_to_string(&val);
+            let s = rt.checked_text(&val)?.to_string();
             rt.doc.set_attribute(nid, "for", &s);
             rt.dom_mutated = true;
             Ok(true)
