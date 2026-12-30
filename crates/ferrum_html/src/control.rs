@@ -414,6 +414,7 @@ impl ElementData {
             // (Chrome 159).
             let end = self.input_value.len();
             self.selection = Some((end, end));
+            self.selection_backward = false;
         }
     }
     pub fn replace_range(&mut self, range: Range<usize>, text: &str) {
@@ -421,6 +422,7 @@ impl ElementData {
         let pos = range.start + text.len();
         self.input_value.replace_range(range, text);
         self.selection = Some((pos, pos));
+        self.selection_backward = false;
         self.dirty_value = true;
     }
 
