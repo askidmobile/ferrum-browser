@@ -591,9 +591,18 @@ fn escape_closes_topmost_modal_dialog_in_active_document_like_chrome_159() {
         if req.starts_with("GET /favicon.ico ") {
             return response("204 No Content", "", "");
         }
+        // Dynamic `srcdoc` assignment creates sibling in-heap realms, matching
+        // the shared-`modal_dialogs` scenario (a static srcdoc attribute is
+        // hosted by a separate child Tab whose JS runs in its own turn).
         let html = r#"<!doctype html><body>
-          <iframe id="f1" srcdoc="&lt;!doctype html&gt;&lt;dialog id='d'&gt;one&lt;/dialog&gt;&lt;input id='i' value='x'&gt;"></iframe>
-          <iframe id="f2" srcdoc="&lt;!doctype html&gt;&lt;dialog id='d'&gt;two&lt;/dialog&gt;&lt;input id='i' value='y'&gt;"></iframe>
+          <iframe id="f1"></iframe>
+          <iframe id="f2"></iframe>
+          <script>
+            document.getElementById('f1').srcdoc =
+              '<!doctype html><dialog id="d">one</dialog><input id="i" value="x">';
+            document.getElementById('f2').srcdoc =
+              '<!doctype html><dialog id="d">two</dialog><input id="i" value="y">';
+          </script>
         </body>"#;
         response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
     });
