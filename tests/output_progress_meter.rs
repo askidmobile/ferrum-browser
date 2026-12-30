@@ -527,3 +527,80 @@ ok:0.5,ok:0.25,ok:0.3,RangeError:boom,ok:0.5,ok:0.2|\
 0,-1,1,-1,1,0;0,-1,1,-1,1,0;0.5,0.5,2,0.5,2,1.25"
     );
 }
+
+#[test]
+fn codex_r2_pseudo_image_resource_and_appearance_match_chrome_159() {
+    // Chrome 159 (probe_codex8_159.py): authored appearance values survive for
+    // existing form controls (default auto, inline none), and a pseudo-element
+    // background-image URL is discovered/loaded by resource collection.
+    let html = r#"<!doctype html><html><head><style>
+      #pimg { position:absolute; left:20px; top:20px; width:200px; height:20px; appearance:none; }
+      #pimg::-webkit-progress-bar { background: rgb(10, 20, 30); }
+      #pimg::-webkit-progress-value { background-image: url('data:image/png;base64,PNGB64'); background-repeat: no-repeat; background-size: 100% 100%; }
+    </style></head><body style="margin:0;background:#ffffff">
+    <div id="plain"></div><input id="in_def"><input id="in_none" style="appearance:none">
+    <button id="bt_def">x</button><button id="bt_none" style="appearance:none">x</button>
+    <select id="se_def"><option>x</option></select><textarea id="ta_def"></textarea>
+    <progress id="pr_def" value="0.5"></progress>
+    <progress id="pr_none" value="0.5" style="appearance:none"></progress>
+    <meter id="me_def" value="0.5"></meter>
+    <meter id="me_none" value="0.5" style="appearance:none"></meter>
+    <output id="ou_def">x</output>
+    <progress id="pimg" value="0.5"></progress>
+    </body></html>"#.replace(
+        "PNGB64",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgOMEAAAGUAMlBGJ3rAAAAAElFTkSuQmCC",
+    );
+    let mut p = Page::new(&html);
+    assert_eq!(
+        p.eval(
+            r#"(function(){
+              var r=[];
+              for (var id of ['plain','in_def','in_none','bt_def','bt_none','se_def','ta_def','pr_def','pr_none','me_def','me_none','ou_def'])
+                r.push(getComputedStyle(document.getElementById(id)).appearance);
+              return r.join(',');
+            })()"#
+        ),
+        "none,auto,none,auto,none,auto,auto,auto,none,auto,none,none"
+    );
+    // Chrome 159 paints the authored pseudo background-image inside the fill;
+    // the solid 1x1 green PNG must be discovered and loaded by tab resources.
+    p.load();
+    let at = |p: &Page, id: &str, dx: f32, dy: f32| -> (u8, u8, u8) {
+        let vp = p.vp();
+        let r = p.elem_rect(id);
+        p.pixel_rgb(vp.x + r.x + dx, vp.y + r.y + dy)
+    };
+    assert_eq!(at(&p, "pimg", 20.0, 10.0), (0, 200, 0));
+    assert_eq!(at(&p, "pimg", 150.0, 10.0), (10, 20, 30));
+}
+
+#[test]
+fn codex_r2_live_iframe_control_writes_forward_to_child() {
+    // A parent writing output/progress/meter properties through the live
+    // document mirror must update the owning child runtime.
+    let mut rt = ferrum_js::JsRuntime::new(
+        ferrum_html::parse_html("<!doctype html><iframe id='f'></iframe>"),
+        ferrum_net::Url::parse("https://example.test/page.html").unwrap(),
+        ferrum_net::HttpClient::new(),
+    );
+    rt.connect_initial_blank_iframes();
+    let value = rt
+        .eval_script(
+            r#"(function(){
+              var f=document.getElementById('f'), d=f.contentDocument;
+              d.open();
+              d.write('<!doctype html><body><output id="o">A</output><progress id="p" value="0.2"></progress><meter id="m" value="0.2"></meter></body>');
+              d.close();
+              var o=d.getElementById('o'), pr=d.getElementById('p'), me=d.getElementById('m');
+              o.value='B'; o.defaultValue='C';
+              pr.value=0.7; pr.max=2; me.value=0.73; me.min=0.1; me.low=0.2;
+              return [o.value,o.defaultValue,o.textContent,pr.value,pr.max,me.value,me.min,me.low].join(',');
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        rt.val_to_string(&value),
+        "B,C,B,0.7,2,0.73,0.1,0.2"
+    );
+}

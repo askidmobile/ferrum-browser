@@ -668,12 +668,36 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
                 .as_element(n)
                 .map(|e| e.tag_name.as_str())
                 .unwrap_or("");
-            if matches!(tag, "progress" | "meter") {
-                if s.appearance_none { "none" } else { "auto" }.into()
-            } else if tag == "output" {
-                "none".into()
-            } else {
-                String::new()
+            let declared = || {
+                declarations(rt, n)
+                    .into_iter()
+                    .find(|d| {
+                        matches!(
+                            d.property.as_str(),
+                            "appearance" | "-webkit-appearance" | "-moz-appearance"
+                        )
+                    })
+                    .map(|d| s.custom_props.substitute(&d.value).into_owned())
+            };
+            match tag {
+                "progress" | "meter" => {
+                    if s.appearance_none { "none" } else { "auto" }.into()
+                }
+                "output" => "none".into(),
+                "button" | "input" | "select" | "textarea" => {
+                    if s.appearance_none {
+                        "none".into()
+                    } else {
+                        declared().unwrap_or_else(|| "auto".into())
+                    }
+                }
+                _ => {
+                    if s.appearance_none {
+                        "none".into()
+                    } else {
+                        declared().unwrap_or_else(|| "none".into())
+                    }
+                }
             }
         }
         "reading-flow" => keyword(s.reading_flow),

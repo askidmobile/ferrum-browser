@@ -7837,6 +7837,11 @@ pub fn set_dom_node_prop(
     key: &str,
     val: JsVal,
 ) -> Result<bool, JsVal> {
+    // Live iframe mirrors must forward assignments to the owning child
+    // runtime before local control-specific setters run.
+    if let Some(result) = crate::frames::live::write(rt, nid, key, &val) {
+        return result;
+    }
     if let Some(tag) = rt.doc.as_element(nid).map(|e| e.tag_name.clone()) {
         match (tag.as_str(), key) {
             ("output", "value") => {
@@ -7858,9 +7863,6 @@ pub fn set_dom_node_prop(
             ("progress" | "meter", "name" | "disabled") => return Ok(false),
             _ => {}
         }
-    }
-    if let Some(result) = crate::frames::live::write(rt, nid, key, &val) {
-        return result;
     }
     if key == "tabIndex" && rt.doc.as_element(nid).is_some() {
         // Web IDL `long`: ToNumber (errors propagate), then the ECMAScript

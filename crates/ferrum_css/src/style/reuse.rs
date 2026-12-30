@@ -530,25 +530,38 @@ fn style_has_normal_line_height(s: &ComputedStyle) -> bool {
             .any(|p| p.as_deref().is_some_and(|p| p.has_normal_line_height()))
 }
 
-fn style_has_image_assets(s: &ComputedStyle) -> bool {
-    let own = s.background_image_url.is_some()
+fn style_has_own_image_assets(s: &ComputedStyle) -> bool {
+    s.background_image_url.is_some()
         || s.mask_image_url.is_some()
         || s.content_url.is_some()
         || s.background_layers.iter().any(|layer| {
             matches!(layer.image, crate::BackgroundLayerImage::Url(_))
-        });
-    own || [&s.before_block, &s.after_block]
-        .into_iter()
-        .any(|p| {
-            p.as_deref().is_some_and(|p| {
-                p.background_image_url.is_some()
-                    || p.mask_image_url.is_some()
-                    || p.content_url.is_some()
-                    || p.background_layers.iter().any(|layer| {
-                        matches!(layer.image, crate::BackgroundLayerImage::Url(_))
-                    })
-            })
         })
+}
+
+fn style_has_image_assets(s: &ComputedStyle) -> bool {
+    let mut has = style_has_own_image_assets(s)
+        || [&s.before_block, &s.after_block]
+            .into_iter()
+            .any(|p| p.as_deref().is_some_and(style_has_own_image_assets));
+    if let Some(p) = s.progress_webkit.as_deref() {
+        has |= [p.bar.as_deref(), p.value.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(style_has_own_image_assets);
+    }
+    if let Some(m) = s.meter_webkit.as_deref() {
+        has |= [
+            m.bar.as_deref(),
+            m.optimum_value.as_deref(),
+            m.suboptimum_value.as_deref(),
+            m.even_less_good_value.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(style_has_own_image_assets);
+    }
+    has
 }
 
 fn style_has_fixed_background(s: &ComputedStyle) -> bool {
@@ -7907,5 +7920,39 @@ mod tests {
             cache.node_style_stale(&doc, deep, &state),
             "relation evaluation budget must conservatively report stale beyond 16 ancestors"
         );
+    }
+
+    #[test]
+    fn style_summary_tracks_progress_and_meter_pseudo_image_assets() {
+        let mut plain = ComputedStyle::default();
+        assert!(!style_has_image_assets(&plain));
+
+        let mut bar = ComputedStyle::default();
+        bar.background_layers.push(crate::BackgroundLayer {
+            image: crate::BackgroundLayerImage::Url("meter-bar.png".into()),
+            ..Default::default()
+        });
+        plain.meter_webkit = Some(Box::new(crate::style::MeterWebkitStyles {
+            bar: Some(Box::new(bar)),
+            optimum_value: None,
+            suboptimum_value: None,
+            even_less_good_value: None,
+        }));
+        assert!(style_has_image_assets(&plain));
+
+        let mut value = ComputedStyle::default();
+        value.background_image_url = Some("progress-value.png".into());
+        let mut progress = ComputedStyle::default();
+        progress.progress_webkit = Some(Box::new(crate::style::ProgressWebkitStyles {
+            bar: None,
+            value: Some(Box::new(value)),
+        }));
+        assert!(style_has_image_assets(&progress));
+
+        let mut summary = StyleSummary::default();
+        summary.add(&progress);
+        assert_eq!(summary.image_assets, 1);
+        summary.remove(&progress);
+        assert_eq!(summary.image_assets, 0);
     }
 }

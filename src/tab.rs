@@ -8694,6 +8694,27 @@ impl Tab {
                 if let Some(ref a) = st.after_block {
                     collect_style_urls(a);
                 }
+                if let Some(ref p) = st.progress_webkit {
+                    if let Some(ref ps) = p.bar {
+                        collect_style_urls(ps.as_ref());
+                    }
+                    if let Some(ref ps) = p.value {
+                        collect_style_urls(ps.as_ref());
+                    }
+                }
+                if let Some(ref m) = st.meter_webkit {
+                    for ps in [
+                        &m.bar,
+                        &m.optimum_value,
+                        &m.suboptimum_value,
+                        &m.even_less_good_value,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        collect_style_urls(ps.as_ref());
+                    }
+                }
             }
         }
         let mut pending_inline_imgs: Vec<(String, Vec<u8>, Option<String>)> = Vec::new();
