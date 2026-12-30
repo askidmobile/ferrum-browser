@@ -24,9 +24,8 @@ struct Scene {
     targets: HashSet<NodeId>,
     scroll: (f32, f32),
     zoom: f32,
-    animation_origin_ms: f64,
+    timeline_origin: Instant,
     animation_time_ms: f64,
-    captured_at: Instant,
     regions: Vec<Rect>,
     painter: Painter,
     foreground: bool,
@@ -263,8 +262,8 @@ impl Scene {
         let targets = part.remap.values().copied().collect();
         let mut painter = Painter::new(frame.w, frame.h);
         painter.pixels.copy_from_slice(frame.pixels_slice());
-        let animation_time_ms = js.now_ms();
-        let captured_at = Instant::now();
+        let timeline_origin = js.start_instant;
+        let animation_time_ms = tab.last_paint_animation_time_ms;
         Some(Self {
             motion: tracks.take()??,
             tree: tree.paint_fragment(root),
@@ -274,9 +273,8 @@ impl Scene {
             targets,
             scroll,
             zoom: z,
-            animation_origin_ms: animation_time_ms,
+            timeline_origin,
             animation_time_ms,
-            captured_at,
             regions,
             painter,
             foreground,
@@ -389,8 +387,8 @@ impl Scene {
             return false;
         }
         self.styles.extend(layers);
-        self.animation_time_ms = self.animation_origin_ms
-            + now.saturating_duration_since(self.captured_at).as_secs_f64() * 1000.0;
+        self.animation_time_ms =
+            now.saturating_duration_since(self.timeline_origin).as_secs_f64() * 1000.0;
         self.paint(fonts);
         true
     }
@@ -1343,7 +1341,8 @@ mod tests {
             let v = pixels[y * 400 + x] & 0xffffff;
             (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)
         };
-        tab.js.as_mut().unwrap().start_instant = Instant::now();
+        let origin = Instant::now();
+        tab.js.as_mut().unwrap().start_instant = origin;
         tab.tick(&mut storage);
         tab.paint(&mut painter, &mut fonts, rect, false);
         let frame = Frame::from_owned(400, 240, painter.pixels, 2);
@@ -1357,7 +1356,7 @@ mod tests {
             "left capsule at t=0: {left0:?}"
         );
         assert_eq!(mid0, (239, 239, 239));
-        assert!(scene.advance(&mut fonts, Instant::now() + Duration::from_millis(500)));
+        assert!(scene.advance(&mut fonts, origin + Duration::from_millis(500)));
         assert_eq!(px(&scene.painter.pixels, 45, 30), (239, 239, 239));
         let mid1 = px(&scene.painter.pixels, 120, 30);
         assert!(

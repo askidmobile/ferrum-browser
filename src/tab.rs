@@ -1156,6 +1156,7 @@ pub struct Tab {
     /// A visible `<progress>` without a `value` attribute is animating its
     /// indeterminate sweep; drives 60 Hz repaint scheduling.
     progress_animation_active: bool,
+    pub(super) last_paint_animation_time_ms: f64,
     pub(super) video_only_nodes: Vec<NodeId>,
     pub(super) deferred_tick_work: bool,
     /// Ready `async` scripts deferred because the previous script's
@@ -1870,6 +1871,7 @@ impl Tab {
             needs_style_and_layout: true,
             needs_repaint: true,
             progress_animation_active: false,
+            last_paint_animation_time_ms: 0.0,
             video_only_nodes: Vec::new(),
             deferred_tick_work: false,
             gpu_video_overlay_enabled: false,
@@ -10949,6 +10951,7 @@ impl Tab {
                         if dirty_area * 4 <= vp_area * 3 {
                             let dirty_spans = rects_to_viewport_row_spans(&merged, vp_y, vp_h);
                             let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
                             paint_webpage_rects_fast(
                                 Some(&self.svg_sprites),
                                 painter,
@@ -11291,6 +11294,7 @@ impl Tab {
                                             inner_dy as isize,
                                         );
                                         let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
                                         paint_webpage_rects_fast(
                                             Some(&self.svg_sprites),
                                             painter,
@@ -11421,6 +11425,7 @@ impl Tab {
                             .sum();
                         let dirty_spans = rects_to_viewport_row_spans(&merged, vp_y, vp_h);
                         let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
                         paint_webpage_rects_fast(
                             Some(&self.svg_sprites),
                             painter,
@@ -11715,6 +11720,7 @@ impl Tab {
                                     dy as isize,
                                 );
                                 let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
                                 paint_webpage_rects_fast(
                                     Some(&self.svg_sprites),
                                     painter,
@@ -11778,6 +11784,7 @@ impl Tab {
 
             let paint_rect = effective_dirty.unwrap_or(vp_rect);
             let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
             paint_webpage_rects_fast(
                 Some(&self.svg_sprites),
                 painter,
