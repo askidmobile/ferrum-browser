@@ -13,7 +13,7 @@ use crate::parser::FragmentContext;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HtmlToken {
-    Doctype(String),
+    Doctype(Box<crate::dom::DoctypeData>),
     StartTag {
         name: String,
         attrs: Vec<(String, String)>,
@@ -630,6 +630,46 @@ pub(crate) fn normalize_newlines(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Byte offset immediately after the tag, given the input after its name.
+/// The incremental document writer needs the same quoting rules as the parser.
+pub fn tag_tail_len(tail: &str) -> Option<usize> {
+    scan_tag_rest(tail, 0, |_, _| {}).map(|(end, _)| end)
+}
+
+/// The visible text length and (when complete) the end offset of the closing
+/// tag, relative to the start of raw text. A split `</scr` is pending until
+/// the next write; at real EOF it becomes text, preserving the original case.
+pub fn raw_text_boundary(input: &str, tag: &str, eof: bool) -> (usize, Option<usize>) {
+    for (pos, _) in input.match_indices('<') {
+        let tail = &input.as_bytes()[pos + 1..];
+        if !eof && tail.is_empty() {
+            return (pos, None);
+        }
+        let Some(name) = tail.strip_prefix(b"/") else { continue };
+        if name.len() <= tag.len() {
+            if !eof && tag.as_bytes()[..name.len()].eq_ignore_ascii_case(name) {
+                return (pos, None);
+            }
+            continue;
+        }
+        let after = name[tag.len()];
+        if (after == b'>' || after == b'/' || after.is_ascii_whitespace())
+            && name[..tag.len()].eq_ignore_ascii_case(tag.as_bytes())
+        {
+            let start = pos + 2 + tag.len();
+            return (pos, tag_tail_len(&input[start..]).map(|len| start + len));
+        }
+    }
+    let mut end = input.len();
+    if !eof && matches!(tag, "title" | "textarea")
+        && let Some(amp) = input.rfind('&')
+        && input[amp + 1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
+    {
+        end = amp;
+    }
+    (end, None)
+}
+
 pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
     tokenize_with_script_offsets(input, Namespace::Html, true, |_, _| {}).0
 }
@@ -702,32 +742,9 @@ pub(crate) fn tokenize_with_context(
     while i < bytes.len() {
         // Handle `<script>`, `<style>`, `<textarea>`, `<title>` raw text mode
         if let Some((_, raw_tag)) = &raw_text_end_tag {
-            let start = i;
-            // Skip whole runs of script/style text with the standard
-            // library's byte search. Only '<' can start a matching end tag.
-            let close_pos = loop {
-                let Some(offset) = input[i..].find('<') else {
-                    break None;
-                };
-                i += offset;
-                let end = i + 2 + raw_tag.len();
-                // A missing delimiter leaves the buffered name in the text,
-                // preserving its case (e.g. `</SCRIPT` followed by EOF).
-                if end < bytes.len() && bytes[i + 1] == b'/'
-                    && bytes[i + 2..end].eq_ignore_ascii_case(raw_tag.as_bytes())
-                {
-                    let after = bytes[end];
-                    if after == b'>' || after == b'/' || after.is_ascii_whitespace() {
-                        break Some(i);
-                    }
-                }
-                i += 1;
-            };
-            let text_end = close_pos.unwrap_or(bytes.len());
-            if text_end > start {
-                // A NUL of raw text or RCDATA is the replacement character
-                // (Chrome 159).
-                let raw_slice = &input[start..text_end];
+            let (len, close_end) = raw_text_boundary(&input[i..], raw_tag, true);
+            if len > 0 {
+                let raw_slice = &input[i..i + len];
                 let content = if raw_tag == "textarea" || raw_tag == "title" {
                     decode_entities(&raw_slice.replace('\0', "\u{FFFD}"))
                 } else if raw_slice.contains('\0') {
@@ -737,11 +754,8 @@ pub(crate) fn tokenize_with_context(
                 };
                 tokens.push(HtmlToken::Text(content));
             }
-            let Some(cp) = close_pos else { break };
-            let Some((after, _)) = scan_tag_rest(input, cp + 2 + raw_tag.len(), |_, _| {}) else {
-                break;
-            };
-            i = after;
+            let Some(after) = close_end else { break };
+            i += after;
             close_end_tag(
                 &mut foreign,
                 raw_tag,
@@ -958,11 +972,9 @@ pub(crate) fn tokenize_with_context(
                 i += 1;
             }
             if is_doctype {
-                let dt = input[start..i]
-                    .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-                    .trim()
-                    .to_owned();
-                tokens.push(HtmlToken::Doctype(dt));
+                let body = &input[start + "doctype".len()..i];
+                let dt = crate::dom::DoctypeData::from_html(body, i < bytes.len());
+                tokens.push(HtmlToken::Doctype(Box::new(dt)));
             } else {
                 tokens.push(HtmlToken::Comment(comment_data(&input[start..i])));
             }
@@ -1211,7 +1223,10 @@ mod tests {
         assert_eq!(
             tokenize_html("<!DOCTYPE html><!-- normal --><!--><!---><p>hi</p>"),
             vec![
-                HtmlToken::Doctype("html".into()),
+                HtmlToken::Doctype(Box::new(crate::dom::DoctypeData {
+                    name: "html".into(),
+                    ..Default::default()
+                })),
                 HtmlToken::Comment(" normal ".into()),
                 HtmlToken::Comment(String::new()),
                 HtmlToken::Comment(String::new()),
