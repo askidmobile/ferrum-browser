@@ -92,14 +92,14 @@
 | FORM-06 | select/option/optgroup: `multiple`, `selectedIndex`, `value`, `add`, `remove` | ✅ есть | `forms.rs`, `web_apis.rs`, `tests/interactive_controls.rs` |
 | FORM-07 | textarea: `value`, `selectionStart/End/Direction`, `setSelectionRange`, `select`, `setRangeText` | ✅ есть | `forms.rs`, `web_apis.rs`, `dom.rs` (`sync_textarea_value`/`textarea_raw_value`), `defaultValue` (textarea/input), тесты `url_and_forms::{textarea_raw_value_follows_text_children_like_chrome_159, textarea_default_value_is_the_raw_value_like_chrome_159}` |
 | FORM-08 | button: активация, submit/reset, disabled, value/type | 🟡 частично | `forms.rs`; `formAction`/`formMethod`/`formEnctype` не отражены |
-| FORM-09 | label: клик активирует control; `label.control`, `element.labels` | 🟡 частично | клик есть; IDL `control`/`labels` не найдены |
+| FORM-09 | label: клик активирует control; `label.control`, `element.labels` | ✅ есть | `forms.rs`, `web_apis.rs`, `interfaces.rs`; `label.control` (первый labelable-потомок / элемент с `for`), `element.labels` (живой `NodeList` своего дерева), `label.form`, клик по label; Chrome 159 (`tests/shadow_forms_activation.rs`, unit `labels_and_label_control_match_chrome_159`) |
 | FORM-10 | fieldset/legend disabled | ✅ есть | `forms.rs`, тесты |
 | FORM-11 | datalist: options, исключение из валидации, скрытие | 🟡 частично | UI-выпадашки нет |
 | FORM-12 | constraint validation (validity-флаги, `checkValidity`, `reportValidity`, `setCustomValidity`, `validationMessage`) | ✅ есть | `validity.rs`, `forms.rs`, `tests/url_and_forms.rs` |
 | FORM-13 | `output`: интерфейс, value/htmlFor | 🟡 частично | `form`/`labels` не отражены |
 | FORM-14 | `progress` (`value`, `max`, `position`, отрисовка) | 🟡 частично | зарегистрирован только интерфейс; IDL и отрисовка не найдены |
 | FORM-15 | `meter` (`value/min/max/low/high/optimum`, отрисовка) | 🟡 частично | зарегистрирован только интерфейс |
-| FORM-16 | CSS-псевдоклассы форм: `:valid`, `:invalid`, `:required`, `:optional`, `:indeterminate`, `:in-range`, `:out-of-range`, `:read-only`, `:read-write`, `:user-invalid` | ❌ нет | в `PseudoClass` отсутствуют; есть `:disabled`, `:checked`, `:placeholder-shown` |
+| FORM-16 | CSS-псевдоклассы форм: `:valid`, `:invalid`, `:required`, `:optional`, `:indeterminate`, `:in-range`, `:out-of-range`, `:read-only`, `:read-write`, `:user-invalid` | 🟡 частично | `selector.rs`, `style/reuse.rs`; добавлены `:valid`/`:invalid`/`:required`/`:optional`/`:in-range`/`:out-of-range`/`:indeterminate` по состоянию валидации с инвалидацией кэша стилей (Chrome 159); нет `:read-only`, `:read-write`, `:user-invalid` |
 | FORM-17 | Form-associated custom elements / ElementInternals / `attachInternals`, `setFormValue`, `setValidity` | ❌ нет | не найдено |
 | FORM-18 | `dialog`-формы (`method=dialog`) | ❌ нет | `forms.rs` возвращает `None` |
 | FORM-19 | Autofill / менеджер паролей | ❌ нет | вне задачи браузерного движка; отдельный план |
@@ -375,7 +375,7 @@
 
 ### P1 — пользовательская и платформенная полнота
 
-- [ ] **P1-01 CSS-псевдоклассы валидации форм** (FORM-16) — `:valid/:invalid/:required/:optional/:indeterminate/...`.
+- [ ] **P1-01 CSS-псевдоклассы валидации форм** (FORM-16) — сделаны `:valid/:invalid/:required/:optional/:in-range/:out-of-range/:indeterminate`; остаются `:read-only/:read-write/:user-invalid`.
 - [ ] **P1-02 Form-associated custom elements / ElementInternals** (DOM-24, FORM-17).
 - [ ] **P1-03 Датовые input-типы, `valueAsDate`, `stepUp/stepDown` для number, `indeterminate`, `defaultValue`** (FORM-04, FORM-05, FORM-07).
 - [ ] **P1-04 Popover API** (DOM-18).
