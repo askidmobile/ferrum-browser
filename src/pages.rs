@@ -1310,7 +1310,7 @@ mod design_tests {
         assert_eq!(title, "New Tab — Ferrum Browser");
         assert!(light.contains(r#"<html lang="en" dir="ltr">"#));
         assert!(light.contains("body class=\"day\""));
-        assert!(light.contains(".background{background-image:url('data:image/png;base64,"));
+        assert!(light.contains(r#"<img class="background" src="data:image/png;base64,"#));
         assert!(light.matches("data:image/png;base64,").count() >= 2);
         assert!(light.contains("alt=\"Ferrum\""));
         assert!(light.contains("width=\"340\" height=\"78\""));

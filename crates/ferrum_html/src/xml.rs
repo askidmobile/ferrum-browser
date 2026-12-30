@@ -257,8 +257,7 @@ impl<'a> XmlParser<'a> {
                     let dt = self.doc.alloc_node(NodeKind::Doctype(Box::new(
                         crate::dom::DoctypeData {
                             name: dt_name,
-                            public_id: String::new(),
-                            system_id: String::new(),
+                            ..Default::default()
                         },
                     )));
                     let root = self.doc.root();

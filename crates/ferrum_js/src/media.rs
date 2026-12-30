@@ -64,7 +64,7 @@ struct Element {
     player: Option<Player>,
     snap: Snapshot,
     display_loss: DisplayLoss,
-    volume: f32,
+    volume: f64,
     muted: Option<bool>,
     rate: f64,
     default_rate: f64,
@@ -75,6 +75,7 @@ struct Element {
     played: Vec<(i64, i64)>,
     playing_notified: bool,
     waiting_notified: bool,
+    suspend_notified: bool,
     paused_by_user: bool,
     pending_seek: Option<i64>,
     promises: Vec<ObjId>,
@@ -83,6 +84,7 @@ struct Element {
     generation: u64,
     object: Option<ObjId>,
     attached: Option<ObjId>,
+    text_tracks: Option<ObjId>,
     metadata: Option<(u32, u32)>,
     last_ready_state: u8,
     was_attached: bool,
@@ -110,6 +112,7 @@ impl Default for Element {
             played: Vec::new(),
             playing_notified: false,
             waiting_notified: false,
+            suspend_notified: false,
             paused_by_user: false,
             pending_seek: None,
             promises: Vec::new(),
@@ -118,6 +121,7 @@ impl Default for Element {
             generation: 0,
             object: None,
             attached: None,
+            text_tracks: None,
             metadata: None,
             last_ready_state: 0,
             was_attached: false,
@@ -225,6 +229,7 @@ impl State {
                     .chain(e.error)
                     .chain(e.object)
                     .chain(e.attached)
+                    .chain(e.text_tracks)
                     .chain(e.callbacks.values().copied())
             }))
             .chain(self.queue.iter().flat_map(|task| task.promises.iter().copied()))
@@ -429,6 +434,9 @@ fn seek(rt: &mut JsRuntime, id: NodeId, value: f64) -> Result<(), JsVal> {
     let first = e.pending_seek.is_none();
     e.snap.ended = false;
     e.pending_seek = Some(to);
+    if e.attached.is_none() && (e.snap.ready || e.metadata.is_some()) {
+        e.last_ready_state = e.last_ready_state.min(2);
+    }
     if let Some(player) = &e.player {
         e.display_loss.discontinuity(player.frame_serial());
         player.seek(to);
@@ -533,6 +541,37 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.heap[ranges.0].accessor("length", length, true, true);
     rt.set_native_method(ranges, "start", |rt, this, args| bounds(rt, this, args, false));
     rt.set_native_method(ranges, "end", |rt, this, args| bounds(rt, this, args, true));
+    let (_, text_tracks) = crate::channels::interface(rt, "TextTrackList", |rt, _, _| {
+        Err(rt.throw_str("TypeError: Illegal constructor"))
+    }, true);
+    let tracks_length = rt.alloc_native_fn("get length", |rt, this, _| {
+        if let JsVal::Object(id) = this
+            && rt.media.items.values().any(|e| e.text_tracks == Some(id))
+        {
+            Ok(num(0.0))
+        } else {
+            Err(rt.throw_str("TypeError: expected TextTrackList"))
+        }
+    });
+    rt.heap[text_tracks.0].accessor("length", tracks_length, true, true);
+    rt.set_native_method(text_tracks, "item", |rt, this, _| {
+        if let JsVal::Object(id) = this
+            && rt.media.items.values().any(|e| e.text_tracks == Some(id))
+        {
+            Ok(JsVal::Null)
+        } else {
+            Err(rt.throw_str("TypeError: expected TextTrackList"))
+        }
+    });
+    rt.set_native_method(text_tracks, "getTrackById", |rt, this, _| {
+        if let JsVal::Object(id) = this
+            && rt.media.items.values().any(|e| e.text_tracks == Some(id))
+        {
+            Ok(JsVal::Null)
+        } else {
+            Err(rt.throw_str("TypeError: expected TextTrackList"))
+        }
+    });
     let global = JsVal::Object(rt.global_obj);
     if let Ok(JsVal::Object(ctor)) = rt.get_prop(&global, "Audio") {
         rt.set_prop_raw(
@@ -660,6 +699,36 @@ fn resolve_for(rt: &JsRuntime, id: NodeId, src: &str) -> String {
     Url::parse_web(src, Some(&base)).map_or_else(|_| src.to_owned(), |u| u.to_string())
 }
 
+/// HTML non-negative integer parsing for reflected `width`/`height`:
+/// leading whitespace, an optional `+`, digits up to the first non-digit;
+/// an error (missing digits, a negative sign or a value above i32::MAX) is 0.
+fn parse_reflected_dimension(raw: &str) -> u32 {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0C' | b'\r') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'+' {
+        i += 1;
+    }
+    let start = i;
+    let mut value: u64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u64::from(bytes[i] - b'0'));
+        if value > i64::from(i32::MAX) as u64 {
+            return 0;
+        }
+        i += 1;
+    }
+    if i == start {
+        0
+    } else {
+        value as u32
+    }
+}
+
 fn attached_realm(rt: &JsRuntime, id: NodeId) -> Option<u16> {
     if is_connected_to_main_doc(&rt.doc, id) {
         Some(0)
@@ -683,8 +752,29 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, key: &str) -> Option<JsVal> {
     if !media(rt, id) {
         return None;
     }
+    if key == "textTracks" {
+        if let Some(obj) = rt.media.items.get(&id).and_then(|e| e.text_tracks) {
+            return Some(JsVal::Object(obj));
+        }
+        let proto = rt.dom_interfaces["TextTrackList"];
+        let obj = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
+        rt.media.items.entry(id).or_default().text_tracks = Some(obj);
+        return Some(JsVal::Object(obj));
+    }
     if let Some(attr_name) = reflected(key) {
         return Some(JsVal::Bool(attr(rt, id, attr_name)));
+    }
+    if matches!(key, "width" | "height")
+        && rt
+            .doc
+            .as_element(id)
+            .is_some_and(|el| el.tag_name == "video")
+    {
+        let value = rt
+            .doc
+            .get_attribute(id, key)
+            .map_or(0, |raw| parse_reflected_dimension(&raw));
+        return Some(num(value as f64));
     }
     let e = rt.media.items.get(&id);
     let ready = e.is_some_and(|e| e.snap.ready);
@@ -701,7 +791,7 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, key: &str) -> Option<JsVal> {
         "paused" => JsVal::Bool(!e.is_some_and(|e| e.want_play)),
         "ended" => JsVal::Bool(e.is_some_and(|e| e.snap.ended)),
         "muted" => JsVal::Bool(muted(rt, id)),
-        "volume" => num(e.map_or(1., |e| e.volume as f64)),
+        "volume" => num(e.map_or(1., |e| e.volume)),
         "playbackRate" => num(e.map_or(1., |e| e.rate)),
         "defaultPlaybackRate" => num(e.map_or(1., |e| e.default_rate)),
         "seeking" => JsVal::Bool((ready || metadata.is_some()) && e.is_some_and(|e| e.pending_seek.is_some())),
@@ -738,6 +828,8 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, key: &str) -> Option<JsVal> {
             1
         } else if e.is_some_and(|e| e.awaiting) {
             2
+        } else if e.is_some_and(|e| !e.selected.is_empty()) {
+            1
         } else {
             0
         }),
@@ -820,10 +912,10 @@ pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, value: &JsVal) -> R
                 if !(0.0..=1.0).contains(&n) {
                     return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
                 }
-                if e.volume == n as f32 {
+                if e.volume == n {
                     return Ok(true);
                 }
-                e.volume = n as f32;
+                e.volume = n;
             } else {
                 let mute = value.to_bool();
                 if e.muted == Some(mute) {
@@ -840,7 +932,7 @@ pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, value: &JsVal) -> R
             if let Some(e) = rt.media.items.get(&id)
                 && let Some(player) = &e.player
             {
-                player.configure(if is_muted || !activated { 0. } else { e.volume }, e.rate);
+                player.configure(if is_muted || !activated { 0. } else { e.volume as f32 }, e.rate);
             }
         }
         "playbackRate" | "defaultPlaybackRate" => {
@@ -857,7 +949,7 @@ pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, value: &JsVal) -> R
             if key == "playbackRate" {
                 e.rate = n;
                 if let Some(player) = &e.player {
-                    player.configure(if is_muted || !activated { 0. } else { e.volume }, e.rate);
+                    player.configure(if is_muted || !activated { 0. } else { e.volume as f32 }, e.rate);
                 }
             } else {
                 e.default_rate = n;
@@ -882,7 +974,29 @@ fn reset(rt: &mut JsRuntime, id: NodeId, cause: &'static str) {
         rt.transfers.push(t.cancel(start));
         rt.media.activity_gen = rt.media.activity_gen.wrapping_add(1);
     }
-    let notify = e.snap.ready || e.awaiting;
+    let report_emptied = if e.error.is_some() {
+        true
+    } else if e.snap.ready {
+        true
+    } else if e.awaiting {
+        true
+    } else if !e.selected.is_empty() {
+        true
+    } else if e.player.is_some() {
+        true
+    } else {
+        false
+    };
+    // The load algorithm fires `abort` only from NETWORK_IDLE or NETWORK_LOADING;
+    // a failed resource (NETWORK_NO_SOURCE) fires `emptied` alone.
+    let report_abort = if e.error.is_some() {
+        false
+    } else if e.snap.ready || !e.selected.is_empty() || e.player.is_some() {
+        true
+    } else {
+        e.awaiting
+    };
+    let reset_rate = e.rate != e.default_rate;
     e.paused_by_user = false;
     e.want_play = false;
     e.pending_seek = None;
@@ -898,17 +1012,27 @@ fn reset(rt: &mut JsRuntime, id: NodeId, cause: &'static str) {
     e.played.clear();
     e.playing_notified = false;
     e.waiting_notified = false;
+    e.suspend_notified = false;
     e.last_audio_error = None;
     e.cached_rgba_serial = 0;
     e.cached_rgba = None;
+    if reset_rate {
+        e.rate = e.default_rate;
+    }
     e.generation = e.generation.wrapping_add(1);
     if rt.doc.media_surfaces.remove(&id).is_some() {
         rt.doc.media_generation = rt.doc.media_generation.wrapping_add(1);
         rt.view.invalidate();
         rt.dom_mutated = true;
     }
-    if notify {
+    if report_abort {
+        rt.media.post(id, "abort");
+    }
+    if report_emptied {
         rt.media.post(id, "emptied");
+    }
+    if reset_rate {
+        rt.media.post(id, "ratechange");
     }
 }
 const MEDIA_ERROR_MAX_CHARS: usize = 256;
@@ -1130,11 +1254,22 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
         candidate(rt, id)
     };
     let chosen = src.as_deref().unwrap_or_default();
+    let explicit = rt.media.items.get(&id).is_some_and(|e| e.request);
     let changed = rt.media.items.get(&id).is_some_and(|e| {
         (e.selected != chosen && (!e.selected.is_empty() || e.error.is_some()))
             || (src.is_none() && (!e.selected.is_empty() || e.error.is_some() || e.player.is_some()))
     });
-    if changed {
+    // Replacing a deferred selection is not an abort: nothing was opened and
+    // a pending play() request must carry over to the new source.
+    let deferred_only = rt.media.items.get(&id).is_some_and(|e| {
+        !e.selected.is_empty()
+            && e.player.is_none()
+            && !e.awaiting
+            && !e.snap.ready
+            && e.error.is_none()
+    });
+    let has_source = src.as_deref().is_some_and(|s| !s.is_empty());
+    if changed && !(deferred_only && has_source) {
         reset(rt, id, "source_changed");
     }
     let autoplay = attached && attr(rt, id, "autoplay") && (!audible(rt, id) || rt.media.activated);
@@ -1164,7 +1299,14 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
     if e.error.is_some() || e.player.is_some() {
         return;
     }
-    if defer && !autoplay && !e.want_play && e.pending_seek.is_none() && !src.starts_with("blob:") {
+    let selected_url = if object.is_some() {
+        String::new()
+    } else {
+        src.clone()
+    };
+    if defer && !explicit && !autoplay && !e.want_play && e.pending_seek.is_none() && !src.starts_with("blob:") {
+        e.selected = src.clone();
+        e.current = selected_url;
         return;
     }
     if src.is_empty() {
@@ -1172,11 +1314,7 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
         return;
     }
     e.selected = src.clone();
-    e.current = if object.is_some() {
-        String::new()
-    } else {
-        src.clone()
-    };
+    e.current = selected_url;
     e.awaiting = true;
     let automatic = autoplay && !e.paused_by_user;
     rt.media.post(id, "loadstart");
@@ -1197,7 +1335,7 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
     let is_muted = muted(rt, id);
     let activated = rt.media.activated;
     let e = rt.media.items.get_mut(&id).unwrap();
-    player.configure(if is_muted || !activated { 0. } else { e.volume }, e.rate);
+    player.configure(if is_muted || !activated { 0. } else { e.volume as f32 }, e.rate);
     if let Some(time) = e.pending_seek {
         player.seek(time);
     }
@@ -1236,7 +1374,7 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
             if is_muted || !rt.media.activated {
                 0.
             } else {
-                e.volume
+                e.volume as f32
             },
             e.rate,
         );
@@ -1321,6 +1459,10 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
                 events.extend(["loadeddata", "progress"]);
                 rt.dom_mutated = true;
             }
+            if e.pending_seek.take().is_some() {
+                events.extend(["timeupdate", "seeked"]);
+                e.last_time = now;
+            }
             if ready_state >= 3 && e.last_ready_state < 3 {
                 events.push("canplay");
             }
@@ -1335,11 +1477,15 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
             if ready_state == 4 && e.last_ready_state < 4 {
                 events.push("canplaythrough");
             }
-            e.last_ready_state = ready_state;
-            if e.pending_seek.take().is_some() {
-                events.extend(["timeupdate", "seeked"]);
-                e.last_time = now;
+            if next.net_complete && !e.suspend_notified && e.snap.ready {
+                e.suspend_notified = true;
+                events.push("suspend");
             }
+            if ready_state == 4 && !e.suspend_notified {
+                e.suspend_notified = true;
+                events.push("suspend");
+            }
+            e.last_ready_state = ready_state;
             if next.ended && !e.snap.ended && e.want_play {
                 if looping {
                     let player = e.player.as_ref().unwrap();
@@ -1574,7 +1720,7 @@ impl JsRuntime {
                 if let Some(e) = self.media.items.get(&id)
                     && let Some(player) = &e.player
                 {
-                    player.configure(if is_muted { 0. } else { e.volume }, e.rate);
+                    player.configure(if is_muted { 0. } else { e.volume as f32 }, e.rate);
                 }
             }
         }
@@ -1848,7 +1994,7 @@ impl JsRuntime {
                 let _ = seek(self, id, at + if key == "ArrowLeft" { -5. } else { 5. });
             }
             "ArrowUp" | "ArrowDown" => {
-                let level = self.media.items.get(&id).map_or(1., |e| e.volume as f64);
+                let level = self.media.items.get(&id).map_or(1., |e| e.volume);
                 let _ = set(
                     self,
                     id,
