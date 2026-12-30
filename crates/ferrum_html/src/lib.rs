@@ -8958,4 +8958,351 @@ mod tests {
             Some("a")
         );
     }
+
+    #[test]
+    fn cr_newline_normalization_follows_chrome_159() {
+        // Chrome 159 (cr_norm_159.py, cr-norm-159-r2.out): HTML input stream
+        // preprocessing turns CRLF and a lone CR into LF before tokenization,
+        // in the document, DOMParser, innerHTML, raw fragment contexts and
+        // document.write. Character references (`&#13;`) are decoded after
+        // preprocessing and keep CR. 18 of 20 document cases and 30 of 32
+        // fragment cases are checked; 4 cases (`<textarea>\r\nabc</textarea>`
+        // and `<textarea>\r</textarea>` in a document and in a div fragment)
+        // need the first LF after a `textarea` start tag to be ignored (a
+        // separate fix). The 4 measured API values (`value-entity-cr`,
+        // `value-textcontent-crlf`, `value-dirty-cr`, `value-reset-cr`) are
+        // `HTMLTextAreaElement` normalization in `ferrum_js`; the probe's
+        // `value-parsed-cr` step did not run because of a script error.
+        let mut failures = Vec::new();
+        fn doc_state(markup: &str) -> String {
+            let doc = parse_html(&format!("<!doctype html><body>{markup}"));
+            let mut parts = Vec::new();
+            if let Some(div) = doc
+                .get_elements_by_tag_name(doc.root(), "div")
+                .first()
+                .copied()
+            {
+                parts.push(format!("text={}", doc.text_content(div)));
+                if let Some(el) = doc.as_element(div) {
+                    for (name, value) in &el.attributes {
+                        parts.push(format!("@{name}={value}"));
+                    }
+                }
+            }
+            let mut comments = Vec::new();
+            for id in doc.descendant_ids(doc.root()) {
+                if let crate::dom::NodeKind::Comment(text) = &doc.nodes[id.0].kind
+                    && doc.pi_target(id).is_none()
+                {
+                    comments.push(text.clone());
+                }
+            }
+            parts.push(format!("comments=[{}]", comments.join("|")));
+            for id in doc.descendant_ids(doc.root()) {
+                if let Some(el) = doc.as_element(id)
+                    && el.namespace == Namespace::Html
+                    && matches!(
+                        el.tag_name.as_str(),
+                        "script" | "style" | "textarea" | "title" | "pre"
+                    )
+                {
+                    parts.push(format!(
+                        "{}={}",
+                        el.tag_name.to_ascii_uppercase(),
+                        doc.text_content(id)
+                    ));
+                }
+            }
+            let body = doc.body().expect("implicit body");
+            parts.push(format!("body={}", doc.inner_html(body)));
+            parts.join(" # ")
+        }
+        macro_rules! doc_case {
+            ($markup:expr, $expected:expr) => {{
+                let actual = doc_state($markup);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} (document)\n  got: {}\n   vs: {}",
+                        $markup, actual, $expected
+                    ));
+                }
+            }};
+        }
+        doc_case!(
+            "<div id=\"a\r\nb\" title=\"x\ry\" data-t=\"u\r\nv\">a\rb\r\nc\rd</div>",
+            "text=a\nb\nc\nd # @id=a\nb # @title=x\ny # @data-t=u\nv # comments=[] # body=<div id=\"a\nb\" title=\"x\ny\" data-t=\"u\nv\">a\nb\nc\nd</div>"
+        );
+        doc_case!(
+            "<div\rclass=x\r\nid=y data\r=z>q</div>",
+            "text=q # @class=x # @id=y # @data=z # comments=[] # body=<div class=\"x\" id=\"y\" data=\"z\">q</div>"
+        );
+        doc_case!(
+            "<!--a\rb\r\nc-->",
+            "comments=[a\nb\nc] # body=<!--a\nb\nc-->"
+        );
+        doc_case!(
+            "<script>var s=\"a\rb\";window.r=typeof s;</script>",
+            "comments=[] # SCRIPT=var s=\"a\nb\";window.r=typeof s; # body=<script>var s=\"a\nb\";window.r=typeof s;</script>"
+        );
+        doc_case!(
+            "<style>a\rb{}</style>",
+            "comments=[] # STYLE=a\nb{} # body=<style>a\nb{}</style>"
+        );
+        doc_case!(
+            "<textarea>a\rb\r\nc</textarea>",
+            "comments=[] # TEXTAREA=a\nb\nc # body=<textarea>a\nb\nc</textarea>"
+        );
+        doc_case!(
+            "<title>a\rb</title>",
+            "comments=[] # TITLE=a\nb # body=<title>a\nb</title>"
+        );
+        doc_case!(
+            "<pre>a\rb</pre>",
+            "comments=[] # PRE=a\nb # body=<pre>a\nb</pre>"
+        );
+        // Excluded: `<textarea>\r\nabc</textarea>` -> Chrome's `abc` needs a
+        // leading LF drop after `textarea`.
+        doc_case!(
+            "<div>x</div>\r",
+            "text=x # comments=[] # body=<div>x</div>\n"
+        );
+        doc_case!(
+            "<div>y\r",
+            "text=y\n # comments=[] # body=<div>y\n</div>"
+        );
+        doc_case!(
+            "<script>var q=1\r</script>",
+            "comments=[] # SCRIPT=var q=1\n # body=<script>var q=1\n</script>"
+        );
+        doc_case!(
+            "<div\r\n>z</div>",
+            "text=z # comments=[] # body=<div>z</div>"
+        );
+        doc_case!(
+            "<div data-a=\"1\r\n2\" data-b=\"p\rq\">t</div>",
+            "text=t # @data-a=1\n2 # @data-b=p\nq # comments=[] # body=<div data-a=\"1\n2\" data-b=\"p\nq\">t</div>"
+        );
+        // Excluded: `<textarea>\r</textarea>` -> Chrome's empty value needs a
+        // leading LF drop after `textarea`.
+        doc_case!(
+            "<div><!-- \r --></div>",
+            "text= # comments=[ \n ] # body=<div><!-- \n --></div>"
+        );
+        doc_case!(
+            "<div>&#13;a</div>",
+            "text=\ra # comments=[] # body=<div>\ra</div>"
+        );
+        doc_case!(
+            "<div>a&#13;&#10;b</div>",
+            "text=a\r\nb # comments=[] # body=<div>a\r\nb</div>"
+        );
+        // The parser keeps the decoded CR in the text node; Chrome's
+        // `HTMLTextAreaElement.value` additionally normalizes it when read.
+        doc_case!(
+            "<textarea>&#13;a</textarea>",
+            "comments=[] # TEXTAREA=\ra # body=<textarea>\ra</textarea>"
+        );
+        doc_case!(
+            "<script>a<\\/script\r\n<script>b</script>",
+            "comments=[] # SCRIPT=a<\\/script\n<script>b # body=<script>a<\\/script\n<script>b</script>"
+        );
+        fn fragment_state(context_tag: &str, markup: &str) -> String {
+            let mut doc = Document::new();
+            let el = doc.create_element(context_tag, Namespace::Html, Vec::new());
+            doc.set_inner_html(el, markup);
+            format!("{} || {}", doc.inner_html(el), doc.text_content(el))
+        }
+        macro_rules! frag_case {
+            ($ctx:expr, $markup:expr, $expected:expr) => {{
+                let actual = fragment_state($ctx, $markup);
+                if actual != $expected {
+                    failures.push(format!(
+                        "{} [{}] (fragment)\n  got: {}\n   vs: {}",
+                        $markup, $ctx, actual, $expected
+                    ));
+                }
+            }};
+        }
+        frag_case!(
+            "div",
+            "<div id=\"a\r\nb\" title=\"x\ry\" data-t=\"u\r\nv\">a\rb\r\nc\rd</div>",
+            "<div id=\"a\nb\" title=\"x\ny\" data-t=\"u\nv\">a\nb\nc\nd</div> || a\nb\nc\nd"
+        );
+        frag_case!(
+            "div",
+            "<div\rclass=x\r\nid=y data\r=z>q</div>",
+            "<div class=\"x\" id=\"y\" data=\"z\">q</div> || q"
+        );
+        frag_case!("div", "<!--a\rb\r\nc-->", "<!--a\nb\nc--> || ");
+        frag_case!(
+            "div",
+            "<script>var s=\"a\rb\";window.r=typeof s;</script>",
+            "<script>var s=\"a\nb\";window.r=typeof s;</script> || var s=\"a\nb\";window.r=typeof s;"
+        );
+        frag_case!(
+            "div",
+            "<style>a\rb{}</style>",
+            "<style>a\nb{}</style> || a\nb{}"
+        );
+        frag_case!(
+            "div",
+            "<textarea>a\rb\r\nc</textarea>",
+            "<textarea>a\nb\nc</textarea> || a\nb\nc"
+        );
+        frag_case!("div", "<title>a\rb</title>", "<title>a\nb</title> || a\nb");
+        frag_case!("div", "<pre>a\rb</pre>", "<pre>a\nb</pre> || a\nb");
+        // Excluded: `<textarea>\r\nabc</textarea>` -> Chrome's `abc` needs a
+        // leading LF drop after `textarea`.
+        frag_case!(
+            "div",
+            "<div>x</div>\r",
+            "<div>x</div>\n || x\n"
+        );
+        frag_case!("div", "<div>y\r", "<div>y\n</div> || y\n");
+        frag_case!(
+            "div",
+            "<script>var q=1\r</script>",
+            "<script>var q=1\n</script> || var q=1\n"
+        );
+        frag_case!("div", "<div\r\n>z</div>", "<div>z</div> || z");
+        frag_case!(
+            "div",
+            "<div data-a=\"1\r\n2\" data-b=\"p\rq\">t</div>",
+            "<div data-a=\"1\n2\" data-b=\"p\nq\">t</div> || t"
+        );
+        // Excluded: `<textarea>\r</textarea>` -> Chrome's empty value needs a
+        // leading LF drop after `textarea`.
+        frag_case!(
+            "div",
+            "<div><!-- \r --></div>",
+            "<div><!-- \n --></div> || "
+        );
+        frag_case!(
+            "textarea",
+            "<div id=\"a\r\nb\" title=\"x\ry\" data-t=\"u\r\nv\">a\rb\r\nc\rd</div>",
+            "&lt;div id=\"a\nb\" title=\"x\ny\" data-t=\"u\nv\"&gt;a\nb\nc\nd&lt;/div&gt; || <div id=\"a\nb\" title=\"x\ny\" data-t=\"u\nv\">a\nb\nc\nd</div>"
+        );
+        frag_case!(
+            "textarea",
+            "<div\rclass=x\r\nid=y data\r=z>q</div>",
+            "&lt;div\nclass=x\nid=y data\n=z&gt;q&lt;/div&gt; || <div\nclass=x\nid=y data\n=z>q</div>"
+        );
+        frag_case!(
+            "textarea",
+            "<!--a\rb\r\nc-->",
+            "&lt;!--a\nb\nc--&gt; || <!--a\nb\nc-->"
+        );
+        frag_case!(
+            "textarea",
+            "<script>var s=\"a\rb\";window.r=typeof s;</script>",
+            "&lt;script&gt;var s=\"a\nb\";window.r=typeof s;&lt;/script&gt; || <script>var s=\"a\nb\";window.r=typeof s;</script>"
+        );
+        frag_case!(
+            "textarea",
+            "<style>a\rb{}</style>",
+            "&lt;style&gt;a\nb{}&lt;/style&gt; || <style>a\nb{}</style>"
+        );
+        frag_case!(
+            "textarea",
+            "<textarea>a\rb\r\nc</textarea>",
+            "&lt;textarea&gt;a\nb\nc&lt;/textarea&gt; || <textarea>a\nb\nc</textarea>"
+        );
+        frag_case!(
+            "textarea",
+            "<title>a\rb</title>",
+            "&lt;title&gt;a\nb&lt;/title&gt; || <title>a\nb</title>"
+        );
+        frag_case!(
+            "textarea",
+            "<pre>a\rb</pre>",
+            "&lt;pre&gt;a\nb&lt;/pre&gt; || <pre>a\nb</pre>"
+        );
+        frag_case!(
+            "textarea",
+            "<textarea>\r\nabc</textarea>",
+            "&lt;textarea&gt;\nabc&lt;/textarea&gt; || <textarea>\nabc</textarea>"
+        );
+        frag_case!(
+            "textarea",
+            "<div>x</div>\r",
+            "&lt;div&gt;x&lt;/div&gt;\n || <div>x</div>\n"
+        );
+        frag_case!(
+            "textarea",
+            "<div>y\r",
+            "&lt;div&gt;y\n || <div>y\n"
+        );
+        frag_case!(
+            "textarea",
+            "<script>var q=1\r</script>",
+            "&lt;script&gt;var q=1\n&lt;/script&gt; || <script>var q=1\n</script>"
+        );
+        frag_case!(
+            "textarea",
+            "<div\r\n>z</div>",
+            "&lt;div\n&gt;z&lt;/div&gt; || <div\n>z</div>"
+        );
+        frag_case!(
+            "textarea",
+            "<div data-a=\"1\r\n2\" data-b=\"p\rq\">t</div>",
+            "&lt;div data-a=\"1\n2\" data-b=\"p\nq\"&gt;t&lt;/div&gt; || <div data-a=\"1\n2\" data-b=\"p\nq\">t</div>"
+        );
+        frag_case!(
+            "textarea",
+            "<textarea>\r</textarea>",
+            "&lt;textarea&gt;\n&lt;/textarea&gt; || <textarea>\n</textarea>"
+        );
+        frag_case!(
+            "textarea",
+            "<div><!-- \r --></div>",
+            "&lt;div&gt;&lt;!-- \n --&gt;&lt;/div&gt; || <div><!-- \n --></div>"
+        );
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+        // Other entry points share the same preprocessing: parse_fragment_*
+        // (document.write, createContextualFragment, insertAdjacentHTML) and
+        // parse_inert_subdocument (DOMParser).
+        let context = FragmentContext {
+            namespace: Namespace::Html,
+            tag_name: "div",
+            attrs: &[],
+        };
+        let fragment = parse_fragment_with_context("<p>a\r\nb</p>", context);
+        assert_eq!(fragment.inner_html(fragment.root()), "<p>a\nb</p>");
+        let mut sub = Document::new();
+        let sub_root = crate::parser::parse_inert_subdocument(
+            &mut sub,
+            "<!doctype html><body><p>a\r\nb\rc</p>",
+        );
+        let p = sub
+            .descendant_ids(sub_root)
+            .into_iter()
+            .find(|&id| sub.as_element(id).is_some_and(|el| el.tag_name == "p"))
+            .expect("p in DOMParser document");
+        assert_eq!(sub.text_content(p), "a\nb\nc");
+
+        // Script positions are measured in the normalized stream, so CRLF and
+        // a lone CR give the same line/column as LF.
+        for separator in ["\n", "\r\n", "\r"] {
+            let html = format!(
+                "<!doctype html>{separator}<script>1</script>{separator}{separator}<script>2</script>"
+            );
+            let doc = parse_html(&html);
+            let scripts = doc.get_elements_by_tag_name(doc.root(), "script");
+            assert_eq!(scripts.len(), 2, "{separator:?}");
+            assert_eq!(
+                doc.script_positions.get(&scripts[0]),
+                Some(&(2, 9)),
+                "{separator:?}"
+            );
+            assert_eq!(
+                doc.script_positions.get(&scripts[1]),
+                Some(&(4, 9)),
+                "{separator:?}"
+            );
+        }
+        let doc = parse_html("<svg>\r<script>1</script>");
+        let script = doc.get_elements_by_tag_name(doc.root(), "script")[0];
+        assert_eq!(doc.script_positions.get(&script), Some(&(2, 9)));
+    }
 }

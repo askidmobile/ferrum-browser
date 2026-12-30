@@ -605,6 +605,31 @@ fn scan_tag_rest(
     }
 }
 
+/// HTML input stream preprocessing (WHATWG HTML §13.2.3): a CRLF pair and a
+/// lone CR become a single LF before tokenization. Callers that measure byte
+/// offsets (script positions) must normalize the same way before slicing.
+pub(crate) fn normalize_newlines(input: &str) -> Cow<'_, str> {
+    if !input.contains('\r') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&input[last..i]);
+            out.push('\n');
+            i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&input[last..]);
+    Cow::Owned(out)
+}
+
 /// Byte offset immediately after the tag, given the input after its name.
 /// The incremental document writer needs the same quoting rules as the parser.
 pub fn tag_tail_len(tail: &str) -> Option<usize> {
@@ -664,13 +689,17 @@ pub(crate) fn tokenize_with_script_offsets(
 /// frameset-ok flag, and only a fragment has a context element. `scripting`
 /// is the parser's scripting flag: off in a `DOMParser` document, where a
 /// `noscript` keeps its markup.
-pub(crate) fn tokenize_with_context<'a>(
-    input: &'a str,
+pub(crate) fn tokenize_with_context(
+    input: &str,
     context: FragmentContext<'_>,
     document: bool,
     scripting: bool,
     mut script: impl FnMut(usize, usize),
 ) -> (Vec<HtmlToken>, Option<usize>) {
+    // Preprocess the input stream before tokenizing; byte offsets passed to
+    // `script` are offsets into this normalized text.
+    let normalized = normalize_newlines(input);
+    let input: &str = normalized.as_ref();
     let mut tokens = Vec::new();
     let mut frameset_ok = document;
     // Whether the body of a document has opened: before it a `frameset` is
