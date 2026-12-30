@@ -625,6 +625,10 @@ pub struct StyleCache {
     /// Document-level style state snapshots from the last pass.
     last_fullscreen: Option<Vec<NodeId>>,
     last_modal_dialogs: Option<Vec<NodeId>>,
+    /// Compatibility mode the cached cascade results were computed under.
+    /// Quirks UA rules (such as the table `text-align: start` reset) make the
+    /// result depend on it even when no element was mutated.
+    last_compat_mode: Option<ferrum_html::CompatMode>,
     /// `Document::subtree_mutation` stamp of the document node at the last pass.
     /// Any mutation inside the document tree bumps it.
     root_stamp: u64,
@@ -736,6 +740,8 @@ impl StyleCache {
         if self.doc_epoch != doc.epoch.get()
             || !self.summary_valid
             || self.nodes.entries.is_empty()
+            || self.last_compat_mode
+                != Some(doc.compat_mode(doc.root(), doc.doc_content_type(doc.root())))
         {
             return true;
         }
@@ -997,6 +1003,7 @@ impl StyleCache {
         self.last_interaction = Some(interaction.clone());
         self.last_fullscreen = Some(doc.fullscreen.clone());
         self.last_modal_dialogs = Some(doc.modal_dialogs.clone());
+        self.last_compat_mode = Some(doc.compat_mode(doc.root(), doc.doc_content_type(doc.root())));
         self.root_stamp = doc.subtree_mutation(doc.root());
     }
 
@@ -1129,6 +1136,18 @@ impl StyleCache {
         viewport: MediaViewport,
         interaction: &InteractionState,
     ) -> HashMap<NodeId, ComputedStyle> {
+        let compat_mode = doc.compat_mode(doc.root(), doc.doc_content_type(doc.root()));
+        if self.last_compat_mode != Some(compat_mode) {
+            // Changing the compatibility mode (for example `document.write`
+            // inserting a leading DOCTYPE) alters quirks UA rules like the
+            // table `text-align: start` reset without mutating any element.
+            // Every previously cached cascade result is stale.
+            if !self.nodes.entries.is_empty() {
+                self.nodes.invalidate_all(&self.siblings);
+            }
+            self.summary_valid = false;
+            self.last_compat_mode = Some(compat_mode);
+        }
         let styles = self.compute_inner(doc, author, viewport, interaction);
         if self.last_interaction.as_ref() != Some(interaction) {
             self.last_interaction = Some(interaction.clone());
@@ -1543,7 +1562,23 @@ impl StyleCache {
         {
             return None;
         }
+        // `cellpadding` is read from the nearest ancestor table while styling
+        // each cell, so an attribute delta rooted at the table would not visit
+        // the affected cells. Fall back to the regular invalidation path that
+        // propagates the table change to its subtree.
+        let table_cell_spacing_changed = changed.iter().any(|(id, old)| {
+            old.namespace == Namespace::Html
+                && old.tag_name == "table"
+                && ["cellpadding", "cellspacing"].into_iter().any(|attr| {
+                    old.get_attr(attr)
+                        != doc.as_element(*id).and_then(|el| el.get_attr(attr))
+                })
+        });
+        if table_cell_spacing_changed {
+            return None;
+        }
         let html = doc.document_element()?;
+        let compat_mode = doc.compat_mode(doc.root(), doc.doc_content_type(doc.root()));
         let changed_index: HashMap<NodeId, usize> = changed
             .iter()
             .enumerate()
@@ -1687,6 +1722,7 @@ impl StyleCache {
                 &mut budget,
                 split_depth,
                 lanes,
+                compat_mode,
             )?;
         }
         if changed.iter().any(|(id, _)| !overlay.contains_key(id))
@@ -1783,6 +1819,8 @@ impl StyleCache {
             || self.last_interaction.as_ref() != Some(interaction)
             || self.last_fullscreen.as_deref() != Some(doc.fullscreen.as_slice())
             || self.last_modal_dialogs.as_deref() != Some(doc.modal_dialogs.as_slice())
+            || self.last_compat_mode
+                != Some(doc.compat_mode(doc.root(), doc.doc_content_type(doc.root())))
         {
             return None;
         }
@@ -1945,6 +1983,8 @@ impl StyleCache {
         if !self.covers(author, viewport)
             || self.has_sizes()
             || self.hover.has_hover
+            || self.last_compat_mode
+                != Some(doc.compat_mode(doc.root(), doc.doc_content_type(doc.root())))
         {
             return None;
         }
@@ -1952,6 +1992,7 @@ impl StyleCache {
             return Some(HashMap::new());
         }
         let root_html = doc.document_element()?;
+        let compat_mode = doc.compat_mode(doc.root(), doc.doc_content_type(doc.root()));
         let mut root_font_size = current_styles.get(&root_html)?.font_size.max(1.0);
         // Validate every changed node is a styled element in the current snapshot.
         for &id in changed_nodes {
@@ -2126,6 +2167,7 @@ impl StyleCache {
                     &mut cand_buf,
                     &sheets,
                     &containers,
+                    compat_mode,
                 );
                 adjust_box(doc, node, node == root_html, item, inlinify, viewport, &mut style);
                 let old_opt = current_styles.get(&node);
@@ -3884,6 +3926,7 @@ fn variable_delta_visit<'b>(
     budget: &mut DeltaBudget,
     split_depth: u8,
     lanes: usize,
+    compat_mode: ferrum_html::CompatMode,
 ) -> Option<()> {
     budget.visit();
     let entry = entries.entries.get(&node)?;
@@ -3984,6 +4027,7 @@ fn variable_delta_visit<'b>(
             cand_buf,
             sheets,
             containers,
+            compat_mode,
         );
         adjust_box(
             doc,
@@ -4133,6 +4177,7 @@ fn variable_delta_visit<'b>(
                                 &mut b_budget,
                                 child_split_depth,
                                 child_lanes,
+                                compat_mode,
                             )?;
                         }
                         Some((b_overlay, b_recomputed))
@@ -4238,6 +4283,7 @@ fn variable_delta_visit<'b>(
             budget,
             split_depth,
             lanes,
+            compat_mode,
         )?;
     }
     containers.truncate(depth);
@@ -4263,7 +4309,7 @@ fn subtree_entry_count(entries: &Elements, root: NodeId) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse_stylesheet, style::compute_styles_from_root};
+    use crate::{parse_stylesheet, style::compute_styles_from_root, TextAlign};
     use ferrum_html::parse_html;
 
     fn check(
@@ -4299,6 +4345,40 @@ mod tests {
             assert_eq!(pair(style), pair(&expected[id]), "stale node {id:?}");
         }
     }
+
+    #[test]
+    fn compat_mode_change_invalidates_cached_styles() {
+        let mut doc = parse_html(
+            r#"<body style="text-align:center"><table id="t"><tr><td id="c">x</td></tr></table></body>"#,
+        );
+        let sheet = Rc::new(parse_stylesheet("body { text-align: center; }"));
+        let sheets = [sheet];
+        let vp = MediaViewport::default();
+        let interaction = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let table = doc.get_element_by_id("t").unwrap();
+        let cell = doc.get_element_by_id("c").unwrap();
+
+        let quirks = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(quirks[&table].text_align, TextAlign::Start);
+        assert_eq!(quirks[&cell].text_align, TextAlign::Start);
+
+        // `document.write('<!doctype html>')` can insert a leading DOCTYPE
+        // after the cache already computed quirks-mode styles. Even without
+        // changing any element attribute, the table quirks reset disappears.
+        let doctype = doc.alloc_node(NodeKind::Doctype(Box::new(ferrum_html::DoctypeData {
+            name: "html".into(),
+            ..Default::default()
+        })));
+        let first = doc.nodes[doc.root().0].first_child;
+        doc.insert_before(doc.root(), doctype, first);
+
+        let standards = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(standards[&table].text_align, TextAlign::Center);
+        assert_eq!(standards[&cell].text_align, TextAlign::Center);
+        assert!(!cache.node_style_stale(&doc, table, &interaction));
+    }
+
     #[test]
     fn cache_invalidates_selectors_in_both_directions_and_preserves_siblings() {
         let mut doc = parse_html(
@@ -5485,7 +5565,6 @@ mod tests {
         let sheet = Rc::new(parse_stylesheet("i:nth-last-child(2) { color: rgb(200, 5, 5); }"));
         let sheets = [Rc::clone(&sheet)];
         let mut doc = parse_html("<ul id=list><i id=a></i><i id=b></i><i id=c></i></ul>");
-        let list = doc.get_element_by_id("list").unwrap();
         let mut cache = StyleCache::default();
         let state = InteractionState::default();
         let vp = MediaViewport::default();
@@ -5519,7 +5598,6 @@ mod tests {
         check_exact(&mut cache, &doc, &sheets, &state, vp);
         // Truncate a later <i>: the earlier <i> gains the honour.
         let mut doc = parse_html("<ul id=list><i id=x></i><span></span><i id=y></i></ul>");
-        let list = doc.get_element_by_id("list").unwrap();
         let mut cache = StyleCache::default();
         check_exact(&mut cache, &doc, &sheets, &state, vp);
         let y = doc.get_element_by_id("y").unwrap();
@@ -5654,7 +5732,7 @@ mod tests {
                  <div class=meta>author{k}</div></div></article>"
             ));
         }
-        fn append_card(doc: &mut Document, list: NodeId, k: usize) {
+        fn append_card(doc: &mut Document, list: NodeId, _k: usize) {
             let card = doc.create_element("article", Namespace::Html, vec![]);
             doc.set_attribute(card, "class", "card");
             let body = doc.create_element("div", Namespace::Html, vec![]);
@@ -5727,7 +5805,7 @@ mod tests {
             html.push_str(&feed_card_html(k));
         }
         html.push_str("</div></main></body>");
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
         let mut cache = StyleCache::default();
         let state = InteractionState::default();
         let vp = MediaViewport::default();
@@ -5846,7 +5924,7 @@ mod tests {
             html.push_str(&format!("<option>o{i}</option>"));
         }
         html.push_str("</datalist><div id=vis class=card>visible</div></body>");
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
         let vis = doc.get_element_by_id("vis").unwrap();
         let mut cache = StyleCache::default();
         let state = InteractionState::default();
@@ -5917,7 +5995,6 @@ mod tests {
         );
         // Diverge the clone: the span moves under #b, then rewind the mutation
         // generation so only the arena epoch can tell the documents apart.
-        let a2 = doc2.get_element_by_id("a").unwrap();
         let b2 = doc2.get_element_by_id("b").unwrap();
         doc2.detach(span);
         doc2.append_child(b2, span);
@@ -7169,6 +7246,73 @@ mod tests {
         let noop = cache.compute(&doc, &sheets, vp, &state);
         assert_exact(&doc, &sheets, vp, &state, &noop, "noop pass");
         assert_eq!(cache.last_recomputed(), 0);
+    }
+
+    #[test]
+    fn incremental_delta_restyles_table_cells_when_cellpadding_changes() {
+        let mut doc = parse_html(
+            "<!doctype html><body>\
+             <table id='outer' cellpadding='3' cellspacing='2'>\
+               <tr><td id='a' class='pad'>A</td><th id='h'>H</th></tr>\
+               <tr><td id='holder'><table id='inner' cellpadding='4'>\
+                 <tr><td id='b'>B</td></tr></table></td></tr>\
+             </table>\
+             <table id='plain'><tr><td id='c'>C</td></tr></table>\
+             <div id='fake_table' cellpadding='7' style='display:table'>\
+               <div id='fake_cell' style='display:table-cell'>F</div></div>\
+             </body>",
+        );
+        let sheets = vec![Rc::new(parse_stylesheet(".pad { padding: 7px; }"))];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let before = cache.compute(&doc, &sheets, vp, &state);
+        let a = doc.get_element_by_id("a").unwrap();
+        let h = doc.get_element_by_id("h").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let c = doc.get_element_by_id("c").unwrap();
+        let fake_cell = doc.get_element_by_id("fake_cell").unwrap();
+        // Author class padding wins over the table's presentational cellpadding;
+        // th, td and nested tables get the nearest table's cellpadding.
+        assert_eq!(before[&a].padding_top, LengthVal::Px(7.0));
+        assert_eq!(before[&h].padding_top, LengthVal::Px(3.0));
+        assert_eq!(before[&b].padding_top, LengthVal::Px(4.0));
+        assert_eq!(before[&c].padding_top, LengthVal::Px(1.0));
+        assert_eq!(before[&fake_cell].padding_top, LengthVal::Px(0.0));
+
+        let outer = doc.get_element_by_id("outer").unwrap();
+        doc.set_attribute(outer, "cellpadding", "9");
+        let after = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &after, "cellpadding change");
+        assert_eq!(after[&a].padding_top, LengthVal::Px(7.0));
+        assert_eq!(after[&h].padding_top, LengthVal::Px(9.0));
+        assert_eq!(after[&h].padding_left, LengthVal::Px(9.0));
+        // A nested table with its own cellpadding is not affected.
+        assert_eq!(after[&b].padding_top, LengthVal::Px(4.0));
+        assert_eq!(after[&c].padding_top, LengthVal::Px(1.0));
+        assert_eq!(after[&fake_cell].padding_top, LengthVal::Px(0.0));
+
+        doc.remove_attribute(outer, "cellpadding");
+        let removed = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &removed, "cellpadding removal");
+        assert_eq!(removed[&h].padding_top, LengthVal::Px(1.0));
+        assert_eq!(removed[&b].padding_top, LengthVal::Px(4.0));
+        assert_eq!(removed[&a].padding_top, LengthVal::Px(7.0));
+
+        // cellspacing maps to the table's border-spacing presentational hint.
+        doc.set_attribute(outer, "cellspacing", "8");
+        let spacing = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &spacing, "cellspacing change");
+        assert_eq!(spacing[&outer].border_spacing, 8.0);
+
+        // Changing the nested table's cellpadding updates only its own cells.
+        let inner = doc.get_element_by_id("inner").unwrap();
+        doc.set_attribute(inner, "cellpadding", "6");
+        let nested = cache.compute(&doc, &sheets, vp, &state);
+        assert_exact(&doc, &sheets, vp, &state, &nested, "nested cellpadding change");
+        assert_eq!(nested[&b].padding_top, LengthVal::Px(6.0));
+        assert_eq!(nested[&h].padding_top, LengthVal::Px(1.0));
+        assert_eq!(nested[&c].padding_top, LengthVal::Px(1.0));
     }
 
     #[test]

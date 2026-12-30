@@ -141,14 +141,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     continue;
                 }
                 doctype_allowed = false;
-                let (name, public_id, system_id) = crate::dom::parse_doctype_raw(&d);
-                let dt = doc.alloc_node(crate::dom::NodeKind::Doctype(Box::new(
-                    crate::dom::DoctypeData {
-                        name,
-                        public_id,
-                        system_id,
-                    },
-                )));
+                let dt = doc.alloc_node(crate::dom::NodeKind::Doctype(d));
                 doc.append_child(root, dt);
             }
             HtmlToken::Comment(c) => {
@@ -788,6 +781,10 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
         if let Some(el) = doc.as_element_mut(nid) {
             el.input_value = txt;
         }
+    }
+    if root == doc.root() {
+        doc.parsed_body_opened = body_open;
+        doc.parsed_html_opened = !before_html || body_open;
     }
 }
 
