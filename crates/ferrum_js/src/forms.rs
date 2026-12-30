@@ -316,14 +316,14 @@ pub fn dialog_cancel(rt: &mut JsRuntime, id: NodeId) -> bool {
     )
 }
 
-/// Escape on the topmost open modal dialog: dispatches `cancel` (cancelable)
-/// and, when not prevented, closes the dialog with `beforetoggle` and queued
-/// `toggle`/`close`. Returns true when a dialog was closed or consumed the key.
+/// True while the dialog is already running its closing phase (`beforetoggle`
+/// and attribute removal).
 pub fn dialog_closing(rt: &JsRuntime, id: NodeId) -> bool {
     rt.events.closing_dialogs.contains(&id)
 }
 
-/// Marks a dialog as closing before its `beforetoggle` listener runs.
+/// Marks a dialog as closing while its close `beforetoggle` runs, guarding
+/// re-entrant closes.
 pub fn begin_dialog_close(rt: &mut JsRuntime, id: NodeId) -> bool {
     rt.events.closing_dialogs.insert(id)
 }
@@ -332,8 +332,47 @@ pub fn end_dialog_close(rt: &mut JsRuntime, id: NodeId) {
     rt.events.closing_dialogs.remove(&id);
 }
 
+/// Enters the cancel dispatch phase. A recursive request for the same dialog
+/// is ignored and aborts the outer request after its cancel event (Chrome 159).
+fn begin_dialog_cancel(rt: &mut JsRuntime, id: NodeId) -> bool {
+    if !rt.events.canceling_dialogs.insert(id) {
+        rt.events.cancel_reentered_dialogs.insert(id);
+        return false;
+    }
+    rt.events.cancel_reentered_dialogs.remove(&id);
+    true
+}
+
+/// Leaves the cancel dispatch phase; returns whether a nested request re-entered it.
+fn end_dialog_cancel(rt: &mut JsRuntime, id: NodeId) -> bool {
+    rt.events.canceling_dialogs.remove(&id);
+    rt.events.cancel_reentered_dialogs.remove(&id)
+}
+
+/// Runs the cancelable cancel phase for a dialog. A cancel listener may close
+/// the dialog explicitly; otherwise the dialog continues to the closing phase
+/// only when cancel is not prevented, still open, and not re-entered.
+pub fn request_dialog_cancel(rt: &mut JsRuntime, id: NodeId) -> bool {
+    if dialog_closing(rt, id) || !begin_dialog_cancel(rt, id) {
+        return false;
+    }
+    let allowed = dialog_cancel(rt, id);
+    let reentered = end_dialog_cancel(rt, id);
+    allowed && !reentered && rt.doc.get_attribute(id, "open").is_some()
+}
+
+/// Escape on the topmost open modal dialog of the active document: dispatches
+/// `cancel` (cancelable) and, when not prevented, closes the dialog with
+/// `beforetoggle` and queued `toggle`/`close`. Returns true when a dialog was
+/// closed or consumed the key.
 pub fn request_close_topmost_dialog(rt: &mut JsRuntime) -> bool {
-    let Some(&id) = rt.doc.modal_dialogs.last() else {
+    let active_doc = rt.current_doc_root();
+    let Some(&id) = rt.doc.modal_dialogs.iter().rev().find(|&&id| {
+        rt.doc
+            .nodes
+            .get(id.0)
+            .is_some_and(|node| node.owner_doc == active_doc)
+    }) else {
         return false;
     };
     if rt.doc.get_attribute(id, "open").is_none() {
@@ -341,14 +380,10 @@ pub fn request_close_topmost_dialog(rt: &mut JsRuntime) -> bool {
     }
     let realm = crate::realms::active_realm_for_node(rt, id).unwrap_or(rt.realms.current);
     rt.with_realm(realm, |rt| {
-        if dialog_closing(rt, id) {
+        if !request_dialog_cancel(rt, id) {
             return;
         }
         if !begin_dialog_close(rt, id) {
-            return;
-        }
-        if !dialog_cancel(rt, id) {
-            end_dialog_close(rt, id);
             return;
         }
         dialog_before_close(rt, id);
@@ -1153,6 +1188,153 @@ mod tests {
                 "[document.getElementById('host').shadowRoot.getElementById('sdis').matches(':disabled'), document.getElementById('host').shadowRoot.getElementById('sleg').matches(':disabled')].join('|')"
             ),
             "true|false"
+        );
+    }
+}
+
+#[cfg(test)]
+mod attr_mutation_and_dialog_cancel_tests {
+    use super::*;
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+
+    fn runtime(markup: &str) -> JsRuntime {
+        JsRuntime::new(
+            parse_html(markup),
+            Url::parse("https://example.org/page").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    fn eval(rt: &mut JsRuntime, code: &str) -> String {
+        match rt.eval_script(code) {
+            Ok(v) => rt.val_to_string(&v),
+            Err(e) => panic!("Unexpected JS error: {e:?} in {code}"),
+        }
+    }
+
+    #[test]
+    fn details_toggle_updates_through_attr_and_named_node_map_mutations() {
+        let mut rt = runtime(
+            r#"<!doctype html><body><details id="d"><summary>S</summary>B</details></body>"#,
+        );
+        let cases = [
+            (
+                "d.open = true; d.removeAttributeNode(d.getAttributeNode('open'));",
+                "closed",
+                "closed",
+            ),
+            (
+                "d.setAttribute('open', ''); d.attributes.removeNamedItem('open');",
+                "closed",
+                "closed",
+            ),
+            (
+                "d.setAttribute('open', ''); d.attributes.removeNamedItemNS(null, 'open');",
+                "closed",
+                "closed",
+            ),
+            (
+                "d.setAttributeNode(document.createAttribute('open'));",
+                "closed",
+                "open",
+            ),
+            (
+                "d.setAttributeNodeNS(document.createAttribute('open'));",
+                "closed",
+                "open",
+            ),
+            (
+                "d.attributes.setNamedItem(document.createAttribute('open'));",
+                "closed",
+                "open",
+            ),
+            (
+                "d.attributes.setNamedItemNS(document.createAttribute('open'));",
+                "closed",
+                "open",
+            ),
+            (
+                "d.open = true; d.removeAttributeNode(d.getAttributeNode('open')); d.setAttributeNode(document.createAttribute('open'));",
+                "closed",
+                "open",
+            ),
+        ];
+        for (code, old_state, new_state) in cases {
+            eval(
+                &mut rt,
+                "var d = document.getElementById('d'); if (d.hasAttribute('open')) d.removeAttribute('open');",
+            );
+            rt.events.pending_toggle.clear();
+            eval(&mut rt, code);
+            assert_eq!(rt.events.pending_toggle.len(), 1, "{code}");
+            let (_, _, kind, old, new) = rt.events.pending_toggle[0];
+            assert_eq!(
+                (kind, old, new),
+                ("toggle", old_state, new_state),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn dialog_cancel_guard_allows_listener_close_and_blocks_recursion_like_chrome_159() {
+        let mut rt = runtime(
+            r#"<!doctype html><body><dialog id="d">x</dialog><dialog id="e">y</dialog></body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"
+                window.__log = [];
+                const d = document.getElementById('d');
+                for (const ty of ['beforetoggle', 'toggle', 'close', 'cancel'])
+                  d.addEventListener(ty, e => __log.push(ty + ':' + e.oldState + '>' + e.newState));
+                d.addEventListener('cancel', e => {
+                  __log.push('cancel-listener');
+                  d.close('cancelled');
+                  __log.push('after-close:' + d.open + ':' + d.returnValue);
+                  e.preventDefault();
+                });
+                d.show();
+                __log.push('--rc--');
+                d.requestClose('outer');
+                __log.push('sync-end:' + d.open + ':' + d.returnValue);
+                __log.join(' | ')
+                "#,
+            ),
+            concat!(
+                "beforetoggle:closed>open | --rc-- | cancel:undefined>undefined | cancel-listener ",
+                "| beforetoggle:open>closed | after-close:false:cancelled | sync-end:false:cancelled"
+            )
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"
+                window.__log2 = [];
+                const e = document.getElementById('e');
+                for (const ty of ['beforetoggle', 'toggle', 'close', 'cancel'])
+                  e.addEventListener(ty, ev => __log2.push(ty + ':' + ev.oldState + '>' + ev.newState));
+                e.addEventListener('cancel', ev => {
+                  __log2.push('cancel-listener');
+                  if (!window.__inner) {
+                    window.__inner = true;
+                    e.requestClose('inner');
+                    __log2.push('inner:' + e.open + ':' + e.returnValue);
+                  }
+                });
+                e.show();
+                __log2.push('--rc--');
+                e.requestClose('outer');
+                __log2.push('sync-end:' + e.open + ':' + e.returnValue);
+                __log2.join(' | ')
+                "#,
+            ),
+            concat!(
+                "beforetoggle:closed>open | --rc-- | cancel:undefined>undefined | cancel-listener ",
+                "| inner:true: | sync-end:true:"
+            )
         );
     }
 }

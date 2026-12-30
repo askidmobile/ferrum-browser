@@ -102,6 +102,12 @@ pub(crate) struct State {
     pub(crate) pending_toggle: Vec<(u16, NodeId, &'static str, &'static str, &'static str)>,
     /// Dialogs currently dispatching a close `beforetoggle`, guarding re-entrant closes.
     pub(crate) closing_dialogs: HashSet<NodeId>,
+    /// Dialogs currently dispatching a cancel request through `requestClose()`
+    /// or Escape, guarding recursive cancellation.
+    pub(crate) canceling_dialogs: HashSet<NodeId>,
+    /// Dialogs whose cancel request was re-entered; the outer request aborts
+    /// after the cancel event (Chrome 159).
+    pub(crate) cancel_reentered_dialogs: HashSet<NodeId>,
     /// Conservative superset of `NodeId`s present in `JsRuntime::node_listeners`
     /// so event dispatch and wheel checks skip non-listened ancestors with zero `String` allocations.
     pub(crate) listened_nodes: HashSet<NodeId>,
@@ -718,7 +724,11 @@ impl JsRuntime {
                 || crate::interrupt::requested()
                 || (ran && crate::interrupt::yield_requested())
             {
-                self.events.pending_select = queued[i..].to_vec();
+                // Keep the undispatched original events ahead of events queued
+                // by listeners of earlier iterations (Chrome 159 FIFO order).
+                let mut pending = queued[i..].to_vec();
+                pending.extend(std::mem::take(&mut self.events.pending_select));
+                self.events.pending_select = pending;
                 break;
             }
             if !self.is_live_context_realm(realm) {
@@ -1358,6 +1368,7 @@ impl RelayEvent {
                         | "CompositionEvent"
                         | "SubmitEvent"
                         | "CustomEvent"
+                        | "ToggleEvent"
                         | "UIEvent"
                 )
             })
@@ -1365,7 +1376,7 @@ impl RelayEvent {
                 [
                     "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "FocusEvent",
                     "InputEvent", "CompositionEvent", "SubmitEvent", "CustomEvent",
-                    "UIEvent",
+                    "ToggleEvent", "UIEvent",
                 ]
                 .into_iter()
                 .find(|ty| prototype(rt, ty).is_some_and(|p| Some(p) == proto))
@@ -1377,6 +1388,7 @@ impl RelayEvent {
             "detail", "data", "inputType", "key", "code", "location", "keyCode", "charCode",
             "which", "button", "buttons", "clientX", "clientY", "screenX", "screenY",
             "deltaX", "deltaY", "deltaZ", "deltaMode", "pointerId", "pointerType",
+            "oldState", "newState",
         ].into_iter().filter_map(|key| {
             let value = own(rt, event, key);
             (!matches!(value, JsVal::Object(_) | JsVal::Symbol(_) | JsVal::Undefined))
@@ -3438,5 +3450,72 @@ mod onerror_tests {
         rt.eval_script("document.getElementById('box').removeAttribute('onwheel');")
             .unwrap();
         assert!(!rt.has_wheel_listener());
+    }
+
+    #[test]
+    fn select_yield_prepends_remaining_events_before_newly_queued() {
+        let mut rt = runtime(
+            r#"<!doctype html><html><body>
+            <input id="a" value="abcd"><input id="b" value="abcd"><input id="c" value="abcd">
+            </body></html>"#,
+        );
+        rt.eval_script(
+            r#"
+            window.__log = [];
+            const a = document.getElementById('a');
+            const b = document.getElementById('b');
+            const c = document.getElementById('c');
+            a.addEventListener('select', () => {
+                __log.push('a');
+                if (__log.length === 1) {
+                    __log.push('a-queues');
+                    c.setSelectionRange(0, 1);
+                }
+            });
+            b.addEventListener('select', () => __log.push('b'));
+            c.addEventListener('select', () => __log.push('c'));
+            a.setSelectionRange(0, 1);
+            b.setSelectionRange(0, 1);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(rt.events.pending_select.len(), 2);
+        let interrupt = crate::Interrupt::default();
+        interrupt.request_yield();
+        assert!(interrupt.run(0, || rt.flush_select_events()));
+        assert_eq!(eval_str(&mut rt, "__log.join('|')"), "a|a-queues");
+        // The remaining original event stays ahead of the listener-queued one.
+        assert_eq!(rt.events.pending_select.len(), 2);
+        interrupt.clear_yield();
+        assert!(interrupt.run(0, || rt.flush_select_events()));
+        assert!(rt.events.pending_select.is_empty());
+        assert_eq!(eval_str(&mut rt, "__log.join('|')"), "a|a-queues|b|c");
+    }
+
+    #[test]
+    fn relay_event_capture_preserves_toggle_event_state() {
+        let mut rt = runtime("<!doctype html><html><body></body></html>");
+        let event = super::create(&mut rt, "toggle", true);
+        super::set_event_state(&mut rt, event, "closed", "open");
+        let copy = super::RelayEvent::capture(&rt, event);
+        assert_eq!(copy.interface, "ToggleEvent");
+        let old = copy
+            .fields
+            .iter()
+            .find(|(name, _)| *name == "oldState")
+            .map(|(_, value)| value);
+        let new = copy
+            .fields
+            .iter()
+            .find(|(name, _)| *name == "newState")
+            .map(|(_, value)| value);
+        assert_eq!(
+            old.map(|value| rt.val_to_string(value)).as_deref(),
+            Some("closed")
+        );
+        assert_eq!(
+            new.map(|value| rt.val_to_string(value)).as_deref(),
+            Some("open")
+        );
     }
 }

@@ -413,6 +413,11 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         if !crate::forms::dialog_before_show(rt, id) {
             return Ok(JsVal::Undefined);
         }
+        // A beforetoggle listener may have opened the dialog via show() or
+        // d.open = true; the outer showModal() must not promote it (Chrome 159).
+        if rt.doc.get_attribute(id, "open").is_some() {
+            return Ok(JsVal::Undefined);
+        }
         rt.doc.set_attribute(id, "open", "");
         rt.doc.show_modal_dialog(id);
         rt.queue_toggle_event(id, "toggle", "closed", "open");
@@ -432,6 +437,9 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             return Ok(JsVal::Undefined);
         }
         if !crate::forms::dialog_before_show(rt, id) {
+            return Ok(JsVal::Undefined);
+        }
+        if rt.doc.get_attribute(id, "open").is_some() {
             return Ok(JsVal::Undefined);
         }
         rt.doc.set_attribute(id, "open", "");
@@ -472,11 +480,10 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         if rt.doc.get_attribute(id, "open").is_none() {
             return Ok(JsVal::Undefined);
         }
-        if !crate::forms::begin_dialog_close(rt, id) {
+        if !crate::forms::request_dialog_cancel(rt, id) {
             return Ok(JsVal::Undefined);
         }
-        if !crate::forms::dialog_cancel(rt, id) {
-            crate::forms::end_dialog_close(rt, id);
+        if !crate::forms::begin_dialog_close(rt, id) {
             return Ok(JsVal::Undefined);
         }
         crate::forms::dialog_before_close(rt, id);

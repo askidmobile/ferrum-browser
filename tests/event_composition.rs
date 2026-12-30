@@ -1,8 +1,9 @@
 //! Event flags (`bubbles`/`composed`) and shadow-boundary propagation measured
 //! against Chrome 159.
 mod common;
+use common::{response, server};
 use ferrum_browser::app::BrowserApp;
-use ferrum_platform::{PlatformWindow, WindowConfig};
+use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
 use std::time::{Duration, Instant};
 
 struct Page {
@@ -22,6 +23,21 @@ impl Page {
         let app = BrowserApp::new_isolated(1000, 760, Some(&url));
         let mut page = Self { app, window };
         page.load();
+        page
+    }
+
+    fn open(url: &str) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(url));
+        let mut page = Self { app, window };
+        page.load();
+        for _ in 0..5 {
+            page.settle();
+        }
         page
     }
 
@@ -56,6 +72,27 @@ impl Page {
             js.tick_timers_and_raf();
         }
         self.app.tick(&mut self.window);
+    }
+
+    fn press_escape(&mut self) {
+        let modifiers = Modifiers::default();
+        for e in [
+            WindowEvent::KeyDown {
+                key: Key::Escape,
+                code: "Escape".into(),
+                key_code: 27,
+                repeat: false,
+                modifiers,
+            },
+            WindowEvent::KeyUp {
+                key: Key::Escape,
+                code: "Escape".into(),
+                key_code: 27,
+                modifiers,
+            },
+        ] {
+            self.app.handle_event(e, &mut self.window);
+        }
     }
 }
 
@@ -487,4 +524,317 @@ fn selection_initialization_does_not_fire_select_like_chrome_159() {
     p.eval("i.setSelectionRange(1, 2); 'ok'");
     p.settle();
     assert_eq!(p.eval("n"), "1");
+}
+
+#[test]
+fn dialog_cancel_listener_close_and_escape_match_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><dialog id="d"><input id="i" value="x"></dialog>
+        <script>
+          window.log = [];
+          const d = document.getElementById('d');
+          for (const ty of ['beforetoggle', 'toggle', 'close', 'cancel'])
+            d.addEventListener(ty, e => log.push(ty + ':' + e.oldState + '>' + e.newState + ':k' + e.cancelable));
+          d.addEventListener('cancel', e => {
+            log.push('cancel-listener');
+            d.close('cancelled');
+            log.push('after-close:' + d.open + ':' + d.returnValue);
+            e.preventDefault();
+          });
+          window.go = () => {
+            d.show();
+            log.push('--rc--');
+            d.requestClose('outer');
+            log.push('sync-end:' + d.open + ':' + d.returnValue);
+            return log.join(' | ');
+          };
+        </script></body>"#,
+    );
+    let sync = p.eval("go()");
+    assert_eq!(
+        sync,
+        concat!(
+            "beforetoggle:closed>open:ktrue | --rc-- | cancel:undefined>undefined:ktrue ",
+            "| cancel-listener | beforetoggle:open>closed:kfalse ",
+            "| after-close:false:cancelled | sync-end:false:cancelled"
+        )
+    );
+    p.settle();
+    assert_queued_toggle_and_close(
+        &p.eval("log.join(' | ')"),
+        &sync,
+        "toggle:closed>closed:kfalse",
+        "close:undefined>undefined:kfalse",
+    );
+    assert_eq!(p.eval("d.open + ':' + d.returnValue"), "false:cancelled");
+
+    // Escape on the modal dialog follows the same cancel/close rules.
+    p.eval("log.length = 0; d.showModal(); document.getElementById('i').focus(); 'ok'");
+    p.press_escape();
+    p.settle();
+    assert_eq!(p.eval("d.open + ':' + d.returnValue"), "false:cancelled");
+    let escape_log = p.eval("log.join(' | ')");
+    assert!(escape_log.contains("cancel-listener"), "{escape_log}");
+    assert!(
+        escape_log.contains("beforetoggle:open>closed:kfalse"),
+        "{escape_log}"
+    );
+    assert!(
+        escape_log.contains("after-close:false:cancelled"),
+        "{escape_log}"
+    );
+}
+
+#[test]
+fn escape_closes_topmost_modal_dialog_in_active_document_like_chrome_159() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body>
+          <iframe id="f1" srcdoc="&lt;!doctype html&gt;&lt;dialog id='d'&gt;one&lt;/dialog&gt;&lt;input id='i' value='x'&gt;"></iframe>
+          <iframe id="f2" srcdoc="&lt;!doctype html&gt;&lt;dialog id='d'&gt;two&lt;/dialog&gt;&lt;input id='i' value='y'&gt;"></iframe>
+        </body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    root_srv.join().unwrap();
+    for _ in 0..5 {
+        p.settle();
+    }
+    assert_eq!(
+        p.eval(
+            r#"
+            window.__log = [];
+            const f1 = document.getElementById('f1'), f2 = document.getElementById('f2');
+            const d1 = f1.contentDocument.getElementById('d'), d2 = f2.contentDocument.getElementById('d');
+            window.__d1 = d1; window.__d2 = d2;
+            d1.addEventListener('cancel', () => __log.push('c1'));
+            d2.addEventListener('cancel', () => __log.push('c2'));
+            d1.showModal();
+            d2.showModal();
+            f1.contentDocument.getElementById('i').focus();
+            d1.open + '|' + d2.open + '|' + f1.contentDocument.activeElement.id
+            "#
+        ),
+        "true|true|i"
+    );
+    p.press_escape();
+    for _ in 0..3 {
+        p.settle();
+    }
+    assert_eq!(
+        p.eval("__d1.open + '|' + __d2.open + '|' + __log.join(',')"),
+        "false|true|c1"
+    );
+
+    // Reopen the first dialog: the last modal is now d1, but focus is in f2,
+    // so Escape must close f2's dialog by active document (not stack last).
+    assert_eq!(
+        p.eval(
+            r#"
+            __d1.showModal();
+            __log.length = 0;
+            document.getElementById('f2').contentDocument.getElementById('i').focus();
+            __d1.open + '|' + __d2.open + '|' + document.getElementById('f2').contentDocument.activeElement.id
+            "#
+        ),
+        "true|true|i"
+    );
+    p.press_escape();
+    for _ in 0..3 {
+        p.settle();
+    }
+    assert_eq!(
+        p.eval("__d1.open + '|' + __d2.open + '|' + __log.join(',')"),
+        "true|false|c2"
+    );
+}
+
+#[test]
+fn details_toggle_tracks_attr_and_named_node_map_mutations_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><details id="d"><summary>S</summary>B</details>
+        <script>
+          window.log = [];
+          const d = document.getElementById('d');
+          d.addEventListener('toggle', e => log.push(e.oldState + '>' + e.newState));
+          window.take = () => { const v = log.join(' | '); log.length = 0; return v; };
+        </script></body>"#,
+    );
+    p.eval("d.open = true; d.removeAttributeNode(d.getAttributeNode('open')); log.push('sync'); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("take()"), "sync | closed>closed");
+
+    p.eval("d.setAttribute('open', ''); d.attributes.removeNamedItem('open'); log.push('sync'); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("take()"), "sync | closed>closed");
+
+    p.eval("d.setAttribute('open', ''); d.attributes.removeNamedItemNS(null, 'open'); log.push('sync'); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("take()"), "sync | closed>closed");
+
+    p.eval("d.setAttributeNode(document.createAttribute('open')); log.push('sync'); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("take()"), "sync | closed>open");
+    p.eval("d.removeAttribute('open'); 'ok'");
+    p.settle();
+    p.eval("log.length = 0; 'ok'");
+
+    p.eval("d.attributes.setNamedItem(document.createAttribute('open')); log.push('sync'); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("take()"), "sync | closed>open");
+    p.eval("d.removeAttribute('open'); 'ok'");
+    p.settle();
+    p.eval("log.length = 0; 'ok'");
+
+    p.eval("d.open = true; d.removeAttributeNode(d.getAttributeNode('open')); d.setAttributeNode(document.createAttribute('open')); log.push('sync'); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("take()"), "sync | closed>open");
+}
+
+#[test]
+fn dialog_beforetoggle_can_abort_show_and_show_modal_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <dialog id="d1"></dialog><dialog id="d2"></dialog><dialog id="d3"></dialog>
+        <script>
+          window.log = [];
+          const d1 = document.getElementById('d1');
+          const d2 = document.getElementById('d2');
+          const d3 = document.getElementById('d3');
+          const track = (d, name) => {
+            for (const ty of ['beforetoggle', 'toggle'])
+              d.addEventListener(ty, e => log.push(name + ':' + ty + ':' + e.oldState + '>' + e.newState + ':k' + e.cancelable));
+          };
+          track(d1, 'd1'); track(d2, 'd2'); track(d3, 'd3');
+          d1.addEventListener('beforetoggle', e => {
+            if (e.oldState === 'closed') {
+              log.push('d1:one-shot');
+              d1.show();
+              log.push('d1:after-inner:' + d1.open + ':' + d1.matches(':modal'));
+            }
+          }, { once: true });
+          d2.addEventListener('beforetoggle', e => {
+            if (e.oldState === 'closed') {
+              log.push('d2:one-shot');
+              d2.open = true;
+              log.push('d2:after-inner:' + d2.open + ':' + d2.matches(':modal'));
+            }
+          }, { once: true });
+          d3.addEventListener('beforetoggle', e => {
+            if (e.oldState === 'closed') {
+              log.push('d3:one-shot');
+              d3.open = true;
+              log.push('d3:after-inner:' + d3.open + ':' + d3.matches(':modal'));
+            }
+          }, { once: true });
+          window.run1 = () => {
+            log.length = 0;
+            d1.showModal();
+            log.push('after-outer:' + d1.open + ':' + d1.matches(':modal'));
+            return log.join(' | ');
+          };
+          window.run2 = () => {
+            log.length = 0;
+            d2.showModal();
+            log.push('after-outer:' + d2.open + ':' + d2.matches(':modal'));
+            return log.join(' | ');
+          };
+          window.run3 = () => {
+            log.length = 0;
+            d3.show();
+            log.push('after-outer:' + d3.open + ':' + d3.matches(':modal'));
+            return log.join(' | ');
+          };
+        </script></body>"#,
+    );
+    assert_eq!(
+        p.eval("run1()"),
+        concat!(
+            "d1:beforetoggle:closed>open:ktrue | d1:one-shot | ",
+            "d1:beforetoggle:closed>open:ktrue | d1:after-inner:true:false ",
+            "| after-outer:true:false"
+        )
+    );
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "d1:beforetoggle:closed>open:ktrue | d1:one-shot | ",
+            "d1:beforetoggle:closed>open:ktrue | d1:after-inner:true:false ",
+            "| after-outer:true:false | d1:toggle:closed>open:kfalse"
+        )
+    );
+    assert_eq!(
+        p.eval("run2()"),
+        concat!(
+            "d2:beforetoggle:closed>open:ktrue | d2:one-shot ",
+            "| d2:after-inner:true:false | after-outer:true:false"
+        )
+    );
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "d2:beforetoggle:closed>open:ktrue | d2:one-shot ",
+            "| d2:after-inner:true:false | after-outer:true:false"
+        )
+    );
+    assert_eq!(
+        p.eval("run3()"),
+        concat!(
+            "d3:beforetoggle:closed>open:ktrue | d3:one-shot ",
+            "| d3:after-inner:true:false | after-outer:true:false"
+        )
+    );
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "d3:beforetoggle:closed>open:ktrue | d3:one-shot ",
+            "| d3:after-inner:true:false | after-outer:true:false"
+        )
+    );
+}
+
+#[test]
+fn iframe_parent_listener_receives_toggle_event_state_like_chrome_159() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body>
+          <iframe id="f" srcdoc="&lt;details id='det'&gt;&lt;summary&gt;S&lt;/summary&gt;B&lt;/details&gt;&lt;dialog id='dlg'&gt;D&lt;/dialog&gt;&lt;script&gt;window.run = function(){ document.getElementById('det').open = true; var d = document.getElementById('dlg'); d.show(); d.close(); };&lt;/script&gt;"></iframe>
+          <script>
+            var f = document.getElementById('f'), log = [];
+            f.onload = function() {
+              const doc = f.contentDocument;
+              const det = doc.getElementById('det'), dlg = doc.getElementById('dlg');
+              for (const pair of [['det', det], ['dlg', dlg]]) {
+                for (const ty of ['toggle', 'beforetoggle']) {
+                  pair[1].addEventListener(ty, function(e) {
+                    log.push(pair[0] + ':' + ty + ':' + (e instanceof ToggleEvent) + ':' + e.oldState + ':' + e.newState + ':' + e.state);
+                  });
+                }
+              }
+              f.contentWindow.run();
+            };
+          </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    root_srv.join().unwrap();
+    for _ in 0..5 {
+        p.settle();
+    }
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "dlg:beforetoggle:true:closed:open:undefined | ",
+            "dlg:beforetoggle:true:open:closed:undefined | ",
+            "det:toggle:true:closed:open:undefined | ",
+            "dlg:toggle:true:closed:closed:undefined"
+        )
+    );
 }
