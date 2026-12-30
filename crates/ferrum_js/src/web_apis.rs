@@ -2850,11 +2850,10 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
     let xs_ctor = rt.alloc_native_fn("XMLSerializer", |rt, _, _| {
         let o = rt.alloc_plain_obj();
         rt.set_native_method(o, "serializeToString", |rt, _, args| {
-            let s = args
-                .first()
-                .and_then(|v| unwrap_dom_node(rt, v))
-                .map(|nid| rt.doc.outer_html(nid))
-                .unwrap_or_default();
+            let Some(nid) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+                return Ok(JsVal::str(String::new()));
+            };
+            let s = rt.doc.xml_outer_html(nid);
             Ok(JsVal::str(s))
         });
         Ok(JsVal::Object(o))
@@ -2898,27 +2897,6 @@ pub fn wrap_dom_node(rt: &mut JsRuntime, node_id: NodeId) -> JsVal {
         rt.dom_wrappers.insert(node_id, oid);
         JsVal::Object(oid)
     })
-}
-
-fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
-    let realm = rt.realms.active_realm_for_doc(doc_nid);
-    crate::events::clear_reopened_document_listeners(rt, doc_nid, realm);
-    for c in rt.doc.children(doc_nid) {
-        crate::realms::detach_subtree(rt, c);
-    }
-    if let Some(realm) = realm {
-        rt.realms.mark_lifecycle_open(realm);
-        if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
-            rt.heap[doc_obj.0].props.remove("@@no_quirks_blank");
-            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
-        }
-    }
-    rt.open_doc_buffers.insert(doc_nid, String::new());
-    rt.design_mode_docs.remove(&doc_nid);
-    rt.doc.clear_children(doc_nid);
-    if let Some(realm) = realm {
-        crate::realms::update_child_csp_and_base_url(rt, realm);
-    }
 }
 
 pub(crate) fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
@@ -4296,7 +4274,7 @@ fn advance_write_cursor(rt: &mut JsRuntime, sid: NodeId, last: NodeId) {
     }
 }
 
-fn is_blocking_written_classic_script(rt: &JsRuntime, nid: NodeId) -> bool {
+pub(crate) fn is_blocking_written_classic_script(rt: &JsRuntime, nid: NodeId) -> bool {
     if !rt.scripting_enabled || !is_html_script(rt, nid) {
         return false;
     }
@@ -4319,7 +4297,7 @@ fn is_blocking_written_classic_script(rt: &JsRuntime, nid: NodeId) -> bool {
     classify_script_element(el) == ScriptBlockKind::Classic
 }
 
-fn run_inline_written_script(rt: &mut JsRuntime, target_realm: u16, nid: NodeId) {
+pub(crate) fn run_inline_written_script(rt: &mut JsRuntime, target_realm: u16, nid: NodeId) {
     let code = rt.doc.child_text_content(nid);
     if code.is_empty() {
         rt.created_scripts.insert(nid);
@@ -4354,12 +4332,28 @@ fn run_inline_written_script(rt: &mut JsRuntime, target_realm: u16, nid: NodeId)
     });
 }
 
-fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
+/// Parses markup written by `document.write()` from a parser script in the
+/// context of the element the nodes are inserted into, so table parts stay
+/// rows and cells where the script runs inside a table (Chrome 159).
+fn write_markup_fragment(
+    rt: &JsRuntime,
+    html: &str,
+    insert_target: Option<(NodeId, Option<NodeId>)>,
+) -> ferrum_html::Document {
+    let context_el = insert_target.and_then(|(parent, _)| rt.doc.as_element(parent).cloned());
+    let context = match &context_el {
+        Some(el) => ferrum_html::FragmentContext::element(el),
+        None => ferrum_html::FragmentContext::new(Namespace::Html),
+    };
+    ferrum_html::parse_fragment_with_context(html, context)
+}
+
+pub(crate) fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
     if html.is_empty() {
         return;
     }
-    let frag = ferrum_html::parse_fragment(html, Namespace::Html);
     let insert_target = write_insert_target(rt, sid);
+    let frag = write_markup_fragment(rt, html, insert_target);
     let mut inserted = Vec::new();
     for c in frag.children(frag.root()) {
         let imp = rt.doc.import_subtree(&frag, c);
@@ -4448,13 +4442,60 @@ fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &s
     rt.dom_mutated = true;
 }
 
-fn insert_main_write(rt: &mut JsRuntime, html: &str) {
+/// True while the root document still holds nothing but comments, whitespace
+/// and an empty `html`/`head`/`body` skeleton: the parser's "initial" state.
+/// Ferrum materializes that skeleton for `about:blank` (Chrome has no
+/// elements there until the first token), so the skeleton is accepted.
+fn root_document_is_initial(rt: &JsRuntime, root: NodeId) -> bool {
+    fn bare(rt: &JsRuntime, id: NodeId, depth: u32) -> bool {
+        match &rt.doc.nodes[id.0].kind {
+            NodeKind::Comment(_) => true,
+            NodeKind::Text(text) => text.trim().is_empty(),
+            NodeKind::Element(data) => {
+                depth < 3
+                    && matches!(data.tag_name.as_str(), "html" | "head" | "body")
+                    && data.attributes.is_empty()
+                    && rt.doc.children(id).iter().all(|&c| bare(rt, c, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    rt.doc.children(root).iter().all(|&c| bare(rt, c, 0))
+}
+
+pub(crate) fn insert_main_write(rt: &mut JsRuntime, html: &str) {
     if html.is_empty() {
         return;
     }
-    let frag = ferrum_html::parse_fragment(html, Namespace::Html);
+    // `parse_fragment` ignores DOCTYPE tokens, but `document.write()` on a
+    // root blank document must let a leading DOCTYPE switch compat mode to
+    // standards (Chrome model). Parse the full document once to detect it.
+    let leading_doctype = crate::document_write::leading_doctype_from_html(html);
+    // A written DOCTYPE is honoured only while the parser is still in its
+    // "initial" state, or as the first write of a new stream on a document
+    // that is not being parsed (Chrome then reopens the document
+    // implicitly). A DOCTYPE written by a parser script into a document that
+    // already has content, or after an earlier unclosed write, is ignored
+    // (Chrome 159: `<body><script>document.write('<!doctype html>')` on a
+    // no-doctype page keeps `BackCompat`). Checked before the fragment below
+    // is inserted.
+    let root = rt.doc.root();
+    let parser_script = rt
+        .current_script
+        .is_some_and(|sid| rt.doc.nodes[sid.0].owner_doc == root);
+    let accepts_doctype = leading_doctype.is_some() && {
+        let has_doctype = rt
+            .doc
+            .children(root)
+            .iter()
+            .any(|&c| matches!(rt.doc.nodes[c.0].kind, NodeKind::Doctype(_)));
+        !has_doctype
+            && (root_document_is_initial(rt, root)
+                || (!parser_script && !rt.doc.is_write_stream_open(root)))
+    };
     let active_sid = rt.current_script;
     let insert_target = active_sid.and_then(|sid| write_insert_target(rt, sid));
+    let frag = write_markup_fragment(rt, html, insert_target);
     let mut inserted = Vec::new();
     for c in frag.children(frag.root()) {
         let imp = rt.doc.import_subtree(&frag, c);
@@ -4469,6 +4510,27 @@ fn insert_main_write(rt: &mut JsRuntime, html: &str) {
     if let (Some(sid), Some(&last)) = (active_sid, inserted.last()) {
         advance_write_cursor(rt, sid, last);
     }
+    if let (Some(dt), true) = (leading_doctype, accepts_doctype) {
+        let dt_id = rt.doc.alloc_node(NodeKind::Doctype(Box::new(dt)));
+        rt.doc.nodes[dt_id.0].owner_doc = root;
+        let first = rt.doc.children(root).into_iter().next();
+        rt.doc.insert_before(root, dt_id, first);
+    }
+    // A write outside the parser opens an implicit stream: later writes of
+    // the same stream can no longer bring a DOCTYPE, exactly as in Chrome.
+    if !parser_script {
+        rt.doc.set_write_stream_open(root, true);
+    }
+    activate_written_root_nodes(rt, inserted);
+    rt.dom_mutated = true;
+}
+
+/// Connects nodes written into the root document: custom-element upgrades,
+/// connection callbacks and the scripts they carry. External and deferred
+/// inline scripts are queued as parser-inserted; an inline script runs at
+/// once when nothing is queued ahead of it. Used by `document.write()` and by
+/// `document.close()` on a reopened root document.
+pub(crate) fn activate_written_root_nodes(rt: &mut JsRuntime, inserted: Vec<NodeId>) {
     for imp in inserted {
         let mut blocking_scripts = Vec::new();
         for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
@@ -4579,7 +4641,6 @@ fn insert_main_write(rt: &mut JsRuntime, html: &str) {
             }
         }
     }
-    rt.dom_mutated = true;
 }
 
 fn require_document_this(rt: &mut JsRuntime, this: &JsVal) -> Result<NodeId, JsVal> {
@@ -4794,22 +4855,7 @@ pub(crate) fn install_document_prototype_methods(
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
         let html = crate::trusted::document_write(rt, args, "Document write")?;
-        if doc_nid != rt.doc.root() {
-            if !rt.open_doc_buffers.contains_key(&doc_nid)
-                && let Some(sid) = rt.current_script
-                && rt.doc.nodes[sid.0].owner_doc == doc_nid
-            {
-                insert_child_write(rt, doc_nid, sid, &html);
-                return Ok(JsVal::Undefined);
-            }
-            if !rt.open_doc_buffers.contains_key(&doc_nid) {
-                reopen_child_document(rt, doc_nid);
-            }
-            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
-            rt.dom_mutated = true;
-            return Ok(JsVal::Undefined);
-        }
-        insert_main_write(rt, &html);
+        crate::document_write::write_markup(rt, doc_nid, &html);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(doc_proto, "writeln", |rt, this, args| {
@@ -4819,22 +4865,7 @@ pub(crate) fn install_document_prototype_methods(
         }
         let mut html = crate::trusted::document_write(rt, args, "Document writeln")?;
         html.push('\n');
-        if doc_nid != rt.doc.root() {
-            if !rt.open_doc_buffers.contains_key(&doc_nid)
-                && let Some(sid) = rt.current_script
-                && rt.doc.nodes[sid.0].owner_doc == doc_nid
-            {
-                insert_child_write(rt, doc_nid, sid, &html);
-                return Ok(JsVal::Undefined);
-            }
-            if !rt.open_doc_buffers.contains_key(&doc_nid) {
-                reopen_child_document(rt, doc_nid);
-            }
-            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
-            rt.dom_mutated = true;
-            return Ok(JsVal::Undefined);
-        }
-        insert_main_write(rt, &html);
+        crate::document_write::write_markup(rt, doc_nid, &html);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(doc_proto, "open", |rt, this, _| {
@@ -4842,10 +4873,8 @@ pub(crate) fn install_document_prototype_methods(
         if !rt.doc.is_html_doc(doc_nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
-        if doc_nid != rt.doc.root() {
-            reopen_child_document(rt, doc_nid);
+        if crate::document_write::open_document(rt, doc_nid) {
             rt.dom_mutated = true;
-            return Ok(this);
         }
         Ok(this)
     });
@@ -4854,40 +4883,7 @@ pub(crate) fn install_document_prototype_methods(
         if !rt.doc.is_html_doc(doc_nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
-        if doc_nid != rt.doc.root()
-            && let Some(buf) = rt.open_doc_buffers.remove(&doc_nid)
-        {
-            for c in rt.doc.children(doc_nid) {
-                crate::realms::detach_subtree(rt, c);
-            }
-            let parsed = ferrum_html::parse_html(&buf);
-            rt.doc.clear_children(doc_nid);
-            for child in parsed.children(parsed.root()) {
-                let imp = rt.doc.import_subtree(&parsed, child);
-                rt.doc.set_subtree_owner_doc(imp, doc_nid);
-                rt.doc.append_child(doc_nid, imp);
-            }
-            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-                crate::realms::update_child_csp_and_base_url(rt, realm);
-                crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
-                if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
-                    crate::realms::finish_child_document_lifecycle(rt, realm);
-                }
-            }
-            if let Some(iframe_nid) = rt
-                .iframe_docs
-                .iter()
-                .find_map(|(&fid, &did)| (did == doc_nid).then_some(fid))
-            {
-                if !rt.realms.owns_frame(iframe_nid) {
-                    rt.frames.write_seq = rt.frames.write_seq.wrapping_add(1).max(1);
-                    let seq = rt.frames.write_seq;
-                    rt.frames.written_docs.insert(iframe_nid, (seq, buf));
-                }
-                rt.doc.mark_dirty();
-            }
-            rt.dom_mutated = true;
-        }
+        crate::document_write::close_document(rt, doc_nid);
         Ok(JsVal::Undefined)
     });
 }
@@ -4926,6 +4922,7 @@ fn create_dom_implementation(rt: &mut JsRuntime, assoc_doc: NodeId) -> ObjId {
                 name: qname,
                 public_id,
                 system_id,
+                force_quirks: false,
             },
         )));
         rt.doc.nodes[nid.0].owner_doc = owner_doc;
@@ -5007,8 +5004,7 @@ fn create_html_implementation_doc(rt: &mut JsRuntime, title: Option<&str>) -> No
     let dt = rt.doc.alloc_node(NodeKind::Doctype(Box::new(
         ferrum_html::DoctypeData {
             name: String::from("html"),
-            public_id: String::new(),
-            system_id: String::new(),
+            ..Default::default()
         },
     )));
     let html = rt.doc.create_element("html", Namespace::Html, Vec::new());
@@ -5025,6 +5021,8 @@ fn create_html_implementation_doc(rt: &mut JsRuntime, title: Option<&str>) -> No
     rt.doc.append_child(sub_doc, dt);
     rt.doc.append_child(sub_doc, html);
     rt.doc.set_subtree_owner_doc(sub_doc, sub_doc);
+    // No browsing context: scripting is off, as in Chrome.
+    rt.doc.set_scripting_off(sub_doc);
     sub_doc
 }
 
@@ -5846,7 +5844,7 @@ pub fn parsed_template_scripts(doc: &ferrum_html::Document, template: NodeId) ->
         if let Some(content) = doc.template_contents(host) {
             for id in doc.descendant_ids(content) {
                 let Some(el) = doc.as_element(id) else { continue };
-                if is_script_tag(el) {
+                if is_script_tag(el) && !el.raw_text_unterminated {
                     scripts.push(id);
                 } else if el.tag_name == "template" {
                     templates.push(id);
@@ -6488,53 +6486,7 @@ pub(crate) fn document_compat_mode(
     doc_root: NodeId,
     content_type: &str,
 ) -> &'static str {
-    if content_type.to_ascii_lowercase().contains("xml") {
-        return "CSS1Compat";
-    }
-    let children = doc.children(doc_root);
-    // Standalone SVG documents render in standards mode even without a DOCTYPE.
-    if children.iter().any(|&c| {
-        doc.as_element(c)
-            .is_some_and(|el| el.namespace == Namespace::Svg)
-    }) {
-        return "CSS1Compat";
-    }
-    let Some((name, public_id, system_id)) = children.iter().find_map(|&c| {
-        if let NodeKind::Doctype(dt) = &doc.nodes[c.0].kind {
-            Some((
-                dt.name.as_str(),
-                dt.public_id.as_str(),
-                dt.system_id.as_str(),
-            ))
-        } else {
-            None
-        }
-    }) else {
-        return "BackCompat";
-    };
-    if !name.eq_ignore_ascii_case("html") {
-        return "BackCompat";
-    }
-    let pub_low = public_id.trim().to_ascii_lowercase();
-    if pub_low.is_empty() {
-        return "CSS1Compat";
-    }
-    let sys_empty = system_id.trim().is_empty();
-    if (pub_low.contains("html 4.01 transitional") || pub_low.contains("html 4.01 frameset"))
-        && sys_empty
-    {
-        return "BackCompat";
-    }
-    if pub_low.contains("html 4.0 transitional")
-        || pub_low.contains("html 4.0 frameset")
-        || pub_low.contains("html 3.")
-        || pub_low.contains("html 2.")
-        || pub_low.contains("html level")
-        || pub_low == "html"
-    {
-        return "BackCompat";
-    }
-    "CSS1Compat"
+    doc.compat_mode(doc_root, content_type).as_str()
 }
 
 pub(crate) fn wrap_constructed_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
@@ -6988,10 +6940,10 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                     tag,
                     "input" | "textarea" | "select" | "option" | "button" | "li" | "meter" | "progress" | "param" | "data"
                 ),
+                "defaultValue" => matches!(tag, "input" | "textarea"),
                 "checked" | "files" | "valueAsNumber" | "defaultChecked" | "indeterminate" => {
                     tag == "input"
                 }
-                "defaultValue" => matches!(tag, "input" | "textarea"),
                 "labels" => matches!(
                     tag,
                     "input" | "select" | "button" | "textarea" | "meter" | "output" | "progress"
@@ -7341,14 +7293,6 @@ pub fn get_dom_node_prop(
                 return Some(Ok(JsVal::str(rt.doc.doc_content_type(nid))));
             }
             "compatMode" => {
-                if rt
-                    .dom_wrappers
-                    .get(&nid)
-                    .and_then(|&o| rt.get_hidden(o, "@@no_quirks_blank"))
-                    .is_some()
-                {
-                    return Some(Ok(JsVal::str("CSS1Compat")));
-                }
                 let ct = rt.doc.doc_content_type(nid);
                 return Some(Ok(JsVal::str(document_compat_mode(&rt.doc, nid, ct))));
             }
@@ -7873,16 +7817,6 @@ pub fn get_dom_node_prop(
                 JsString::utf16_len_str(&el.input_value) as f64,
             )))
         }
-        "defaultValue" => {
-            let tag = rt.doc.as_element(nid)?.tag_name.clone();
-            match tag.as_str() {
-                "input" => Some(Ok(JsVal::str(
-                    rt.doc.get_attribute(nid, "value").unwrap_or_default(),
-                ))),
-                "textarea" => Some(Ok(JsVal::str(rt.doc.text_content(nid)))),
-                _ => None,
-            }
-        }
         "defaultChecked" if rt
             .doc
             .as_element(nid)
@@ -7937,6 +7871,14 @@ pub fn get_dom_node_prop(
         }
         "form" if rt.doc.as_element(nid).is_some_and(|e| matches!(e.tag_name.as_str(), "input" | "select" | "button" | "textarea" | "fieldset" | "output")) =>
             Some(Ok(crate::forms::owner(&rt.doc, nid).map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null))),
+        // `defaultValue` is the `value` attribute of an `input` and the raw
+        // value of a `textarea` (Chrome 159, textarea_default_159.py).
+        "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "textarea") => {
+            Some(Ok(JsVal::str(rt.doc.textarea_raw_value(nid))))
+        }
+        "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
+            Some(Ok(JsVal::str(rt.doc.get_attribute(nid, "value").unwrap_or_default())))
+        }
         "value" => Some(Ok(JsVal::str(crate::forms::value(&rt.doc, nid)))),
         "valueAsNumber" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
             let el = rt.doc.as_element(nid).unwrap();
@@ -8395,7 +8337,14 @@ pub fn set_dom_node_prop(
             }
             let s = rt.val_to_string(&val);
             if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
-                let data = if matches!(val, JsVal::Null) { String::new() } else { s };
+                let data = if (key == "nodeValue"
+                    && matches!(val, JsVal::Null | JsVal::Undefined))
+                    || (key == "data" && matches!(val, JsVal::Null))
+                {
+                    String::new()
+                } else {
+                    s
+                };
                 let len = crate::dom_traversal_range::node_length(&rt.doc, nid);
                 crate::character_data::replace_data_with_mirror(rt, nid, 0, len, &data)?;
                 rt.dom_mutated = true;
@@ -10762,6 +10711,1116 @@ mod script_idl_tests {
             "true,true,false,true,true,true,false"
         );
     }
+
+    // CODEX13-TESTS-START
+    #[test]
+    fn noscript_in_documents_without_scripting_follows_chrome_159() {
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const out = [];
+                // createHTMLDocument() and DOMParser parse a `noscript` as markup.
+                const made = document.implementation.createHTMLDocument('');
+                for (const markup of [
+                    '<body><noscript>\x00a</noscript>b',
+                    '<body><noscript> <p>x</noscript>',
+                    '<body><noscript><!--c--><p>x</noscript>',
+                    '<body><noscript></noscript><p>x',
+                    '<body><noscript><div><p>x</p></div></noscript>y',
+                    '<body><noscript><li>a</li></noscript>',
+                    '<body><noscript><link><div>x</div></noscript>y',
+                    '<body><noscript><p id=fallback>fallback</p></noscript>',
+                    '<body><noscript><plaintext>a</noscript>b',
+                    '<body><noscript><script>1</script><p>x</noscript>',
+                    '<body><noscript><svg><p>x</noscript>y',
+                    '<body><noscript><table><tr><td>x</table></noscript>',
+                    '<frameset><noscript><p>x</noscript>',
+                    '<head></head><noscript><p>x</noscript>',
+                    '<head></head><noscript><p>x</noscript><frameset><frame src=a>',
+                    '<head><noscript> <link> </noscript></head>',
+                    '<head><noscript><link rel=stylesheet></noscript></head><p>y',
+                    '<head><noscript><link rel=stylesheet><p>x</noscript>y',
+                    '<head><noscript><noscript><p>x</noscript></noscript>',
+                    '<head><noscript><p>x</noscript></head><p>y',
+                    '<head><noscript><title>t</title></noscript><title>u</title>',
+                    '<noscript',
+                    '<noscript> <p>x</noscript>',
+                    '<noscript>&amp;</noscript>',
+                    '<noscript></br><p>x',
+                    '<noscript></head><p>x',
+                    '<noscript><b>x</b></noscript>y',
+                    '<noscript><body>x',
+                    '<noscript><br>x</noscript>',
+                    '<noscript><div></noscript><p>x',
+                    '<noscript><frameset><frame src=a>',
+                    '<noscript><html><p>x</noscript>',
+                    '<noscript><image src=a>',
+                    '<noscript><input><p>x</noscript>',
+                    '<noscript><link><p>x</noscript><p>z',
+                    '<noscript><meta charset=x><p>x</noscript>',
+                    '<noscript><noframes><p>x</noframes></noscript>',
+                    '<noscript><p>x</noscript>',
+                    '<noscript><script></noscript><p>x',
+                    '<noscript><style></noscript>x</style><p>y',
+                    '<noscript><style>a</noscript>b',
+                    '<noscript><svg><p>x</svg></noscript>y',
+                    '<noscript><template><td>x</template></noscript>',
+                    '<noscript><textarea>a</noscript>b',
+                    '<noscript><textarea>a</noscript>b</textarea><p>c',
+                    '<noscript>a <p>x</noscript>',
+                    '<noscript>a</noscript',
+                    '<template><noscript><p>x</noscript></template>',
+                ]) {
+                    made.body.innerHTML = markup;
+                    out.push(made.body.innerHTML);
+                }
+                for (const markup of [
+                    '<body><noscript><p id=fallback>fallback</p></noscript>',
+                    '<noscript><p>x</noscript>',
+                    '<head><noscript><link rel=stylesheet></noscript></head><p>y',
+                    '<head><noscript><link rel=stylesheet><p>x</noscript>y',
+                    '<head></head><noscript><p>x</noscript>',
+                    '<noscript><style>a</noscript>b',
+                    '<noscript>&amp;</noscript>',
+                    '<noscript><b>x</b></noscript>y',
+                    '<noscript>a</noscript',
+                    '<noscript',
+                    '<noscript><textarea>a</noscript>b',
+                    '<template><noscript><p>x</noscript></template>',
+                    '<body><noscript>\x00a</noscript>b',
+                    '<body><noscript><link><div>x</div></noscript>y',
+                    '<head><noscript><title>t</title></noscript><title>u</title>',
+                    '<head><noscript><noscript><p>x</noscript></noscript>',
+                    '<body><noscript><script>1</script><p>x</noscript>',
+                    '<body><noscript><plaintext>a</noscript>b',
+                    '<body><noscript><svg><p>x</noscript>y',
+                    '<frameset><noscript><p>x</noscript>',
+                    '<head></head><noscript><p>x</noscript><frameset><frame src=a>',
+                    '<body><noscript></noscript><p>x',
+                    '<body><noscript> <p>x</noscript>',
+                    '<body><noscript><div><p>x</p></div></noscript>y',
+                    '<body><noscript><li>a</li></noscript>',
+                    '<body><noscript><!--c--><p>x</noscript>',
+                    '<body><noscript><table><tr><td>x</table></noscript>',
+                    '<noscript> <p>x</noscript>',
+                    '<noscript>a <p>x</noscript>',
+                    '<noscript><meta charset=x><p>x</noscript>',
+                    '<noscript><noframes><p>x</noframes></noscript>',
+                    '<noscript><br>x</noscript>',
+                    '<noscript><body>x',
+                    '<noscript><input><p>x</noscript>',
+                    '<noscript><image src=a>',
+                    '<noscript><template><td>x</template></noscript>',
+                    '<noscript><frameset><frame src=a>',
+                    '<noscript><html><p>x</noscript>',
+                    '<noscript><div></noscript><p>x',
+                    '<noscript></head><p>x',
+                    '<noscript></br><p>x',
+                    '<noscript><style></noscript>x</style><p>y',
+                    '<noscript><link><p>x</noscript><p>z',
+                    '<head><noscript><p>x</noscript></head><p>y',
+                    '<head><noscript> <link> </noscript></head>',
+                    '<noscript><textarea>a</noscript>b</textarea><p>c',
+                    '<noscript><script></noscript><p>x',
+                    '<noscript><svg><p>x</svg></noscript>y',
+                ]) {
+                    const parsed = new DOMParser().parseFromString(markup, 'text/html');
+                    out.push(parsed.documentElement.outerHTML + '|' + (parsed.body ? parsed.body.outerHTML : 'NOBODY'));
+                }
+                const mark = '<noscript><p>x</noscript>y';
+                const run = (name, d, setBody) => {
+                    if (setBody) d.body.innerHTML = '<div id="a"><p>start</p><i>end</i></div>';
+                    const body = d.body;
+                    body.insertAdjacentHTML('beforeend', mark);
+                    out.push(name + ' adj=' + body.innerHTML);
+                    body.innerHTML = '<div id="a"><p>start</p><i>end</i></div>';
+                    const a = d.getElementById('a');
+                    const r = d.createRange();
+                    r.selectNodeContents(a);
+                    const f = r.createContextualFragment(mark);
+                    out.push(name + ' ccf=' + f.firstChild.outerHTML + '|' + a.innerHTML);
+                    a.insertAdjacentHTML('beforeend', mark);
+                    out.push(name + ' adjdiv=' + a.innerHTML);
+                    const t = d.createElement('template');
+                    t.innerHTML = mark;
+                    out.push(name + ' tpl=' + t.innerHTML);
+                    const n = d.createElement('noscript');
+                    n.innerHTML = '<b>x</b>';
+                    out.push(name + ' ns=' + n.innerHTML + '|' + n.childNodes.length + '|' + n.firstChild.nodeType);
+                    const o = d.createElement('div');
+                    body.appendChild(o);
+                    o.outerHTML = mark;
+                    out.push(name + ' outer=' + body.innerHTML);
+                    const h = d.createElement('div');
+                    body.appendChild(h);
+                    const s = h.attachShadow({mode: 'open'});
+                    s.innerHTML = mark;
+                    out.push(name + ' shadow=' + s.innerHTML);
+                };
+                run('inert', new DOMParser().parseFromString('<!doctype html><body><div id="a"><p>start</p><i>end</i></div>', 'text/html'), false);
+                run('made', document.implementation.createHTMLDocument(''), true);
+                run('live', document, true);
+                out.push(document.body.innerHTML);
+                out.join('\n');
+                "#,
+            ),
+            [
+            "<noscript>a</noscript>b",
+            "<noscript> <p>x</p></noscript>",
+            "<noscript><!--c--><p>x</p></noscript>",
+            "<noscript></noscript><p>x</p>",
+            "<noscript><div><p>x</p></div></noscript>y",
+            "<noscript><li>a</li></noscript>",
+            "<noscript><link><div>x</div></noscript>y",
+            "<noscript><p id=\"fallback\">fallback</p></noscript>",
+            "<noscript><plaintext>a</noscript>b</plaintext></noscript>",
+            "<noscript><script>1</script><p>x</p></noscript>",
+            "<noscript><svg></svg><p>xy</p></noscript>",
+            "<noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript> <link> </noscript>",
+            "<noscript><link rel=\"stylesheet\"></noscript><p>y</p>",
+            "<noscript><link rel=\"stylesheet\"><p>xy</p></noscript>",
+            "<noscript><noscript><p>x</p></noscript></noscript>",
+            "<noscript><p>x</p><p>y</p></noscript>",
+            "<noscript><title>t</title></noscript><title>u</title>",
+            "",
+            "<noscript> <p>x</p></noscript>",
+            "<noscript>&amp;</noscript>",
+            "<noscript><br><p>x</p></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><b>x</b></noscript>y",
+            "<noscript>x</noscript>",
+            "<noscript><br>x</noscript>",
+            "<noscript><div><p>x</p></div></noscript>",
+            "<noscript></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><img src=\"a\"></noscript>",
+            "<noscript><input><p>x</p></noscript>",
+            "<noscript><link><p>x</p><p>z</p></noscript>",
+            "<noscript><meta charset=\"x\"><p>x</p></noscript>",
+            "<noscript><noframes><p>x</noframes></noscript>",
+            "<noscript><p>x</p></noscript>",
+            "<noscript><script></noscript><p>x</script></noscript>",
+            "<noscript><style></noscript>x</style><p>y</p></noscript>",
+            "<noscript><style>a</noscript>b</style></noscript>",
+            "<noscript><svg></svg><p>xy</p></noscript>",
+            "<noscript><template><td>x</td></template></noscript>",
+            "<noscript><textarea>a&lt;/noscript&gt;b</textarea></noscript>",
+            "<noscript><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></noscript>",
+            "<noscript>a <p>x</p></noscript>",
+            "<noscript>a</noscript>",
+            "<template><noscript><p>x</p></noscript></template>",
+            "<html><head></head><body><noscript><p id=\"fallback\">fallback</p></noscript></body></html>|<body><noscript><p id=\"fallback\">fallback</p></noscript></body>",
+            "<html><head><noscript></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript><link rel=\"stylesheet\"></noscript></head><body><p>y</p></body></html>|<body><p>y</p></body>",
+            "<html><head><noscript><link rel=\"stylesheet\"></noscript></head><body><p>xy</p></body></html>|<body><p>xy</p></body>",
+            "<html><head></head><body><noscript><p>x</p></noscript></body></html>|<body><noscript><p>x</p></noscript></body>",
+            "<html><head><noscript><style>a</noscript>b</style></noscript></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body>&amp;</body></html>|<body>&amp;</body>",
+            "<html><head><noscript></noscript></head><body><b>x</b>y</body></html>|<body><b>x</b>y</body>",
+            "<html><head><noscript></noscript></head><body>a</body></html>|<body>a</body>",
+            "<html><head></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><textarea>a&lt;/noscript&gt;b</textarea></body></html>|<body><textarea>a&lt;/noscript&gt;b</textarea></body>",
+            "<html><head><template><noscript><p>x</p></noscript></template></head><body></body></html>|<body></body>",
+            "<html><head></head><body><noscript>a</noscript>b</body></html>|<body><noscript>a</noscript>b</body>",
+            "<html><head></head><body><noscript><link><div>x</div></noscript>y</body></html>|<body><noscript><link><div>x</div></noscript>y</body>",
+            "<html><head><noscript></noscript><title>t</title><title>u</title></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head></head><body><noscript><script>1</script><p>x</p></noscript></body></html>|<body><noscript><script>1</script><p>x</p></noscript></body>",
+            "<html><head></head><body><noscript><plaintext>a</noscript>b</plaintext></noscript></body></html>|<body><noscript><plaintext>a</noscript>b</plaintext></noscript></body>",
+            "<html><head></head><body><noscript><svg></svg><p>xy</p></noscript></body></html>|<body><noscript><svg></svg><p>xy</p></noscript></body>",
+            "<html><head></head><frameset></frameset></html>|<frameset></frameset>",
+            "<html><head></head><body><noscript><p>x</p></noscript></body></html>|<body><noscript><p>x</p></noscript></body>",
+            "<html><head></head><body><noscript></noscript><p>x</p></body></html>|<body><noscript></noscript><p>x</p></body>",
+            "<html><head></head><body><noscript> <p>x</p></noscript></body></html>|<body><noscript> <p>x</p></noscript></body>",
+            "<html><head></head><body><noscript><div><p>x</p></div></noscript>y</body></html>|<body><noscript><div><p>x</p></div></noscript>y</body>",
+            "<html><head></head><body><noscript><li>a</li></noscript></body></html>|<body><noscript><li>a</li></noscript></body>",
+            "<html><head></head><body><noscript><!--c--><p>x</p></noscript></body></html>|<body><noscript><!--c--><p>x</p></noscript></body>",
+            "<html><head></head><body><noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript></body></html>|<body><noscript><table><tbody><tr><td>x</td></tr></tbody></table></noscript></body>",
+            "<html><head><noscript> </noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript></noscript></head><body>a <p>x</p></body></html>|<body>a <p>x</p></body>",
+            "<html><head><noscript><meta charset=\"x\"></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript><noframes><p>x</noframes></noscript></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><br>x</body></html>|<body><br>x</body>",
+            "<html><head><noscript></noscript></head><body>x</body></html>|<body>x</body>",
+            "<html><head><noscript></noscript></head><body><input><p>x</p></body></html>|<body><input><p>x</p></body>",
+            "<html><head><noscript></noscript></head><body><img src=\"a\"></body></html>|<body><img src=\"a\"></body>",
+            "<html><head><noscript></noscript><template><td>x</td></template></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><frameset><frame src=\"a\"></frameset></html>|<frameset><frame src=\"a\"></frameset>",
+            "<html><head><noscript></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript></noscript></head><body><div><p>x</p></div></body></html>|<body><div><p>x</p></div></body>",
+            "<html><head><noscript></noscript></head><body><p>x</p></body></html>|<body><p>x</p></body>",
+            "<html><head><noscript></noscript></head><body><br><p>x</p></body></html>|<body><br><p>x</p></body>",
+            "<html><head><noscript><style></noscript>x</style></noscript></head><body><p>y</p></body></html>|<body><p>y</p></body>",
+            "<html><head><noscript><link></noscript></head><body><p>x</p><p>z</p></body></html>|<body><p>x</p><p>z</p></body>",
+            "<html><head><noscript></noscript></head><body><p>x</p><p>y</p></body></html>|<body><p>x</p><p>y</p></body>",
+            "<html><head><noscript> <link> </noscript></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></body></html>|<body><textarea>a&lt;/noscript&gt;b</textarea><p>c</p></body>",
+            "<html><head><noscript></noscript><script></noscript><p>x</script></head><body></body></html>|<body></body>",
+            "<html><head><noscript></noscript></head><body><svg></svg><p>xy</p></body></html>|<body><svg></svg><p>xy</p></body>",
+            "inert adj=<div id=\"a\"><p>start</p><i>end</i></div><noscript><p>xy</p></noscript>",
+            "inert ccf=<noscript><p>xy</p></noscript>|<p>start</p><i>end</i>",
+            "inert adjdiv=<p>start</p><i>end</i><noscript><p>xy</p></noscript>",
+            "inert tpl=<noscript><p>xy</p></noscript>",
+            "inert ns=<b>x</b>|1|1",
+            "inert outer=<div id=\"a\"><p>start</p><i>end</i><noscript><p>xy</p></noscript></div><noscript><p>xy</p></noscript>",
+            "inert shadow=<noscript><p>xy</p></noscript>",
+            "made adj=<div id=\"a\"><p>start</p><i>end</i></div><noscript><p>xy</p></noscript>",
+            "made ccf=<noscript><p>xy</p></noscript>|<p>start</p><i>end</i>",
+            "made adjdiv=<p>start</p><i>end</i><noscript><p>xy</p></noscript>",
+            "made tpl=<noscript><p>xy</p></noscript>",
+            "made ns=<b>x</b>|1|1",
+            "made outer=<div id=\"a\"><p>start</p><i>end</i><noscript><p>xy</p></noscript></div><noscript><p>xy</p></noscript>",
+            "made shadow=<noscript><p>xy</p></noscript>",
+            "live adj=<div id=\"a\"><p>start</p><i>end</i></div><noscript><p>x</noscript>y",
+            "live ccf=<noscript><p>x</noscript>|<p>start</p><i>end</i>",
+            "live adjdiv=<p>start</p><i>end</i><noscript><p>x</noscript>y",
+            "live tpl=<noscript><p>xy</p></noscript>",
+            "live ns=<b>x</b>|1|3",
+            "live outer=<div id=\"a\"><p>start</p><i>end</i><noscript><p>x</noscript>y</div><noscript><p>x</noscript>y",
+            "live shadow=<noscript><p>x</noscript>y",
+            "<div id=\"a\"><p>start</p><i>end</i><noscript><p>x</noscript>y</div><noscript><p>x</noscript>y<div></div>",
+            ]
+            .join("\n")
+        );
+    }
+    // CODEX13-TESTS-END
+
+    // CODEX14-TESTS-START
+    #[test]
+    fn template_contents_are_parsed_without_scripting_like_chrome_159() {
+        let mut rt = runtime(
+            "<!doctype html><html><head></head><body><template id=in><noscript></noscript><div></div></template></body></html>",
+        );
+        // Chrome 159 (codex14_159.py): scripting is off for the nodes of
+        // template contents, so a `noscript` in them takes markup through
+        // every path that parses a fragment; in the live document its
+        // `innerHTML` is text.
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+
+(()=>{
+  const out = [];
+  const show = (name, n) => out.push(name + '=' + [n.innerHTML, n.childNodes.length, n.firstChild ? n.firstChild.nodeType : 'none', n.textContent].join('|'));
+  const t = document.createElement('template');
+  t.innerHTML = '<noscript></noscript>';
+  const n = t.content.firstChild;
+  n.innerHTML = '<b>x</b>';
+  show('detached-template-noscript-innerHTML', n);
+  out.push('template-innerHTML=' + t.innerHTML);
+  const n2 = t.content.appendChild(document.createElement('noscript'));
+  n2.innerHTML = '<b>y</b>';
+  show('template-appended-noscript-innerHTML', n2);
+  const inDoc = document.getElementById('in');
+  const n3 = inDoc.content.firstChild;
+  n3.innerHTML = '<b>z</b>';
+  show('document-template-noscript-innerHTML', n3);
+  out.push('document-template-innerHTML=' + inDoc.innerHTML);
+  const d = inDoc.content.querySelector('div');
+  d.insertAdjacentHTML('beforeend', '<noscript><b>x</b></noscript>');
+  out.push('adjdiv-in-template=' + d.innerHTML);
+  const r = document.createRange();
+  r.selectNodeContents(inDoc.content);
+  const f = r.createContextualFragment('<noscript><b>x</b></noscript>');
+  out.push('ccf-in-template=' + f.firstChild.innerHTML + '|' + f.firstChild.firstChild.nodeType);
+  const outer = document.createElement('noscript');
+  inDoc.content.appendChild(outer);
+  outer.outerHTML = '<noscript><b>o</b></noscript>';
+  out.push('outer-in-template=' + inDoc.content.lastChild.innerHTML + '|' + inDoc.content.lastChild.firstChild.nodeType);
+  const t2 = document.createElement('template');
+  t2.innerHTML = '<template><noscript></noscript></template>';
+  const inner = t2.content.firstChild.content.firstChild;
+  inner.innerHTML = '<b>n</b>';
+  show('nested-template-noscript-innerHTML', inner);
+  out.push('nested-template-innerHTML=' + t2.innerHTML);
+  const live = document.createElement('noscript');
+  live.innerHTML = '<b>x</b>';
+  show('live-noscript-innerHTML', live);
+  const pd = new DOMParser().parseFromString('<template><noscript></noscript></template>', 'text/html');
+  const pn = pd.querySelector('template').content.firstChild;
+  pn.innerHTML = '<b>p</b>';
+  show('domparser-template-noscript-innerHTML', pn);
+  const plain = document.createElement('template');
+  plain.innerHTML = '<plaintext></plaintext>';
+  const pl = plain.content.firstChild;
+  pl.innerHTML = '<b>x</b>';
+  out.push('plaintext-in-template=' + pl.innerHTML + '|' + pl.firstChild.nodeType);
+  const st = document.createElement('template');
+  st.innerHTML = '<style></style>';
+  st.content.firstChild.innerHTML = '<b>x</b>';
+  out.push('style-in-template=' + st.content.firstChild.innerHTML + '|' + st.content.firstChild.firstChild.nodeType);
+  const host = document.createElement('div');
+  inDoc.content.appendChild(host);
+  const s = host.attachShadow({mode:'open'});
+  s.innerHTML = '<noscript></noscript>';
+  const sn = s.firstChild;
+  sn.innerHTML = '<b>s</b>';
+  show('shadow-in-template-noscript-innerHTML', sn);
+  return out.join('\n');
+})()
+                "#,
+            ),
+            [
+            "detached-template-noscript-innerHTML=<b>x</b>|1|1|x",
+            "template-innerHTML=<noscript><b>x</b></noscript>",
+            "template-appended-noscript-innerHTML=<b>y</b>|1|1|y",
+            "document-template-noscript-innerHTML=<b>z</b>|1|1|z",
+            "document-template-innerHTML=<noscript><b>z</b></noscript><div></div>",
+            "adjdiv-in-template=<noscript><b>x</b></noscript>",
+            "ccf-in-template=<b>x</b>|1",
+            "outer-in-template=<b>o</b>|1",
+            "nested-template-noscript-innerHTML=<b>n</b>|1|1|n",
+            "nested-template-innerHTML=<template><noscript><b>n</b></noscript></template>",
+            "live-noscript-innerHTML=<b>x</b>|1|3|<b>x</b>",
+            "domparser-template-noscript-innerHTML=<b>p</b>|1|1|p",
+            "plaintext-in-template=<b>x</b>|3",
+            "style-in-template=<b>x</b>|3",
+            "shadow-in-template-noscript-innerHTML=<b>s</b>|1|1|s",
+            ]
+            .join("\n")
+        );
+    }
+    // CODEX14-TESTS-END
+
+
+
+    // CODEX15-TESTS-START
+    #[test]
+    fn processing_instruction_dom_and_serialization_follow_chrome_159() {
+        // Chrome 159 (codex15e_159.py): createProcessingInstruction nodes
+        // serialize as `<?target data?>` with a space before empty data, in
+        // HTML and XML serialization alike; target, data, nodeName, prefix and
+        // localName are as measured.
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        let result = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const c = document.createElement('div');
+      const pi = document.createProcessingInstruction('a', '');
+      const pi2 = document.createProcessingInstruction('b', 'x');
+      c.appendChild(pi); c.appendChild(pi2);
+      const xml = new DOMParser().parseFromString('<r/>', 'application/xml');
+      const xpi = xml.createProcessingInstruction('a', '');
+      const xpi2 = xml.createProcessingInstruction('b', 'x');
+      xml.documentElement.appendChild(xpi); xml.documentElement.appendChild(xpi2);
+      return [c.innerHTML, pi.nodeType, pi.target, pi.data, new XMLSerializer().serializeToString(xml),
+              new XMLSerializer().serializeToString(pi), new XMLSerializer().serializeToString(c),
+              pi.nodeName, pi.prefix, pi.localName, Object.prototype.toString.call(pi)].join(' || ');
+    })()
+            "#,
+        );
+        assert_eq!(result, "<?a ?><?b x?> || 7 || a ||  || <r><?a ?><?b x?></r> || <?a ?> || <div xmlns=\"http://www.w3.org/1999/xhtml\"><?a ?><?b x?></div> || a ||  ||  || [object ProcessingInstruction]");
+    }
+    // CODEX15-TESTS-END
+
+    // CODEX15F-TESTS-START
+    #[test]
+    fn raw_text_inner_html_domparser_and_contextual_fragment_follow_chrome_159() {
+        // Chrome 159 (codex15f_159.py): `innerHTML` of raw-text elements,
+        // their `DOMParser` documents and `Range.createContextualFragment`
+        // in a `textarea` follow the same RCDATA/RAWTEXT rules as the parser.
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        let result = eval_str(
+            &mut rt,
+            r#"
+(() => {
+  const out = [];
+  const show = (ctx, m, c) => out.push(ctx + '|' + m + '|' + [c.childNodes.length, c.firstChild ? c.firstChild.nodeType : 'none', c.textContent, c.innerHTML].join('|'));
+  for (const ctx of [
+                    'textarea',
+                    'title',
+                    'style',
+                    'xmp',
+                    'script',
+                    'plaintext',
+                    'noscript',
+  ]) {
+    for (const m of [
+                    '<?pi x>z',
+                    '<b>x</b>',
+                    'a&amp;b&lt;c&gt;d',
+                    'a\x00b',
+                    'a</textarea>b',
+    ]) {
+      const c = document.createElement(ctx);
+      c.innerHTML = m;
+      show(ctx, m, c);
+    }
+  }
+  for (const m of [
+                    '<?pi x>z',
+                    'a\x00b',
+                    'a&amp;b',
+                    '</textarea>a',
+                    '\na',
+  ]) {
+    const d = new DOMParser().parseFromString('<!doctype html>', 'text/html');
+    const c = d.createElement('textarea');
+    c.innerHTML = m;
+    show('domparser', m, c);
+  }
+  for (const m of [
+                    '<?pi x>z',
+                    '<b>x</b>',
+                    'a&amp;b',
+  ]) {
+    const c = document.createElement('textarea');
+    const r = document.createRange();
+    r.selectNodeContents(c);
+    const f = r.createContextualFragment(m);
+    out.push('ccf|' + m + '|' + [f.childNodes.length, f.firstChild ? f.firstChild.nodeType : 'none', f.textContent].join('|'));
+  }
+  return out.join('\n');
+})()
+            "#,
+        );
+        assert_eq!(
+            result,
+            [
+            "textarea|<?pi x>z|1|3|<?pi x>z|&lt;?pi x&gt;z",
+            "textarea|<b>x</b>|1|3|<b>x</b>|&lt;b&gt;x&lt;/b&gt;",
+            "textarea|a&amp;b&lt;c&gt;d|1|3|a&b<c>d|a&amp;b&lt;c&gt;d",
+            "textarea|a\u{0}b|1|3|ab|ab",
+            "textarea|a</textarea>b|1|3|a</textarea>b|a&lt;/textarea&gt;b",
+            "title|<?pi x>z|1|3|<?pi x>z|&lt;?pi x&gt;z",
+            "title|<b>x</b>|1|3|<b>x</b>|&lt;b&gt;x&lt;/b&gt;",
+            "title|a&amp;b&lt;c&gt;d|1|3|a&b<c>d|a&amp;b&lt;c&gt;d",
+            "title|a\u{0}b|1|3|ab|ab",
+            "title|a</textarea>b|1|3|a</textarea>b|a&lt;/textarea&gt;b",
+            "style|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "style|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "style|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "style|a\u{0}b|1|3|a�b|a�b",
+            "style|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "xmp|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "xmp|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "xmp|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "xmp|a\u{0}b|1|3|a�b|a�b",
+            "xmp|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "script|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "script|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "script|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "script|a\u{0}b|1|3|a�b|a�b",
+            "script|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "plaintext|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "plaintext|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "plaintext|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "plaintext|a\u{0}b|1|3|a�b|a�b",
+            "plaintext|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "noscript|<?pi x>z|1|3|<?pi x>z|<?pi x>z",
+            "noscript|<b>x</b>|1|3|<b>x</b>|<b>x</b>",
+            "noscript|a&amp;b&lt;c&gt;d|1|3|a&amp;b&lt;c&gt;d|a&amp;b&lt;c&gt;d",
+            "noscript|a\u{0}b|1|3|a�b|a�b",
+            "noscript|a</textarea>b|1|3|a</textarea>b|a</textarea>b",
+            "domparser|<?pi x>z|1|3|<?pi x>z|&lt;?pi x&gt;z",
+            "domparser|a\u{0}b|1|3|ab|ab",
+            "domparser|a&amp;b|1|3|a&b|a&amp;b",
+            "domparser|</textarea>a|1|3|</textarea>a|&lt;/textarea&gt;a",
+            "domparser|\na|1|3|\na|\na",
+            "ccf|<?pi x>z|1|3|<?pi x>z",
+            "ccf|<b>x</b>|1|3|<b>x</b>",
+            "ccf|a&amp;b|1|3|a&b",
+            ]
+            .join("\n")
+        );
+    }
+    // CODEX15F-TESTS-END
+
+    // CODEX16-TESTS-START
+    #[test]
+    fn textarea_inner_html_syncs_value_and_selection_follow_chrome_159() {
+        // Chrome 159 (codex16_159.py): assigning `innerHTML` of a textarea
+        // replaces its text and, while the value is not dirty, makes that text
+        // the value and resets the selection; a dirty value and its selection
+        // stay as they are.
+        let mut rt = runtime("<!doctype html><body><textarea id=t>old</textarea></body>");
+        let result = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const t = document.getElementById('t');
+      out.push('start=' + [t.value, t.textContent, t.selectionStart, t.selectionEnd].join('|'));
+      t.innerHTML = 'new&amp;value';
+      out.push('innerHTML=' + [t.value, t.textContent, t.innerHTML, t.selectionStart, t.selectionEnd].join('|'));
+      t.selectionStart = 2; t.selectionEnd = 5;
+      t.innerHTML = '<b>x</b>';
+      out.push('afterSel=' + [t.value, t.textContent, t.innerHTML, t.selectionStart, t.selectionEnd].join('|'));
+      const c = document.createElement('textarea');
+      c.innerHTML = 'a&amp;b';
+      out.push('created=' + [c.value, c.textContent, c.selectionStart, c.selectionEnd].join('|'));
+      c.value = 'dirty';
+      c.selectionStart = 1; c.selectionEnd = 3;
+      c.innerHTML = 'other';
+      out.push('dirty=' + [c.value, c.textContent, c.innerHTML, c.selectionStart, c.selectionEnd].join('|'));
+      const d = document.createElement('textarea');
+      d.innerHTML = 'one';
+      d.value = 'one';
+      d.selectionStart = 1; d.selectionEnd = 2;
+      d.innerHTML = 'two';
+      out.push('sameValue=' + [d.value, d.selectionStart, d.selectionEnd].join('|'));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(result, "start=old|old|0|0\ninnerHTML=new&value|new&value|new&amp;value|0|0\nafterSel=<b>x</b>|<b>x</b>|&lt;b&gt;x&lt;/b&gt;|0|0\ncreated=a&b|a&b|0|0\ndirty=dirty|other|other|1|3\nsameValue=one|1|2");
+    }
+
+    #[test]
+    fn written_table_markup_keeps_insertion_context_like_chrome_159() {
+        // Chrome 159 (codex16_159.py, codex16b_159.py): `document.write()`
+        // from a script inside a table (or a child document) is parsed in the
+        // context of the element the nodes go into, so rows, cells, columns
+        // and captions are kept. Cases with a single write are checked; text
+        // and flow content written into a table (foster parenting) and writes
+        // that reopen a table part from a previous write stay out.
+        fn first_script(doc: &ferrum_html::Document) -> ferrum_html::NodeId {
+            let mut stack = vec![doc.root()];
+            while let Some(id) = stack.pop() {
+                if doc.as_element(id).is_some_and(|el| {
+                    el.namespace == ferrum_html::Namespace::Html && el.tag_name == "script"
+                }) {
+                    return id;
+                }
+                stack.extend(doc.children(id));
+            }
+            panic!("no script element");
+        }
+        let cases = [
+            ("<table><script>document.write('<tr><td>cell</td></tr>')</script></table>", "<tr><td>cell</td></tr>", "<table><script>document.write('<tr><td>cell</td></tr>')</script><tbody><tr><td>cell</td></tr></tbody></table>"),
+            ("<table><tbody><script>document.write('<tr><td>c</td></tr>')</script></tbody></table>", "<tr><td>c</td></tr>", "<table><tbody><script>document.write('<tr><td>c</td></tr>')</script><tr><td>c</td></tr></tbody></table>"),
+            ("<table><tr><script>document.write('<td>x</td>')</script></tr></table>", "<td>x</td>", "<table><tbody><tr><script>document.write('<td>x</td>')</script><td>x</td></tr></tbody></table>"),
+            ("<table><tr><td><script>document.write('<b>x</b>')</script></td></tr></table>", "<b>x</b>", "<table><tbody><tr><td><script>document.write('<b>x</b>')</script><b>x</b></td></tr></tbody></table>"),
+            ("<table><colgroup><script>document.write('<col>')</script></colgroup></table>", "<col>", "<table><colgroup></colgroup><script>document.write('<col>')</script><colgroup><col></colgroup></table>"),
+            ("<table><caption><script>document.write('<b>x</b>')</script></caption></table>", "<b>x</b>", "<table><caption><script>document.write('<b>x</b>')</script><b>x</b></caption></table>"),
+            ("<table><script>document.write('<td>c</td>')</script></table>", "<td>c</td>", "<table><script>document.write('<td>c</td>')</script><tbody><tr><td>c</td></tr></tbody></table>"),
+            ("<table><tr><script>document.write('<td>a</td><td>b</td>')</script></tr></table>", "<td>a</td><td>b</td>", "<table><tbody><tr><script>document.write('<td>a</td><td>b</td>')</script><td>a</td><td>b</td></tr></tbody></table>"),
+            ("<table><script>document.write('<tbody><tr><td>x</td></tr></tbody>')</script></table>", "<tbody><tr><td>x</td></tr></tbody>", "<table><script>document.write('<tbody><tr><td>x</td></tr></tbody>')</script><tbody><tr><td>x</td></tr></tbody></table>"),
+            ("<div><script>document.write('<td>x</td>')</script></div>", "<td>x</td>", "<div><script>document.write('<td>x</td>')</script>x</div>"),
+            ("<select><script>document.write('<option>x</option>')</script></select>", "<option>x</option>", "<select><script>document.write('<option>x</option>')</script><option>x</option></select>"),
+            ("<table><script>document.write('<tr><td>a</td></tr>')</script>", "<tr><td>a</td></tr>", "<table><script>document.write('<tr><td>a</td></tr>')</script><tbody><tr><td>a</td></tr></tbody></table>"),
+            ("<table><tbody><tr><td><table><script>document.write('<tr><td>in</td></tr>')</script></table></td></tr></tbody></table>", "<tr><td>in</td></tr>", "<table><tbody><tr><td><table><script>document.write('<tr><td>in</td></tr>')</script><tbody><tr><td>in</td></tr></tbody></table></td></tr></tbody></table>"),
+            ("<table><script>document.write('<caption>c</caption>')</script></table>", "<caption>c</caption>", "<table><script>document.write('<caption>c</caption>')</script><caption>c</caption></table>"),
+            ("<table><script>document.write('<colgroup><col></colgroup>')</script></table>", "<colgroup><col></colgroup>", "<table><script>document.write('<colgroup><col></colgroup>')</script><colgroup><col></colgroup></table>"),
+            ("<table><script>document.write('<thead><tr><th>h</th></tr></thead>')</script></table>", "<thead><tr><th>h</th></tr></thead>", "<table><script>document.write('<thead><tr><th>h</th></tr></thead>')</script><thead><tr><th>h</th></tr></thead></table>"),
+            ("<table><tr><td></td></tr><script>document.write('<tr><td>b</td></tr>')</script></table>", "<tr><td>b</td></tr>", "<table><tbody><tr><td></td></tr><script>document.write('<tr><td>b</td></tr>')</script><tr><td>b</td></tr></tbody></table>"),
+            ("<table><tbody></tbody><script>document.write('<tr><td>c</td></tr>')</script></table>", "<tr><td>c</td></tr>", "<table><tbody></tbody><script>document.write('<tr><td>c</td></tr>')</script><tbody><tr><td>c</td></tr></tbody></table>"),
+            ("<table><script>document.write('<template><tr><td>t</td></tr></template>')</script></table>", "<template><tr><td>t</td></tr></template>", "<table><script>document.write('<template><tr><td>t</td></tr></template>')</script><template><tr><td>t</td></tr></template></table>"),
+            ("<table><script>document.write('<!--c--><tr><td>a</td></tr>')</script></table>", "<!--c--><tr><td>a</td></tr>", "<table><script>document.write('<!--c--><tr><td>a</td></tr>')</script><!--c--><tbody><tr><td>a</td></tr></tbody></table>"),
+            ("<table><script>document.write('<col>')</script></table>", "<col>", "<table><script>document.write('<col>')</script><colgroup><col></colgroup></table>"),
+            ("<table><script>document.write('<caption>c')</script></table>", "<caption>c", "<table><script>document.write('<caption>c')</script><caption>c</caption></table>"),
+        ];
+        for (page, written, expected) in cases {
+            let html = format!("<!doctype html><body>{}", page);
+            let mut rt = runtime(&html);
+            let sid = first_script(&rt.doc);
+            let saved = rt.push_current_script(Some(sid));
+            super::insert_main_write(&mut rt, written);
+            rt.pop_current_script(saved);
+            let body = rt.doc.body().unwrap();
+            let actual = rt.doc.inner_html(body);
+            assert_eq!(actual, expected, "main write {page}");
+        }
+        for (page, written, expected) in cases {
+            let html = format!("<!doctype html><body>{}", page);
+            let mut rt = runtime(&html);
+            let sid = first_script(&rt.doc);
+            let doc_nid = rt.doc.root();
+            super::insert_child_write(&mut rt, doc_nid, sid, written);
+            let body = rt.doc.body().unwrap();
+            let actual = rt.doc.inner_html(body);
+            assert_eq!(actual, expected, "child write {page}");
+        }
+    }
+    // CODEX16-TESTS-END
+
+    // CODEX17-TESTS-START
+    #[test]
+    fn template_context_inbody_table_parts_follow_chrome_159() {
+        // Chrome 159 (codex17_159.py): a fragment whose context is a
+        // template parses table parts only while the template is still in its
+        // initial mode; after a non-head start tag (`div`) the context is "in
+        // body" and `td`/`tr`/`col` are ignored, so `<td><svg></td><script>`
+        // keeps the script inside the SVG element and CDATA is text.
+        let mut rt = runtime("<!doctype html><body></body>");
+        for (script, expected) in [
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td><svg></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><svg><script>x</script></svg>\",[[\"http://www.w3.org/2000/svg\",\"x\"]],[[\"http://www.w3.org/2000/svg\",1]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td><svg></svg></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><svg></svg><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[[\"http://www.w3.org/2000/svg\",0]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><tr><td></td></tr><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><col><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><table><tr><td></td></tr></table><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><table><tbody><tr><td></td></tr></tbody></table><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td><svg><desc></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><svg><desc><script><![CDATA[x]]></script></desc></svg>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[[\"http://www.w3.org/2000/svg\",1]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<td><svg></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<td><svg></svg></td><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[[\"http://www.w3.org/2000/svg\",0]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<div></div><td><svg></svg><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<div></div><svg></svg><script><![CDATA[x]]></script>\",[[\"http://www.w3.org/1999/xhtml\",\"<![CDATA[x]]>\"]],[[\"http://www.w3.org/2000/svg\",0]]]"),
+            (r#"(()=>{const t=document.createElement('template');t.innerHTML="<body><td><svg></td><script><![CDATA[x]]></script>";const scripts=[...t.content.querySelectorAll('script')].map(s => [s.namespaceURI, s.textContent]);const svgs=[...t.content.querySelectorAll('svg')].map(s => [s.namespaceURI, s.children.length]);return JSON.stringify([t.innerHTML, scripts, svgs]);})()"#, "[\"<svg><script>x</script></svg>\",[[\"http://www.w3.org/2000/svg\",\"x\"]],[[\"http://www.w3.org/2000/svg\",1]]]"),
+        ] {
+            let actual = eval_str(&mut rt, script);
+            assert_eq!(actual, expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn cloned_inert_documents_keep_scripting_disabled_like_chrome_159() {
+        // Chrome 159 (codex17_159.py): a deep clone of a DOMParser or
+        // createHTMLDocument document stays scripting-disabled, so `noscript`
+        // there parses as an element.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const d = document.implementation.createHTMLDocument('');
+      const c = d.cloneNode(true);
+      c.body.innerHTML = '<noscript><b>x</b></noscript>';
+      out.push('impl=' + c.body.innerHTML + '|' + c.body.firstChild.childNodes.length + '|' + c.body.firstChild.firstChild.nodeType);
+      const p = new DOMParser().parseFromString('<!doctype html><body></body>', 'text/html');
+      const pc = p.cloneNode(true);
+      pc.body.innerHTML = '<noscript><b>y</b></noscript>';
+      out.push('domparser=' + pc.body.innerHTML + '|' + pc.body.firstChild.childNodes.length + '|' + pc.body.firstChild.firstChild.nodeType);
+      c.body.innerHTML = '<noscript></noscript>';
+      const n = c.body.firstChild;
+      n.innerHTML = '<b>z</b>';
+      out.push('nested=' + n.innerHTML + '|' + n.childNodes.length + '|' + n.firstChild.nodeType);
+      const s = d.cloneNode(false);
+      out.push('shallow=' + (s.body === null ? 'null' : 'hasbody'));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "impl=<noscript><b>x</b></noscript>|1|1\ndomparser=<noscript><b>y</b></noscript>|1|1\nnested=<b>z</b>|1|1\nshallow=null");
+    }
+
+    #[test]
+    fn fragment_integration_points_use_case_sensitive_local_names_like_chrome_159() {
+        // Chrome 159 (codex17_159.py): SVG foreignObject/desc/title and
+        // MathML mi/mo/mn/ms/mtext/annotation-xml are integration points by
+        // their exact local name; `FOREIGNOBJECT`, `MI` or `ANNOTATION-XML`
+        // created with createElementNS are not. The encoding value stays
+        // ASCII case-insensitive.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const SVG='http://www.w3.org/2000/svg';
+      const MATH='http://www.w3.org/1998/Math/MathML';
+      for (const name of ['foreignObject','FOREIGNOBJECT','foreignobject','desc','DESC','Desc','title','TITLE','Title']) {
+        const e=document.createElementNS(SVG,name);
+        e.innerHTML='<a>x</a>';
+        const c=e.firstChild;
+        out.push('svg:'+name+'='+(c ? c.namespaceURI+'|'+c.localName : 'none')+'|html='+e.innerHTML);
+      }
+      for (const name of ['mi','MI','mtext','MTEXT','desc']) {
+        const e=document.createElementNS(MATH,name);
+        e.innerHTML='<a>x</a>';
+        const c=e.firstChild;
+        out.push('math:'+name+'='+(c ? c.namespaceURI+'|'+c.localName : 'none'));
+      }
+      for (const [name, enc] of [['annotation-xml','text/html'],['annotation-xml','TEXT/HTML'],['ANNOTATION-XML','text/html'],['Annotation-Xml','text/html'],['annotation-xml','application/xhtml+xml'],['annotation-xml','APPLICATION/XHTML+XML']]) {
+        const e=document.createElementNS(MATH,name); e.setAttribute('encoding', enc);
+        e.innerHTML='<a>x</a>'; const c=e.firstChild;
+        out.push('ann:'+name+':'+enc+'='+(c ? c.namespaceURI+'|'+c.localName : 'none'));
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "svg:foreignObject=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:FOREIGNOBJECT=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:foreignobject=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:desc=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:DESC=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:Desc=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:title=http://www.w3.org/1999/xhtml|a|html=<a>x</a>\nsvg:TITLE=http://www.w3.org/2000/svg|a|html=<a>x</a>\nsvg:Title=http://www.w3.org/2000/svg|a|html=<a>x</a>\nmath:mi=http://www.w3.org/1999/xhtml|a\nmath:MI=http://www.w3.org/1998/Math/MathML|a\nmath:mtext=http://www.w3.org/1999/xhtml|a\nmath:MTEXT=http://www.w3.org/1998/Math/MathML|a\nmath:desc=http://www.w3.org/1998/Math/MathML|a\nann:annotation-xml:text/html=http://www.w3.org/1999/xhtml|a\nann:annotation-xml:TEXT/HTML=http://www.w3.org/1999/xhtml|a\nann:ANNOTATION-XML:text/html=http://www.w3.org/1998/Math/MathML|a\nann:Annotation-Xml:text/html=http://www.w3.org/1998/Math/MathML|a\nann:annotation-xml:application/xhtml+xml=http://www.w3.org/1999/xhtml|a\nann:annotation-xml:APPLICATION/XHTML+XML=http://www.w3.org/1999/xhtml|a");
+    }
+    // CODEX17-TESTS-END
+
+    // CODEX18-TESTS-START
+    #[test]
+    fn xml_serializer_escaping_follows_chrome_159() {
+        // Chrome 159 (codex18_159.py): XML serialization keeps U+00A0,
+        // quotes in text and other characters literal, escapes only `& < >`
+        // in text and `" & < >` in attributes, and XMLSerializer uses it
+        // even for HTML elements (with the xmlns declaration).
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = (xml, mime) => new XMLSerializer().serializeToString(new DOMParser().parseFromString(xml, mime));
+      const xmls = [
+        ['x1', '<r>&#160;</r>', 'application/xml'],
+        ['x2', '<r a="&#160;">x</r>', 'application/xml'],
+        ['x3', '<r>&#xA0;&amp;&lt;&gt;&quot;&apos;</r>', 'application/xml'],
+        ['x4', '<r a="&quot;&apos;&amp;&lt;&gt;&#160;">x</r>', 'application/xml'],
+        ['x5', '<r>\u00a0</r>', 'application/xml'],
+        ['x6', '<r a="\u00a0">x</r>', 'application/xml'],
+        ['x7', '<r>&#169;&#x1F600;</r>', 'application/xml'],
+        ['x8', '<r a="&#169;&#x1F600;">x</r>', 'application/xml'],
+        ['x9', '<r>&lt;&gt;&amp;&quot;&apos;</r>', 'text/xml'],
+      ];
+      for (const [name, doc, mime] of xmls) {
+        try { out.push(name + '=' + JSON.stringify(ser(doc, mime))); } catch (e) { out.push(name + '=ERR:' + e.name); }
+      }
+      const xd = new DOMParser().parseFromString('<r>&#160;</r>', 'application/xml');
+      out.push('x1-outer=' + JSON.stringify(xd.documentElement.outerHTML));
+      out.push('x1-text=' + JSON.stringify(xd.documentElement.textContent));
+      const div = document.createElement('div');
+      div.textContent = '\u00a0';
+      div.setAttribute('a', '\u00a0&<>"');
+      out.push('html-ser=' + JSON.stringify(new XMLSerializer().serializeToString(div)));
+      out.push('html-inner=' + JSON.stringify(div.innerHTML));
+      out.push('html-outer=' + JSON.stringify(div.outerHTML));
+      const xmlWithNbsp = new DOMParser().parseFromString('<r a="&#160;">&#160;</r>', 'application/xml');
+      const txt = xmlWithNbsp.createTextNode('\u00a0');
+      xmlWithNbsp.documentElement.appendChild(txt);
+      out.push('xml-nodes=' + JSON.stringify(new XMLSerializer().serializeToString(xmlWithNbsp)));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "x1=\"<r> </r>\"\nx2=\"<r a=\\\" \\\">x</r>\"\nx3=\"<r> &amp;&lt;&gt;\\\"'</r>\"\nx4=\"<r a=\\\"&quot;'&amp;&lt;&gt; \\\">x</r>\"\nx5=\"<r> </r>\"\nx6=\"<r a=\\\" \\\">x</r>\"\nx7=\"<r>©😀</r>\"\nx8=\"<r a=\\\"©😀\\\">x</r>\"\nx9=\"<r>&lt;&gt;&amp;\\\"'</r>\"\nx1-outer=\"<r> </r>\"\nx1-text=\" \"\nhtml-ser=\"<div xmlns=\\\"http://www.w3.org/1999/xhtml\\\" a=\\\" &amp;&lt;&gt;&quot;\\\"> </div>\"\nhtml-inner=\"&nbsp;\"\nhtml-outer=\"<div a=\\\"&nbsp;&amp;&lt;&gt;&quot;\\\">&nbsp;</div>\"\nxml-nodes=\"<r a=\\\" \\\">  </r>\"");
+    }
+    // CODEX18-TESTS-END
+
+    // CODEX20-TESTS-START
+    #[test]
+    fn domparser_noscript_after_head_is_an_element_follows_chrome_159() {
+        // Chrome 159 (codex20_159.py): a `DOMParser` document keeps
+        // `noscript` after `</head>` as an element of the body.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{const d=new DOMParser().parseFromString('<!doctype html><head></head><noscript>x</noscript><p>p</p>','text/html');return JSON.stringify([d.documentElement.outerHTML, d.querySelector('noscript') ? 'EL' : 'NOEL']);})()
+            "#,
+        );
+        assert_eq!(actual, "[\"<html><head></head><body><noscript>x</noscript><p>p</p></body></html>\",\"EL\"]");
+    }
+
+    #[test]
+    fn xmlns_namespace_uri_is_escaped_follows_chrome_159() {
+        // Chrome 159 (codex20_159.py): the default namespace declaration of
+        // XMLSerializer escapes the namespace URI as an XML attribute value.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const uris = ['https://example.test/ns?a=1&b=2', 'urn:a&b', 'urn:a"b', 'urn:a<b', 'urn:a>b', "urn:a'b", 'urn:a&amp;b', 'urn:a b', 'urn:a\tb'];
+      for (const uri of uris) {
+        try {
+          const e = document.createElementNS(uri, 'x');
+          const s = new XMLSerializer().serializeToString(e);
+          let parsed = 'usernames';
+          out.push(JSON.stringify(uri) + ' => ' + JSON.stringify(s) + ' | ' + parsed);
+        } catch (err) { out.push(JSON.stringify(uri) + ' => THROWS ' + err.name); }
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "\"https://example.test/ns?a=1&b=2\" => \"<x xmlns=\\\"https://example.test/ns?a=1&amp;b=2\\\"/>\" | usernames\n\"urn:a&b\" => \"<x xmlns=\\\"urn:a&amp;b\\\"/>\" | usernames\n\"urn:a\\\"b\" => \"<x xmlns=\\\"urn:a&quot;b\\\"/>\" | usernames\n\"urn:a<b\" => \"<x xmlns=\\\"urn:a&lt;b\\\"/>\" | usernames\n\"urn:a>b\" => \"<x xmlns=\\\"urn:a&gt;b\\\"/>\" | usernames\n\"urn:a'b\" => \"<x xmlns=\\\"urn:a'b\\\"/>\" | usernames\n\"urn:a&amp;b\" => \"<x xmlns=\\\"urn:a&amp;amp;b\\\"/>\" | usernames\n\"urn:a b\" => \"<x xmlns=\\\"urn:a b\\\"/>\" | usernames\n\"urn:a\\tb\" => \"<x xmlns=\\\"urn:a&#9;b\\\"/>\" | usernames");
+    }
+
+    #[test]
+    fn xml_serializer_empty_elements_follow_chrome_159() {
+        // Chrome 159 (codex20d_159.py): an empty element outside the HTML
+        // namespace serializes as `<x/>`; HTML void elements use ` />` and
+        // other HTML elements keep an explicit end tag; a child node (even
+        // an empty text node) disables self-closing.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + e.name; } };
+      const H = 'http://www.w3.org/1999/xhtml';
+      const S = 'http://www.w3.org/2000/svg';
+      for (const tag of ['div', 'br', 'img', 'script', 'span']) {
+        const e = document.createElementNS(H, tag);
+        out.push('html ' + tag + ' = ' + ser(e));
+      }
+      const brText = document.createElementNS(H, 'br');
+      brText.appendChild(document.createTextNode('x'));
+      out.push('html br text = ' + ser(brText));
+      const divEmpty = document.createElementNS(H, 'div');
+      divEmpty.appendChild(document.createTextNode(''));
+      out.push('html div emptytext = ' + ser(divEmpty));
+      const svg = document.createElementNS(S, 'svg');
+      out.push('svg = ' + ser(svg));
+      const svgTree = document.createElementNS(S, 'g');
+      svgTree.appendChild(document.createElementNS(S, 'path'));
+      out.push('svg tree = ' + ser(svgTree));
+      const nullNs = document.createElementNS(null, 'x');
+      out.push('null = ' + ser(nullNs));
+      const urn = document.createElementNS('urn:a', 'x');
+      out.push('urn = ' + ser(urn));
+      const urnEmpty = document.createElementNS('urn:a', 'x');
+      urnEmpty.appendChild(document.createTextNode(''));
+      out.push('urn emptytext = ' + ser(urnEmpty));
+      const xml = new DOMParser().parseFromString('<r><a/><b></b><c> </c><d><!--x--></d><e x="1"/></r>', 'application/xml');
+      out.push('xml parsed = ' + ser(xml));
+      const xmlHtml = new DOMParser().parseFromString('<r xmlns="http://www.w3.org/1999/xhtml"><br/></r>', 'application/xml');
+      out.push('xml html = ' + ser(xmlHtml));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "html div = <div xmlns=\"http://www.w3.org/1999/xhtml\"></div>\nhtml br = <br xmlns=\"http://www.w3.org/1999/xhtml\" />\nhtml img = <img xmlns=\"http://www.w3.org/1999/xhtml\" />\nhtml script = <script xmlns=\"http://www.w3.org/1999/xhtml\"></script>\nhtml span = <span xmlns=\"http://www.w3.org/1999/xhtml\"></span>\nhtml br text = <br xmlns=\"http://www.w3.org/1999/xhtml\">x</br>\nhtml div emptytext = <div xmlns=\"http://www.w3.org/1999/xhtml\"></div>\nsvg = <svg xmlns=\"http://www.w3.org/2000/svg\"/>\nsvg tree = <g xmlns=\"http://www.w3.org/2000/svg\"><path/></g>\nnull = <x/>\nurn = <x xmlns=\"urn:a\"/>\nurn emptytext = <x xmlns=\"urn:a\"></x>\nxml parsed = <r><a/><b/><c> </c><d><!--x--></d><e x=\"1\"/></r>\nxml html = <r xmlns=\"http://www.w3.org/1999/xhtml\"><br /></r>");
+    }
+
+    #[test]
+    fn xml_attribute_whitespace_is_escaped_follows_chrome_159() {
+        // Chrome 159 (codex20e_159.py): tab, line feed and carriage return in
+        // XML attribute values (including the xmlns declaration) are written
+        // as character references.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + e.name; } };
+      const e = document.createElementNS('urn:a', 'x');
+      e.setAttribute('a', 'p\tq\nr\rs');
+      out.push('attr ws = ' + JSON.stringify(ser(e)));
+      for (const uri of ['urn:a\nb', 'urn:a\rb']) {
+        try {
+          const n = document.createElementNS(uri, 'x');
+          out.push(JSON.stringify(uri) + ' = ' + JSON.stringify(ser(n)));
+        } catch (err) { out.push(JSON.stringify(uri) + ' => THROWS ' + err.name); }
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "attr ws = \"<x xmlns=\\\"urn:a\\\" a=\\\"p&#9;q&#10;r&#13;s\\\"/>\"\n\"urn:a\\nb\" = \"<x xmlns=\\\"urn:a&#10;b\\\"/>\"\n\"urn:a\\rb\" = \"<x xmlns=\\\"urn:a&#13;b\\\"/>\"");
+    }
+    // CODEX20-TESTS-END
+
+    // CODEX21-TESTS-START
+    #[test]
+    fn xml_serializer_namespace_declarations_follow_chrome_159() {
+        // Chrome 159 (codex21_159.py): XMLSerializer emits default namespace
+        // declarations on descendants when the namespace changes (including
+        // xmlns="" for the null namespace) and reuses or declares prefixes.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + (e && e.name); } };
+      const H = 'http://www.w3.org/1999/xhtml';
+      const S = 'http://www.w3.org/2000/svg';
+      const M = 'http://www.w3.org/1998/Math/MathML';
+      const mk = (uri, tag) => document.createElementNS(uri, tag);
+      const tree = (root, ...kids) => { for (const k of kids) root.appendChild(k); return root; };
+      const cases = [
+        ['urn-null', tree(mk('urn:root', 'root'), mk(null, 'child'))],
+        ['urn-same', tree(mk('urn:root', 'root'), mk('urn:root', 'child'))],
+        ['urn-other', tree(mk('urn:root', 'root'), mk('urn:other', 'child'))],
+        ['null-root-urn-child', tree(mk(null, 'root'), mk('urn:a', 'child'))],
+        ['null-root-null-child', tree(mk(null, 'root'), mk(null, 'child'))],
+        ['html-html', tree(mk(H, 'div'), mk(H, 'span'))],
+        ['html-svg', tree(mk(H, 'div'), tree(mk(S, 'svg'), mk(S, 'path')))],
+        ['html-math', tree(mk(H, 'div'), tree(mk(M, 'math'), mk(M, 'mi')))],
+        ['svg-html', tree(mk(S, 'svg'), mk(H, 'div'))],
+        ['svg-null', tree(mk(S, 'svg'), mk(null, 'x'))],
+        ['urn-html', tree(mk('urn:a', 'root'), mk(H, 'div'))],
+        ['urn-a-mid-null-leaf-urn', tree(mk('urn:a', 'root'), tree(mk('urn:a', 'mid'), mk(null, 'leaf')))],
+        ['urn-a-null-mid-a-leaf', tree(mk('urn:a', 'root'), tree(mk(null, 'mid'), mk('urn:a', 'leaf')))],
+        ['prefixed-root', mk('urn:a', 'p:x')],
+        ['prefixed-child-same', tree(mk('urn:a', 'p:x'), mk('urn:a', 'p:y'))],
+        ['prefixed-child-other', tree(mk('urn:a', 'p:x'), mk('urn:b', 'q:y'))],
+        ['prefixed-child-null', tree(mk('urn:a', 'p:x'), mk(null, 'z'))],
+        ['prefixed-child-unprefixed-same', tree(mk('urn:a', 'p:x'), mk('urn:a', 'y'))],
+        ['unprefixed-child-prefixed-same', tree(mk('urn:a', 'x'), mk('urn:a', 'p:y'))],
+        ['prefix-same-uri-mixed', tree(mk('urn:a', 'p:x'), mk('urn:a', 'q:y'))],
+        ['html-svg-null', tree(mk(H, 'div'), tree(mk(S, 'svg'), mk(null, 'x')))],
+        ['xml-doc', new DOMParser().parseFromString('<r xmlns="urn:a"><c xmlns=""/><d xmlns="urn:b"><e/></d><f/></r>', 'application/xml')],
+        ['xml-doc-prefix', new DOMParser().parseFromString('<p:r xmlns:p="urn:a"><p:c/><x xmlns="urn:z"/></p:r>', 'application/xml')],
+      ];
+      for (const [name, node] of cases) {
+        out.push(name + ' = ' + ser(node));
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "urn-null = <root xmlns=\"urn:root\"><child xmlns=\"\"/></root>\nurn-same = <root xmlns=\"urn:root\"><child/></root>\nurn-other = <root xmlns=\"urn:root\"><child xmlns=\"urn:other\"/></root>\nnull-root-urn-child = <root><child xmlns=\"urn:a\"/></root>\nnull-root-null-child = <root><child/></root>\nhtml-html = <div xmlns=\"http://www.w3.org/1999/xhtml\"><span></span></div>\nhtml-svg = <div xmlns=\"http://www.w3.org/1999/xhtml\"><svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg></div>\nhtml-math = <div xmlns=\"http://www.w3.org/1999/xhtml\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi/></math></div>\nsvg-html = <svg xmlns=\"http://www.w3.org/2000/svg\"><div xmlns=\"http://www.w3.org/1999/xhtml\"></div></svg>\nsvg-null = <svg xmlns=\"http://www.w3.org/2000/svg\"><x xmlns=\"\"/></svg>\nurn-html = <root xmlns=\"urn:a\"><div xmlns=\"http://www.w3.org/1999/xhtml\"></div></root>\nurn-a-mid-null-leaf-urn = <root xmlns=\"urn:a\"><mid><leaf xmlns=\"\"/></mid></root>\nurn-a-null-mid-a-leaf = <root xmlns=\"urn:a\"><mid xmlns=\"\"><leaf xmlns=\"urn:a\"/></mid></root>\nprefixed-root = <p:x xmlns:p=\"urn:a\"/>\nprefixed-child-same = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\nprefixed-child-other = <p:x xmlns:p=\"urn:a\"><q:y xmlns:q=\"urn:b\"/></p:x>\nprefixed-child-null = <p:x xmlns:p=\"urn:a\"><z/></p:x>\nprefixed-child-unprefixed-same = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\nunprefixed-child-prefixed-same = <x xmlns=\"urn:a\"><y/></x>\nprefix-same-uri-mixed = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\nhtml-svg-null = <div xmlns=\"http://www.w3.org/1999/xhtml\"><svg xmlns=\"http://www.w3.org/2000/svg\"><x xmlns=\"\"/></svg></div>\nxml-doc = <r xmlns=\"urn:a\"><c xmlns=\"\"/><d xmlns=\"urn:b\"><e/></d><f/></r>\nxml-doc-prefix = <p:r xmlns:p=\"urn:a\"><p:c/><x xmlns=\"urn:z\"/></p:r>");
+    }
+
+    #[test]
+    fn xml_serializer_namespace_prefixes_follow_chrome_159() {
+        // Chrome 159 (codex21b_159.py): prefix rebinding, generated nsN
+        // prefixes next to literal xmlns:* attributes, and explicit XMLNS
+        // declarations that suppress a duplicate declaration.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + (e && e.name); } };
+      const H = 'http://www.w3.org/1999/xhtml';
+      const mk = (uri, tag) => document.createElementNS(uri, tag);
+      const add = (p, ...kids) => { for (const k of kids) p.appendChild(k); return p; };
+      const cases = [
+        ['prefix-rebind', add(mk('urn:a', 'p:x'), add(mk('urn:b', 'p:y'), mk('urn:a', 'p:z')))],
+        ['prefix-rebind-unprefixed-leaf', add(mk('urn:a', 'p:x'), add(mk('urn:b', 'p:y'), mk('urn:a', 'z')))],
+        ['prefix-root-custom-child', add(mk('urn:a', 'p:x'), mk('urn:a', 'y'))],
+        ['custom-root-prefixed-child', add(mk('urn:a', 'root'), mk('urn:a', 'p:y'))],
+        ['null-root-prefixed-child', add(mk(null, 'root'), mk('urn:a', 'p:x'))],
+        ['null-root-prefixed-child-null', add(mk(null, 'root'), mk('urn:a', 'p:x'))],
+        ['prefix-attrs', (() => { const e = mk('urn:a', 'p:x'); e.setAttribute('b', '2'); e.setAttribute('a', '1'); return e; })()],
+        ['prefix-child-attrs', add(mk('urn:a', 'p:x'), (() => { const c = mk('urn:b', 'q:y'); c.setAttribute('a', '1'); return c; })())],
+        ['default-child-attrs', add(mk('urn:a', 'root'), (() => { const c = mk('urn:b', 'child'); c.setAttribute('a', '1'); return c; })())],
+        ['null-child-attrs', add(mk('urn:a', 'root'), (() => { const c = mk(null, 'child'); c.setAttribute('a', '1'); return c; })())],
+        ['explicit-prefix-attr', (() => { const e = mk('urn:a', 'p:x'); e.setAttribute('xmlns:p', 'urn:a'); return e; })()],
+        ['explicit-default-attr-child', add(mk('urn:a', 'root'), (() => { const c = mk('urn:a', 'mid'); c.setAttribute('xmlns', 'urn:a'); return add(c, mk('urn:a', 'leaf')); })())],
+        ['explicit-xmlns-prefix-child', add(mk('urn:a', 'p:x'), (() => { const c = mk('urn:b', 'q:y'); c.setAttribute('xmlns:q', 'urn:b'); return add(c, mk('urn:b', 'q:z')); })())],
+        ['html-root-null-child', add(document.createElement('div'), mk(null, 'x'))],
+        ['html-root-prefix-child', add(document.createElement('div'), mk('urn:a', 'p:x'))],
+        ['same-uri-two-prefixes', add(mk('urn:a', 'p:x'), mk('urn:a', 'q:y'))],
+        ['same-uri-two-prefixes-rebind', add(mk('urn:a', 'p:x'), add(mk('urn:b', 'q:y'), mk('urn:a', 'q:z')))],
+        ['empty-uri-element', mk('', 'x')],
+        ['empty-uri-child', add(mk('urn:a', 'root'), mk('', 'x'))],
+      ];
+      for (const [name, node] of cases) out.push(name + ' = ' + ser(node));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "prefix-rebind = <p:x xmlns:p=\"urn:a\"><p:y xmlns:p=\"urn:b\"><p:z xmlns:p=\"urn:a\"/></p:y></p:x>\nprefix-rebind-unprefixed-leaf = <p:x xmlns:p=\"urn:a\"><p:y xmlns:p=\"urn:b\"><z xmlns=\"urn:a\"/></p:y></p:x>\nprefix-root-custom-child = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\ncustom-root-prefixed-child = <root xmlns=\"urn:a\"><y/></root>\nnull-root-prefixed-child = <root><p:x xmlns:p=\"urn:a\"/></root>\nnull-root-prefixed-child-null = <root><p:x xmlns:p=\"urn:a\"/></root>\nprefix-attrs = <p:x xmlns:p=\"urn:a\" b=\"2\" a=\"1\"/>\nprefix-child-attrs = <p:x xmlns:p=\"urn:a\"><q:y xmlns:q=\"urn:b\" a=\"1\"/></p:x>\ndefault-child-attrs = <root xmlns=\"urn:a\"><child xmlns=\"urn:b\" a=\"1\"/></root>\nnull-child-attrs = <root xmlns=\"urn:a\"><child xmlns=\"\" a=\"1\"/></root>\nexplicit-prefix-attr = <ns1:x xmlns:ns1=\"urn:a\" xmlns:p=\"urn:a\"/>\nexplicit-default-attr-child = <root xmlns=\"urn:a\"><mid xmlns=\"urn:a\"><leaf/></mid></root>\nexplicit-xmlns-prefix-child = <p:x xmlns:p=\"urn:a\"><ns1:y xmlns:ns1=\"urn:b\" xmlns:q=\"urn:b\"><ns1:z/></ns1:y></p:x>\nhtml-root-null-child = <div xmlns=\"http://www.w3.org/1999/xhtml\"><x xmlns=\"\"/></div>\nhtml-root-prefix-child = <div xmlns=\"http://www.w3.org/1999/xhtml\"><p:x xmlns:p=\"urn:a\"/></div>\nsame-uri-two-prefixes = <p:x xmlns:p=\"urn:a\"><p:y/></p:x>\nsame-uri-two-prefixes-rebind = <p:x xmlns:p=\"urn:a\"><q:y xmlns:q=\"urn:b\"><p:z/></q:y></p:x>\nempty-uri-element = <x/>\nempty-uri-child = <root xmlns=\"urn:a\"><x xmlns=\"\"/></root>");
+    }
+    // CODEX21-TESTS-END
+
+    // CODEX23-TESTS-START
+    #[test]
+    fn xml_serializer_explicit_xmlns_attributes_follow_chrome_159() {
+        // Chrome 159 (codex23_159.py): a null-namespace xmlns attribute with
+        // the element's own namespace is not duplicated, while one with a
+        // different value is kept beside the generated declaration.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + (e && e.name); } };
+      const d = document.createElement('div');
+      d.setAttribute('xmlns', 'urn:x');
+      out.push('div-literal-urn = ' + ser(d));
+      const d2 = document.createElement('div');
+      d2.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
+      out.push('div-literal-html = ' + ser(d2));
+      const d3 = document.createElement('div');
+      d3.setAttribute('xmlns', 'urn:x');
+      d3.appendChild(document.createElement('span'));
+      out.push('div-literal-child = ' + ser(d3));
+      const u = document.createElementNS('urn:a', 'x');
+      u.setAttribute('xmlns', 'urn:a');
+      out.push('urn-literal-same = ' + ser(u));
+      const u2 = document.createElementNS('urn:a', 'x');
+      u2.setAttribute('xmlns', 'urn:b');
+      out.push('urn-literal-other = ' + ser(u2));
+      const u3 = document.createElementNS('urn:a', 'x');
+      u3.setAttribute('xmlns', 'urn:a');
+      u3.appendChild(document.createElementNS(null, 'child'));
+      out.push('urn-literal-child = ' + ser(u3));
+      const xml = new DOMParser().parseFromString('<html xmlns="http://www.w3.org/1999/xhtml"><head/><body/></html>', 'application/xml');
+      out.push('xml-html = ' + ser(xml.documentElement));
+      const xml2 = new DOMParser().parseFromString('<r xmlns="urn:a"><c xmlns=""/></r>', 'application/xml');
+      out.push('xml-urn = ' + ser(xml2.documentElement));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "div-literal-urn = <div xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"></div>\ndiv-literal-html = <div xmlns=\"http://www.w3.org/1999/xhtml\"></div>\ndiv-literal-child = <div xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"><span></span></div>\nurn-literal-same = <x xmlns=\"urn:a\"/>\nurn-literal-other = <x xmlns=\"urn:a\" xmlns=\"urn:b\"/>\nurn-literal-child = <x xmlns=\"urn:a\"><child xmlns=\"\"/></x>\nxml-html = <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body></body></html>\nxml-urn = <r xmlns=\"urn:a\"><c xmlns=\"\"/></r>");
+    }
+
+    #[test]
+    fn xml_serializer_html_documents_with_xmlns_follow_chrome_159() {
+        // Chrome 159 (codex23b_159.py): HTML documents with an explicit
+        // xmlns attribute serialize as well-formed XML when the value is the
+        // element's namespace.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const ser = x => { try { return new XMLSerializer().serializeToString(x); } catch (e) { return 'ERR:' + (e && e.name); } };
+      const cases = [
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head></head><body></body></html>',
+        '<html xmlns="urn:x"><head></head><body></body></html>',
+        '<div xmlns="urn:x"></div>',
+        '<div xmlns=""></div>',
+        '<div xmlns="http://www.w3.org/1999/xhtml" a="1"></div>',
+        '<svg xmlns="http://www.w3.org/2000/svg"><path></path></svg>',
+        '<math xmlns="http://www.w3.org/1998/Math/MathML"><mi></mi></math>',
+      ];
+      for (const html of cases) {
+        const d = new DOMParser().parseFromString(html, 'text/html');
+        const first = d.body && d.body.firstElementChild;
+        let line = ser(d) + ' | ' + ser(d.documentElement);
+        if (first) line += ' | ' + ser(first);
+        out.push(html + ' => ' + line);
+      }
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body></body></html> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body></body></html>\n<html xmlns=\"urn:x\"><head></head><body></body></html> => <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"><head></head><body></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"><head></head><body></body></html>\n<div xmlns=\"urn:x\"></div> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"urn:x\"></div></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"urn:x\"></div></body></html> | <div xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"urn:x\"></div>\n<div xmlns=\"\"></div> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"\"></div></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"\"></div></body></html> | <div xmlns=\"http://www.w3.org/1999/xhtml\" xmlns=\"\"></div>\n<div xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1\"></div> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1\"></div></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><div xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1\"></div></body></html> | <div xmlns=\"http://www.w3.org/1999/xhtml\" a=\"1\"></div>\n<svg xmlns=\"http://www.w3.org/2000/svg\"><path></path></svg> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg></body></html> | <svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg>\n<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi></mi></math> => <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi/></math></body></html> | <html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi/></math></body></html> | <math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi/></math>");
+    }
+    // CODEX23-TESTS-END
+
+    // CODEX25-TESTS-START
+    #[test]
+    fn cloned_documents_disable_scripting_follow_chrome_159() {
+        // Chrome 159 (codex25_159.py): cloning any document (including the
+        // active page document) yields a detached document with scripting off,
+        // so markup setters keep noscript fallback markup as elements.
+        let mut rt = runtime("<!doctype html><body></body>");
+        let actual = eval_str(
+            &mut rt,
+            r#"
+(()=>{
+      const out = [];
+      const probe = (name, c) => {
+        c.body.innerHTML = '<noscript><b>x</b></noscript>';
+        out.push(name + '=' + JSON.stringify([c.querySelector('b') ? 'B' : 'NOB', c.body.innerHTML, c.body.textContent]));
+      };
+      probe('clone-true', document.cloneNode(true));
+      const cf = document.cloneNode(false);
+      const cb = cf.createElement('body');
+      cf.appendChild(cb);
+      cb.innerHTML = '<noscript><b>x</b></noscript>';
+      out.push('clone-false=' + JSON.stringify([cb.querySelector('b') ? 'B' : 'NOB', cb.innerHTML, cb.textContent]));
+      const htmlDoc = document.implementation.createHTMLDocument('t');
+      probe('createHTML-clone', htmlDoc.cloneNode(true));
+      const parsed = new DOMParser().parseFromString('<!doctype html><body></body>', 'text/html');
+      probe('domparser-clone', parsed.cloneNode(true));
+      const parsedXml = new DOMParser().parseFromString('<r/>', 'application/xml');
+      const cx = parsedXml.cloneNode(true);
+      out.push('xml-clone-nodeType=' + cx.nodeType + ' root=' + (cx.documentElement ? cx.documentElement.nodeName : 'null'));
+      return out.join('\n');
+    })()
+            "#,
+        );
+        assert_eq!(actual, "clone-true=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\nclone-false=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\ncreateHTML-clone=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\ndomparser-clone=[\"B\",\"<noscript><b>x</b></noscript>\",\"x\"]\nxml-clone-nodeType=9 root=r");
+    }
+    // CODEX25-TESTS-END
 
     #[test]
     fn content_editable_and_is_content_editable_match_chrome_semantics() {

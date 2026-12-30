@@ -367,7 +367,8 @@ impl ElementData {
     }
     pub fn selection_ends(&self) -> (usize, usize) {
         let s = &self.input_value;
-        let (anchor, caret) = self.selection.unwrap_or((s.len(), s.len()));
+        // An untouched text control has its selection at the start (Chrome 159).
+        let (anchor, caret) = self.selection.unwrap_or((0, 0));
         (
             s.floor_char_boundary(anchor.min(s.len())),
             s.floor_char_boundary(caret.min(s.len())),
@@ -409,7 +410,10 @@ impl ElementData {
         self.user_edited = false;
         if value != self.input_value {
             self.input_value = value;
-            self.selection = None;
+            // Assigning `value` moves the caret to the end of the new value
+            // (Chrome 159).
+            let end = self.input_value.len();
+            self.selection = Some((end, end));
         }
     }
     pub fn replace_range(&mut self, range: Range<usize>, text: &str) {

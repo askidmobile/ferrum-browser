@@ -2727,6 +2727,41 @@ fn programmatic_form_state_changes_invalidate_visual_mirror() {
 }
 
 #[test]
+fn live_mirror_default_value_writes_reach_child_document_like_chrome_159() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:140px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = '<!doctype html><body><input id="inp"><textarea id="ta"></textarea></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut page = Page::open(&base);
+    page.tick();
+    page.eval(
+        r#"
+        (() => {
+            const d = document.getElementById('f').contentDocument;
+            d.getElementById('inp').defaultValue = 'x';
+            d.getElementById('ta').defaultValue = 'y';
+        })()
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval(
+            "(() => { const d = document.getElementById('f').contentDocument; const i = d.getElementById('inp'); const t = d.getElementById('ta'); return [i.defaultValue, i.value, i.getAttribute('value'), t.defaultValue, t.value, t.textContent].join('|'); })()"
+        ),
+        "x|x|x|y|y|y"
+    );
+    drop(root_srv);
+}
+
+#[test]
 fn child_adopted_stylesheets_render_and_update_in_visual_mirror() {
     let (base, root_srv) = server(2, |req| {
         if req.starts_with("GET /favicon.ico ") {
@@ -8775,4 +8810,919 @@ fn discarding_child_iframe_cancels_pending_indexeddb_opens_and_blocks_inactive_w
         "",
         "canceled child indexedDB.open() must not create a database visible in the parent catalog"
     );
+}
+
+#[test]
+fn compat_mode_is_computed_from_child_document_content_not_parent_mode() {
+    for parent_html in ["<!doctype html><body></body>", "<body></body>"] {
+        let mut rt = runtime(parent_html);
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const mkFrame = (src, srcdoc) => {
+                    const f = document.createElement('iframe');
+                    if (src !== undefined) f.src = src;
+                    if (srcdoc !== undefined) f.srcdoc = srcdoc;
+                    document.body.appendChild(f);
+                    return f;
+                };
+                const blank = mkFrame(undefined, undefined);
+                const blankSrc = mkFrame('about:blank', undefined);
+                const blankQuery = mkFrame('about:blank?x=1', undefined);
+                window.__cmFrames = {
+                    blank,
+                    blankSrc,
+                    blankQuery,
+                    srcdocDoctype: mkFrame(undefined, '<!doctype html><p>x</p>'),
+                    srcdocNoDoctype: mkFrame(undefined, '<p>x</p>'),
+                    srcdocEmpty: mkFrame(undefined, ''),
+                    srcdocComment: mkFrame(undefined, '<!-- c -->\n<p>x</p>'),
+                };
+                return [
+                    blank.contentDocument.compatMode,
+                    blankSrc.contentDocument.compatMode,
+                    blankQuery.contentDocument.compatMode,
+                ].join('|');
+            })()
+            "#,
+        );
+        assert_eq!(
+            res, "BackCompat|BackCompat|BackCompat",
+            "initial and navigated about:blank are BackCompat"
+        );
+        tick_rt(&mut rt, 12);
+
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const f = window.__cmFrames;
+                return [
+                    f.srcdocDoctype.contentDocument.compatMode,
+                    f.srcdocNoDoctype.contentDocument.compatMode,
+                    f.srcdocEmpty.contentDocument.compatMode,
+                    f.srcdocComment.contentDocument.compatMode,
+                ].join('|');
+            })()
+            "#,
+        );
+        assert_eq!(
+            res, "CSS1Compat|CSS1Compat|CSS1Compat|CSS1Compat",
+            "srcdoc is always CSS1Compat"
+        );
+
+        // srcdoc after open()/write()/close() without DOCTYPE stays CSS1Compat.
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const d = window.__cmFrames.srcdocNoDoctype.contentDocument;
+                d.open();
+                d.write('<p>q</p>');
+                d.close();
+                return d.compatMode;
+            })()
+            "#,
+        );
+        assert_eq!(res, "CSS1Compat");
+
+        // about:blank open() -> CSS1Compat immediately; close() without DOCTYPE
+        // returns to BackCompat; write('<!doctype html>...') -> CSS1Compat.
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const d = f.contentDocument;
+                d.open();
+                const openMode = d.compatMode;
+                d.write('<p>y</p>');
+                const writeMode = d.compatMode;
+                d.close();
+                const closedMode = d.compatMode;
+                d.open();
+                d.write('<!doctype html><p>z</p>');
+                const doctypeWrittenMode = d.compatMode;
+                d.close();
+                return [openMode, writeMode, closedMode, doctypeWrittenMode, d.compatMode].join('|');
+            })()
+            "#,
+        );
+        assert_eq!(
+            res,
+            "CSS1Compat|BackCompat|BackCompat|CSS1Compat|CSS1Compat",
+            "about:blank open/write/close mode transitions"
+        );
+
+        // Nested initial about:blank inside a srcdoc document is BackCompat.
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const f = document.createElement('iframe');
+                f.srcdoc = '<iframe id="n"></iframe>';
+                document.body.appendChild(f);
+                window.__cmOuter = f;
+                return f.contentDocument.compatMode + '|' + f.contentWindow.location.href;
+            })()
+            "#,
+        );
+        // Right after insertion the frame still shows its initial `about:blank`
+        // document; the `srcdoc` navigation is asynchronous (Chrome 159).
+        assert_eq!(res, "BackCompat|about:blank");
+        tick_rt(&mut rt, 12);
+        let res = eval(
+            &mut rt,
+            r#"
+            (() => {
+                const outer = window.__cmOuter;
+                const inner = outer.contentDocument.getElementById('n');
+                return outer.contentDocument.compatMode + '|' + inner.contentDocument.compatMode;
+            })()
+            "#,
+        );
+        assert_eq!(res, "CSS1Compat|BackCompat");
+    }
+}
+
+#[test]
+fn quirks_parent_srcdoc_table_css_uses_child_own_mode() {
+    let mut rt = runtime("<body></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const f = document.createElement('iframe');
+            f.srcdoc = '<body style="text-align:center"><table id="t"><tr><td id="c">x</td></tr></table></body>';
+            document.body.appendChild(f);
+            window.__cssFrame = f;
+            return '';
+        })()
+        "#,
+    );
+    assert_eq!(res, "");
+    tick_rt(&mut rt, 12);
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => {
+                const cd = window.__cssFrame.contentDocument;
+                return [cd.compatMode, getComputedStyle(cd.getElementById('c')).textAlign].join('|');
+            })()
+            "#,
+        ),
+        "CSS1Compat|center",
+        "srcdoc without DOCTYPE in quirks parent must not apply quirks table text-align reset"
+    );
+
+    // The same table markup in the quirks parent document itself does apply it.
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const t = document.createElement('table');
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.id = 'c';
+            document.body.style.textAlign = 'center';
+            tr.appendChild(td);
+            t.appendChild(tr);
+            document.body.appendChild(t);
+            return document.compatMode + '|' + getComputedStyle(td).textAlign;
+        })()
+        "#,
+    );
+    assert_eq!(res, "BackCompat|start");
+}
+
+#[test]
+fn written_doctype_is_honoured_only_before_parsing_has_content() {
+    // Chrome 159 (`doctypes_write_probe.py`, `out-doctypes-write.txt`): on an
+    // initial document a written DOCTYPE counts, even after a comment; once
+    // the document has content, or after an earlier unclosed write, it is
+    // ignored. `close()` starts a new stream, as does `open()`.
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.write('<!-- c --><!doctype html><p>b</p>'); document.compatMode"
+        ),
+        "CSS1Compat"
+    );
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.write('x<!doctype html><p>b</p>'); document.compatMode"
+        ),
+        "BackCompat"
+    );
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.write('<p>first</p>'); document.write('<!doctype html><p>b</p>'); document.compatMode"
+        ),
+        "BackCompat"
+    );
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.write('<p>first</p>'); document.close(); document.write('<!doctype html><p>b</p>'); document.compatMode"
+        ),
+        "CSS1Compat"
+    );
+    let mut rt = runtime("");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "document.open(); document.write('<!-- c --><!doctype html><p>b</p>'); document.close(); document.compatMode"
+        ),
+        "CSS1Compat"
+    );
+}
+
+#[test]
+fn reopened_root_document_runs_written_scripts() {
+    // Three requests: the page, its favicon and the written external script.
+    let (base, root_srv) = server(3, move |req| {
+        if req.contains("GET /app.js") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.externalRan = [document.readyState, document.compatMode, !!document.getElementById('nw')].join('/'); window.externalDcl = 0; document.addEventListener('DOMContentLoaded', () => { window.externalDcl = 1; });",
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="old">old</p></body>"#,
+        )
+    });
+
+    let mut page = Page::open(&base);
+
+    // The markup written after `document.open()` is parsed at `close()` and
+    // its scripts are connected there: the external one is queued for the
+    // host, the inline one waits behind it (parser order) and runs after it.
+    assert_eq!(
+        page.eval(
+            r##"
+        (() => {
+            document.open();
+            document.write('<script src="app.js"></script><p id="nw">new</p><script>window.inlineRan = [!!document.getElementById("nw"), document.readyState, document.compatMode].join("/");<\/script>');
+            document.close();
+            return [document.readyState, document.compatMode, document.getElementById('old') === null, !!document.getElementById('nw'), window.inlineRan].join('|');
+        })()"##
+        ),
+        "loading|BackCompat|true|false|"
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("[window.externalRan, window.inlineRan, window.externalDcl].join('|')"),
+        "loading/BackCompat/false|true/loading/BackCompat|1"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn written_external_script_writes_at_its_stream_position_like_chrome_159() {
+    let (base, root_srv) = server(3, move |req| {
+        if req.contains("GET /app.js") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.appLog = { before: document.body ? document.body.innerHTML : null, tail: !!document.getElementById('tail'), rs: document.readyState }; document.write('<p id="injected">injected</p>'); window.appLog.after = document.body ? document.body.innerHTML : null; window.appLog.tailAfter = !!document.getElementById('tail');"#,
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="old">old</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval(
+            r##"(function(){ document.open(); document.write('<script src="app.js"></script><p id="tail">tail</p>'); document.close(); return [document.readyState, document.body === null, !!document.getElementById('tail'), String(window.appLog)].join('|'); })()"##
+        ),
+        "loading|true|false|undefined"
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("[window.appLog.before === null, window.appLog.tail, window.appLog.rs, window.appLog.after, window.appLog.tailAfter, document.body.innerHTML, document.readyState].join('|')"),
+        "true|false|loading|<p id=\"injected\">injected</p>|false|<p id=\"injected\">injected</p><p id=\"tail\">tail</p>|complete"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn document_open_in_parser_blocking_inline_script_is_noop_like_chrome_159() {
+    // Chrome 159: open() from the active parser-blocking script returns the
+    // document without clearing it; document.write() inserts at the parser
+    // insertion point as usual.
+    let (base, root_srv) = server(2, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="keep">old</p><script>
+window.__open = {};
+window.__open.retDoc = document.open() === document;
+window.__open.keepAfterOpen = !!document.getElementById('keep');
+window.__open.rsAfterOpen = document.readyState;
+document.write('<p id="written">w</p>');
+window.__open.written = !!document.getElementById('written');
+window.__open.keepAfterWrite = !!document.getElementById('keep');
+</script><p id="tail">tail</p><script>
+window.__open.finalKeep = !!document.getElementById('keep');
+window.__open.readyFinal = document.readyState;
+</script>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval("[window.__open.retDoc, window.__open.keepAfterOpen, window.__open.rsAfterOpen, window.__open.written, window.__open.keepAfterWrite, window.__open.finalKeep, window.__open.readyFinal, document.readyState].join('|')"),
+        "true|true|loading|true|true|true|loading|complete"
+    );
+    assert_eq!(
+        page.eval("Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(',')"),
+        "keep,script,written,tail,script"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn document_open_in_parser_blocking_external_script_is_noop_like_chrome_159() {
+    let (base, root_srv) = server(3, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        if req.contains("GET /open.js") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__open = {};
+window.__open.retDoc = document.open() === document;
+window.__open.keepAfterOpen = !!document.getElementById('keep');
+window.__open.rsAfterOpen = document.readyState;
+document.write('<p id="written">w</p>');
+window.__open.written = !!document.getElementById('written');"#,
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="keep">old</p><script src="/open.js"></script><p id="tail">tail</p>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval("[window.__open.retDoc, window.__open.keepAfterOpen, window.__open.rsAfterOpen, window.__open.written, document.readyState].join('|')"),
+        "true|true|loading|true|complete"
+    );
+    assert_eq!(
+        page.eval("Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(',')"),
+        "keep,script,written,tail"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn reopening_document_while_stream_paused_cancels_old_script_like_chrome_159() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let requested = Arc::new(AtomicBool::new(false));
+    let requested_srv = requested.clone();
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_srv = finished.clone();
+    let (base, root_srv) = server(3, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        if req.contains("GET /slow.js") {
+            requested_srv.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(300));
+            finished_srv.store(true, Ordering::Release);
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__oldRan = true; if (document.body) document.body.setAttribute('data-old', '1');",
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="init">init</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval(
+            r#"(function(){
+                window.__log = [];
+                document.open();
+                document.write('<script src="slow.js"><\/script><p id="old">old</p>');
+                document.close();
+                window.__log.push('first:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+                return window.__log.join('|');
+            })()"#
+        ),
+        "first:loading:null"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    page.app.tick(&mut page.win);
+    while !requested.load(Ordering::Acquire) {
+        page.app.tick(&mut page.win);
+        assert!(Instant::now() < deadline, "slow script was never requested");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        page.eval(
+            r#"(function(){
+                document.open();
+                document.write('<p id="new">new</p>');
+                document.close();
+                window.__log.push('second:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+                return window.__log.join('|');
+            })()"#
+        ),
+        "first:loading:null|second:complete:<p id=\"new\">new</p>"
+    );
+    while !finished.load(Ordering::Acquire) {
+        page.app.tick(&mut page.win);
+        assert!(Instant::now() < deadline, "slow script response never finished");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..30 {
+        page.app.tick(&mut page.win);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        page.eval("[String(window.__oldRan), document.body.innerHTML, String(document.body.getAttribute('data-old')), document.readyState].join('|')"),
+        "undefined|<p id=\"new\">new</p>|null|complete"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn doctype_only_write_keeps_before_html_stream_like_chrome_159() {
+    let (base, root_srv) = server(2, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    let frame = page.eval(
+        r#"(function(){
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const d = f.contentDocument;
+            const out = [];
+            d.open();
+            d.write('<!doctype html>');
+            out.push('w1:' + (d.documentElement ? d.documentElement.tagName : 'null') + ':' + (d.head ? 'head' : 'nohead') + ':' + (d.body ? 'body' : 'nobody') + ':' + d.readyState);
+            d.write('<!--x--><p id=p>x</p>');
+            out.push('w2:' + (d.getElementById('p') ? 'p' : 'nop') + ':' + (d.body ? 'body' : 'nobody') + ':' + d.readyState);
+            d.close();
+            out.push('close:' + (d.getElementById('p') ? 'p' : 'nop') + ':' + (d.body ? d.body.innerHTML : 'nobody') + ':' + (d.documentElement ? d.documentElement.outerHTML : 'null') + ':' + d.readyState);
+            return out.join('|');
+        })()"#,
+    );
+    assert_eq!(
+        frame,
+        "w1:null:nohead:nobody:loading|w2:p:body:loading|close:p:<p id=\"p\">x</p>:<html><head></head><body><p id=\"p\">x</p></body></html>:complete"
+    );
+    let root = page.eval(
+        r#"(function(){
+            const out = [];
+            document.open();
+            document.write('<!doctype html>');
+            out.push('w1:' + (document.documentElement ? document.documentElement.tagName : 'null') + ':' + (document.head ? 'head' : 'nohead') + ':' + (document.body ? 'body' : 'nobody') + ':' + document.readyState);
+            document.write('<!--x--><p id=p>x</p>');
+            out.push('w2:' + (document.getElementById('p') ? 'p' : 'nop') + ':' + (document.body ? 'body' : 'nobody') + ':' + document.readyState);
+            document.close();
+            out.push('close:' + (document.getElementById('p') ? 'p' : 'nop') + ':' + (document.body ? document.body.innerHTML : 'nobody') + ':' + (document.documentElement ? document.documentElement.outerHTML : 'null') + ':' + document.readyState);
+            return out.join('|');
+        })()"#,
+    );
+    assert_eq!(
+        root,
+        "w1:null:nohead:nobody:loading|w2:p:body:loading|close:p:<p id=\"p\">x</p>:<html><head></head><body><p id=\"p\">x</p></body></html>:complete"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn close_events_from_reopened_stream_allow_open_from_dcl_like_chrome_159() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_srv = finished.clone();
+    let (base, root_srv) = server(3, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        if req.contains("GET /slow-dcl.js") {
+            std::thread::sleep(Duration::from_millis(150));
+            finished_srv.store(true, Ordering::Release);
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__log = window.__log || [];
+document.addEventListener('DOMContentLoaded', () => {
+    window.__log.push('dcl:' + document.readyState);
+    document.open();
+    document.write('<p id="repl">repl</p>');
+    document.close();
+    window.__log.push('dcl-after:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+});
+window.addEventListener('load', () => window.__log.push('load:' + (document.body ? document.body.innerHTML : 'null')));"#,
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="init">init</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval(
+            r#"(function(){
+                document.open();
+                window.__log = [];
+                document.write('<script src="slow-dcl.js"><\/script><p id="old">old</p>');
+                document.close();
+                window.__log.push('after-close:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+                return window.__log.join('|');
+            })()"#
+        ),
+        "after-close:loading:null"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !finished.load(Ordering::Acquire) {
+        page.app.tick(&mut page.win);
+        assert!(Instant::now() < deadline, "slow script response never finished");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..30 {
+        page.app.tick(&mut page.win);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        page.eval(
+            "[window.__log.join('|'), document.readyState, document.body.innerHTML].join(';')"
+        ),
+        "after-close:loading:null|dcl:interactive|dcl-after:complete:<p id=\"repl\">repl</p>;complete;<p id=\"repl\">repl</p>"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn reentrant_open_in_dcl_aborts_outer_close_events_like_chrome_159() {
+    let (base, root_srv) = server(2, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="init">init</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    let result = page.eval(
+        r#"(function(){
+            window.__loads = 0;
+            window.__log = [];
+            window.addEventListener('load', () => { window.__loads++; window.__log.push('outerwinload'); });
+            document.open();
+            document.addEventListener('DOMContentLoaded', () => {
+                window.__log.push('dcl1:' + document.readyState);
+                document.open();
+                document.write('<p id="new">new</p>');
+                window.addEventListener('load', () => { window.__loads++; window.__log.push('repl-load'); });
+                document.close();
+                window.__log.push('dcl1-after:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+            });
+            document.write('<p id="old">old</p>');
+            document.close();
+            return window.__log.join('|') + '|after:' + document.readyState + '|loads=' + window.__loads;
+        })()"#,
+    );
+    assert_eq!(
+        result,
+        "dcl1:interactive|repl-load|dcl1-after:complete:<p id=\"new\">new</p>|after:complete|loads=1"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn nested_written_script_pause_survives_parent_script_like_chrome_159() {
+    let (base, root_srv) = server(4, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        if req.contains("GET /b.js") {
+            std::thread::sleep(Duration::from_millis(200));
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__log.push('b:start:' + !!document.getElementById('tail') + ':' + !!document.getElementById('mid') + ':' + document.readyState);
+document.write('<p id="binject">binject</p>');
+window.__log.push('b:after:' + (document.body ? document.body.innerHTML : 'null'));"#,
+            );
+        }
+        if req.contains("GET /a.js") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__log = window.__log || [];
+window.__log.push('a:start:' + !!document.getElementById('tail') + ':' + !!document.getElementById('mid') + ':' + document.readyState);
+document.write('<script src="b.js"><\/script><p id="mid">mid</p>');
+window.__log.push('a:after:' + !!document.getElementById('tail') + ':' + !!document.getElementById('mid') + ':' + document.readyState);"#,
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="init">init</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval(
+            r#"(function(){
+                window.__log = [];
+                document.open();
+                document.write('<script src="a.js"><\/script><p id="tail">tail</p>');
+                document.close();
+                window.__log.push('eval:' + (document.body ? document.body.innerHTML : 'null') + ':' + document.readyState);
+                return window.__log.join('|');
+            })()"#
+        ),
+        "eval:null:loading"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        page.app.tick(&mut page.win);
+        let log = page.eval("window.__log.join('|')");
+        if log.contains("b:after:") && page.eval("document.readyState") == "complete" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "log={log:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        page.eval("window.__log.join('|')"),
+        "eval:null:loading|a:start:false:false:loading|a:after:false:false:loading|b:start:false:false:loading|b:after:<p id=\"binject\">binject</p>"
+    );
+    assert_eq!(
+        page.eval("[document.readyState, document.body.innerHTML].join('|')"),
+        "complete|<p id=\"binject\">binject</p><p id=\"mid\">mid</p><p id=\"tail\">tail</p>"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn parser_script_cannot_change_compat_mode_with_a_written_doctype() {
+    // Chrome 159: a DOCTYPE token is ignored once the parser left its
+    // "initial" state, so a script in `<body>` cannot switch a no-doctype
+    // page to standards.
+    let (base, root_srv) = server(1, move |_| {
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<html><body><script>document.write('<!doctype html>');</script><p>x</p></body></html>"#,
+        )
+    });
+
+    let mut page = Page::open(&base);
+    root_srv.join().unwrap();
+
+    assert_eq!(
+        page.eval("document.compatMode + '|' + (document.doctype === null)"),
+        "BackCompat|true"
+    );
+
+    let mut blank = Page::open("about:blank");
+    assert_eq!(
+        blank.eval("document.write('<!doctype html><p>a</p>'); document.compatMode"),
+        "CSS1Compat"
+    );
+}
+
+#[test]
+fn document_open_inside_stream_script_is_noop() {
+    let mut rt = runtime("");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const out = [];
+            document.open();
+            window.__openLog = [];
+            document.write('<p id=c1>one</p><script>window.__openLog.push("before:" + !!document.getElementById("c1") + "," + document.readyState); const ret = document.open(); window.__openLog.push("openRet:" + (ret === document) + ",c1=" + !!document.getElementById("c1") + ",rs=" + document.readyState + ",cm=" + document.compatMode); document.write("<p id=c2>two</p>"); window.__openLog.push("afterWrite:c1=" + !!document.getElementById("c1") + ",c2=" + !!document.getElementById("c2")); document.open();<\/script><p id=c3>three</p>');
+            out.push(window.__openLog.join('|'));
+            out.push(Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(','));
+            out.push(document.readyState + ':' + document.compatMode);
+            document.close();
+            out.push(Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(',') + '@' + document.readyState);
+
+            document.open();
+            window.__doubleOpen = 0;
+            document.write('<script>document.open(); document.open(); window.__doubleOpen = 1;<\/script>');
+            out.push(String(window.__doubleOpen));
+            out.push(Array.from(document.head.children).map(e => e.tagName.toLowerCase()).join(','));
+            return out.join(';');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "before:true,loading|openRet:true,c1=true,rs=loading,cm=BackCompat|afterWrite:c1=true,c2=true;c1,script,c2,c3;loading:BackCompat;c1,script,c2,c3@complete;1;script"
+    );
+}
+
+#[test]
+fn nested_stream_write_is_visible_immediately() {
+    let mut rt = runtime("");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const out = [];
+
+            // D2: nested write from a script in an otherwise empty stream
+            // inserts into the implicit body before the nested write returns.
+            document.open();
+            document.write('<script>document.write("<i id=ni>i</i>"); window.__d2 = [!!document.getElementById("ni"), document.body.childNodes.length].join(":");<\/script>');
+            out.push(window.__d2 + '|' + !!document.getElementById('ni'));
+            document.close();
+            out.push(document.body.children.length + ':' + document.querySelectorAll('i').length);
+
+            // F1: second write with a script appending inline after itself.
+            document.open();
+            document.write('<p id=x>x</p>');
+            window.__f = -1;
+            document.write('<script>document.write("<i id=y>y</i>"); window.__f = document.getElementById("y") ? 1 : 0;<\/script>');
+            out.push(window.__f + '|' + Array.from(document.body.children).map(e => e.tagName.toLowerCase() + (e.id ? '#' + e.id : '')).join(','));
+            document.close();
+            out.push(document.body.children.length + ':' + document.querySelectorAll('#y').length);
+            return out.join(';');
+        })()
+        "#,
+    );
+    assert_eq!(res, "true:1|true;1:1;1|p#x,script,i#y;3:1");
+}
+
+#[test]
+fn streamed_document_write_exposes_split_markup_and_nested_scripts() {
+    let mut rt = runtime("");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const out = [];
+
+            // Chrome 159: content written after document.open() is visible
+            // immediately, even before close().
+            document.open();
+            document.write('<div');
+            out.push(document.getElementById('target') === null);
+            document.write(' id="target"></div>');
+            out.push(!!document.getElementById('target'));
+            out.push(document.readyState);
+
+            // Split text across writes shares one text node.
+            document.open();
+            document.write('a');
+            document.write('b');
+            const body = document.body;
+            out.push(body.childNodes.length + ':' + body.firstChild.data);
+
+            // A script split across writes executes once when its end tag arrives.
+            document.open();
+            window.__splitRuns = 0;
+            document.write('<script>window.__splitRuns++;');
+            out.push(String(window.__splitRuns));
+            document.write('<\/script>');
+            out.push(String(window.__splitRuns));
+            document.close();
+            out.push(String(window.__splitRuns));
+
+            // A write() issued by a just-written script stays at the parser
+            // insertion point (after the script, before the following sibling).
+            document.open();
+            document.write('<div id="before">B</div><script>window.__nested = []; document.write("<b id=n>n</b>"); window.__nested.push("s");<\/script><div id="after">A</div>');
+            out.push(Array.from(document.body.children).map(e => e.id || e.tagName.toLowerCase()).join(','));
+            out.push(window.__nested.join(','));
+            document.close();
+            out.push(document.body.children.length + '@' + document.readyState);
+            return out.join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "true|true|loading|1:ab|0|1|1|before,script,n,after|s|4@complete"
+    );
+}
+
+#[test]
+fn streamed_document_write_close_fires_lifecycle_events() {
+    let mut rt = runtime("");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const log = [];
+            document.open();
+            document.addEventListener('readystatechange', () => log.push('rs:' + document.readyState));
+            document.addEventListener('DOMContentLoaded', () => log.push('dcl:' + document.readyState));
+            document.addEventListener('load', () => log.push('doc-load'));
+            window.addEventListener('load', () => log.push('win-load:' + document.readyState));
+            const before = document.readyState;
+            document.write('<p id="f">f</p>');
+            const afterWrite = document.readyState + ':' + !!document.getElementById('f');
+            document.close();
+            const afterClose = document.readyState;
+            return [before, afterWrite, afterClose, log.join(',')].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "loading|loading:true|complete|rs:interactive,dcl:interactive,rs:complete,win-load:complete"
+    );
+}
+
+#[test]
+fn write_without_open_reopens_loaded_document() {
+    let (base, srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="old">old</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&format!("{base}/"));
+    srv.join().unwrap();
+    let res = page.eval(
+        r#"
+        (() => {
+            document.write('<!doctype html><p id="w">w</p>');
+            const state = [
+                document.readyState,
+                document.getElementById('old') === null,
+                document.getElementById('w') ? document.getElementById('w').textContent : 'missing',
+                document.compatMode
+            ].join('|');
+            document.close();
+            return state + '|' + document.readyState;
+        })()
+        "#,
+    );
+    assert_eq!(res, "loading|true|w|CSS1Compat|complete");
+}
+
+#[test]
+fn child_document_open_write_streams_into_live_document() {
+    let mut rt = runtime("<!doctype html><body><iframe id='f'></iframe></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const cd = document.getElementById('f').contentDocument;
+            cd.open();
+            cd.write('<div id="c1">1</div>');
+            const first = cd.getElementById('c1') !== null && cd.getElementById('c1').textContent === '1';
+            cd.write('<div id="c2">2</div>');
+            const second = cd.getElementById('c2') !== null;
+            const beforeClose = cd.readyState;
+            cd.close();
+            return [first, second, beforeClose, cd.readyState].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(res, "true|true|loading|complete");
 }

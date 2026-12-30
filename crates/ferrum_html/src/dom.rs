@@ -30,6 +30,8 @@ impl Clone for ArenaEpoch {
 }
 
 #[cfg(test)]
+mod doctype_tests;
+#[cfg(test)]
 mod tests;
 
 /// Stable DOM node handle. The low half stores a slot generation and the high
@@ -293,6 +295,7 @@ impl<'a> IntoIterator for &'a NodeArena {
 pub enum Namespace {
     Html,
     Svg,
+    MathMl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,12 +305,50 @@ pub enum DocWrapperKind {
     PlainDocument,
 }
 
+/// HTML document compatibility mode (WHATWG HTML parsing §13.2.6.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompatMode {
+    Quirks,
+    LimitedQuirks,
+    Standards,
+}
+
+impl CompatMode {
+    /// Value exposed by `document.compatMode`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quirks => "BackCompat",
+            Self::LimitedQuirks | Self::Standards => "CSS1Compat",
+        }
+    }
+
+    /// True only for full quirks mode (limited quirks mode stays standards
+    /// for selector/CSS quirks such as the table `text-align` reset).
+    pub fn is_quirks(self) -> bool {
+        matches!(self, Self::Quirks)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DocNodeMeta {
     pub content_type: String,
     pub url: String,
     pub is_html: bool,
     pub wrapper_kind: DocWrapperKind,
+    /// True for an `about:srcdoc` document: its compatibility mode is fixed
+    /// to no-quirks and the parser/`document.open()` cannot change it
+    /// (WHATWG HTML §13.2.6.4.1).
+    pub fixed_no_quirks: bool,
+    /// Explicit compatibility-mode override for a document root. Used while
+    /// `document.open()` resets a document to no-quirks until the parser sees
+    /// a DOCTYPE, and by mirrored documents copying the resolved mode of
+    /// their source document.
+    pub compat_override: Option<CompatMode>,
+    /// True while a root `document.write()` stream opened without
+    /// `document.open()` has not been closed by `document.close()`: only the
+    /// first write of such a stream may still carry a DOCTYPE (Chrome treats
+    /// it as an implicit `open()`; later ones go to the running parser).
+    pub write_stream_open: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +432,10 @@ pub struct ElementFields {
     pub selected: bool,
     pub default_selected: bool,
     pub has_prefix: bool,
+    /// Parser mark: the input ended inside this raw text element before
+    /// its end tag came. The content stays in the DOM, but such a
+    /// `<script>` is never prepared or executed (Chrome 159).
+    pub raw_text_unterminated: bool,
     /// Internal CSSOM inline declaration list (`(property, value, important)`) when pending
     /// `var()` shorthand substitutions were partially overridden or partially removed via `el.style`.
     pub cssom_style: Option<Vec<(String, String, bool)>>,
@@ -452,7 +497,7 @@ const SVG_MIXED_ATTRS: &[&str] = &[
     "zoomAndPan",
 ];
 
-fn canonical_svg_tag(tag: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn canonical_svg_tag(tag: &str) -> std::borrow::Cow<'_, str> {
     if let Some(&mixed) = SVG_MIXED_TAGS.iter().find(|s| s.eq_ignore_ascii_case(tag)) {
         std::borrow::Cow::Borrowed(mixed)
     } else if tag.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -498,6 +543,7 @@ impl ElementData {
         let ns_uri = match namespace {
             Namespace::Html => Some(Cow::Borrowed(HTML_NAMESPACE_URI)),
             Namespace::Svg => Some(Cow::Borrowed(SVG_NAMESPACE_URI)),
+            Namespace::MathMl => Some(Cow::Borrowed(MATHML_NAMESPACE_URI)),
         };
         let canon_tag = if namespace == Namespace::Svg {
             canonical_svg_tag(tag_name)
@@ -505,9 +551,13 @@ impl ElementData {
             std::borrow::Cow::Borrowed(tag_name)
         };
         let mut attr_ns = Vec::new();
-        if namespace == Namespace::Html {
+        if namespace == Namespace::Html || namespace == Namespace::MathMl {
             for (k, _) in &mut attributes {
                 k.make_ascii_lowercase();
+                // WHATWG HTML §13.2.6.1 "adjust MathML attributes" (Chrome 159).
+                if namespace == Namespace::MathMl && k == "definitionurl" {
+                    *k = String::from("definitionURL");
+                }
             }
         } else if namespace == Namespace::Svg && !attributes.is_empty() {
             let mut any_ns = false;
@@ -573,6 +623,7 @@ impl ElementData {
             default_selected: false,
             has_prefix: false,
             cssom_style: None,
+            raw_text_unterminated: false,
         }));
         elem.sync_fast_fields(true);
         elem
@@ -615,6 +666,7 @@ impl ElementData {
             default_selected: false,
             has_prefix,
             cssom_style: None,
+            raw_text_unterminated: false,
         }));
         elem.sync_fast_fields(true);
         elem
@@ -822,11 +874,13 @@ impl ParsedElements {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DoctypeData {
     pub name: String,
     pub public_id: String,
     pub system_id: String,
+    /// HTML tokenizer state, not part of the exposed DocumentType fields.
+    pub force_quirks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -839,54 +893,65 @@ pub enum NodeKind {
     Comment(String),
 }
 
+impl DoctypeData {
+    /// Parse the text between `<!DOCTYPE` and the first `>` or EOF. Keep
+    /// partially read identifiers even when the declaration forces quirks.
+    pub fn from_html(raw: &str, terminated: bool) -> Self {
+        fn identifier<'a>(input: &'a str, value: &mut String) -> Option<&'a str> {
+            let quote @ ('\'' | '"') = input.chars().next()? else {
+                return None;
+            };
+            let body = &input[1..];
+            let (id, rest) = match body.split_once(quote) {
+                Some((id, rest)) => (id, Some(rest.trim_ascii_start())),
+                None => (body, None),
+            };
+            *value = id.replace('\0', "\u{fffd}");
+            if value.contains('\r') {
+                *value = value.replace("\r\n", "\n").replace('\r', "\n");
+            }
+            rest
+        }
+
+        let raw = raw.trim_ascii_start();
+        let (name, rest) = raw
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or((raw, ""));
+        let rest = rest.trim_ascii_start();
+        let mut dt = Self {
+            name: name.replace('\0', "\u{fffd}").to_ascii_lowercase(),
+            force_quirks: true,
+            ..Self::default()
+        };
+        if rest.is_empty() {
+            dt.force_quirks = !terminated || name.is_empty();
+            return dt;
+        }
+        let Some(keyword) = rest.get(..6) else { return dt };
+        let mut next = rest[6..].trim_ascii_start();
+        if keyword.eq_ignore_ascii_case("public") {
+            let Some(tail) = identifier(next, &mut dt.public_id) else { return dt };
+            if tail.is_empty() {
+                dt.force_quirks = !terminated;
+                return dt;
+            }
+            // A second quoted identifier follows directly, not via SYSTEM.
+            next = tail;
+        } else if !keyword.eq_ignore_ascii_case("system") {
+            return dt;
+        }
+        if let Some(tail) = identifier(next, &mut dt.system_id) {
+            // Junk after a complete system identifier switches to the bogus
+            // DOCTYPE state, where EOF does not itself force quirks.
+            dt.force_quirks = tail.is_empty() && !terminated;
+        }
+        dt
+    }
+}
+
 pub fn parse_doctype_raw(raw: &str) -> (String, String, String) {
-    let s = raw.trim();
-    let mut public_id = String::new();
-    let mut system_id = String::new();
-
-    // First token is the doctype name (e.g. "HTML" or "html")
-    let (name, rest) = if let Some(idx) = s.find(|c: char| c.is_ascii_whitespace()) {
-        (s[..idx].to_owned(), s[idx..].trim_start())
-    } else {
-        (s.to_owned(), "")
-    };
-
-    // Extract quoted strings after PUBLIC / SYSTEM
-    let mut quoted: Vec<String> = Vec::new();
-    let bytes = rest.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i] != q {
-                i += 1;
-            }
-            quoted.push(rest[start..i].to_owned());
-            if i < bytes.len() {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    let upper = rest.to_ascii_uppercase();
-    if upper.starts_with("PUBLIC") {
-        if let Some(p) = quoted.first() {
-            public_id = p.clone();
-        }
-        if let Some(sy) = quoted.get(1) {
-            system_id = sy.clone();
-        }
-    } else if upper.starts_with("SYSTEM") {
-        if let Some(sy) = quoted.first() {
-            system_id = sy.clone();
-        }
-    }
-
-    (name, public_id, system_id)
+    let dt = DoctypeData::from_html(raw, true);
+    (dt.name, dt.public_id, dt.system_id)
 }
 
 #[derive(Debug, Clone)]
@@ -1032,6 +1097,17 @@ pub struct Document {
     pub pi_targets: HashMap<NodeId, String>,
     /// One-based line and UTF-16 column immediately after a script start tag.
     pub script_positions: HashMap<NodeId, (u32, u32)>,
+    /// Whether the last root document parse opened the body (false when the
+    /// parser only synthesized it at EOF). Used by streaming document.write.
+    pub parsed_body_opened: bool,
+    /// Whether the last root document parse opened `html` (false when only
+    /// doctype, comments, instructions or whitespace preceded the EOF and the
+    /// parser synthesized the skeleton). Used by streaming document.write.
+    pub parsed_html_opened: bool,
+    /// True while `import_mirror_subtree` copies children one by one: copied
+    /// textarea values and selections must not be clamped against intermediate
+    /// child prefixes.
+    suspend_textarea_sync: bool,
     /// `<img>` elements whose source selection may have changed (connected,
     /// src/picture-related attributes updated, picture source list changed)
     /// since the host last drained this queue. Entries are full `NodeId`s, so
@@ -1106,6 +1182,9 @@ impl Document {
             cdata_nodes: Default::default(),
             pi_targets: HashMap::new(),
             script_positions: HashMap::new(),
+            parsed_body_opened: false,
+            parsed_html_opened: false,
+            suspend_textarea_sync: false,
             pending_images: Vec::new(),
             pending_images_seen: HashSet::new(),
             pending_images_overflow: false,
@@ -1152,8 +1231,212 @@ impl Document {
                 url: url.into(),
                 is_html,
                 wrapper_kind,
+                fixed_no_quirks: false,
+                compat_override: None,
+                write_stream_open: false,
             },
         );
+    }
+
+    /// Marks or unmarks an `about:srcdoc` document root. Its mode is fixed to
+    /// no-quirks regardless of its DOM or `document.open()` state.
+    pub fn set_fixed_no_quirks(&mut self, doc_id: NodeId, fixed: bool) {
+        if let Some(meta) = self.doc_meta.get_mut(&doc_id) {
+            meta.fixed_no_quirks = fixed;
+        } else if fixed {
+            self.doc_meta.insert(
+                doc_id,
+                DocNodeMeta {
+                    content_type: "text/html".into(),
+                    url: "about:blank".into(),
+                    is_html: true,
+                    wrapper_kind: DocWrapperKind::HtmlDocument,
+                    fixed_no_quirks: true,
+                    compat_override: None,
+                    write_stream_open: false,
+                },
+            );
+        }
+    }
+
+    /// Returns true when the document root is an `about:srcdoc` document whose
+    /// compatibility mode is fixed to no-quirks.
+    pub fn is_fixed_no_quirks(&self, doc_id: NodeId) -> bool {
+        self.doc_meta
+            .get(&doc_id)
+            .is_some_and(|meta| meta.fixed_no_quirks)
+    }
+
+    /// Opens or closes the implicit `document.write()` stream of a document
+    /// root. Only a root that already carries document metadata is updated.
+    pub fn set_write_stream_open(&mut self, doc_id: NodeId, open: bool) {
+        if let Some(meta) = self.doc_meta.get_mut(&doc_id) {
+            meta.write_stream_open = open;
+        }
+    }
+
+    /// Returns true while a `document.write()` stream opened without
+    /// `document.open()` has not been closed yet.
+    pub fn is_write_stream_open(&self, doc_id: NodeId) -> bool {
+        self.doc_meta
+            .get(&doc_id)
+            .is_some_and(|meta| meta.write_stream_open)
+    }
+
+    /// Sets or clears an explicit compatibility-mode override for a document
+    /// root (`document.open()` no-quirks state and mirrored source modes).
+    pub fn set_compat_override(&mut self, doc_id: NodeId, mode: Option<CompatMode>) {
+        if let Some(meta) = self.doc_meta.get_mut(&doc_id) {
+            meta.compat_override = mode;
+        } else if mode.is_some() {
+            self.doc_meta.insert(
+                doc_id,
+                DocNodeMeta {
+                    content_type: "text/html".into(),
+                    url: "about:blank".into(),
+                    is_html: true,
+                    wrapper_kind: DocWrapperKind::HtmlDocument,
+                    fixed_no_quirks: false,
+                    compat_override: mode,
+                    write_stream_open: false,
+                },
+            );
+        }
+    }
+
+    /// Returns the explicit compatibility-mode override for a document root.
+    pub fn compat_override(&self, doc_id: NodeId) -> Option<CompatMode> {
+        self.doc_meta.get(&doc_id).and_then(|meta| meta.compat_override)
+    }
+
+    /// Computes HTML compatibility mode for a document root according to the
+    /// `about:srcdoc` fixed mode, explicit mode override and WHATWG DOCTYPE
+    /// quirks rules. Never inherits from an embedding document.
+    pub fn compat_mode(&self, doc_root: NodeId, content_type: &str) -> CompatMode {
+        if content_type.to_ascii_lowercase().contains("xml") {
+            return CompatMode::Standards;
+        }
+        if self.is_fixed_no_quirks(doc_root) {
+            return CompatMode::Standards;
+        }
+        if let Some(mode) = self.compat_override(doc_root) {
+            return mode;
+        }
+        let children = self.children(doc_root);
+        // Standalone SVG documents render in standards mode even without a DOCTYPE.
+        if children.iter().any(|&c| {
+            self.as_element(c)
+                .is_some_and(|el| el.namespace == Namespace::Svg)
+        }) {
+            return CompatMode::Standards;
+        }
+        let Some(doctype) = children.iter().find_map(|&c| {
+            if let NodeKind::Doctype(dt) = &self.nodes[c.0].kind {
+                Some(dt)
+            } else {
+                None
+            }
+        }) else {
+            return CompatMode::Quirks;
+        };
+        if doctype.force_quirks || !doctype.name.eq_ignore_ascii_case("html") {
+            return CompatMode::Quirks;
+        }
+        let public = doctype.public_id.to_ascii_lowercase();
+        let system = doctype.system_id.to_ascii_lowercase();
+        if public == "-//w3o//dtd w3 html strict 3.0//en//"
+            || public == "-/w3c/dtd html 4.0 transitional/en"
+            || public == "html"
+        {
+            return CompatMode::Quirks;
+        }
+        const QUIRKS_PUBLIC_PREFIXES: &[&str] = &[
+            "+//silmaril//dtd html pro v0r11 19970101//",
+            "-//as//dtd html 3.0 aswedit + extensions//",
+            "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+            "-//ietf//dtd html 2.0 level 1//",
+            "-//ietf//dtd html 2.0 level 2//",
+            "-//ietf//dtd html 2.0 strict level 1//",
+            "-//ietf//dtd html 2.0 strict level 2//",
+            "-//ietf//dtd html 2.0 strict//",
+            "-//ietf//dtd html 2.0//",
+            "-//ietf//dtd html 2.1e//",
+            "-//ietf//dtd html 3.0//",
+            "-//ietf//dtd html 3.2 final//",
+            "-//ietf//dtd html 3.2//",
+            "-//ietf//dtd html 3//",
+            "-//ietf//dtd html level 0//",
+            "-//ietf//dtd html level 1//",
+            "-//ietf//dtd html level 2//",
+            "-//ietf//dtd html level 3//",
+            "-//ietf//dtd html strict level 0//",
+            "-//ietf//dtd html strict level 1//",
+            "-//ietf//dtd html strict level 2//",
+            "-//ietf//dtd html strict level 3//",
+            "-//ietf//dtd html strict//",
+            "-//ietf//dtd html//",
+            "-//metrius//dtd metrius presentational//",
+            "-//microsoft//dtd internet explorer 2.0 html strict//",
+            "-//microsoft//dtd internet explorer 2.0 html//",
+            "-//microsoft//dtd internet explorer 2.0 tables//",
+            "-//microsoft//dtd internet explorer 3.0 html strict//",
+            "-//microsoft//dtd internet explorer 3.0 html//",
+            "-//microsoft//dtd internet explorer 3.0 tables//",
+            "-//netscape comm. corp.//dtd html//",
+            "-//netscape comm. corp.//dtd strict html//",
+            "-//o'reilly and associates//dtd html 2.0//",
+            "-//o'reilly and associates//dtd html extended 1.0//",
+            "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+            "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+            "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+            "-//spyglass//dtd html 2.0 extended//",
+            "-//sq//dtd html 2.0 hotmetal + extensions//",
+            "-//sun microsystems corp.//dtd hotjava html//",
+            "-//sun microsystems corp.//dtd hotjava strict html//",
+            "-//w3c//dtd html 3 1995-03-24//",
+            "-//w3c//dtd html 3.2 draft//",
+            "-//w3c//dtd html 3.2 final//",
+            "-//w3c//dtd html 3.2//",
+            "-//w3c//dtd html 3.2s draft//",
+            "-//w3c//dtd html 4.0 frameset//",
+            "-//w3c//dtd html 4.0 transitional//",
+            "-//w3c//dtd html experimental 19960712//",
+            "-//w3c//dtd html experimental 970421//",
+            "-//w3c//dtd w3 html//",
+            "-//w3o//dtd w3 html 3.0//",
+            "-//webtechs//dtd mozilla html 2.0//",
+            "-//webtechs//dtd mozilla html//",
+        ];
+        if QUIRKS_PUBLIC_PREFIXES
+            .iter()
+            .any(|prefix| public.starts_with(*prefix))
+        {
+            return CompatMode::Quirks;
+        }
+        let system_empty = system.is_empty();
+        if system_empty
+            && (public.starts_with("-//w3c//dtd html 4.01 frameset//")
+                || public.starts_with("-//w3c//dtd html 4.01 transitional//"))
+        {
+            return CompatMode::Quirks;
+        }
+        if !system_empty
+            && system == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
+        {
+            return CompatMode::Quirks;
+        }
+        if public.starts_with("-//w3c//dtd xhtml 1.0 frameset//")
+            || public.starts_with("-//w3c//dtd xhtml 1.0 transitional//")
+        {
+            return CompatMode::LimitedQuirks;
+        }
+        if !system_empty
+            && (public.starts_with("-//w3c//dtd html 4.01 frameset//")
+                || public.starts_with("-//w3c//dtd html 4.01 transitional//"))
+        {
+            return CompatMode::LimitedQuirks;
+        }
+        CompatMode::Standards
     }
 
     #[inline]
@@ -1854,7 +2137,9 @@ impl Document {
         qualified_name: &str,
         attrs: Vec<(String, String)>,
     ) -> NodeId {
-        let ns = if ns_uri.is_some_and(|u| u.contains("svg")) {
+        let ns = if ns_uri.is_some_and(|u| u == MATHML_NAMESPACE_URI) {
+            Namespace::MathMl
+        } else if ns_uri.is_some_and(|u| u.contains("svg")) {
             Namespace::Svg
         } else {
             Namespace::Html
@@ -1869,7 +2154,9 @@ impl Document {
         local_name: &str,
         attrs: Vec<(String, String)>,
     ) -> NodeId {
-        let ns = if ns_uri.is_some_and(|u| u.contains("svg")) {
+        let ns = if ns_uri.is_some_and(|u| u == MATHML_NAMESPACE_URI) {
+            Namespace::MathMl
+        } else if ns_uri.is_some_and(|u| u.contains("svg")) {
             Namespace::Svg
         } else {
             Namespace::Html
@@ -1974,6 +2261,7 @@ impl Document {
             self.note_picture_images_after(parent_id, next);
         }
         self.mark_tree_dirty_for(parent_id);
+        self.sync_textarea_value(parent_id);
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
@@ -2025,6 +2313,7 @@ impl Document {
             self.mark_img_subtree(parent);
         }
         self.note_attached_images(child);
+        self.sync_textarea_value(parent);
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
@@ -2096,6 +2385,7 @@ impl Document {
         {
             self.note_picture_images_after(parent, ref_id);
         }
+        self.sync_textarea_value(parent);
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
@@ -2250,9 +2540,15 @@ impl Document {
         self.child_ids(html).find(|&id| self.as_element(id).is_some_and(|e| e.tag_name == "head"))
     }
 
+    /// The body element: the first `body` in the document, or else its
+    /// `frameset` (the two `document.body` returns).
     pub fn body(&self) -> Option<NodeId> {
         let html = self.document_element()?;
-        self.child_ids(html).find(|&id| self.as_element(id).is_some_and(|e| e.tag_name == "body"))
+        let is = |tag: &str| {
+            self.child_ids(html)
+                .find(|&id| self.as_element(id).is_some_and(|e| e.namespace == Namespace::Html && e.tag_name == tag))
+        };
+        is("body").or_else(|| is("frameset"))
     }
 
     fn title_node(&self, root: NodeId, doc_element: NodeId) -> Option<NodeId> {
@@ -3063,6 +3359,58 @@ impl Document {
         out
     }
 
+    /// The raw value of a `textarea`: the data of its text node children
+    /// (Chrome 159, `textarea_value_159.py`). The value is read through
+    /// `input_value`, so every change of a textarea's children or of their
+    /// data refreshes it while the API value is not dirty.
+    pub fn sync_textarea_value(&mut self, textarea: NodeId) {
+        if self.suspend_textarea_sync {
+            return;
+        }
+        let Some(el) = self.as_element(textarea) else { return };
+        if el.tag_name != "textarea" || el.namespace != Namespace::Html || el.dirty_value {
+            return;
+        }
+        let raw = self.textarea_raw_value(textarea);
+        let Some(el) = self.as_element_mut(textarea) else {
+            return;
+        };
+        if el.dirty_value || el.input_value == raw {
+            return;
+        }
+        // Selection offsets are stored as byte offsets; DOM selection positions
+        // are UTF-16 code units. Keep the positions (clamped to the new value)
+        // when the text changes, like Chrome 159.
+        let previous = el.selection.map(|(anchor, caret)| {
+            let to_utf16 = |byte: usize| {
+                let byte = el.input_value.floor_char_boundary(byte.min(el.input_value.len()));
+                el.input_value[..byte].encode_utf16().count()
+            };
+            (to_utf16(anchor), to_utf16(caret))
+        });
+        el.input_value = raw;
+        if let Some((anchor, caret)) = previous {
+            let len = el.input_value.encode_utf16().count();
+            let anchor = el.utf16_to_byte(anchor.min(len));
+            let caret = el.utf16_to_byte(caret.min(len));
+            el.selection = Some((anchor, caret));
+        }
+    }
+
+    /// The data of a `textarea`'s text node children: its raw value and its
+    /// `defaultValue` (element and comment children do not count).
+    pub fn textarea_raw_value(&self, textarea: NodeId) -> String {
+        let mut raw = String::new();
+        let mut cur = self.nodes[textarea.0].first_child;
+        while let Some(id) = cur {
+            if let Some(NodeKind::Text(data)) = self.nodes.get(id.0).map(|n| &n.kind) {
+                raw.push_str(data);
+            }
+            cur = self.nodes[id.0].next_sibling;
+        }
+        raw
+    }
+
     pub fn set_text_content(&mut self, node: NodeId, text: &str) {
         if matches!(self.nodes[node.0].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
             self.set_character_data(node, text.to_owned());
@@ -3075,12 +3423,14 @@ impl Document {
             self.append_child(node, tid);
         }
         self.end_children(node);
-        if let Some(el) = self.as_element_mut(node) {
-            if el.tag_name == "textarea" && !el.dirty_value {
-                el.input_value = text.to_owned();
-                el.selection = None;
-                el.selection_backward = false;
-            }
+        self.sync_textarea_value(node);
+        if let Some(el) = self.as_element_mut(node)
+            && el.namespace == Namespace::Html
+            && el.tag_name == "textarea"
+            && !el.dirty_value
+        {
+            el.selection = None;
+            el.selection_backward = false;
         }
         self.mark_tree_mutated(node);
     }
@@ -3091,41 +3441,90 @@ impl Document {
 
     pub fn get_html(&self,node:NodeId,serializable:bool,roots:&[NodeId])->String{
         let node=self.content_target(node);
-        if self.as_element(node).is_some_and(|e| crate::tokenizer::raw_text_element(&e.tag_name)) {
+        let xml = self.serialize_as_xml(node);
+        if !xml && self.as_element(node).is_some_and(|e| {
+            e.namespace == Namespace::Html && crate::tokenizer::raw_text_element(&e.tag_name)
+        }) {
             return self.text_content(node);
         }
         let mut out = String::new();
-        self.serialize_children(node,&mut out,0,serializable,roots);
+        if xml {
+            let mut scope = XmlNsScope::default();
+            self.serialize_xml_children(node, &mut out, 0, &mut scope);
+        } else {
+            self.serialize_children(node,&mut out,0,serializable,roots,false);
+        }
         out
     }
 
     pub fn outer_html(&self, node: NodeId) -> String {
+        if self.serialize_as_xml(node) {
+            return self.xml_outer_html(node);
+        }
         let mut out = String::new();
         self.serialize_node(node, &mut out);
         out
     }
 
-    pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
-        let node=self.content_target(node);
-        if let Some(e) = self.as_element(node) {
-            if crate::tokenizer::raw_text_element(&e.tag_name) {
-                self.set_text_content(node, html);
-                return;
-            } else if matches!(e.tag_name.as_str(), "title" | "textarea") {
-                self.set_text_content(node, &crate::entities::decode_entities(html));
-                return;
+    /// XML serialization of a node, whatever its document: literal U+00A0,
+    /// quotes escaped in attributes only, no HTML void or raw-text shortcuts
+    /// (Chrome 159).
+    pub fn xml_outer_html(&self, node: NodeId) -> String {
+        let mut out = String::new();
+        let mut scope = XmlNsScope::default();
+        self.serialize_xml_node(node, &mut out, 0, &mut scope);
+        out
+    }
+
+    /// A node of an XML document (not an HTML document) is serialized with
+    /// the XML rules.
+    fn serialize_as_xml(&self, node: NodeId) -> bool {
+        let mut cur = node;
+        for _ in 0..10000 {
+            let Some(n) = self.nodes.get(cur.0) else { return false; };
+            if matches!(n.kind, NodeKind::Document) {
+                return !self.is_html_doc(cur);
+            }
+            match n.parent {
+                Some(parent) => cur = parent,
+                None => return !self.is_html_doc(n.owner_doc),
             }
         }
-        let ns = self
-            .as_element(node)
-            .map(|e| e.namespace)
-            .unwrap_or(Namespace::Html);
+        false
+    }
+
+    pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
+        // The children of a template go into its content, but the fragment
+        // context is the template itself (Chrome 159). Raw-text elements are
+        // handled by the fragment parser: their context starts the tokenizer
+        // in RCDATA/RAWTEXT/PLAINTEXT.
+        let host = node;
+        let node = self.content_target(node);
+        let scripting = self.scripting_enabled(host);
+        let context_el = self.as_element(host).cloned();
+        let context = match &context_el {
+            Some(el) => crate::parser::FragmentContext::element(el),
+            None => crate::parser::FragmentContext::new(Namespace::Html),
+        };
         self.mutations.begin_children(node);
         self.clear_children(node);
-        for child in crate::parser::fragment_roots(self, html, ns) {
+        for child in crate::parser::fragment_roots(self, html, context, scripting) {
             self.append_child(node, child);
         }
         self.end_children(node);
+        // A textarea whose value is not dirty takes its new text as the value
+        // and drops its selection, like `textContent` (Chrome 159).
+        if self.as_element(host).is_some_and(|el| {
+            el.namespace == Namespace::Html && el.tag_name == "textarea"
+        }) {
+            let text = self.text_content(host);
+            if let Some(el) = self.as_element_mut(host)
+                && !el.dirty_value
+            {
+                el.input_value = text;
+                el.selection = None;
+            }
+        }
         self.mark_tree_mutated(node);
     }
 
@@ -3250,6 +3649,8 @@ impl Document {
         other_id: NodeId,
         map: &mut HashMap<NodeId, NodeId>,
     ) -> NodeId {
+        let previous_suspend = self.suspend_textarea_sync;
+        self.suspend_textarea_sync = true;
         let root_new = self.alloc_mirror_shallow(other, other_id, map);
         let mut stack: Vec<(NodeId, NodeId, bool)> = vec![(other_id, root_new, false)];
         let mut manual_shadows: Vec<NodeId> = Vec::new();
@@ -3310,6 +3711,7 @@ impl Document {
                 }
             }
         }
+        self.suspend_textarea_sync = previous_suspend;
         root_new
     }
 
@@ -3368,7 +3770,9 @@ impl Document {
                 (NodeKind::DocumentFragment, NodeKind::DocumentFragment) => {
                     self.shadow(na).is_some() == self.shadow(nb).is_some()
                 }
-                (NodeKind::Doctype(d1), NodeKind::Doctype(d2)) => d1 == d2,
+                (NodeKind::Doctype(d1), NodeKind::Doctype(d2)) => {
+                    d1.name == d2.name && d1.public_id == d2.public_id && d1.system_id == d2.system_id
+                }
                 (NodeKind::Text(t1), NodeKind::Text(t2)) => {
                     self.is_cdata(na) == self.is_cdata(nb) && t1 == t2
                 }
@@ -3434,6 +3838,9 @@ impl Document {
                 if let Some(meta) = doc_meta {
                     self.doc_meta.insert(d, meta);
                 }
+                // Every cloned document is detached from a browsing context, so
+                // scripting is off in it (Chrome 159).
+                self.set_scripting_off(d);
                 return d;
             }
             NodeKind::DocumentFragment => self.create_fragment(),
@@ -3443,29 +3850,71 @@ impl Document {
     }
 
     fn serialize_node(&self, node: NodeId, out: &mut String) {
-        self.serialize_node_depth(node, out, 0,false,&[]);
+        self.serialize_node_depth(node, out, 0, false, &[], false);
     }
-    fn serialize_children(&self,node:NodeId,out:&mut String,depth:usize,serializable:bool,roots:&[NodeId]) {
-        if depth>512 {return}
-        if (serializable || !roots.is_empty()) && let Some(root)=self.shadow_root(node)
-            && let Some(info)=self.shadow(root) && (info.serializable && serializable || roots.contains(&root)) {
+    fn serialize_children(
+        &self,
+        node: NodeId,
+        out: &mut String,
+        depth: usize,
+        serializable: bool,
+        roots: &[NodeId],
+        xml: bool,
+    ) {
+        if depth > 512 {
+            return;
+        }
+        if xml {
+            let mut scope = XmlNsScope::default();
+            self.serialize_xml_children(node, out, depth, &mut scope);
+            return;
+        }
+        if !xml
+            && (serializable || !roots.is_empty())
+            && let Some(root) = self.shadow_root(node)
+            && let Some(info) = self.shadow(root)
+            && (info.serializable && serializable || roots.contains(&root))
+        {
             out.push_str("<template shadowrootmode=\"");
-            out.push_str(if info.closed {"closed"}else{"open"});
+            out.push_str(if info.closed { "closed" } else { "open" });
             out.push('"');
-            for (flag,name) in [(info.delegates_focus,"shadowrootdelegatesfocus"),(info.serializable,"shadowrootserializable"),(info.clonable,"shadowrootclonable")] {
-                if flag {out.push(' ');out.push_str(name);out.push_str("=\"\"");}
+            for (flag, name) in [
+                (info.delegates_focus, "shadowrootdelegatesfocus"),
+                (info.serializable, "shadowrootserializable"),
+                (info.clonable, "shadowrootclonable"),
+            ] {
+                if flag {
+                    out.push(' ');
+                    out.push_str(name);
+                    out.push_str("=\"\"");
+                }
             }
-            if info.manual {out.push_str(" shadowrootslotassignment=\"manual\"");}
+            if info.manual {
+                out.push_str(" shadowrootslotassignment=\"manual\"");
+            }
             out.push('>');
-            self.serialize_children(root,out,depth+1,serializable,roots);
+            self.serialize_children(root, out, depth + 1, serializable, roots, xml);
             out.push_str("</template>");
         }
         for child in self.children(self.content_target(node)) {
-            self.serialize_node_depth(child,out,depth+1,serializable,roots)
+            self.serialize_node_depth(child, out, depth + 1, serializable, roots, xml)
         }
     }
-    fn serialize_node_depth(&self, node: NodeId, out: &mut String, depth: usize,serializable:bool,roots:&[NodeId]) {
+    fn serialize_node_depth(
+        &self,
+        node: NodeId,
+        out: &mut String,
+        depth: usize,
+        serializable: bool,
+        roots: &[NodeId],
+        xml: bool,
+    ) {
         if depth > 512 {
+            return;
+        }
+        if xml {
+            let mut scope = XmlNsScope::default();
+            self.serialize_xml_node(node, out, depth, &mut scope);
             return;
         }
         let Some(n) = self.nodes.get(node.0) else {
@@ -3473,7 +3922,7 @@ impl Document {
         };
         match &n.kind {
             NodeKind::Document | NodeKind::DocumentFragment => {
-                self.serialize_children(node,out,depth,serializable,roots);
+                self.serialize_children(node, out, depth, serializable, roots, xml);
             }
             NodeKind::Doctype(dt) => {
                 out.push_str("<!DOCTYPE ");
@@ -3484,10 +3933,129 @@ impl Document {
                 if let Some(target) = self.pi_target(node) {
                     out.push_str("<?");
                     out.push_str(target);
-                    if !c.is_empty() {
-                        out.push(' ');
-                        out.push_str(c);
+                    // Chrome 159 serializes even an empty instruction with a
+                    // space before the data (`<?a ?>`).
+                    out.push(' ');
+                    out.push_str(c);
+                    out.push_str("?>");
+                } else {
+                    out.push_str("<!--");
+                    out.push_str(c);
+                    out.push_str("-->");
+                }
+            }
+            NodeKind::Text(t) => {
+                if self.is_cdata(node) {
+                    out.push_str("<![CDATA[");
+                    out.push_str(t);
+                    out.push_str("]]>");
+                } else if !xml && self.literal_text_parent(node) {
+                    out.push_str(t);
+                } else if xml {
+                    escape_text_xml(t, out);
+                } else {
+                    escape_text(t, out);
+                }
+            }
+            NodeKind::Element(el) => {
+                // The lookup key is lowercase, but SVG names such as
+                // `foreignObject` retain their canonical spelling in HTML.
+                let name = if el.namespace == Namespace::Svg {
+                    el.local_name()
+                } else {
+                    &el.tag_name
+                };
+                out.push('<');
+                out.push_str(name);
+                for (k, v) in &el.attributes {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    if xml {
+                        escape_attribute_xml(v, out);
+                    } else {
+                        escape_attribute(v, out);
                     }
+                    out.push('"');
+                }
+                if !xml
+                    && el.namespace == Namespace::Html
+                    && is_void_element(&el.tag_name)
+                {
+                    out.push('>');
+                    return;
+                }
+                if xml {
+                    let has_children = n.first_child.is_some();
+                    if el.namespace_uri.as_deref() == Some(HTML_NAMESPACE_URI) {
+                        if !has_children && is_void_element(&el.tag_name) {
+                            out.push_str(" />");
+                            return;
+                        }
+                    } else if !has_children {
+                        out.push_str("/>");
+                        return;
+                    }
+                }
+                out.push('>');
+                if !xml
+                    && el.namespace == Namespace::Html
+                    && crate::tokenizer::raw_text_element(&el.tag_name)
+                {
+                    out.push_str(&self.text_content(node));
+                } else {
+                    self.serialize_children(node, out, depth, serializable, roots, xml);
+                }
+                out.push_str("</");
+                out.push_str(name);
+                out.push('>');
+            }
+        }
+    }
+
+    fn serialize_xml_children(
+        &self,
+        node: NodeId,
+        out: &mut String,
+        depth: usize,
+        scope: &mut XmlNsScope,
+    ) {
+        if depth > 512 {
+            return;
+        }
+        for child in self.children(self.content_target(node)) {
+            self.serialize_xml_node(child, out, depth + 1, scope);
+        }
+    }
+
+    fn serialize_xml_node(
+        &self,
+        node: NodeId,
+        out: &mut String,
+        depth: usize,
+        scope: &mut XmlNsScope,
+    ) {
+        if depth > 512 {
+            return;
+        }
+        let Some(n) = self.nodes.get(node.0) else {
+            return;
+        };
+        match &n.kind {
+            NodeKind::Document | NodeKind::DocumentFragment => {
+                self.serialize_xml_children(node, out, depth, scope);
+            }
+            NodeKind::Doctype(dt) => {
+                out.push_str("<!DOCTYPE ");
+                out.push_str(&dt.name);
+                out.push('>');
+            }
+            NodeKind::Comment(c) => {
+                if let Some(target) = self.pi_target(node) {
+                    out.push_str("<?");
+                    out.push_str(target);
+                    out.push(' ');
+                    out.push_str(c);
                     out.push_str("?>");
                 } else {
                     out.push_str("<!--");
@@ -3501,61 +4069,247 @@ impl Document {
                     out.push_str(t);
                     out.push_str("]]>");
                 } else {
-                    for ch in t.chars() {
-                        match ch {
-                            '&' => out.push_str("&amp;"),
-                            '<' => out.push_str("&lt;"),
-                            '>' => out.push_str("&gt;"),
-                            _ => out.push(ch),
-                        }
-                    }
+                    escape_text_xml(t, out);
                 }
             }
             NodeKind::Element(el) => {
+                let mut child_scope = scope.clone();
+                let ns_uri = el.namespace_uri.as_deref().filter(|uri| !uri.is_empty());
+                let mut explicit_default: Option<Option<String>> = None;
+                let mut explicit_prefixes: Vec<String> = Vec::new();
+                let mut literal_prefixes: Vec<String> = Vec::new();
+                for (index, (k, v)) in el.attributes.iter().enumerate() {
+                    let is_xmlns_attr = el
+                        .attr_ns
+                        .get(index)
+                        .and_then(|ns| ns.as_deref())
+                        == Some(XMLNS_NAMESPACE_URI);
+                    if k == "xmlns" {
+                        if is_xmlns_attr || ns_uri == Some(v.as_str()) {
+                            // An XMLNS declaration or a null-namespace attribute
+                            // equal to the element's namespace already declares
+                            // the default: do not emit a duplicate (Chrome 159).
+                            explicit_default = Some(if v.is_empty() { None } else { Some(v.clone()) });
+                        } else {
+                            literal_prefixes.push(String::from("xmlns"));
+                        }
+                    } else if let Some(prefix) = k.strip_prefix("xmlns:") {
+                        if is_xmlns_attr {
+                            explicit_prefixes.push(prefix.to_owned());
+                            child_scope.bind(prefix, v);
+                        } else {
+                            literal_prefixes.push(prefix.to_owned());
+                        }
+                    }
+                }
+                let (own_prefix, local_name) = if el.has_prefix {
+                    el.qualified_name
+                        .split_once(':')
+                        .map(|(prefix, local)| (Some(prefix), local))
+                        .unwrap_or((None, el.local_name()))
+                } else {
+                    (None, el.local_name())
+                };
+                let effective_default = if explicit_default.is_some() {
+                    explicit_default.clone().unwrap_or(None)
+                } else {
+                    child_scope.default.clone()
+                };
+                let mut declarations: Vec<String> = Vec::new();
+                let name = match ns_uri {
+                    None => {
+                        if explicit_default.is_none() && child_scope.default.is_some() {
+                            declarations.push(String::from("xmlns=\"\""));
+                            child_scope.default = None;
+                        }
+                        local_name.to_owned()
+                    }
+                    Some(uri) => {
+                        if effective_default.as_deref() == Some(uri) {
+                            local_name.to_owned()
+                        } else if let Some(prefix) =
+                            child_scope.prefix_for(uri).map(str::to_owned)
+                        {
+                            format!("{prefix}:{local_name}")
+                        } else if let Some(prefix) = own_prefix {
+                            let emitted = if literal_prefixes.iter().any(|seen| seen == prefix) {
+                                let mut candidate = String::new();
+                                for number in 1usize.. {
+                                    let name = format!("ns{number}");
+                                    if !literal_prefixes.iter().any(|seen| seen == &name)
+                                        && child_scope
+                                            .prefixes
+                                            .iter()
+                                            .all(|(bound, _)| bound != &name)
+                                    {
+                                        candidate = name;
+                                        break;
+                                    }
+                                }
+                                candidate
+                            } else {
+                                prefix.to_owned()
+                            };
+                            if !explicit_prefixes.iter().any(|seen| seen == &emitted) {
+                                declarations.push(format!(
+                                    "xmlns:{emitted}=\"{}\"",
+                                    xml_escape_attribute(uri)
+                                ));
+                            }
+                            child_scope.bind(&emitted, uri);
+                            format!("{emitted}:{local_name}")
+                        } else {
+                            if explicit_default.is_none() {
+                                declarations.push(format!(
+                                    "xmlns=\"{}\"",
+                                    xml_escape_attribute(uri)
+                                ));
+                            }
+                            child_scope.default = Some(uri.to_owned());
+                            local_name.to_owned()
+                        }
+                    }
+                };
+                if let Some(default) = explicit_default {
+                    child_scope.default = default;
+                }
                 out.push('<');
-                out.push_str(&el.tag_name);
+                out.push_str(&name);
+                for declaration in &declarations {
+                    out.push(' ');
+                    out.push_str(declaration);
+                }
                 for (k, v) in &el.attributes {
                     out.push(' ');
                     out.push_str(k);
                     out.push_str("=\"");
-                    for ch in v.chars() {
-                        match ch {
-                            '&' => out.push_str("&amp;"),
-                            '"' => out.push_str("&quot;"),
-                            _ => out.push(ch),
-                        }
-                    }
+                    escape_attribute_xml(v, out);
                     out.push('"');
                 }
-                if el.namespace == Namespace::Html && is_void_element(&el.tag_name) {
-                    out.push('>');
+                let has_children = self
+                    .nodes
+                    .get(self.content_target(node).0)
+                    .is_some_and(|target| target.first_child.is_some());
+                if el.namespace_uri.as_deref() == Some(HTML_NAMESPACE_URI) {
+                    if !has_children && is_void_element(&el.tag_name) {
+                        out.push_str(" />");
+                        return;
+                    }
+                } else if !has_children {
+                    out.push_str("/>");
                     return;
                 }
                 out.push('>');
-                if crate::tokenizer::raw_text_element(&el.tag_name) {
-                    out.push_str(&self.text_content(node));
-                } else {
-                    self.serialize_children(node,out,depth,serializable,roots);
-                }
+                self.serialize_xml_children(node, out, depth, &mut child_scope);
                 out.push_str("</");
-                out.push_str(&el.tag_name);
+                out.push_str(&name);
                 out.push('>');
             }
         }
     }
 }
 
+#[derive(Default, Clone)]
+struct XmlNsScope {
+    default: Option<String>,
+    prefixes: Vec<(String, String)>,
+}
+
+impl XmlNsScope {
+    fn prefix_for(&self, uri: &str) -> Option<&str> {
+        self.prefixes
+            .iter()
+            .rev()
+            .find(|(_, bound)| bound == uri)
+            .map(|(prefix, _)| prefix.as_str())
+    }
+
+    fn bind(&mut self, prefix: &str, uri: &str) {
+        self.prefixes.retain(|(bound, _)| bound != prefix);
+        self.prefixes.push((prefix.to_owned(), uri.to_owned()));
+    }
+}
+
+/// Text of an HTML serialization: `&`, `<`, `>` and the no-break space,
+/// which Chrome 159 writes as `&nbsp;`.
+fn escape_text(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// An attribute value escapes the quote as well; `<` and `>` too (Chrome 159).
+fn escape_attribute(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// XML serialization keeps U+00A0 literal and escapes `"` only in attribute
+/// values (Chrome 159).
+fn escape_text_xml(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn escape_attribute_xml(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Escapes an XML attribute value (used for namespace declarations too).
+pub fn xml_escape_attribute(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    escape_attribute_xml(text, &mut out);
+    out
+}
+
+/// HTML void elements, the obsolete `basefont`, `bgsound`, `frame` and
+/// `keygen` included: they never hold content.
 pub fn is_void_element(tag: &str) -> bool {
     matches!(
         tag,
         "area"
             | "base"
+            | "basefont"
+            | "bgsound"
             | "br"
             | "col"
             | "embed"
+            | "frame"
             | "hr"
             | "img"
             | "input"
+            | "keygen"
             | "link"
             | "meta"
             | "param"

@@ -219,11 +219,12 @@ enum Adjacent {
 // Use the same pre-insertion algorithm as insertBefore: preserve object
 // identity, adoption, live ranges, CE reactions and mutation records.
 fn markup_fragment(rt: &mut JsRuntime, parent: NodeId, html: &str) -> NodeId {
-    let ns = rt
-        .doc
-        .as_element(parent)
-        .map_or(ferrum_html::Namespace::Html, |el| el.namespace);
-    let parsed = ferrum_html::parse_fragment(html, ns);
+    let context_el = rt.doc.as_element(parent).cloned();
+    let context = match &context_el {
+        Some(el) => ferrum_html::FragmentContext::element(el),
+        None => ferrum_html::FragmentContext::new(ferrum_html::Namespace::Html),
+    };
+    let parsed = ferrum_html::parse_fragment_with_scripting(html, context, rt.doc.scripting_enabled(parent));
     // Scripts parsed as markup stay inert, including after moving.
     let fragment = rt.doc.create_fragment();
     for id in parsed.children(parsed.root()) {
