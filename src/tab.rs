@@ -15021,13 +15021,19 @@ mod scroll_blit_tests {
             None,
             &mut storage,
         );
+        tab.stop_loading();
         tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
         tab.tick(&mut storage);
         assert!(!tab.has_progress_animation());
+        assert!(!tab.needs_repaint);
         assert!(!tab.has_fast_active_work());
         tab.scroll_by(0.0, 700.0);
+        tab.needs_repaint = false;
         tab.tick(&mut storage);
         assert!(tab.has_progress_animation());
+        assert!(tab.needs_repaint);
+        assert!(tab.has_fast_active_work());
 
         // Hidden fallback bar disables animation even inside the viewport.
         let url2 = Url::parse("https://example.test/progress-hidden-bar").unwrap();
@@ -15045,9 +15051,12 @@ mod scroll_blit_tests {
             None,
             &mut storage,
         );
+        tab2.stop_loading();
         tab2.paint(&mut painter, &mut fonts, vp, false);
+        tab2.needs_repaint = false;
         tab2.tick(&mut storage);
         assert!(!tab2.has_progress_animation());
+        assert!(!tab2.needs_repaint);
         assert!(!tab2.has_fast_active_work());
 
         // Fixed background on a control pseudo-element must disable retained scroll-blit.
