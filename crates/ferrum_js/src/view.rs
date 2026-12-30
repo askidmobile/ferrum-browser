@@ -607,8 +607,28 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
         // after a resize. Clamp against the same snapshot as scrollHeight.
         rt.flush_element_layout(id);
         let (limit_x, max_y) = rt.view.scroll_limits(id);
-        let moved_x = update_offset(&mut rt.view.offsets_x, id, x.clamp(limit_x.min(0.), limit_x.max(0.)));
-        let moved_y = update_offset(&mut rt.view.offsets, id, y.max(0.).min(max_y));
+        let mut tx = x.clamp(limit_x.min(0.), limit_x.max(0.));
+        let mut ty = y.max(0.).min(max_y);
+        let snap_enabled = rt
+            .view
+            .styles
+            .get(&id)
+            .is_some_and(|st| st.scroll_snap_type.axis != ferrum_css::ScrollSnapAxis::None);
+        if snap_enabled
+            && let Some(layout) = rt.view.layout.clone()
+        {
+            let cur_x = rt.view.offsets_x.get(&id).copied().unwrap_or(0.);
+            let cur_y = rt.view.offsets.get(&id).copied().unwrap_or(0.);
+            tx = layout
+                .snap_scroll_offset(Some(id), 0, tx, cur_x, (tx - cur_x).signum(), false)
+                .clamp(limit_x.min(0.), limit_x.max(0.));
+            ty = layout
+                .snap_scroll_offset(Some(id), 1, ty, cur_y, (ty - cur_y).signum(), false)
+                .max(0.)
+                .min(max_y);
+        }
+        let moved_x = update_offset(&mut rt.view.offsets_x, id, tx);
+        let moved_y = update_offset(&mut rt.view.offsets, id, ty);
         if moved_x || moved_y {
             rt.view.pending_elements.insert(id);
         }
@@ -628,6 +648,20 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
         if content.1 > 0. {
             x = x.min((content.0 - vp.0).max(0.));
             y = y.min((content.1 - vp.1).max(0.));
+        }
+        if target_realm == 0
+            && let Some(layout) = rt.view.layout.clone()
+            && layout.root().style.scroll_snap_type.axis != ferrum_css::ScrollSnapAxis::None
+        {
+            let cur = position(rt, None);
+            let snap_x = layout.snap_scroll_offset(None, 0, x, cur.0, (x - cur.0).signum(), false);
+            let snap_y = layout.snap_scroll_offset(None, 1, y, cur.1, (y - cur.1).signum(), false);
+            x = snap_x.max(0.);
+            y = snap_y.max(0.);
+            if content.1 > 0. {
+                x = x.min((content.0 - vp.0).max(0.));
+                y = y.min((content.1 - vp.1).max(0.));
+            }
         }
         rt.realms
             .set_scroll_pos_for(target_realm, (x, y), &mut rt.scroll_pos);

@@ -10,6 +10,7 @@ pub use leading::{resolve_line_heights, resolve_line_heights_cached};
 pub use media::MediaAction;
 mod responsive;
 mod replaced;
+mod scroll_snap;
 pub use responsive::select_image_source;
 mod stacking;
 pub use stacking::ClientBox;

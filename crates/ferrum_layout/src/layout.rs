@@ -1270,6 +1270,41 @@ fn is_paint_only_change_inner(
         "text_wrap_balance",
         old.text_wrap_balance == new.text_wrap_balance
     );
+    check!("word_break", old.word_break == new.word_break);
+    check!("overflow_wrap", old.overflow_wrap == new.overflow_wrap);
+    check!("hyphens", old.hyphens == new.hyphens);
+    check!("line_break", old.line_break == new.line_break);
+    check!("writing_mode", old.writing_mode == new.writing_mode);
+    check!("text_orientation", old.text_orientation == new.text_orientation);
+    check!("scroll_snap_type", old.scroll_snap_type == new.scroll_snap_type);
+    check!(
+        "scroll_snap_align",
+        old.scroll_snap_align_block == new.scroll_snap_align_block
+            && old.scroll_snap_align_inline == new.scroll_snap_align_inline
+    );
+    check!(
+        "scroll_snap_stop",
+        old.scroll_snap_stop_always == new.scroll_snap_stop_always
+    );
+    check!(
+        "scroll_padding",
+        old.scroll_padding_top == new.scroll_padding_top
+            && old.scroll_padding_right == new.scroll_padding_right
+            && old.scroll_padding_bottom == new.scroll_padding_bottom
+            && old.scroll_padding_left == new.scroll_padding_left
+    );
+    check!(
+        "scroll_margin",
+        old.scroll_margin_top == new.scroll_margin_top
+            && old.scroll_margin_right == new.scroll_margin_right
+            && old.scroll_margin_bottom == new.scroll_margin_bottom
+            && old.scroll_margin_left == new.scroll_margin_left
+    );
+    check!(
+        "overscroll_behavior",
+        old.overscroll_behavior_x == new.overscroll_behavior_x
+            && old.overscroll_behavior_y == new.overscroll_behavior_y
+    );
     check!("container_type", old.container_type == new.container_type);
     check!("container_name", old.container_name == new.container_name);
     check!("flex_direction", old.flex_direction == new.flex_direction);
@@ -5271,6 +5306,8 @@ fn layout_positioned(
                     inline_bg: None,
                     space_before: false,
                     has_typographic_pseudo: false,
+                    vertical: false,
+                    vertical_rotated: false,
                 });
                 ln.children.push(pnode);
             }
@@ -5414,6 +5451,8 @@ fn place_oof_pseudo_blocks(
                     inline_bg: None,
                     space_before: false,
                     has_typographic_pseudo: false,
+                    vertical: false,
+                    vertical_rotated: false,
                 });
             }
             if style.display.is_list_item() {
@@ -6226,6 +6265,9 @@ fn layout_block_and_inline_children(
     cb_height_definite: bool,
     incoming_typo: Option<TypoPropagation>,
 ) -> f32 {
+    if ln.style.writing_mode.is_vertical() {
+        return vertical::layout_vertical_block_children(ctx, ln, pos_cb, cb_height_definite);
+    }
     let Some(dom_id) = ln.dom_node else {
         return 0.0;
     };
@@ -8106,6 +8148,79 @@ pub(super) fn split_breakable_units(word: &str) -> Vec<&str> {
     units
 }
 
+/// Splits a token using the element's `word-break`, `overflow-wrap`,
+/// `hyphens` and `line-break` computed values. `for_min_content` omits the
+/// line-breaking-only `overflow-wrap: break-word` / `word-break: break-word`
+/// allowance so min-content sizing stays unchanged by those values.
+fn split_breakable_units_styled(
+    word: &str,
+    style: &ComputedStyle,
+    for_min_content: bool,
+) -> Vec<&str> {
+    let break_anywhere = style.line_break == LineBreak::Anywhere
+        || style.word_break == WordBreak::BreakAll
+        || if for_min_content {
+            style.overflow_wrap == OverflowWrap::Anywhere
+        } else {
+            matches!(style.overflow_wrap, OverflowWrap::Anywhere | OverflowWrap::BreakWord)
+                || style.word_break == WordBreak::BreakWord
+        };
+    let hyphen_enabled = style.hyphens != Hyphens::None;
+    if !break_anywhere
+        && !word.chars().any(|c| {
+            matches!(c, '-' | '\u{2010}')
+                || (hyphen_enabled && c == '\u{00AD}')
+                || is_cjk_breakable(c)
+                || is_thai_char(c)
+        })
+    {
+        return vec![word];
+    }
+    let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(word).collect();
+    if bounds.len() <= 2 {
+        return vec![word];
+    }
+    let keep_all = style.word_break == WordBreak::KeepAll;
+    let loose = style.line_break == LineBreak::Loose;
+    let mut units = Vec::with_capacity(bounds.len());
+    let mut start = 0usize;
+    for idx in 1..bounds.len() - 1 {
+        let prev = &word[bounds[idx - 1]..bounds[idx]];
+        let next = &word[bounds[idx]..bounds[idx + 1]];
+        if prev.chars().any(is_nonbreaking_glue) || next.chars().any(is_nonbreaking_glue) {
+            continue;
+        }
+        let p = prev.chars().next_back().unwrap_or(' ');
+        let n = next.chars().next().unwrap_or(' ');
+        let break_here = if break_anywhere {
+            true
+        } else if matches!(p, '-' | '\u{2010}') || (hyphen_enabled && p == '\u{00AD}') {
+            true
+        } else {
+            let cjk_or_thai =
+                is_cjk_breakable(p) || is_cjk_breakable(n) || is_thai_char(p) || is_thai_char(n);
+            if !cjk_or_thai {
+                false
+            } else if is_thai_char(p) || is_thai_char(n) {
+                !is_thai_leading_vowel(p)
+                    && (loose || (!is_no_break_after(p) && !is_no_break_before(n)))
+            } else if keep_all {
+                false
+            } else {
+                loose || (!is_no_break_after(p) && !is_no_break_before(n))
+            }
+        };
+        if break_here {
+            units.push(&word[start..bounds[idx]]);
+            start = bounds[idx];
+        }
+    }
+    if start < word.len() {
+        units.push(&word[start..]);
+    }
+    if units.is_empty() { vec![word] } else { units }
+}
+
 pub(super) fn min_content_text_width(
     fonts: &mut FontSystem,
     text: &str,
@@ -8114,11 +8229,18 @@ pub(super) fn min_content_text_width(
     let mut max_w = 0.0f32;
     let nowrap = style.white_space == WhiteSpace::Nowrap;
     for word in text.split_ascii_whitespace() {
-        if nowrap || !word.chars().any(|c| is_cjk_breakable(c) || is_thai_char(c)) {
+        if nowrap {
             max_w = max_w.max(fonts.measure_style(word, style));
         } else {
-            for unit in split_breakable_units(word) {
-                max_w = max_w.max(fonts.measure_style(unit, style));
+            for unit in split_breakable_units_styled(word, style, true) {
+                let clean = unit.contains('\u{00AD}');
+                let measure = if clean {
+                    let stripped = unit.replace('\u{00AD}', "");
+                    fonts.measure_style(&stripped, style)
+                } else {
+                    fonts.measure_style(unit, style)
+                };
+                max_w = max_w.max(measure);
             }
         }
     }
@@ -8188,7 +8310,7 @@ fn push_wrappable_words(
     sp_w: f32,
     vertical_shift: f32,
     inline_bg: Option<[u8; 4]>,
-    max_line_w: f32,
+    _max_line_w: f32,
     no_inline_box: bool,
     first_line_blocked: u16,
     out: &mut Vec<InlineAtom>,
@@ -8231,7 +8353,7 @@ fn push_wrappable_words(
             0.0
         };
         let units = if allow_wrap {
-            split_breakable_units(word)
+            split_breakable_units_styled(word, st, false)
         } else {
             vec![*word]
         };
@@ -8239,110 +8361,38 @@ fn push_wrappable_words(
         let rtl_override = st.unicode_bidi.is_override() && st.direction_rtl;
         for (u_idx, raw_unit) in units.into_iter().enumerate() {
             let lead = if u_idx == 0 { word_lead } else { 0.0 };
-            let transformed = apply_text_transform(raw_unit, st.text_transform);
-            let unit = transformed.as_ref();
-            let measure_chunk = |fonts: &mut FontSystem, s: &str| {
-                if rtl_override {
-                    fonts.measure_style(&reverse_rtl_override_clusters(s), st)
-                } else {
-                    fonts.measure_style(s, st)
-                }
-            };
-            let w = measure_chunk(ctx.fonts, unit);
-
-            // Break super-long unbroken tokens (like 150-char URLs) at grapheme boundaries.
-            if w > max_line_w && max_line_w > st.font_size * 3.0 && allow_wrap {
-                let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(unit).collect();
-                let raw_bounds: Vec<usize> = if st.text_transform != TextTransform::None {
-                    ferrum_render::text::grapheme_boundaries(raw_unit).collect()
-                } else {
-                    Vec::new()
-                };
-                let same_grapheme_count = raw_bounds.len() == bounds.len();
-                let mut start_g = 0usize;
-                let mut first_chunk = true;
-                let mut prev_g = 0usize;
-                for (gi, &b) in bounds.iter().enumerate().skip(1) {
-                    let start = bounds[start_g];
-                    let candidate = &unit[start..b];
-                    let cw = measure_chunk(ctx.fonts, candidate);
-                    if cw > max_line_w * 0.92 && prev_g > start_g {
-                        let fit = &unit[start..bounds[prev_g]];
-                        let w_fit = measure_chunk(ctx.fonts, fit);
-                        let raw_chunk = if same_grapheme_count {
-                            let rf = &raw_unit[raw_bounds[start_g]..raw_bounds[prev_g]];
-                            (rf != fit).then(|| rf.to_owned())
-                        } else {
-                            None
-                        };
-                        out.push(InlineAtom::Word {
-                            text_node,
-                            style_node,
-                            style: st.clone(),
-                            text: fit.to_owned(),
-                            raw_text: raw_chunk,
-                            width: w_fit,
-                            ascent: asc,
-                            line_h: st.line_height,
-                            leading_space: if first_chunk { lead } else { 0.0 },
-                            break_before: allow_wrap && (!first_chunk || lead > 0.0),
-                            vertical_shift,
-                            inline_bg,
-                            no_inline_box,
-                            first_line_blocked,
-                        });
-                        first_chunk = false;
-                        start_g = prev_g;
-                    }
-                    prev_g = gi;
-                }
-                let start = bounds[start_g];
-                if start < unit.len() {
-                    let tail = &unit[start..];
-                    let cw = measure_chunk(ctx.fonts, tail);
-                    let raw_chunk = if same_grapheme_count {
-                        let rt = &raw_unit[raw_bounds[start_g]..];
-                        (rt != tail).then(|| rt.to_owned())
-                    } else {
-                        None
-                    };
-                    out.push(InlineAtom::Word {
-                        text_node,
-                        style_node,
-                        style: st.clone(),
-                        text: tail.to_owned(),
-                        raw_text: raw_chunk,
-                        width: cw,
-                        ascent: asc,
-                        line_h: st.line_height,
-                        leading_space: if first_chunk { lead } else { 0.0 },
-                        break_before: allow_wrap && (!first_chunk || lead > 0.0),
-                        vertical_shift,
-                        inline_bg,
-                        no_inline_box,
-                        first_line_blocked,
-                    });
-                }
-            } else {
-                let saved_raw = (st.text_transform != TextTransform::None && unit != raw_unit)
-                    .then(|| raw_unit.to_owned());
-                out.push(InlineAtom::Word {
-                    text_node,
-                    style_node,
-                    style: st.clone(),
-                    text: unit.to_owned(),
-                    raw_text: saved_raw,
-                    width: w,
-                    ascent: asc,
-                    line_h: st.line_height,
-                    leading_space: lead,
-                    break_before: allow_wrap && (u_idx > 0 || lead > 0.0),
-                    vertical_shift,
-                    inline_bg,
-                    no_inline_box,
-                    first_line_blocked,
-                });
+            let clean_buf = raw_unit
+                .contains('\u{00AD}')
+                .then(|| raw_unit.replace('\u{00AD}', ""));
+            let raw_source = clean_buf.as_deref().unwrap_or(raw_unit);
+            if raw_source.is_empty() {
+                continue;
             }
+            let transformed = apply_text_transform(raw_source, st.text_transform);
+            let unit = transformed.as_ref();
+            let w = if rtl_override {
+                ctx.fonts.measure_style(&reverse_rtl_override_clusters(unit), st)
+            } else {
+                ctx.fonts.measure_style(unit, st)
+            };
+            let saved_raw = (st.text_transform != TextTransform::None && unit != raw_source)
+                .then(|| raw_source.to_owned());
+            out.push(InlineAtom::Word {
+                text_node,
+                style_node,
+                style: st.clone(),
+                text: unit.to_owned(),
+                raw_text: saved_raw,
+                width: w,
+                ascent: asc,
+                line_h: st.line_height,
+                leading_space: lead,
+                break_before: allow_wrap && (u_idx > 0 || lead > 0.0),
+                vertical_shift,
+                inline_bg,
+                no_inline_box,
+                first_line_blocked,
+            });
         }
     }
 
@@ -10208,6 +10258,8 @@ fn layout_inline_atoms_ex(
                         inline_bg,
                         space_before: placed.space_before,
                         has_typographic_pseudo: placed.has_typographic_pseudo,
+                        vertical: false,
+                        vertical_rotated: false,
                     });
                 }
                 InlineAtom::AtomicBox { node: mut abox, .. } => {
@@ -10593,6 +10645,7 @@ fn layout_grid_item(
 
 mod grid;
 use grid::layout_grid_children;
+mod vertical;
 
 mod table;
 mod line_box;

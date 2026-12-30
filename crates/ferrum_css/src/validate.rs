@@ -643,6 +643,60 @@ pub(crate) fn canonical_gap_item(tok: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn canonical_scroll_padding_item(tok: &str) -> Option<String> {
+    let tok = tok.trim();
+    if tok.eq_ignore_ascii_case("auto") {
+        return Some("auto".to_owned());
+    }
+    let canon = canonical_length_or_pct(tok, false)?;
+    if is_math_fn(tok)
+        && let Some(value) = crate::values::parse_length(&canon, crate::UnitContext::default())
+    {
+        match value {
+            crate::LengthVal::Px(v) if v < 0.0 => return None,
+            crate::LengthVal::Percent(v) if v < 0.0 => return None,
+            crate::LengthVal::Calc { px, percent } if px < 0.0 || percent < 0.0 => return None,
+            _ => {}
+        }
+    }
+    Some(canon)
+}
+
+pub(crate) fn canonical_scroll_margin_item(tok: &str) -> Option<String> {
+    let tok = tok.trim();
+    if tok.is_empty() || tok.contains('%') || tok.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    canonical_length_or_pct(tok, true)
+}
+
+pub(crate) fn canonical_overscroll_behavior_item(tok: &str) -> Option<String> {
+    let low = tok.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "auto" | "contain" | "none").then_some(low)
+}
+
+fn canonical_scroll_snap_type(val: &str) -> Option<String> {
+    let parsed = crate::style::ScrollSnapType::parse(val)?;
+    Some(parsed.css_text())
+}
+
+fn canonical_scroll_snap_align(val: &str) -> Option<String> {
+    let toks = split_top_level_spaces(val);
+    match toks.as_slice() {
+        [only] => crate::style::ScrollSnapAlign::parse(*only).map(|v| v.css().to_owned()),
+        [block, inline] => {
+            let block = crate::style::ScrollSnapAlign::parse(*block)?;
+            let inline = crate::style::ScrollSnapAlign::parse(*inline)?;
+            Some(if block == inline {
+                block.css().to_owned()
+            } else {
+                format!("{} {}", block.css(), inline.css())
+            })
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn canonical_box_shorthand(
     val: &str,
     max_items: usize,
@@ -1412,6 +1466,71 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
             text_wrap(property, val).map(|_| val.to_ascii_lowercase())
         }
+        "word-break" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "normal" | "break-all" | "keep-all" | "break-word")
+                .then_some(low)
+        }
+        "overflow-wrap" | "word-wrap" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "normal" | "anywhere" | "break-word").then_some(low)
+        }
+        "hyphens" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "none" | "manual" | "auto").then_some(low)
+        }
+        "line-break" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "auto" | "loose" | "normal" | "strict" | "anywhere")
+                .then_some(low)
+        }
+        "writing-mode" => {
+            let low = val.to_ascii_lowercase();
+            crate::style::WritingMode::parse(&low).map(|_| low)
+        }
+        "text-orientation" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "mixed" | "upright" | "sideways").then_some(low)
+        }
+        "scroll-snap-type" => canonical_scroll_snap_type(val),
+        "scroll-snap-align" => canonical_scroll_snap_align(val),
+        "scroll-snap-stop" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "normal" | "always").then_some(low)
+        }
+        "scroll-padding" => {
+            canonical_box_shorthand(val, 4, canonical_scroll_padding_item)
+        }
+        "scroll-padding-top"
+        | "scroll-padding-right"
+        | "scroll-padding-bottom"
+        | "scroll-padding-left"
+        | "scroll-padding-block-start"
+        | "scroll-padding-block-end"
+        | "scroll-padding-inline-start"
+        | "scroll-padding-inline-end" => canonical_scroll_padding_item(val),
+        "scroll-padding-block" | "scroll-padding-inline" => {
+            canonical_box_shorthand(val, 2, canonical_scroll_padding_item)
+        }
+        "scroll-margin" => canonical_box_shorthand(val, 4, canonical_scroll_margin_item),
+        "scroll-margin-top"
+        | "scroll-margin-right"
+        | "scroll-margin-bottom"
+        | "scroll-margin-left"
+        | "scroll-margin-block-start"
+        | "scroll-margin-block-end"
+        | "scroll-margin-inline-start"
+        | "scroll-margin-inline-end" => canonical_scroll_margin_item(val),
+        "scroll-margin-block" | "scroll-margin-inline" => {
+            canonical_box_shorthand(val, 2, canonical_scroll_margin_item)
+        }
+        "overscroll-behavior" => {
+            canonical_box_shorthand(val, 2, canonical_overscroll_behavior_item)
+        }
+        "overscroll-behavior-x"
+        | "overscroll-behavior-y"
+        | "overscroll-behavior-block"
+        | "overscroll-behavior-inline" => canonical_overscroll_behavior_item(val),
         "accent-color" if val.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
         "color" | "background-color" | "accent-color" | "outline-color"
         | "border-top-color" | "border-right-color" | "border-bottom-color"
@@ -2069,7 +2188,44 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "text-wrap"
             | "text-wrap-mode"
             | "text-wrap-style"
+            | "word-break"
+            | "overflow-wrap"
+            | "word-wrap"
+            | "hyphens"
+            | "line-break"
+            | "writing-mode"
+            | "text-orientation"
             | "white-space"
+            | "scroll-snap-type"
+            | "scroll-snap-align"
+            | "scroll-snap-stop"
+            | "scroll-padding"
+            | "scroll-padding-top"
+            | "scroll-padding-right"
+            | "scroll-padding-bottom"
+            | "scroll-padding-left"
+            | "scroll-padding-block"
+            | "scroll-padding-block-start"
+            | "scroll-padding-block-end"
+            | "scroll-padding-inline"
+            | "scroll-padding-inline-start"
+            | "scroll-padding-inline-end"
+            | "scroll-margin"
+            | "scroll-margin-top"
+            | "scroll-margin-right"
+            | "scroll-margin-bottom"
+            | "scroll-margin-left"
+            | "scroll-margin-block"
+            | "scroll-margin-block-start"
+            | "scroll-margin-block-end"
+            | "scroll-margin-inline"
+            | "scroll-margin-inline-start"
+            | "scroll-margin-inline-end"
+            | "overscroll-behavior"
+            | "overscroll-behavior-x"
+            | "overscroll-behavior-y"
+            | "overscroll-behavior-block"
+            | "overscroll-behavior-inline"
             | "vertical-align"
             | "list-style"
             | "list-style-type"

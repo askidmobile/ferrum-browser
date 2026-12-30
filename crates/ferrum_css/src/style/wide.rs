@@ -48,6 +48,12 @@ fn inherited(name: &str) -> bool {
             | "text-wrap"
             | "text-wrap-mode"
             | "text-wrap-style"
+            | "word-break"
+            | "overflow-wrap"
+            | "hyphens"
+            | "line-break"
+            | "writing-mode"
+            | "text-orientation"
             | "text-transform"
             | "list-style"
             | "list-style-type"
@@ -446,6 +452,32 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             }
         }
         "text-wrap-style" => fields!(text_wrap_balance),
+        "word-break" => fields!(word_break),
+        "overflow-wrap" => fields!(overflow_wrap),
+        "hyphens" => fields!(hyphens),
+        "line-break" => fields!(line_break),
+        "writing-mode" => fields!(writing_mode),
+        "text-orientation" => fields!(text_orientation),
+        "scroll-snap-type" => fields!(scroll_snap_type),
+        "scroll-snap-align" => fields!(scroll_snap_align_block, scroll_snap_align_inline),
+        "scroll-snap-stop" => fields!(scroll_snap_stop_always),
+        "scroll-padding" => fields!(scroll_padding_top, scroll_padding_right, scroll_padding_bottom, scroll_padding_left),
+        "scroll-padding-top" | "scroll-padding-block-start" => fields!(scroll_padding_top),
+        "scroll-padding-right" | "scroll-padding-inline-end" => fields!(scroll_padding_right),
+        "scroll-padding-bottom" | "scroll-padding-block-end" => fields!(scroll_padding_bottom),
+        "scroll-padding-left" | "scroll-padding-inline-start" => fields!(scroll_padding_left),
+        "scroll-padding-block" => fields!(scroll_padding_top, scroll_padding_bottom),
+        "scroll-padding-inline" => fields!(scroll_padding_left, scroll_padding_right),
+        "scroll-margin" => fields!(scroll_margin_top, scroll_margin_right, scroll_margin_bottom, scroll_margin_left),
+        "scroll-margin-top" | "scroll-margin-block-start" => fields!(scroll_margin_top),
+        "scroll-margin-right" | "scroll-margin-inline-end" => fields!(scroll_margin_right),
+        "scroll-margin-bottom" | "scroll-margin-block-end" => fields!(scroll_margin_bottom),
+        "scroll-margin-left" | "scroll-margin-inline-start" => fields!(scroll_margin_left),
+        "scroll-margin-block" => fields!(scroll_margin_top, scroll_margin_bottom),
+        "scroll-margin-inline" => fields!(scroll_margin_left, scroll_margin_right),
+        "overscroll-behavior" => fields!(overscroll_behavior_x, overscroll_behavior_y),
+        "overscroll-behavior-x" => fields!(overscroll_behavior_x),
+        "overscroll-behavior-y" => fields!(overscroll_behavior_y),
         "vertical-align" => fields!(cell_align, vertical_align),
         "flex" => {
             fields!(flex_grow, flex_shrink, flex_basis, flex_basis_intrinsic);

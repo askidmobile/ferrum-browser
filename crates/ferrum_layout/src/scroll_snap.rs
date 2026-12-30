@@ -1,0 +1,222 @@
+//! CSS Scroll Snap geometry for the document viewport and inner scrollports.
+//!
+//! Snap positions are computed from the laid-out box tree, resolved
+//! `scroll-padding`/`scroll-margin`, and the container's `scroll-snap-type`.
+//! The wheel, smooth-scroll, and CSSOM scroll paths call this solver after
+//! clamping a proposed offset to the achievable scroll range.
+
+use crate::box_model::{LayoutNode, LayoutTree, Rect};
+use ferrum_css::style::{ScrollSnapAlign, SnapStrictness};
+use ferrum_css::{ComputedStyle, LengthVal};
+use ferrum_html::NodeId;
+
+fn find_dom_node<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+    if node.dom_node == Some(id) {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_dom_node(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn is_scroll_container(style: &ComputedStyle) -> bool {
+    style.overflow_hidden || style.overflow_y_scrollable
+}
+
+fn collect_snap_areas<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
+    for child in &node.children {
+        out.push(child);
+        if is_scroll_container(&child.style) {
+            // Descendants of a nested scrollport belong to that scrollport's
+            // own snap context, not to the enclosing container.
+            continue;
+        }
+        collect_snap_areas(child, out);
+    }
+}
+
+fn resolve_padding(value: &LengthVal, extent: f32) -> f32 {
+    match value {
+        LengthVal::Auto | LengthVal::None => 0.0,
+        other => other.resolve_or(extent, 0.0).max(0.0),
+    }
+}
+
+fn max_right(node: &LayoutNode) -> f32 {
+    let mut right = node.dims.border_box().right();
+    for child in &node.children {
+        right = right.max(max_right(child));
+    }
+    right
+}
+
+impl LayoutTree {
+    /// Resolve the snapped scroll offset for `container` (`None` = document
+    /// viewport) along physical axis `0 = x`, `1 = y`. `proposed` is the
+    /// clamped target offset in CSS pixels, `current` the scroll offset before
+    /// the operation, and `direction` its sign when known. Returns `proposed`
+    /// unchanged when snapping is disabled or no snap position applies.
+    pub fn snap_scroll_offset(
+        &self,
+        container: Option<NodeId>,
+        axis: usize,
+        proposed: f32,
+        current: f32,
+        direction: f32,
+        enforce_stop: bool,
+    ) -> f32 {
+        let container_node = match container {
+            Some(id) => match find_dom_node(&self.root, id) {
+                Some(node) => node,
+                None => return proposed,
+            },
+            None => &self.root,
+        };
+        let style = &container_node.style;
+        if !style.scroll_snap_enabled_on_axis(axis) {
+            return proposed;
+        }
+        let (client, limits) = match container {
+            Some(id) => {
+                let client = container_node.dims.padding_box();
+                let limits = self
+                    .dom_to_index
+                    .get(&id)
+                    .map(|&index| self.static_nodes[index].scroll_limits)
+                    .unwrap_or((0.0, 0.0));
+                let x_limits = (limits.0.min(0.0), limits.0.max(0.0));
+                let y_limits = (limits.1.min(0.0), limits.1.max(0.0));
+                (client, (x_limits, y_limits))
+            }
+            None => {
+                let client = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.viewport_width,
+                    height: self.viewport_height,
+                };
+                let max_x = (max_right(&self.root) - self.viewport_width).max(0.0);
+                let max_y = (self.content_height - self.viewport_height).max(0.0);
+                (client, ((0.0, max_x), (0.0, max_y)))
+            }
+        };
+        let (pad_start, pad_end) = if axis == 0 {
+            (
+                resolve_padding(&style.scroll_padding_left, client.width),
+                resolve_padding(&style.scroll_padding_right, client.width),
+            )
+        } else {
+            (
+                resolve_padding(&style.scroll_padding_top, client.height),
+                resolve_padding(&style.scroll_padding_bottom, client.height),
+            )
+        };
+        let (client_start, client_end) = if axis == 0 {
+            (client.x, client.right())
+        } else {
+            (client.y, client.bottom())
+        };
+        let snapport_start = client_start + pad_start;
+        let snapport_end = client_end - pad_end;
+        let snapport_size = (snapport_end - snapport_start).max(0.0);
+        let (min_limit, max_limit) = if axis == 0 { limits.0 } else { limits.1 };
+
+        let mut areas = Vec::new();
+        collect_snap_areas(container_node, &mut areas);
+        let mut candidates: Vec<(f32, bool)> = Vec::with_capacity(areas.len());
+        for area in areas {
+            let align = area.style.scroll_snap_align_on_axis(axis);
+            if align == ScrollSnapAlign::None {
+                continue;
+            }
+            let bb = area.dims.border_box();
+            let (area_start, area_end) = if axis == 0 {
+                (
+                    bb.x - area.style.scroll_margin_left,
+                    bb.right() + area.style.scroll_margin_right,
+                )
+            } else {
+                (
+                    bb.y - area.style.scroll_margin_top,
+                    bb.bottom() + area.style.scroll_margin_bottom,
+                )
+            };
+            let position = match align {
+                ScrollSnapAlign::Start => area_start - snapport_start,
+                ScrollSnapAlign::End => area_end - snapport_end,
+                ScrollSnapAlign::Center => {
+                    (area_start + area_end) * 0.5 - (snapport_start + snapport_end) * 0.5
+                }
+                ScrollSnapAlign::None => continue,
+            };
+            candidates.push((
+                position.clamp(min_limit, max_limit),
+                area.style.scroll_snap_stop_always,
+            ));
+        }
+        if candidates.is_empty() {
+            return proposed;
+        }
+        candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut dedup: Vec<(f32, bool)> = Vec::with_capacity(candidates.len());
+        for (position, always) in candidates {
+            if let Some(last) = dedup.last_mut()
+                && (last.0 - position).abs() < 0.01
+            {
+                last.1 |= always;
+            } else {
+                dedup.push((position, always));
+            }
+        }
+
+        if enforce_stop {
+            let dir = if proposed > current + 0.01 {
+                1.0
+            } else if proposed < current - 0.01 {
+                -1.0
+            } else {
+                direction
+            };
+            if dir != 0.0 {
+                let mut passed: Vec<&(f32, bool)> = dedup
+                    .iter()
+                    .filter(|entry| {
+                        let position = (*entry).0;
+                        if dir > 0.0 {
+                            position > current + 0.01 && position <= proposed + 0.01
+                        } else {
+                            position < current - 0.01 && position >= proposed - 0.01
+                        }
+                    })
+                    .collect();
+                if dir < 0.0 {
+                    passed.reverse();
+                }
+                if let Some(entry) = passed.into_iter().find(|entry| (*entry).1) {
+                    return (*entry).0;
+                }
+            }
+        }
+
+        let mut best = dedup[0];
+        let mut best_distance = (best.0 - proposed).abs();
+        for &(position, always) in dedup.iter().skip(1) {
+            let distance = (position - proposed).abs();
+            if distance < best_distance - 0.01
+                || ((distance - best_distance).abs() <= 0.01 && position < best.0)
+            {
+                best = (position, always);
+                best_distance = distance;
+            }
+        }
+        if style.scroll_snap_type.strictness == SnapStrictness::Proximity
+            && best_distance >= snapport_size * 0.5
+        {
+            return proposed;
+        }
+        best.0
+    }
+}

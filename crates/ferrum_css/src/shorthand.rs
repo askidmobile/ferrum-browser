@@ -27,6 +27,7 @@ pub fn canonical_property_alias(prop: &str) -> &str {
         "-webkit-align-self" => "align-self",
         "-webkit-align-content" => "align-content",
         "-webkit-justify-content" => "justify-content",
+        "word-wrap" => "overflow-wrap",
         _ => prop,
     }
 }
@@ -65,6 +66,35 @@ pub fn shorthand_longhands(prop: &str) -> Option<&'static [&'static str]> {
         "padding-inline" => Some(&["padding-inline-start", "padding-inline-end"]),
         "overflow" => Some(&["overflow-x", "overflow-y"]),
         "max-size" => Some(&["max-width", "max-height"]),
+        "scroll-padding" => Some(&[
+            "scroll-padding-top",
+            "scroll-padding-right",
+            "scroll-padding-bottom",
+            "scroll-padding-left",
+        ]),
+        "scroll-padding-block" => Some(&[
+            "scroll-padding-block-start",
+            "scroll-padding-block-end",
+        ]),
+        "scroll-padding-inline" => Some(&[
+            "scroll-padding-inline-start",
+            "scroll-padding-inline-end",
+        ]),
+        "scroll-margin" => Some(&[
+            "scroll-margin-top",
+            "scroll-margin-right",
+            "scroll-margin-bottom",
+            "scroll-margin-left",
+        ]),
+        "scroll-margin-block" => Some(&[
+            "scroll-margin-block-start",
+            "scroll-margin-block-end",
+        ]),
+        "scroll-margin-inline" => Some(&[
+            "scroll-margin-inline-start",
+            "scroll-margin-inline-end",
+        ]),
+        "overscroll-behavior" => Some(&["overscroll-behavior-x", "overscroll-behavior-y"]),
         _ => None,
     }
 }
@@ -92,6 +122,13 @@ const SERIALIZABLE_SHORTHANDS: &[&str] = &[
     "padding-block",
     "padding-inline",
     "overflow",
+    "scroll-padding",
+    "scroll-padding-block",
+    "scroll-padding-inline",
+    "scroll-margin",
+    "scroll-margin-block",
+    "scroll-margin-inline",
+    "overscroll-behavior",
 ];
 
 pub fn serialize_box_4(t: &str, r: &str, b: &str, l: &str) -> String {
@@ -601,6 +638,89 @@ pub fn expand_declaration(decl: &Declaration) -> Vec<Declaration> {
         "max-size" => expand_box_2(val, imp, ["max-width", "max-height"], |t| {
             canonical_size_item(t, true)
         }),
+        "scroll-padding" => expand_box_4(
+            val,
+            imp,
+            [
+                "scroll-padding-top",
+                "scroll-padding-right",
+                "scroll-padding-bottom",
+                "scroll-padding-left",
+            ],
+            crate::validate::canonical_scroll_padding_item,
+        ),
+        "scroll-padding-block" => expand_box_2(
+            val,
+            imp,
+            ["scroll-padding-block-start", "scroll-padding-block-end"],
+            crate::validate::canonical_scroll_padding_item,
+        ),
+        "scroll-padding-inline" => expand_box_2(
+            val,
+            imp,
+            ["scroll-padding-inline-start", "scroll-padding-inline-end"],
+            crate::validate::canonical_scroll_padding_item,
+        ),
+        "scroll-margin" => expand_box_4(
+            val,
+            imp,
+            [
+                "scroll-margin-top",
+                "scroll-margin-right",
+                "scroll-margin-bottom",
+                "scroll-margin-left",
+            ],
+            crate::validate::canonical_scroll_margin_item,
+        ),
+        "scroll-margin-block" => expand_box_2(
+            val,
+            imp,
+            ["scroll-margin-block-start", "scroll-margin-block-end"],
+            crate::validate::canonical_scroll_margin_item,
+        ),
+        "scroll-margin-inline" => expand_box_2(
+            val,
+            imp,
+            ["scroll-margin-inline-start", "scroll-margin-inline-end"],
+            crate::validate::canonical_scroll_margin_item,
+        ),
+        "overscroll-behavior" => {
+            let tokens = split_top_level_spaces(val);
+            let mut parts = Vec::with_capacity(tokens.len());
+            let mut valid = (1..=2).contains(&tokens.len());
+            if valid {
+                for t in tokens {
+                    match crate::validate::canonical_overscroll_behavior_item(t) {
+                        Some(v) => parts.push(v),
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if valid {
+                let (x, y) = if parts.len() == 1 {
+                    (parts[0].clone(), parts[0].clone())
+                } else {
+                    (parts[0].clone(), parts[1].clone())
+                };
+                Some(vec![
+                    Declaration {
+                        property: "overscroll-behavior-x".to_owned(),
+                        value: x,
+                        important: imp,
+                    },
+                    Declaration {
+                        property: "overscroll-behavior-y".to_owned(),
+                        value: y,
+                        important: imp,
+                    },
+                ])
+            } else {
+                None
+            }
+        }
         _ => None,
     };
 
@@ -990,6 +1110,11 @@ pub fn serialize_shorthand(prop: &str, decls: &[Declaration]) -> Option<(String,
         | "gap"
         | "overflow"
         | "max-size"
+        | "scroll-padding-block"
+        | "scroll-padding-inline"
+        | "scroll-margin-block"
+        | "scroll-margin-inline"
+        | "overscroll-behavior"
         | "place-items"
         | "place-self" => {
             if vals[0] == vals[1] {
@@ -997,6 +1122,9 @@ pub fn serialize_shorthand(prop: &str, decls: &[Declaration]) -> Option<(String,
             } else {
                 format!("{} {}", vals[0], vals[1])
             }
+        }
+        "scroll-padding" | "scroll-margin" => {
+            serialize_box_4(vals[0], vals[1], vals[2], vals[3])
         }
         "place-content" => serialize_place_content(vals[0], vals[1]),
         _ => return None,

@@ -1,0 +1,431 @@
+//! Integration tests for CSS Text wrapping (CSS-17) and writing modes (CSS-19):
+//! parsing/computed/inheritance, min-content sizing, line breaking, logical
+//! property mapping, vertical block flow and vertical text columns.
+
+use ferrum_css::{
+    compute_styles, parse_stylesheet, InteractionState, LineBreak, MediaViewport,
+    OverflowWrap, TextOrientation, WordBreak, WritingMode,
+};
+use ferrum_html::{parse_html, Document, NodeId};
+use ferrum_js::JsRuntime;
+use ferrum_layout::box_model::{LayoutNode, LayoutTree};
+use ferrum_layout::{build_layout_tree, LayoutContext};
+use ferrum_net::{HttpClient, Url};
+use ferrum_render::FontSystem;
+use std::collections::HashMap;
+
+fn layout(html: &str, css: &str, width: f32, height: f32) -> (Document, LayoutTree) {
+    let doc = parse_html(&format!(
+        "<!doctype html><html><head><style>{css}</style></head><body>{html}</body></html>"
+    ));
+    let sheet = parse_stylesheet(css);
+    let styles = compute_styles(
+        &doc,
+        &[sheet],
+        MediaViewport {
+            width,
+            height,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let images = HashMap::new();
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &images,
+        viewport_w: width,
+        viewport_h: height,
+    });
+    (doc, tree)
+}
+
+fn find_node<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a LayoutNode> {
+    if node.dom_node == Some(id) {
+        return Some(node);
+    }
+    node.children().iter().find_map(|child| find_node(child, id))
+}
+
+fn node_of<'a>(tree: &'a LayoutTree, doc: &Document, id: &str) -> &'a LayoutNode {
+    let nid = doc.get_element_by_id(id).unwrap_or_else(|| panic!("missing #{id}"));
+    find_node(tree.root(), nid).unwrap_or_else(|| panic!("no layout node for #{id}"))
+}
+
+fn line_count(node: &LayoutNode) -> usize {
+    let mut ys: Vec<i32> = node
+        .text_runs
+        .iter()
+        .map(|run| (run.rect.y * 10.0).round() as i32)
+        .collect();
+    ys.sort_unstable();
+    ys.dedup();
+    ys.len()
+}
+
+fn make_rt(html: &str) -> JsRuntime {
+    JsRuntime::new(
+        parse_html(html),
+        Url::parse("https://test.example/").unwrap(),
+        HttpClient::new(),
+    )
+}
+
+fn eval_str(rt: &mut JsRuntime, script: &str) -> String {
+    let v = rt
+        .eval_script(script)
+        .unwrap_or_else(|e| panic!("JS error: {e}"));
+    rt.val_to_string(&v)
+}
+
+#[test]
+fn text_wrapping_and_writing_mode_properties_reflect_in_cssom() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          #a {
+            word-break: break-all;
+            overflow-wrap: anywhere;
+            hyphens: auto;
+            line-break: strict;
+            writing-mode: vertical-rl;
+            text-orientation: upright;
+          }
+          #b { word-wrap: break-word; word-break: bogus; overflow-wrap: nonsense; }
+          #c { scroll-snap-type: y proximity; scroll-snap-align: start end; overscroll-behavior: contain none; }
+        </style></head><body>
+          <div id="a"><span id="child">x</span></div>
+          <div id="b"></div>
+          <div id="c"></div>
+        </body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const cs = id => getComputedStyle(document.getElementById(id));
+        const out = [];
+        out.push(
+          cs('a').wordBreak, cs('a').overflowWrap, cs('a').wordWrap,
+          cs('a').hyphens, cs('a').lineBreak, cs('a').writingMode,
+          cs('a').textOrientation
+        );
+        out.push(
+          cs('child').wordBreak, cs('child').overflowWrap, cs('child').hyphens,
+          cs('child').lineBreak, cs('child').writingMode, cs('child').textOrientation
+        );
+        out.push(cs('b').wordBreak, cs('b').wordWrap, cs('b').overflowWrap);
+        out.push(
+          cs('c').scrollSnapType, cs('c').scrollSnapAlign,
+          cs('c').overscrollBehavior, cs('c').overscrollBehaviorX,
+          cs('c').overscrollBehaviorY
+        );
+        out.push(
+          CSS.supports('word-break', 'keep-all'),
+          CSS.supports('overflow-wrap', 'anywhere'),
+          CSS.supports('hyphens', 'manual'),
+          CSS.supports('line-break', 'anywhere'),
+          CSS.supports('writing-mode', 'vertical-rl'),
+          CSS.supports('text-orientation', 'upright'),
+          CSS.supports('word-break', 'bogus'),
+          CSS.supports('writing-mode', 'bogus'),
+          CSS.supports('scroll-snap-type', 'y mandatory'),
+          CSS.supports('scroll-snap-type', 'none mandatory'),
+          CSS.supports('overscroll-behavior', 'contain none'),
+          CSS.supports('scrll-margin-top', '10px')
+        );
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "break-all|anywhere|anywhere|auto|strict|vertical-rl|upright|\
+break-all|anywhere|auto|strict|vertical-rl|upright|\
+normal|break-word|break-word|\
+y|start end|contain none|contain|none|\
+true|true|true|true|true|true|false|false|true|false|true|false"
+    );
+}
+
+#[test]
+fn word_break_overflow_wrap_hyphens_and_line_break_affect_line_breaking() {
+    let html = r#"
+        <div id="normal">abcdefghij</div>
+        <div id="breakall">abcdefghij</div>
+        <div id="anywhere">abcdefghij</div>
+        <div id="breakword">abcdefghij</div>
+        <div id="wbreakword">abcdefghij</div>
+        <div id="cjknormal">中文字符测试</div>
+        <div id="cjkkeep">中文字符测试</div>
+        <div id="lbanywhere">abcdefghij</div>
+        <div id="shyman">foo&#xAD;bar</div>
+        <div id="shynone">foo&#xAD;bar</div>
+        <div id="hyphen">foo-bar-baz</div>
+        <div id="lbjap">「あ」</div>
+        <div id="lbjapa">「あ」</div>
+    "#;
+    let css = r#"
+        body { margin: 0; font: 16px/20px monospace; }
+        div { width: 40px; }
+        #breakall { word-break: break-all; }
+        #anywhere { overflow-wrap: anywhere; }
+        #breakword { overflow-wrap: break-word; }
+        #wbreakword { word-break: break-word; }
+        #cjkkeep { word-break: keep-all; }
+        #lbanywhere { line-break: anywhere; }
+        #shyman { hyphens: manual; }
+        #shynone { hyphens: none; }
+        #lbjap { width: 24px; line-break: strict; }
+        #lbjapa { width: 24px; line-break: anywhere; }
+    "#;
+    let (doc, tree) = layout(html, css, 400.0, 600.0);
+    let node = |id: &str| node_of(&tree, &doc, id);
+    let normal = node("normal");
+    assert_eq!(line_count(normal), 1, "overflow-wrap: normal must let a long word overflow");
+    assert_eq!(normal.text_runs.len(), 1);
+    assert_eq!(normal.text_runs[0].text, "abcdefghij");
+
+    for id in ["breakall", "anywhere", "breakword", "wbreakword"] {
+        let n = node(id);
+        assert!(line_count(n) >= 2, "{id} must wrap a 10-char Latin token in 40px");
+        assert!(n.dims.content.height > normal.dims.content.height, "{id} must be taller than normal");
+    }
+    assert!(
+        node("breakall").text_runs.iter().any(|r| r.text == "a"),
+        "word-break: break-all splits between Latin graphemes"
+    );
+
+    let cjk_normal = node("cjknormal");
+    let cjk_keep = node("cjkkeep");
+    assert!(line_count(cjk_normal) >= 2, "normal CJK wraps per ideograph");
+    assert_eq!(line_count(cjk_keep), 1, "word-break: keep-all keeps CJK together");
+    assert!(cjk_keep.text_runs.iter().map(|r| r.rect.width).sum::<f32>() > 40.0);
+
+    assert!(line_count(node("lbanywhere")) >= 2, "line-break: anywhere breaks Latin");
+    assert!(node("lbanywhere").dims.content.height > normal.dims.content.height);
+
+    let shy_manual = node("shyman");
+    let shy_none = node("shynone");
+    assert_eq!(line_count(shy_none), 1, "hyphens: none ignores the soft hyphen opportunity");
+    assert!(line_count(shy_manual) >= 2, "hyphens: manual breaks at the soft hyphen");
+    assert!(
+        shy_manual.text_runs.iter().all(|r| !r.text.contains('\u{00AD}')),
+        "the soft hyphen itself stays invisible"
+    );
+    assert!(shy_manual.text_runs.iter().any(|r| r.text == "foo"));
+    assert!(shy_manual.text_runs.iter().any(|r| r.text == "bar"));
+
+    let hyphen = node("hyphen");
+    assert!(line_count(hyphen) >= 2, "hyphen-minus provides break opportunities");
+    assert!(hyphen.text_runs.iter().any(|r| r.text == "foo-"));
+
+    let strict_jap = node("lbjap");
+    let anywhere_jap = node("lbjapa");
+    assert_eq!(line_count(strict_jap), 1, "strict line-break keeps 「 and あ together");
+    assert!(line_count(anywhere_jap) >= 2, "line-break: anywhere allows breaking after 「");
+}
+
+#[test]
+fn overflow_wrap_and_word_break_change_min_content_width() {
+    let html = r#"
+        <div id="normal">abcdefghij</div>
+        <div id="anywhere">abcdefghij</div>
+        <div id="breakword">abcdefghij</div>
+        <div id="breakall">abcdefghij</div>
+        <div id="cjkkeep">中文字符</div>
+        <div id="cjkkeepany">中文字符</div>
+    "#;
+    let css = r#"
+        body { margin: 0; font: 16px/20px monospace; }
+        div { width: min-content; }
+        #anywhere { overflow-wrap: anywhere; }
+        #breakword { overflow-wrap: break-word; }
+        #breakall { word-break: break-all; }
+        #cjkkeep { word-break: keep-all; }
+        #cjkkeepany { word-break: keep-all; overflow-wrap: anywhere; }
+    "#;
+    let (doc, tree) = layout(html, css, 400.0, 600.0);
+    let width = |id: &str| node_of(&tree, &doc, id).dims.content.width;
+    assert!(width("normal") > width("anywhere"));
+    assert!(width("normal") > width("breakall"));
+    assert!(
+        (width("breakword") - width("normal")).abs() < 0.5,
+        "overflow-wrap: break-word must not change min-content: {} vs {}",
+        width("breakword"),
+        width("normal")
+    );
+    assert!(width("cjkkeep") > width("cjkkeepany"));
+    assert!(width("cjkkeepany") > 0.0);
+}
+
+#[test]
+fn writing_mode_vertical_blocks_stack_along_block_axis() {
+    let html = r#"
+        <div id="v"><div id="c1"></div><div id="c2"></div></div>
+        <div id="vl"><div id="d1"></div></div>
+    "#;
+    let css = r#"
+        body { margin: 0; }
+        #v { writing-mode: vertical-rl; width: 120px; height: 200px; }
+        #c1 { width: 40px; height: 30px; }
+        #c2 { width: 50px; height: 20px; }
+        #vl { writing-mode: vertical-lr; width: 120px; height: 200px; }
+        #d1 { width: 40px; height: 30px; }
+    "#;
+    let (doc, tree) = layout(html, css, 400.0, 600.0);
+    let rect = |id: &str| node_of(&tree, &doc, id).dims.content;
+    let v = rect("v");
+    let c1 = rect("c1");
+    let c2 = rect("c2");
+    assert!((c1.x - (v.right() - 40.0)).abs() < 0.5, "first vertical-rl block at right edge: {c1:?}");
+    assert!((c2.x - (c1.x - 50.0)).abs() < 0.5, "second vertical-rl block to the left: {c2:?}");
+    assert!((c1.y - v.y).abs() < 0.5 && (c2.y - v.y).abs() < 0.5);
+    let d1 = rect("d1");
+    let vl = rect("vl");
+    assert!((d1.x - vl.x).abs() < 0.5, "vertical-lr stacks left-to-right: {d1:?} vs {vl:?}");
+    assert!((d1.y - vl.y).abs() < 0.5);
+}
+
+#[test]
+fn writing_mode_text_orientation_columns_and_css_logical_mapping() {
+    let html = r#"
+        <div id="vt">ab cd</div>
+        <div id="vu">ab cd</div>
+        <div id="vs">ab cd</div>
+        <div id="cjk">中文字</div>
+        <div id="wrap">abcdefghij</div>
+    "#;
+    let css = r#"
+        body { margin: 0; }
+        div { font: 16px/20px sans-serif; width: 80px; height: 160px; }
+        #vt { writing-mode: vertical-rl; }
+        #vu { writing-mode: vertical-rl; text-orientation: upright; }
+        #vs { writing-mode: vertical-rl; text-orientation: sideways; }
+        #cjk { writing-mode: vertical-rl; text-orientation: mixed; }
+        #wrap { writing-mode: vertical-rl; height: 30px; word-break: break-all; width: 120px; }
+    "#;
+    let (doc, tree) = layout(html, css, 400.0, 800.0);
+    let node = |id: &str| node_of(&tree, &doc, id);
+    let vt = node("vt");
+    assert!(vt.text_runs.iter().all(|r| r.vertical), "vertical writing-mode runs");
+    assert!(
+        vt.text_runs.iter().all(|r| r.vertical_rotated),
+        "mixed text-orientation rotates Latin runs"
+    );
+    assert!(
+        vt.text_runs.iter().all(|r| (r.rect.width - 20.0).abs() < 0.5),
+        "column thickness uses the 20px line-height: {:?}",
+        vt.text_runs.iter().map(|r| r.rect.width).collect::<Vec<_>>()
+    );
+    let right_edge = vt.dims.content.right();
+    assert!(
+        vt.text_runs.iter().all(|r| (r.rect.x - (right_edge - 20.0)).abs() < 0.5),
+        "vertical-rl single column sits at the right edge"
+    );
+    let mixed_span = vt
+        .text_runs
+        .iter()
+        .map(|r| r.rect.y + r.rect.height)
+        .fold(0.0f32, f32::max)
+        - vt.dims.content.y;
+
+    let vu = node("vu");
+    assert!(vu.text_runs.iter().all(|r| !r.vertical_rotated));
+    let upright_span = vu
+        .text_runs
+        .iter()
+        .map(|r| r.rect.y + r.rect.height)
+        .fold(0.0f32, f32::max)
+        - vu.dims.content.y;
+    assert!(
+        upright_span > mixed_span + 10.0,
+        "upright stacks four clusters at 1em: upright={upright_span} mixed={mixed_span}"
+    );
+
+    let vs = node("vs");
+    assert!(vs.text_runs.iter().all(|r| r.vertical_rotated));
+
+    let cjk = node("cjk");
+    assert!(
+        cjk.text_runs.iter().all(|r| !r.vertical_rotated),
+        "mixed CJK clusters stay upright"
+    );
+
+    let wrap = node("wrap");
+    let xs: Vec<f32> = {
+        let mut xs: Vec<f32> = wrap.text_runs.iter().map(|r| r.rect.x).collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        xs
+    };
+    assert!(xs.len() >= 2, "limited height wraps vertical text into multiple columns: {xs:?}");
+    assert!(
+        xs.windows(2).all(|w| w[0] < w[1]),
+        "columns are sorted ascending by x: {xs:?}"
+    );
+    let first_column_x = wrap.text_runs[0].rect.x;
+    let last_column_x = wrap
+        .text_runs
+        .iter()
+        .map(|r| r.rect.x)
+        .fold(first_column_x, f32::min);
+    assert!(
+        first_column_x > last_column_x,
+        "vertical-rl columns advance right-to-left: first={first_column_x} last={last_column_x}"
+    );
+}
+
+#[test]
+fn writing_mode_logical_properties_map_through_computed_style() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          body { margin: 0; }
+          #v {
+            writing-mode: vertical-rl;
+            width: 120px;
+            height: 40px;
+            inline-size: 60px;
+            block-size: 70px;
+            margin-inline-start: 9px;
+            margin-block-start: 7px;
+            padding-inline-start: 5px;
+          }
+          #lr { writing-mode: vertical-lr; margin-block-start: 4px; }
+          #rtl { writing-mode: vertical-rl; direction: rtl; margin-inline-start: 11px; }
+        </style></head><body>
+          <div id="v"></div><div id="lr"></div><div id="rtl"></div>
+        </body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const cs = id => getComputedStyle(document.getElementById(id));
+        const out = [];
+        out.push(
+          cs('v').width, cs('v').height, cs('v').inlineSize, cs('v').blockSize,
+          cs('v').marginTop, cs('v').marginRight, cs('v').marginInlineStart,
+          cs('v').paddingTop, cs('v').writingMode
+        );
+        out.push(cs('lr').marginLeft, cs('lr').marginBlockStart);
+        out.push(cs('rtl').marginBottom, cs('rtl').marginInlineStart);
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "70px|60px|60px|70px|9px|7px|9px|5px|vertical-rl|4px|4px|11px|11px"
+    );
+}
+
+#[test]
+fn parsing_helpers_keep_new_enums_consistent() {
+    assert_eq!(WordBreak::parse("keep-all"), Some(WordBreak::KeepAll));
+    assert_eq!(OverflowWrap::parse("anywhere"), Some(OverflowWrap::Anywhere));
+    assert_eq!(LineBreak::parse("strict"), Some(LineBreak::Strict));
+    assert_eq!(WritingMode::parse("tb-rl"), Some(WritingMode::VerticalRl));
+    assert_eq!(WritingMode::parse("lr-tb"), Some(WritingMode::HorizontalTb));
+    assert_eq!(TextOrientation::parse("sideways"), Some(TextOrientation::Sideways));
+    assert_eq!(WordBreak::parse("bogus"), None);
+    assert_eq!(WritingMode::parse("bogus"), None);
+}

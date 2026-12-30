@@ -151,9 +151,9 @@
 | CSS-14 | Borders/radius/shadows/backgrounds | ✅ есть | `style.rs`, `canvas.rs` |
 | CSS-15 | Шрифты TrueType/WOFF/WOFF2, `@font-face`, font features | ✅ есть | `ttf.rs`, `woff.rs`, `src/tab/fonts.rs`, `tests/web_fonts.rs` |
 | CSS-16 | Text layout: `white-space`, `text-wrap: balance`, `letter-spacing`, `line-height`, `line-clamp`, ellipsis | ✅ есть | `style.rs`, `layout.rs` |
-| CSS-17 | `word-break`, `overflow-wrap`, `hyphens`, `line-break` | ❌ нет | не найдены |
+| CSS-17 | `word-break`, `overflow-wrap`, `hyphens`, `line-break` | 🟡 частично | `style.rs`, `validate.rs`, `layout.rs`, `declarations.rs`; парсинг/computed/наследование, `word-break` normal/break-all/keep-all/break-word, `overflow-wrap`/`word-wrap` normal/anywhere/break-word (anywhere меняет min-content, break-word — нет), `hyphens` none/manual/auto (`manual` рвёт по `-`/`‐` и `&shy;`, `none` отключает `&shy;`), `line-break` auto/loose/normal/strict/anywhere; ограничения: `hyphens:auto` работает как `manual` без словаря, дефис переноса не рисуется, неполный UAX #14 |
 | CSS-18 | RTL / `direction` / `unicode-bidi` / `:dir()` | ✅ есть | `style.rs`, `selector.rs` |
-| CSS-19 | `writing-mode`, `text-orientation` | ❌ нет | не найдены |
+| CSS-19 | `writing-mode`, `text-orientation` | 🟡 частично | `style.rs`, `layout.rs`, `layout/vertical.rs`, `canvas.rs`, `declarations.rs`; парсинг/computed/наследование `horizontal-tb`/`vertical-rl`/`vertical-lr` (и `sideways-*`/legacy-алиасы), `text-orientation` mixed/upright/sideways; логические размеры/отступы/границы/scroll-* и вертикальные блоки (block flow rl/lr) + текстовые колонки с поворотом глифов; ограничения: flex/grid/table/floats/multicol и инлайн-элементы со своим `writing-mode` не разворачивают оси, авторазмеры ортогональных блоков отличаются от Chrome, вертикальные выделение/каретка/корневой скролл ограничены |
 | CSS-20 | Page zoom 50–300% | ✅ есть | `src/tab.rs`; CSS-свойство `zoom` не найдено |
 | CSS-21 | Overflow, hit-testing, sticky | ✅ есть | `style.rs`, `stacking.rs` |
 | CSS-22 | Scrollbars (нативные, `::-webkit-scrollbar` для скрытия) | 🟡 частично | нет полной стилизации, `scrollbar-color/gutter` |
@@ -168,7 +168,7 @@
 | CSS-31 | Scroll-driven animations (`animation-timeline`, `scroll()/view()`) | ❌ нет | только имена свойств в списке CSSStyleDeclaration |
 | CSS-32 | CSS Typed OM / Houdini (`CSS.registerProperty`, `CSS.paint`, worklets) | ❌ нет | не найдено |
 | CSS-33 | MathML DOM/вёрстка | ❌ нет | только namespace в парсере |
-| CSS-34 | `scroll-snap`, `overscroll-behavior` | ❌ нет | не найдены |
+| CSS-34 | `scroll-snap`, `overscroll-behavior` | 🟡 частично | `style.rs`, `validate.rs`, `shorthand.rs`, `layout/scroll_snap.rs`, `paint_and_hit.rs`, `src/tab.rs`, `crates/ferrum_js/src/view.rs`; `scroll-snap-type` (none/x/y/block/inline/both + mandatory/proximity), `scroll-snap-align` (start/end/center по осям), `scroll-snap-stop`, `scroll-padding-*`/`scroll-margin-*`, `overscroll-behavior(-x/-y/-block/-inline)`; снап колесом/`scroll_by`/`scrollTo`/smooth-scroll для контейнеров и viewport (padding/margin, proximity 1/2 snapport, mandatory nearest), цепочка колеса блокируется `contain`/`none`; ограничения: нет `scrollend`, drag/тач-fling, `scrollIntoView` без снапа, `scroll-snap-stop:always` не останавливает колесо/скрипт (как в замере Chrome 159) |
 | CSS-35 | CSS anchor positioning / `popover` UA-стили | 🟡 частично | только UA-правило `[popover]:not(:popover-open)` |
 
 ---
@@ -387,10 +387,10 @@
 - [ ] **P1-10 Scoped custom element registries** (DOM-06, DOM-23).
 - [ ] **P1-11 CSS Typed OM / Houdini / worklets** (CSS-32, NET-26).
 - [ ] **P1-12 View Transitions и scroll-driven animations** (CSS-30, CSS-31).
-- [ ] **P1-13 CSS writing modes и переносы текста** (CSS-17, CSS-19).
+- [ ] **P1-13 CSS writing modes и переносы текста** (CSS-17, CSS-19) — ядро переносов и вертикальной раскладки текста/блоков с логическими свойствами реализовано (CSS-17/19 🟡 частично); остаётся словарь `hyphens:auto`/UAX #14, flex/grid/table в вертикальном письме, вертикальные выделение и каретка.
 - [ ] **P1-14 Псевдоэлементы `::selection`, `::marker`, `::backdrop`** (CSS-28).
 - [ ] **P1-15 Media Queries: print/aspect-ratio/resolution/prefers-contrast/forced-colors/scripting** (CSS-04, CSS-29, APP-16).
-- [ ] **P1-16 backdrop-filter, scrollbars, scroll-snap, overscroll-behavior** (CSS-24, CSS-22, CSS-34).
+- [ ] **P1-16 backdrop-filter, scrollbars, scroll-snap, overscroll-behavior** (CSS-24, CSS-22, CSS-34) — CSS-34 частично закрыт (снап и `overscroll-behavior` в вёрстке/колесе/`scrollTo`); остаются `scrollend`, drag/тач-fling и жестовый `scroll-snap-stop:always`, стилизация скроллбаров и `backdrop-filter: blur`.
 - [ ] **P1-17 OffscreenCanvas / ImageBitmap / createImageBitmap / ImageDecoder** (MED-02, MED-03).
 - [ ] **P1-18 SVG DOM и SMIL** (MED-07).
 - [ ] **P1-19 MathML DOM и вёрстка** (CSS-33, MED-23).
