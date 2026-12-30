@@ -3349,9 +3349,12 @@ impl Document {
             return;
         }
         let raw = self.textarea_raw_value(textarea);
-        if let Some(el) = self.as_element_mut(textarea) && el.input_value != raw {
+        if let Some(el) = self.as_element_mut(textarea)
+            && el.input_value != raw
+        {
+            // Editing the child nodes keeps the control's selection like
+            // Chrome 159; textContent/innerHTML reset it explicitly below.
             el.input_value = raw;
-            el.selection = None;
         }
     }
 
@@ -3382,6 +3385,13 @@ impl Document {
         }
         self.end_children(node);
         self.sync_textarea_value(node);
+        if let Some(el) = self.as_element_mut(node)
+            && el.namespace == Namespace::Html
+            && el.tag_name == "textarea"
+            && !el.dirty_value
+        {
+            el.selection = None;
+        }
         self.mark_tree_mutated(node);
     }
 

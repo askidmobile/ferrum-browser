@@ -6689,6 +6689,7 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                     tag,
                     "input" | "textarea" | "select" | "option" | "button" | "li" | "meter" | "progress" | "param" | "data"
                 ),
+                "defaultValue" => matches!(tag, "input" | "textarea"),
                 "checked" | "files" | "valueAsNumber" => tag == "input",
                 "disabled" => matches!(
                     tag,

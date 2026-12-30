@@ -573,3 +573,21 @@ fn textarea_value_follows_its_text_children() {
     doc.append_child(textarea, c);
     assert_eq!(doc.as_element(textarea).unwrap().input_value, "edited");
 }
+
+#[test]
+fn import_mirror_preserves_textarea_value_and_selection() {
+    let mut src = Document::new();
+    let ta = src.create_element("textarea", Namespace::Html, Vec::new());
+    src.append_child(src.root(), ta);
+    let first = src.create_text("ab");
+    let second = src.create_text("cdef");
+    src.append_child(ta, first);
+    src.append_child(ta, second);
+    src.as_element_mut(ta).unwrap().selection = Some((2, 5));
+    let mut mirror = Document::new();
+    let mut map = std::collections::HashMap::new();
+    let copied = mirror.import_mirror_subtree(&src, ta, &mut map);
+    let el = mirror.as_element(copied).unwrap();
+    assert_eq!(el.input_value, "abcdef");
+    assert_eq!(el.selection, Some((2, 5)));
+}

@@ -340,6 +340,12 @@ x"#),
         (r#"ta.appendChild(comment)"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createComment('c'));return (JSON.stringify(t.value));})()"#, r#""""#),
         (r#"ta.appendChild(element)"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createElement('b'));return (JSON.stringify(t.value));})()"#, r#""""#),
         (r#"ta.data"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('a'));t.firstChild.data='y';return (t.value);})()"#, r#"y"#),
+        (r#"ta-selection-append"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('abcdef'));document.body.appendChild(t);t.focus();t.setSelectionRange(2,5);t.appendChild(document.createTextNode('g'));return ([t.selectionStart,t.selectionEnd,t.value].join('|'));})()"#, r#"2|5|abcdefg"#),
+        (r#"ta-selection-data"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('abcdef'));document.body.appendChild(t);t.focus();t.setSelectionRange(2,5);t.firstChild.data='zbcdef';return ([t.selectionStart,t.selectionEnd,t.value].join('|'));})()"#, r#"2|5|zbcdef"#),
+        (r#"ta-selection-insert"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('bc'));document.body.appendChild(t);t.focus();t.setSelectionRange(1,2);t.insertBefore(document.createTextNode('a'),t.firstChild);return ([t.selectionStart,t.selectionEnd,t.value].join('|'));})()"#, r#"1|2|abc"#),
+        (r#"ta-selection-remove"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('ab'));const c=document.createTextNode('c');t.appendChild(c);document.body.appendChild(t);t.focus();t.setSelectionRange(1,2);t.removeChild(c);return ([t.selectionStart,t.selectionEnd,t.value].join('|'));})()"#, r#"1|2|ab"#),
+        (r#"ta-selection-textContent"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('abcdef'));document.body.appendChild(t);t.focus();t.setSelectionRange(2,5);t.textContent='hello';return ([t.selectionStart,t.selectionEnd,t.value].join('|'));})()"#, r#"0|0|hello"#),
+        (r#"ta-selection-innerHTML"#, r#"(() => {const t=document.createElement('textarea');t.appendChild(document.createTextNode('abcdef'));document.body.appendChild(t);t.focus();t.setSelectionRange(2,5);t.innerHTML='q';return ([t.selectionStart,t.selectionEnd,t.value].join('|'));})()"#, r#"0|0|q"#),
         (r#"ta.textContent"#, r#"(() => {const t=document.createElement('textarea');t.textContent='z';return (t.value);})()"#, r#"z"#),
         (r#"ta.textContent-nl"#, r#"(() => {const t=document.createElement('textarea');t.textContent='\nz';return (t.value);})()"#, r#"
 z"#),
@@ -395,6 +401,7 @@ fn textarea_default_value_is_the_raw_value_like_chrome_159() {
         (r#"default-set-then-innerHTML"#, r#"(() => {const t=document.createElement('textarea');t.defaultValue='z';t.innerHTML='y';return (JSON.stringify([t.defaultValue,t.value]));})()"#, r#"["y","y"]"#),
         (r#"default-select"#, r#"(() => {const s=document.createElement('select');return (JSON.stringify([s.defaultValue,s.value]));})()"#, r#"[null,""]"#),
         (r#"default-textarea-nl"#, r#"(() => {const t=document.createElement('textarea');t.textContent='\nz';return (JSON.stringify([t.defaultValue,t.value]));})()"#, r#"["\nz","\nz"]"#),
+        (r#"default-in"#, r#"(() => {const i=document.createElement('input');const t=document.createElement('textarea');const s=document.createElement('select');return (['defaultValue' in i,'defaultValue' in t,'defaultValue' in s,Reflect.has(i,'defaultValue'),Reflect.has(t,'defaultValue')].join('|'));})()"#, r#"true|true|false|true|true"#),
     ] {
         let mut rt = JsRuntime::new(
             parse_html(html),
