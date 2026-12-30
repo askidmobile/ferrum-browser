@@ -648,10 +648,18 @@ fn codex_r3_pseudo_opacity_output_coercion_and_html_float_match_chrome_159() {
         let r = p.elem_rect(id);
         p.pixel_rgb(vp.x + r.x + dx, vp.y + r.y + dy)
     };
-    assert_eq!(at(&p, "p2", 25.0, 10.0), (64, 128, 64));
+    let assert_near = |got: (u8, u8, u8), want: (u8, u8, u8), label: &str| {
+        assert!(
+            got.0.abs_diff(want.0) <= 1
+                && got.1.abs_diff(want.1) <= 1
+                && got.2.abs_diff(want.2) <= 1,
+            "{label}: got {got:?}, want {want:?} (±1 for u8 alpha 128/255 rounding)"
+        );
+    };
+    assert_near(at(&p, "p2", 25.0, 10.0), (64, 128, 64), "p2 fill");
     assert_eq!(at(&p, "p2", 75.0, 10.0), (128, 128, 128));
-    assert_eq!(at(&p, "p3", 75.0, 10.0), (192, 192, 192));
-    assert_eq!(at(&p, "m1", 25.0, 10.0), (128, 182, 128));
+    assert_near(at(&p, "p3", 75.0, 10.0), (192, 192, 192), "p3 track");
+    assert_near(at(&p, "m1", 25.0, 10.0), (128, 182, 128), "m1 fill");
     assert_eq!(at(&p, "m1", 75.0, 10.0), (239, 239, 239));
     // `<progress value="0.5foo" max="2bar">` paints a non-empty green fill at 10% (position 0.25).
     assert_eq!(at(&p, "pf", 10.0, 10.0), (0, 128, 0));
