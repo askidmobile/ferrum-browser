@@ -10,6 +10,7 @@ pub use interrupt::Interrupt;
 mod attributes;
 mod animations;
 mod blob;
+mod document_write;
 mod file_reader;
 mod body;
 use streams::byte_stream;

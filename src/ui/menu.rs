@@ -28,6 +28,7 @@ pub enum BrowserCommand {
     Provider(usize),
     Language(Language),
     ReducedMotion(ReducedMotionPreference),
+    ToggleHomeMotion,
     Zoom(i8),
     DefaultZoom,
 }
@@ -174,6 +175,18 @@ impl ContextMenu {
                         if active { s.menu_selected } else { "" },
                         active,
                         Act::ReducedMotion(candidate),
+                    );
+                }
+                if settings.reduced_motion == ReducedMotionPreference::Auto {
+                    add(
+                        s.new_tab,
+                        if settings.allow_home_motion {
+                            s.reduced_motion_off
+                        } else {
+                            s.reduced_motion_auto
+                        },
+                        settings.allow_home_motion,
+                        Act::ToggleHomeMotion,
                     );
                 }
             }
