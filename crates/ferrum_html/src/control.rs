@@ -1624,6 +1624,80 @@ fn segment_min_value(field: usize) -> u32 {
     }
 }
 
+struct TemporalDisplayBuilder {
+    text: String,
+    ranges: [Option<Range<usize>>; 8],
+}
+
+impl TemporalDisplayBuilder {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            ranges: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn literal(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn field(&mut self, field: usize, value: u32, placeholder: &str) {
+        let rendered = if value == SEGMENT_NONE {
+            placeholder.to_owned()
+        } else if field == F_YEAR {
+            format!("{value:04}")
+        } else if field == F_MS {
+            format!("{value:03}")
+        } else {
+            format!("{value:02}")
+        };
+        let start = self.text.len();
+        self.text.push_str(&rendered);
+        self.ranges[field] = Some(start..self.text.len());
+    }
+}
+
+/// Splits an ASCII canonical temporal value on `separator`, returning byte
+/// ranges for each part (keeping offsets relative to the input slice).
+fn split_temporal_parts(s: &str, separator: char) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, ch) in s.char_indices() {
+        if ch == separator {
+            parts.push(start..index);
+            start = index + ch.len_utf8();
+        }
+    }
+    parts.push(start..s.len());
+    parts
+}
+
+fn fill_time_part_ranges(
+    ranges: &mut [Option<Range<usize>>; 8],
+    time: &str,
+    base: usize,
+) {
+    let (whole, fraction) = match time.find('.') {
+        Some(index) => (&time[..index], Some(index)),
+        None => (time, None),
+    };
+    let parts = split_temporal_parts(whole, ':');
+    if let Some(part) = parts.first() {
+        ranges[F_HOUR] = Some(base + part.start..base + part.end);
+    }
+    if let Some(part) = parts.get(1) {
+        ranges[F_MINUTE] = Some(base + part.start..base + part.end);
+    }
+    if let Some(part) = parts.get(2) {
+        ranges[F_SECOND] = Some(base + part.start..base + part.end);
+    }
+    if let Some(dot) = fraction
+        && dot + 1 < time.len()
+    {
+        ranges[F_MS] = Some(base + dot + 1..base + time.len());
+    }
+}
+
 impl ElementData {
     pub fn is_range_control(&self) -> bool {
         self.tag_name == "input"
@@ -2316,11 +2390,15 @@ impl ElementData {
         raw.insert(pos, normalized);
         pos += normalized.len_utf8();
         self.input_value = raw;
-        self.bad_input = !number_buffer_valid(&self.input_value);
+        self.refresh_number_bad_input();
         self.dirty_value = true;
         self.user_edited = true;
         self.selection = Some((pos, pos));
         true
+    }
+
+    fn refresh_number_bad_input(&mut self) {
+        self.bad_input = !number_buffer_valid(&self.input_value);
     }
 
     fn number_delete_range(&mut self, backwards: bool) -> bool {
@@ -2347,7 +2425,7 @@ impl ElementData {
             (range.start, end, range.start)
         };
         self.input_value.replace_range(start..end, "");
-        self.bad_input = !number_buffer_valid(&self.input_value);
+        self.refresh_number_bad_input();
         self.dirty_value = true;
         self.user_edited = true;
         self.selection = Some((caret, caret));
@@ -2364,6 +2442,138 @@ impl ElementData {
     /// character after the caret.
     pub fn number_delete(&mut self) -> bool {
         self.number_delete_range(false)
+    }
+
+    /// Visible text and active segment byte range for a temporal input.
+    /// Incomplete date/time edits keep an empty IDL `value`, so the renderer
+    /// uses this separate segment view to paint the retained fields and the
+    /// active segment instead of rendering a blank control.
+    pub fn temporal_display(&self, focused: bool) -> Option<(String, Option<Range<usize>>)> {
+        let kind = self.temporal_type()?;
+        let has_segments = self
+            .segment_fields
+            .iter()
+            .any(|&value| value != SEGMENT_NONE);
+        if !self.input_value.is_empty() {
+            if !focused {
+                return None;
+            }
+            let active = self.active_temporal_field(kind).and_then(|field| {
+                self.temporal_value_ranges(kind)
+                    .and_then(|ranges| ranges[field].clone())
+            });
+            return Some((self.input_value.clone(), active));
+        }
+        if !has_segments && !focused {
+            return None;
+        }
+        let mut builder = TemporalDisplayBuilder::new();
+        match kind {
+            TemporalKind::Date => self.append_date_display(&mut builder),
+            TemporalKind::Time => self.append_time_display(kind, &mut builder),
+            TemporalKind::DateTimeLocal => {
+                self.append_date_display(&mut builder);
+                builder.literal("T");
+                self.append_time_display(kind, &mut builder);
+            }
+            TemporalKind::Month => {
+                builder.field(F_YEAR, self.segment_fields[F_YEAR], "yyyy");
+                builder.literal("-");
+                builder.field(F_MONTH, self.segment_fields[F_MONTH], "mm");
+            }
+            TemporalKind::Week => {
+                builder.field(F_YEAR, self.segment_fields[F_YEAR], "yyyy");
+                builder.literal("-W");
+                builder.field(F_WEEK, self.segment_fields[F_WEEK], "ww");
+            }
+        }
+        let active = self
+            .active_temporal_field(kind)
+            .and_then(|field| builder.ranges[field].clone());
+        Some((builder.text, active))
+    }
+
+    fn active_temporal_field(&self, kind: TemporalKind) -> Option<usize> {
+        let count = self.temporal_segment_count().max(1);
+        let segment = (self.input_segment as usize).min(count - 1);
+        self.temporal_field_at(kind, segment)
+    }
+
+    fn append_date_display(&self, builder: &mut TemporalDisplayBuilder) {
+        builder.field(F_YEAR, self.segment_fields[F_YEAR], "yyyy");
+        builder.literal("-");
+        builder.field(F_MONTH, self.segment_fields[F_MONTH], "mm");
+        builder.literal("-");
+        builder.field(F_DAY, self.segment_fields[F_DAY], "dd");
+    }
+
+    fn temporal_has_milliseconds(&self, kind: TemporalKind) -> bool {
+        matches!(kind, TemporalKind::Time | TemporalKind::DateTimeLocal)
+            && (self.segment_fields[F_MS] != SEGMENT_NONE
+                || matches!(self.temporal_step_spec(kind).step, Some(ms) if ms % 1_000 != 0))
+    }
+
+    fn append_time_display(&self, kind: TemporalKind, builder: &mut TemporalDisplayBuilder) {
+        builder.field(F_HOUR, self.segment_fields[F_HOUR], "hh");
+        builder.literal(":");
+        builder.field(F_MINUTE, self.segment_fields[F_MINUTE], "mm");
+        if self.temporal_has_seconds(kind) {
+            builder.literal(":");
+            builder.field(F_SECOND, self.segment_fields[F_SECOND], "ss");
+            if self.temporal_has_milliseconds(kind) {
+                builder.literal(".");
+                builder.field(F_MS, self.segment_fields[F_MS], "sss");
+            }
+        }
+    }
+
+    fn temporal_value_ranges(&self, kind: TemporalKind) -> Option<[Option<Range<usize>>; 8]> {
+        let mut ranges: [Option<Range<usize>>; 8] = std::array::from_fn(|_| None);
+        let value = self.input_value.as_str();
+        match kind {
+            TemporalKind::Date => {
+                let parts = split_temporal_parts(value, '-');
+                if let Some(part) = parts.first() {
+                    ranges[F_YEAR] = Some(part.clone());
+                }
+                if let Some(part) = parts.get(1) {
+                    ranges[F_MONTH] = Some(part.clone());
+                }
+                if let Some(part) = parts.get(2) {
+                    ranges[F_DAY] = Some(part.clone());
+                }
+            }
+            TemporalKind::Time => fill_time_part_ranges(&mut ranges, value, 0),
+            TemporalKind::DateTimeLocal => {
+                let split = value.find('T').or_else(|| value.find(' '))?;
+                let date_parts = split_temporal_parts(&value[..split], '-');
+                if let Some(part) = date_parts.first() {
+                    ranges[F_YEAR] = Some(part.clone());
+                }
+                if let Some(part) = date_parts.get(1) {
+                    ranges[F_MONTH] = Some(part.clone());
+                }
+                if let Some(part) = date_parts.get(2) {
+                    ranges[F_DAY] = Some(part.clone());
+                }
+                fill_time_part_ranges(&mut ranges, &value[split + 1..], split + 1);
+            }
+            TemporalKind::Month => {
+                let parts = split_temporal_parts(value, '-');
+                if let Some(part) = parts.first() {
+                    ranges[F_YEAR] = Some(part.clone());
+                }
+                if let Some(part) = parts.get(1) {
+                    ranges[F_MONTH] = Some(part.clone());
+                }
+            }
+            TemporalKind::Week => {
+                let split = value.find("-W")?;
+                ranges[F_YEAR] = Some(0..split);
+                ranges[F_WEEK] = Some(split + 2..value.len());
+            }
+        }
+        Some(ranges)
     }
 
     fn temporal_has_seconds(&self, kind: TemporalKind) -> bool {
@@ -2912,6 +3122,11 @@ impl ElementData {
         self.user_edited = false;
         let pos = range.start + text.len();
         self.input_value.replace_range(range, text);
+        if matches!(self.input_kind(), InputKind::Number) {
+            // Clipboard deletion/insertion paths replace the buffer directly
+            // and must keep number badInput in sync (Chrome 159 Ctrl+X).
+            self.refresh_number_bad_input();
+        }
         self.selection = Some((pos, pos));
         self.dirty_value = true;
     }
@@ -3454,6 +3669,185 @@ mod tests {
             assert!(el.bad_input);
             assert_eq!(el.temporal_segment_clear(), SegmentOutcome::StateOnly);
             assert!(!el.bad_input);
+        }
+    }
+
+    #[test]
+    fn temporal_display_shows_partial_segments_and_active_range() {
+        let mut doc = parse_html(
+            r#"
+            <input id="d" type="date">
+            <input id="v" type="date" value="2024-01-15">
+            <input id="t" type="time">
+            <input id="m" type="month" value="2024-02">
+            <input id="w" type="week" value="2024-W01">
+            "#,
+        );
+        let d = doc.get_element_by_id("d").unwrap();
+        {
+            let el = doc.as_element_mut(d).unwrap();
+            // Chrome 159 shows the date mask and active segment when focused.
+            assert_eq!(el.temporal_display(false), None);
+            assert_eq!(
+                el.temporal_display(true),
+                Some(("yyyy-mm-dd".to_owned(), Some(8..10)))
+            );
+            assert_eq!(el.temporal_segment_input('1'), SegmentOutcome::StateOnly);
+            assert_eq!(el.input_value, "");
+            assert!(el.bad_input);
+            assert_eq!(
+                el.temporal_display(false),
+                Some(("yyyy-mm-01".to_owned(), Some(8..10)))
+            );
+            assert!(el.temporal_segment_move(true));
+            assert_eq!(
+                el.temporal_display(false),
+                Some(("yyyy-mm-01".to_owned(), Some(5..7)))
+            );
+        }
+        let v = doc.get_element_by_id("v").unwrap();
+        {
+            let el = doc.as_element_mut(v).unwrap();
+            // Deleting one segment clears IDL value but keeps the others.
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::ValueChanged);
+            assert_eq!(el.input_value, "");
+            assert!(el.bad_input);
+            assert_eq!(
+                el.temporal_display(false),
+                Some(("2024-01-dd".to_owned(), Some(8..10)))
+            );
+            el.assign_value("2024-01-15".to_owned());
+            assert_eq!(el.temporal_display(false), None);
+            assert_eq!(
+                el.temporal_display(true),
+                Some(("2024-01-15".to_owned(), Some(8..10)))
+            );
+        }
+        let t = doc.get_element_by_id("t").unwrap();
+        {
+            let el = doc.as_element_mut(t).unwrap();
+            assert_eq!(el.temporal_segment_input('1'), SegmentOutcome::StateOnly);
+            assert_eq!(el.input_value, "");
+            assert_eq!(
+                el.temporal_display(false),
+                Some(("01:mm".to_owned(), Some(0..2)))
+            );
+        }
+        let m = doc.get_element_by_id("m").unwrap();
+        {
+            let el = doc.as_element(m).unwrap();
+            assert_eq!(
+                el.temporal_display(true),
+                Some(("2024-02".to_owned(), Some(5..7)))
+            );
+        }
+        let w = doc.get_element_by_id("w").unwrap();
+        {
+            let el = doc.as_element(w).unwrap();
+            assert_eq!(
+                el.temporal_display(true),
+                Some(("2024-W01".to_owned(), Some(6..8)))
+            );
+        }
+    }
+
+    #[test]
+    fn cloned_number_uses_idl_value_and_replace_range_refreshes_bad_input() {
+        let mut doc = parse_html(
+            r#"
+            <input id="bad" type="number">
+            <input id="dot" type="number">
+            <input id="cut" type="number">
+            "#,
+        );
+        let bad = doc.get_element_by_id("bad").unwrap();
+        {
+            let el = doc.as_element_mut(bad).unwrap();
+            assert!(el.number_insert_char('1', false));
+            assert!(el.number_insert_char('e', false));
+            assert_eq!(el.input_value, "1e");
+            assert!(el.bad_input);
+        }
+        // Chrome 159 cloneNode copies the exposed value "", not the raw `1e`
+        // edit buffer, and drops the badInput flag.
+        let cloned = doc.clone_node(bad, false);
+        {
+            let el = doc.as_element(cloned).unwrap();
+            assert_eq!(el.input_value, "");
+            assert_eq!(el.number_idl_value(), "");
+            assert!(!el.bad_input);
+        }
+        let dot = doc.get_element_by_id("dot").unwrap();
+        {
+            let el = doc.as_element_mut(dot).unwrap();
+            assert!(el.number_insert_char('5', false));
+            assert!(el.number_insert_char('.', false));
+            assert_eq!(el.input_value, "5.");
+            assert_eq!(el.number_idl_value(), "5");
+        }
+        let cloned = doc.clone_node(dot, false);
+        {
+            let el = doc.as_element(cloned).unwrap();
+            assert_eq!(el.input_value, "5");
+            assert_eq!(el.number_idl_value(), "5");
+            assert!(!el.bad_input);
+        }
+        let cut = doc.get_element_by_id("cut").unwrap();
+        {
+            let el = doc.as_element_mut(cut).unwrap();
+            assert!(el.number_insert_char('1', false));
+            assert!(el.number_insert_char('e', false));
+            assert!(el.bad_input);
+            el.selection = Some((0, 2));
+            // Common replace_range path used by clipboard cut (editing.rs)
+            // must recompute number badInput (Chrome 159 Ctrl+X).
+            el.replace_range(0..2, "");
+            assert_eq!(el.input_value, "");
+            assert!(!el.bad_input);
+            assert_eq!(el.number_idl_value(), "");
+        }
+    }
+
+    #[test]
+    fn temporal_partial_edit_dirty_flag_matches_chrome_159() {
+        let mut doc = parse_html(
+            r#"
+            <input id="d" type="date">
+            <input id="t" type="date" value="2024-01-15">
+            "#,
+        );
+        let d = doc.get_element_by_id("d").unwrap();
+        {
+            let el = doc.as_element_mut(d).unwrap();
+            assert_eq!(el.temporal_segment_input('1'), SegmentOutcome::StateOnly);
+            assert_eq!(el.input_value, "");
+            assert!(el.bad_input);
+            // Chrome 159 codex510_159: typing only a partial segment into an
+            // empty date leaves valueDirty false, so defaultValue replaces it.
+            assert!(!el.dirty_value);
+        }
+        doc.set_attribute(d, "value", "2024-01-15");
+        {
+            let el = doc.as_element(d).unwrap();
+            assert_eq!(el.input_value, "2024-01-15");
+            assert!(!el.bad_input);
+            assert_eq!(el.temporal_display(false), None);
+        }
+
+        let t = doc.get_element_by_id("t").unwrap();
+        {
+            let el = doc.as_element_mut(t).unwrap();
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::ValueChanged);
+            assert_eq!(el.input_value, "");
+            assert!(el.bad_input);
+            assert!(el.dirty_value);
+        }
+        doc.set_attribute(t, "value", "2025-02-16");
+        {
+            let el = doc.as_element(t).unwrap();
+            assert_eq!(el.input_value, "");
+            assert!(el.bad_input);
+            assert_eq!(el.get_attr("value"), Some("2025-02-16"));
         }
     }
 

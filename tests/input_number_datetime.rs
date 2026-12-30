@@ -8,7 +8,10 @@
 mod common;
 use common::{response, server};
 use ferrum_browser::app::BrowserApp;
+use ferrum_net::HttpClient;
+use ferrum_platform::ipc::{Peer, Service, Wire};
 use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct Page {
@@ -132,6 +135,28 @@ function mk(type, attrs, init) {
 }
 window.mk = mk;
 "#;
+
+fn install_clipboard_peer(page: &mut Page) -> Arc<Mutex<Vec<Option<String>>>> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    let mut client = HttpClient::for_renderer(Peer::new(move |kind, bytes| {
+        assert!(matches!(kind, Service::Clipboard));
+        let (document, text) = <(u64, Option<String>)>::decode(&bytes)?;
+        assert_eq!(document, 71);
+        log2.lock().unwrap().push(text.clone());
+        let answer = match text {
+            Some(_) => Some(String::new()),
+            None => None,
+        };
+        answer.encode()
+    }));
+    client.renderer.as_mut().unwrap().document = 71;
+    let renderer = client.renderer.take().unwrap();
+    let tab = page.app.cur_tab_mut();
+    tab.http.renderer = Some(renderer.clone());
+    tab.js.as_mut().unwrap().http_client.renderer = Some(renderer);
+    log
+}
 
 #[test]
 fn number_value_sanitizer_value_as_number_and_setters() {
@@ -1438,6 +1463,213 @@ fn temporal_clearing_all_segments_clears_bad_input() {
     assert_eq!(
         p.eval("JSON.stringify([q.value, q.validity.badInput, log.join(',')])"),
         r#"["",false,""]"#
+    );
+}
+
+#[test]
+fn temporal_partial_segments_paint_and_active_segment_moves() {
+    let mut p = Page::new(
+        r#"<!doctype html><style>
+        html,body{margin:0;background:#fff}
+        input{display:block;box-sizing:border-box;width:280px;height:32px;border:0;
+          outline:0;padding:4px;background:#fff;color:#000;font:16px/24px monospace}
+        </style><body>
+        <input id="v" type="date" value="2024-01-15">
+        <input id="e" type="date">
+        </body>"#,
+    );
+    p.settle();
+    let rect_v = {
+        let tab = p.app.cur_tab();
+        let doc = tab.doc().unwrap();
+        let id = doc.get_element_by_id("v").unwrap();
+        tab.layout.as_ref().unwrap().node_bounds[&id]
+    };
+    let rect_e = {
+        let tab = p.app.cur_tab();
+        let doc = tab.doc().unwrap();
+        let id = doc.get_element_by_id("e").unwrap();
+        tab.layout.as_ref().unwrap().node_bounds[&id]
+    };
+    let snapshot = |p: &Page, rect: ferrum_layout::Rect| -> Vec<u32> {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let width = p.app.painter.width as usize;
+        let mut out = Vec::with_capacity(rect.width as usize * rect.height as usize);
+        for y in 0..rect.height as usize {
+            let row = ((rect.y + vp.y) as usize + y) * width;
+            for x in 0..rect.width as usize {
+                let col = (rect.x + vp.x) as usize + x;
+                out.push(p.app.painter.pixels[row + col] & 0x00ff_ffff);
+            }
+        }
+        out
+    };
+    let ink = |pixels: &[u32]| pixels.iter().filter(|&&pixel| pixel != 0x00ff_ffff).count();
+
+    // Chrome 159 paints the date mask/segments even while IDL value is empty.
+    p.eval("v.focus()");
+    p.app.render_and_present(&mut p.window);
+    let valid = snapshot(&p, rect_v);
+    assert!(ink(&valid) > 100, "focused date value must paint: {}", ink(&valid));
+
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([v.value, v.validity.badInput])"),
+        r#"["",true]"#
+    );
+    p.app.render_and_present(&mut p.window);
+    let partial = snapshot(&p, rect_v);
+    assert!(
+        ink(&partial) > 100,
+        "deleting one segment must keep the remaining date painted: {}",
+        ink(&partial)
+    );
+
+    p.eval("e.focus()");
+    p.app.render_and_present(&mut p.window);
+    let empty_focused = snapshot(&p, rect_e);
+    assert!(
+        ink(&empty_focused) > 100,
+        "focused empty date must show the mask and active segment: {}",
+        ink(&empty_focused)
+    );
+    p.type_char('1');
+    assert_eq!(
+        p.eval("JSON.stringify([e.value, e.validity.badInput])"),
+        r#"["",true]"#
+    );
+    p.app.render_and_present(&mut p.window);
+    let typed = snapshot(&p, rect_e);
+    assert!(
+        ink(&typed) > 100,
+        "partially typed date must paint retained segments: {}",
+        ink(&typed)
+    );
+    p.press(Key::Right, 39);
+    p.app.render_and_present(&mut p.window);
+    let moved = snapshot(&p, rect_e);
+    let moved_pixels = typed
+        .iter()
+        .zip(&moved)
+        .filter(|(left, right)| left != right)
+        .count();
+    assert!(
+        moved_pixels > 20,
+        "active segment highlight must move with ArrowRight: {moved_pixels}"
+    );
+}
+
+#[test]
+fn temporal_partial_default_sync_and_number_clone_match_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <input id="a" type="date">
+        <input id="b" type="date" value="2024-01-15">
+        <input id="c" type="date">
+        <input id="n" type="number">
+        <input id="dot" type="number">
+        </body>"#,
+    );
+
+    // Chrome 159 codex510_159: typing only `1` into an empty date leaves
+    // valueDirty false, so defaultValue replaces it; deleting a segment of a
+    // complete value sets valueDirty and survives defaultValue.
+    p.eval("a.focus()");
+    p.type_char('1');
+    assert_eq!(
+        p.eval("JSON.stringify([a.value, a.validity.badInput])"),
+        r#"["",true]"#
+    );
+    p.eval("a.defaultValue = '2024-01-15'");
+    assert_eq!(
+        p.eval("JSON.stringify([a.value, a.validity.badInput, a.getAttribute('value')])"),
+        r#"["2024-01-15",false,"2024-01-15"]"#
+    );
+
+    p.eval("b.focus()");
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([b.value, b.validity.badInput])"),
+        r#"["",true]"#
+    );
+    p.eval("b.defaultValue = '2025-02-16'");
+    assert_eq!(
+        p.eval("JSON.stringify([b.value, b.validity.badInput, b.getAttribute('value')])"),
+        r#"["",true,"2025-02-16"]"#
+    );
+
+    p.eval("c.focus()");
+    p.type_text("15012024");
+    assert_eq!(
+        p.eval("JSON.stringify([c.value, c.validity.badInput])"),
+        r#"["2024-01-15",false]"#
+    );
+    p.eval("c.defaultValue = '2025-02-16'");
+    assert_eq!(
+        p.eval("JSON.stringify([c.value, c.validity.badInput, c.getAttribute('value')])"),
+        r#"["2024-01-15",false,"2025-02-16"]"#
+    );
+
+    // Chrome 159 cloneNode copies the exposed value, not the raw edit buffer.
+    p.eval("n.focus()");
+    p.type_char('1');
+    p.type_char('e');
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, n.validity.badInput])"),
+        r#"["",true]"#
+    );
+    assert_eq!(
+        p.eval(
+            "(() => { const c = n.cloneNode(false); document.body.appendChild(c); return JSON.stringify([c.value, c.validity.badInput, c.defaultValue]); })()"
+        ),
+        r#"["",false,""]"#
+    );
+    p.eval("dot.focus()");
+    p.type_char('5');
+    p.type_char('.');
+    assert_eq!(
+        p.eval("JSON.stringify([dot.value, dot.validity.badInput])"),
+        r#"["5",false]"#
+    );
+    assert_eq!(
+        p.eval(
+            "(() => { const c = dot.cloneNode(false); document.body.appendChild(c); return JSON.stringify([c.value, c.validity.badInput]); })()"
+        ),
+        r#"["5",false]"#
+    );
+}
+
+#[test]
+fn number_clipboard_cut_recomputes_bad_input() {
+    let mut p = Page::new("<!doctype html><body></body>");
+    let _writes = install_clipboard_peer(&mut p);
+    p.eval(
+        r#"window.n = document.createElement('input');
+        n.type = 'number';
+        document.body.appendChild(n);
+        window.log = [];
+        n.addEventListener('cut', () => log.push('cut'));
+        n.addEventListener('beforeinput', e => log.push('b:' + e.inputType));
+        n.addEventListener('input', e => log.push('i:' + e.inputType));
+        n.focus();"#,
+    );
+    p.type_char('1');
+    p.type_char('e');
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, n.validity.badInput])"),
+        r#"["",true]"#
+    );
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    p.eval("log.length = 0");
+    p.key(Key::Char('a'), 65, ctrl, None);
+    p.key(Key::Char('x'), 88, ctrl, None);
+    // Chrome 159 codex510_159: Ctrl+A Ctrl+X on `1e` leaves empty valid input.
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, n.validity.badInput, n.validity.valid, log.join(',')])"),
+        r#"["",false,true,"cut,b:deleteByCut,i:deleteByCut"]"#
     );
 }
 

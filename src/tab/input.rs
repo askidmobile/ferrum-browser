@@ -121,8 +121,15 @@ fn special_key_edit(js: &mut JsRuntime, id: NodeId, key: Key) -> Option<SpecialE
     let el = js.doc.as_element_mut(id)?;
     Some(match key {
         Key::Left | Key::Right => {
-            el.temporal_segment_move(key == Key::Right);
-            SpecialEdit::none()
+            if el.temporal_segment_move(key == Key::Right) {
+                SpecialEdit {
+                    event: SpecialEvent::None,
+                    mutate: true,
+                    edited: false,
+                }
+            } else {
+                SpecialEdit::none()
+            }
         }
         Key::Up | Key::Down => match el.temporal_segment_step(key == Key::Up) {
             ferrum_html::SegmentOutcome::ValueChanged => SpecialEdit {
@@ -1022,6 +1029,7 @@ impl Tab {
                     self.needs_repaint = true;
                 } else if edit.mutate {
                     self.sync_input();
+                    self.needs_repaint = true;
                 }
                 return true;
             }

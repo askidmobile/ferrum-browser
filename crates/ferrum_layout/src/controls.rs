@@ -2,6 +2,8 @@
 use crate::{LayoutNode, LayoutTree, PaintWebpageParams, Rect};
 use ferrum_html::{ElementData, NodeId};
 use ferrum_render::{FontSystem, Painter};
+use std::borrow::Cow;
+use std::ops::Range;
 
 struct Line {
     start: usize,
@@ -20,7 +22,9 @@ impl Line {
         self.xs.iter().copied().fold(0.0f32, f32::max)
     }
 }
-struct TextLayout {
+struct TextLayout<'a> {
+    text: Cow<'a, str>,
+    active_segment: Option<Range<usize>>,
     lines: Vec<Line>,
     caret_row: usize,
     line_height: f32,
@@ -30,14 +34,20 @@ struct TextLayout {
     height: f32,
 }
 
-impl TextLayout {
+impl<'a> TextLayout<'a> {
     fn new(
         fonts: &mut FontSystem,
         node: &LayoutNode,
-        el: &ElementData,
+        el: &'a ElementData,
         zoom: f32,
         focused: bool,
     ) -> Self {
+        let temporal = el.temporal_display(focused);
+        let active_segment = temporal.as_ref().and_then(|(_, active)| active.clone());
+        let text: Cow<'a, str> = match temporal {
+            Some((display, _)) => Cow::Owned(display),
+            None => Cow::Borrowed(el.input_value.as_str()),
+        };
         let family = &node.style.font_family;
         let fs = node.style.font_size * zoom;
         let width = node.dims.content.width * zoom;
@@ -61,7 +71,7 @@ impl TextLayout {
         .max(1.);
         let mut lines = Vec::new();
         let mut offset = 0;
-        for raw in el.input_value.split('\n') {
+        for raw in text.split('\n') {
             let display = if password {
                 "•".repeat(raw.chars().count())
             } else {
@@ -126,11 +136,14 @@ impl TextLayout {
         let mut scroll_x = 0.;
         let mut scroll_y = 0.;
         if focused {
-            let x = lines[caret_row].x(&el.input_value, caret);
+            let scroll_caret = active_segment.as_ref().map_or(caret, |range| range.end);
+            let x = lines[caret_row].x(text.as_ref(), scroll_caret);
             scroll_x = (x - (width - 2. * zoom).max(1.)).max(0.);
             scroll_y = (caret_row as f32 * line_height - (height - line_height).max(0.)).max(0.);
         }
         Self {
+            text,
+            active_segment,
             lines,
             caret_row,
             line_height,
@@ -188,7 +201,7 @@ pub(crate) fn paint(
     let top = (-pad).clamp(0., node.dims.padding.top.max(0.) * params.zoom);
     let bottom = (-pad).clamp(0., node.dims.padding.bottom.max(0.) * params.zoom);
     painter.push_clip(rect.x, rect.y - top, rect.width, rect.height + top + bottom);
-    if el.input_value.is_empty()
+    if metrics.text.is_empty()
         && let Some(placeholder) = el.get_attr("placeholder")
     {
         let hint = node.style.placeholder.as_deref().unwrap_or(&node.style);
@@ -235,8 +248,28 @@ pub(crate) fn paint(
         if focused && !range.is_empty() && range.start <= line.end && range.end > line.start {
             let s = range.start.clamp(line.start, line.end);
             let e = range.end.clamp(line.start, line.end);
-            let c0 = el.input_value[line.start..s].chars().count();
-            let c1 = el.input_value[line.start..e].chars().count();
+            let c0 = metrics.text.as_ref()[line.start..s].chars().count();
+            let c1 = metrics.text.as_ref()[line.start..e].chars().count();
+            for (lo, hi) in fonts.styled_selection_spans(&line.text, c0..c1, &node.style, params.zoom)
+            {
+                painter.fill_rect(
+                    x + lo,
+                    y + pad,
+                    (hi - lo).max(2.),
+                    metrics.height,
+                    [81, 151, 255, 115],
+                );
+            }
+        }
+        if focused
+            && let Some(active) = metrics.active_segment.as_ref()
+            && active.start <= line.end
+            && active.end > line.start
+        {
+            let s = active.start.clamp(line.start, line.end);
+            let e = active.end.clamp(line.start, line.end);
+            let c0 = metrics.text.as_ref()[line.start..s].chars().count();
+            let c1 = metrics.text.as_ref()[line.start..e].chars().count();
             for (lo, hi) in fonts.styled_selection_spans(&line.text, c0..c1, &node.style, params.zoom)
             {
                 painter.fill_rect(
@@ -264,8 +297,9 @@ pub(crate) fn paint(
             && range.is_empty()
             && params.caret_visible
             && el.can_edit()
+            && metrics.active_segment.is_none()
         {
-            let caret_x = (x + line.x(&el.input_value, el.selection_ends().1))
+            let caret_x = (x + line.x(metrics.text.as_ref(), el.selection_ends().1))
                 .min(rect.x + rect.width - params.zoom);
             let color = if col[3] < 20 {
                 [37, 99, 235, 255]
@@ -310,7 +344,7 @@ pub fn text_control_offset(
         let x = x - align(node, zoom, line.width());
         let mut best = line.start;
         let mut best_dist = f32::INFINITY;
-        let raw = &el.input_value[line.start..line.end];
+        let raw = &layout.text.as_ref()[line.start..line.end];
         for (column, offset) in ferrum_render::text::caret_stops(raw) {
             let Some(&cx) = line.xs.get(column) else {
                 break;

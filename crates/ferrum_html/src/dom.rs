@@ -819,6 +819,12 @@ impl ElementData {
         let mut copy = self.clone();
         // Preserve the form's value/checked state but not editing history,
         // custom validity or the source document's mutation counter.
+        if matches!(copy.input_kind(), crate::InputKind::Number) {
+            // Chrome 159 cloneNode copies the exposed value of a number input,
+            // not an unfinished/unsanitized editing buffer such as `1e` or `5.`.
+            let exposed = copy.number_idl_value();
+            Arc::make_mut(&mut copy.0).input_value = exposed;
+        }
         if self.attribute_generation != 0 || self.user_edited
             || self.selection.is_some() || !self.custom_validity.is_empty()
             || self.bad_input || self.input_segment != 0 || !self.input_buffer.is_empty()
