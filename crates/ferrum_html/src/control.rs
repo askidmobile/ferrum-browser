@@ -1219,6 +1219,18 @@ fn number_buffer_valid(raw: &str) -> bool {
     raw.is_empty() || parse_valid_number(raw).is_some() || number_idl_source(raw) != raw
 }
 
+/// Characters accepted by the `<input type=number>` keyboard filter.
+/// Chrome only starts a `beforeinput`/edit for these (digits, sign, exponent
+/// and the locale decimal separator), ignoring other printable keys.
+pub fn number_typing_char(ch: char, decimal_comma: bool) -> bool {
+    match ch {
+        '0'..='9' | '-' | '+' | 'e' | 'E' => true,
+        '.' => !decimal_comma,
+        ',' => decimal_comma,
+        _ => false,
+    }
+}
+
 /// Number value sanitization: keep the raw string only if it is a valid finite number.
 pub fn sanitize_number_value(proposed: &str) -> String {
     if proposed.is_empty() {
@@ -1746,6 +1758,23 @@ impl ElementData {
         self.clear_edit_state();
     }
 
+    /// Before sanitizing a type change, normalize an edited number buffer to
+    /// the value Chrome exposes to the new type (`value` getter): an invalid
+    /// unfinished buffer becomes empty, and a trailing decimal separator is
+    /// dropped. Temporal edit buffers are already normalized in `input_value`.
+    pub fn normalize_type_change(&mut self, old_kind: InputKind) {
+        if old_kind == InputKind::Number && self.input_kind() != InputKind::Number {
+            let normalized = if self.bad_input {
+                String::new()
+            } else {
+                number_idl_source(&self.input_value).to_owned()
+            };
+            self.input_value = normalized;
+            self.bad_input = false;
+            self.selection = None;
+        }
+    }
+
     /// Unconditional sanitization according to the current type (used by form reset).
     pub fn sanitize_input_value(&mut self) {
         match self.input_kind() {
@@ -2253,78 +2282,88 @@ impl ElementData {
     /// User-typed character for `<input type=number>`.
     /// `decimal_comma` selects the locale decimal separator (`,` vs `.`); the
     /// other separator is ignored, like Chrome's locale-aware number filter.
+    /// The character replaces the current selection or is inserted at the
+    /// caret, matching Chrome 159's selection-aware number editor.
     pub fn number_insert_char(&mut self, ch: char, decimal_comma: bool) -> bool {
-        let mut raw = self.input_value.clone();
-        let normalized = match ch {
-            '.' | ',' => {
-                if (ch == ',') != decimal_comma {
-                    return false;
-                }
-                '.'
-            }
-            c => c,
-        };
-        if normalized.is_ascii_digit() {
-            if raw == "+" {
-                raw.clear();
-            }
-            raw.push(normalized);
-        } else if normalized == '-' {
-            if raw.ends_with('e') || raw.ends_with('E') {
-                raw.push('-');
-            } else if raw.is_empty() {
-                raw.push('-');
-            } else {
-                return false;
-            }
-        } else if normalized == '+' {
-            if raw.is_empty() {
-                raw.push('+');
-            } else if raw.ends_with('e') || raw.ends_with('E') {
-                raw.push('+');
-            } else {
-                return false;
-            }
-        } else if normalized == 'e' || normalized == 'E' {
-            if raw.contains('e') || raw.contains('E') {
-                return false;
-            }
-            raw.push(normalized);
-        } else if normalized == '.' {
-            if raw.is_empty()
-                || raw == "-"
-                || raw == "+"
-                || raw.contains('.')
-                || raw.contains('e')
-                || raw.contains('E')
-            {
-                return false;
-            }
-            raw.push('.');
-        } else {
+        if !number_typing_char(ch, decimal_comma) {
             return false;
         }
+        let normalized = match ch {
+            ',' | '.' => '.',
+            c => c,
+        };
+        let range = self.selection_range();
+        let mut raw = self.input_value.clone();
+        raw.replace_range(range.clone(), "");
+        let mut pos = range.start;
+        match normalized {
+            'e' | 'E' => {
+                if raw.contains('e') || raw.contains('E') {
+                    return false;
+                }
+            }
+            '.' => {
+                if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if normalized.is_ascii_digit() && raw == "+" {
+            raw.clear();
+            pos = 0;
+        }
+        raw.insert(pos, normalized);
+        pos += normalized.len_utf8();
         self.input_value = raw;
         self.bad_input = !number_buffer_valid(&self.input_value);
         self.dirty_value = true;
         self.user_edited = true;
-        self.selection = None;
+        self.selection = Some((pos, pos));
         true
     }
 
-    /// Backspace in `<input type=number>`.
-    pub fn number_backspace(&mut self) -> bool {
-        if self.input_value.is_empty() {
-            return false;
-        }
-        let mut raw = self.input_value.clone();
-        raw.pop();
-        self.input_value = raw;
+    fn number_delete_range(&mut self, backwards: bool) -> bool {
+        let range = self.selection_range();
+        let (start, end, caret) = if !range.is_empty() {
+            (range.start, range.end, range.start)
+        } else if backwards {
+            if range.start == 0 {
+                return false;
+            }
+            let start = self.input_value[..range.start]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(index, _)| index);
+            (start, range.start, start)
+        } else {
+            if range.start >= self.input_value.len() {
+                return false;
+            }
+            let end = self.input_value[range.start..]
+                .char_indices()
+                .nth(1)
+                .map_or(self.input_value.len(), |(index, _)| range.start + index);
+            (range.start, end, range.start)
+        };
+        self.input_value.replace_range(start..end, "");
         self.bad_input = !number_buffer_valid(&self.input_value);
         self.dirty_value = true;
         self.user_edited = true;
-        self.selection = None;
+        self.selection = Some((caret, caret));
         true
+    }
+
+    /// Backspace in `<input type=number>`: removes the selection, or the
+    /// character before the caret (Chrome 159 caret-aware number editing).
+    pub fn number_backspace(&mut self) -> bool {
+        self.number_delete_range(true)
+    }
+
+    /// Delete in `<input type=number>`: removes the selection, or the
+    /// character after the caret.
+    pub fn number_delete(&mut self) -> bool {
+        self.number_delete_range(false)
     }
 
     fn temporal_has_seconds(&self, kind: TemporalKind) -> bool {
@@ -2532,7 +2571,15 @@ impl ElementData {
 
     fn temporal_commit(&mut self, kind: TemporalKind, old_value: &str) -> SegmentOutcome {
         let old_bad = self.bad_input;
-        let resolved = self.temporal_string_from_fields(kind, self.segment_fields);
+        let all_empty = self
+            .segment_fields
+            .iter()
+            .all(|&value| value == SEGMENT_NONE);
+        let resolved = if all_empty {
+            None
+        } else {
+            self.temporal_string_from_fields(kind, self.segment_fields)
+        };
         match resolved {
             Some(s) => {
                 self.input_value = s;
@@ -2540,7 +2587,9 @@ impl ElementData {
             }
             None => {
                 self.input_value.clear();
-                self.bad_input = true;
+                // Chrome 159: deleting every populated segment leaves an empty
+                // optional date/time control valid with badInput cleared.
+                self.bad_input = !all_empty;
             }
         }
         if self.input_value != old_value {
@@ -2704,7 +2753,9 @@ impl ElementData {
         let old_bad = self.bad_input;
         let any = self.temporal_ensure_fields(kind);
         if !any {
-            self.bad_input = true;
+            // Chrome 159: clearing an empty editor leaves an optional control
+            // valid (badInput false) instead of creating badInput.
+            self.bad_input = false;
             return if old_bad != self.bad_input {
                 SegmentOutcome::StateOnly
             } else {
@@ -2895,8 +2946,8 @@ impl ElementData {
 #[cfg(test)]
 mod tests {
     use super::{
-        SegmentOutcome, format_decimal_number, format_js_number, parse_valid_number,
-        sanitize_number_value,
+        SegmentOutcome, format_decimal_number, format_js_number, number_typing_char,
+        parse_valid_number, sanitize_number_value,
     };
     use crate::parse_html;
 
@@ -3252,6 +3303,264 @@ mod tests {
             assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
             assert_eq!(el.input_value, "10:00:01.000");
         }
+    }
+
+    #[test]
+    fn number_selection_caret_and_forward_delete_match_chrome_159() {
+        let mut doc = parse_html(
+            r#"
+            <input id="n" type="number" value="123">
+            <input id="empty" type="number">
+            "#,
+        );
+        let n = doc.get_element_by_id("n").unwrap();
+        {
+            let el = doc.as_element_mut(n).unwrap();
+            // JS focus on a markup value puts Chrome's caret at the start.
+            assert_eq!(el.selection_range(), 0..0);
+            assert!(el.number_insert_char('4', false));
+            assert_eq!(el.input_value, "4123");
+            assert_eq!(el.selection, Some((1, 1)));
+            assert!(el.number_insert_char('5', false));
+            assert_eq!(el.input_value, "45123");
+
+            // Ctrl+A selection replacement and deletion.
+            el.selection = Some((0, el.input_value.len()));
+            assert!(el.number_insert_char('4', false));
+            assert_eq!(el.input_value, "4");
+            assert_eq!(el.selection, Some((1, 1)));
+            el.selection = Some((0, el.input_value.len()));
+            assert!(el.number_backspace());
+            assert_eq!(el.input_value, "");
+            assert_eq!(el.selection, Some((0, 0)));
+            el.input_value = "123".to_owned();
+            el.selection = Some((0, 3));
+            assert!(el.number_delete());
+            assert_eq!(el.input_value, "");
+            assert_eq!(el.selection, Some((0, 0)));
+
+            // Caret insertion and forward/backward deletion in the middle.
+            el.input_value = "123".to_owned();
+            el.selection = Some((1, 1));
+            assert!(el.number_insert_char('4', false));
+            assert_eq!(el.input_value, "1423");
+            assert_eq!(el.selection, Some((2, 2)));
+            el.input_value = "123".to_owned();
+            el.selection = Some((1, 1));
+            assert!(el.number_backspace());
+            assert_eq!(el.input_value, "23");
+            assert_eq!(el.selection, Some((0, 0)));
+            el.input_value = "123".to_owned();
+            el.selection = Some((1, 1));
+            assert!(el.number_delete());
+            assert_eq!(el.input_value, "13");
+            assert_eq!(el.selection, Some((1, 1)));
+            el.input_value = "123".to_owned();
+            el.selection = Some((1, 2));
+            assert!(el.number_delete());
+            assert_eq!(el.input_value, "13");
+            el.input_value = "123".to_owned();
+            el.selection = Some((1, 2));
+            assert!(el.number_backspace());
+            assert_eq!(el.input_value, "13");
+
+            // Boundaries are no-ops (beforeinput is still dispatched by Tab).
+            el.input_value = "123".to_owned();
+            el.selection = Some((0, 0));
+            assert!(!el.number_backspace());
+            assert_eq!(el.input_value, "123");
+            el.selection = Some((3, 3));
+            assert!(!el.number_delete());
+            assert_eq!(el.input_value, "123");
+
+            // Invalid number buffers stay editable and report badInput.
+            el.input_value.clear();
+            el.bad_input = false;
+            el.selection = Some((0, 0));
+            assert!(el.number_insert_char('-', false));
+            assert_eq!(el.input_value, "-");
+            assert!(el.bad_input);
+            assert!(el.number_insert_char('5', false));
+            assert_eq!(el.input_value, "-5");
+            assert!(!el.bad_input);
+            el.input_value = "123".to_owned();
+            el.selection = Some((1, 1));
+            assert!(el.number_insert_char('-', false));
+            assert_eq!(el.input_value, "1-23");
+            assert!(el.bad_input);
+            assert_eq!(el.number_idl_value(), "");
+        }
+        let empty = doc.get_element_by_id("empty").unwrap();
+        {
+            let el = doc.as_element_mut(empty).unwrap();
+            assert!(number_typing_char('.', false));
+            assert!(!number_typing_char(',', false));
+            assert!(number_typing_char(',', true));
+            assert!(!number_typing_char('a', false));
+            // Chrome 159 ru-RU "empty + decimal": a leading separator is kept
+            // as an invalid in-progress buffer until digits follow.
+            assert!(el.number_insert_char('.', false));
+            assert_eq!(el.input_value, ".");
+            assert!(el.bad_input);
+            assert!(el.number_insert_char('5', false));
+            assert_eq!(el.input_value, ".5");
+            assert!(!el.bad_input);
+        }
+    }
+
+    #[test]
+    fn temporal_all_empty_segments_clear_bad_input() {
+        let mut doc = parse_html(
+            r#"
+            <input id="d" type="date" value="2024-01-15">
+            <input id="t" type="time" value="12:30">
+            <input id="empty" type="date">
+            "#,
+        );
+        let d = doc.get_element_by_id("d").unwrap();
+        {
+            let el = doc.as_element_mut(d).unwrap();
+            // Date order in the ru-RU locale model: day, month, year.
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::ValueChanged);
+            assert_eq!(el.input_value, "");
+            assert!(el.bad_input);
+            assert!(el.temporal_segment_move(true));
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::Unchanged);
+            assert!(el.bad_input);
+            assert!(el.temporal_segment_move(true));
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::StateOnly);
+            assert_eq!(el.input_value, "");
+            assert!(!el.bad_input);
+        }
+        let t = doc.get_element_by_id("t").unwrap();
+        {
+            let el = doc.as_element_mut(t).unwrap();
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::ValueChanged);
+            assert_eq!(el.input_value, "");
+            assert!(el.bad_input);
+            assert!(el.temporal_segment_move(true));
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::StateOnly);
+            assert_eq!(el.input_value, "");
+            assert!(!el.bad_input);
+        }
+        let empty = doc.get_element_by_id("empty").unwrap();
+        {
+            let el = doc.as_element_mut(empty).unwrap();
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::Unchanged);
+            assert_eq!(el.input_value, "");
+            assert!(!el.bad_input);
+            // Empty ArrowUp sets badInput; Backspace/Delete clears it again.
+            assert_eq!(el.temporal_segment_step(true), SegmentOutcome::StateOnly);
+            assert!(el.bad_input);
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::StateOnly);
+            assert!(!el.bad_input);
+        }
+    }
+
+    #[test]
+    fn dirty_number_buffer_survives_default_sync_and_type_change() {
+        let mut doc = parse_html(
+            r#"
+            <input id="n" type="number">
+            <input id="valid" type="number">
+            <input id="removed" type="number" value="7">
+            <input id="to_text" type="number">
+            <input id="to_date" type="number">
+            <input id="from_text" type="text" value="abc">
+            <input id="fresh" type="number">
+            <input id="already_bad" type="number" value="1e">
+            "#,
+        );
+        let n = doc.get_element_by_id("n").unwrap();
+        {
+            let el = doc.as_element_mut(n).unwrap();
+            assert!(el.number_insert_char('1', false));
+            assert!(el.number_insert_char('e', false));
+            assert_eq!(el.input_value, "1e");
+            assert!(el.bad_input);
+        }
+        doc.set_attribute(n, "value", "42");
+        {
+            let el = doc.as_element(n).unwrap();
+            assert_eq!(el.input_value, "1e");
+            assert!(el.bad_input);
+            assert!(el.dirty_value);
+            assert_eq!(el.get_attr("value"), Some("42"));
+        }
+        doc.remove_attribute(n, "value");
+        {
+            let el = doc.as_element_mut(n).unwrap();
+            assert_eq!(el.input_value, "1e");
+            assert!(el.bad_input);
+            assert!(el.number_insert_char('3', false));
+            assert_eq!(el.input_value, "1e3");
+            assert!(!el.bad_input);
+        }
+
+        let valid = doc.get_element_by_id("valid").unwrap();
+        {
+            let el = doc.as_element_mut(valid).unwrap();
+            assert!(el.number_insert_char('5', false));
+        }
+        doc.set_attribute(valid, "value", "42");
+        {
+            let el = doc.as_element(valid).unwrap();
+            assert_eq!(el.input_value, "5");
+            assert!(!el.bad_input);
+        }
+
+        let removed = doc.get_element_by_id("removed").unwrap();
+        {
+            let el = doc.as_element_mut(removed).unwrap();
+            el.selection = Some((1, 1));
+            assert!(el.number_insert_char('e', false));
+            assert!(el.bad_input);
+        }
+        doc.remove_attribute(removed, "value");
+        {
+            let el = doc.as_element(removed).unwrap();
+            assert_eq!(el.input_value, "7e");
+            assert!(el.bad_input);
+        }
+
+        let to_text = doc.get_element_by_id("to_text").unwrap();
+        {
+            let el = doc.as_element_mut(to_text).unwrap();
+            assert!(el.number_insert_char('5', false));
+            assert!(el.number_insert_char('e', false));
+            assert!(el.bad_input);
+        }
+        // Chrome 159: the invalid number buffer is exposed as "" to the new type.
+        doc.set_attribute(to_text, "type", "text");
+        {
+            let el = doc.as_element(to_text).unwrap();
+            assert_eq!(el.input_value, "");
+            assert!(!el.bad_input);
+        }
+
+        let to_date = doc.get_element_by_id("to_date").unwrap();
+        {
+            let el = doc.as_element_mut(to_date).unwrap();
+            assert!(el.number_insert_char('5', false));
+        }
+        doc.set_attribute(to_date, "type", "date");
+        assert_eq!(doc.as_element(to_date).unwrap().input_value, "");
+        assert!(!doc.as_element(to_date).unwrap().bad_input);
+
+        let from_text = doc.get_element_by_id("from_text").unwrap();
+        doc.set_attribute(from_text, "type", "number");
+        assert_eq!(doc.as_element(from_text).unwrap().input_value, "");
+        assert!(!doc.as_element(from_text).unwrap().bad_input);
+
+        let fresh = doc.get_element_by_id("fresh").unwrap();
+        doc.set_attribute(fresh, "value", "1e");
+        assert_eq!(doc.as_element(fresh).unwrap().input_value, "");
+        doc.set_attribute(fresh, "value", "5");
+        assert_eq!(doc.as_element(fresh).unwrap().input_value, "5");
+
+        let already_bad = doc.get_element_by_id("already_bad").unwrap();
+        assert_eq!(doc.as_element(already_bad).unwrap().input_value, "");
+        assert!(!doc.as_element(already_bad).unwrap().bad_input);
     }
 
     fn number_step_probe_case(source: &str, kind: &str) -> (String, String, bool, bool) {

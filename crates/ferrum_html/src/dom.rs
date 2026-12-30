@@ -623,7 +623,7 @@ impl ElementData {
             cssom_style: None,
             raw_text_unterminated: false,
         }));
-        elem.sync_fast_fields(true);
+        elem.sync_fast_fields(true, false);
         elem
     }
 
@@ -667,7 +667,7 @@ impl ElementData {
             cssom_style: None,
             raw_text_unterminated: false,
         }));
-        elem.sync_fast_fields(true);
+        elem.sync_fast_fields(true, false);
         elem
     }
 
@@ -761,7 +761,7 @@ impl ElementData {
         self.classes.iter().any(|c| c == class_name)
     }
 
-    pub fn sync_fast_fields(&mut self, update_form_defaults: bool) {
+    pub fn sync_fast_fields(&mut self, update_form_defaults: bool, type_changed: bool) {
         let fields = Arc::make_mut(&mut self.0);
         let attr = |name: &str| {
             fields
@@ -790,6 +790,7 @@ impl ElementData {
         fields.disabled = attr("disabled").is_some();
         fields.default_checked = attr("checked").is_some();
         fields.default_selected = attr("selected").is_some();
+        let mut value_replaced = false;
         if update_form_defaults {
             if matches!(fields.tag_name.as_str(), "input" | "button")
                 && !fields.dirty_value
@@ -797,6 +798,7 @@ impl ElementData {
             {
                 fields.input_value = val.to_owned();
                 fields.selection = None;
+                value_replaced = true;
             }
             if !fields.dirty_checked {
                 fields.checked = fields.default_checked;
@@ -804,7 +806,11 @@ impl ElementData {
             fields.selected = fields.default_selected;
         }
         self.sanitize_range_value();
-        if update_form_defaults {
+        // Sanitize only when the live value was replaced from the default or
+        // the input type changed. Synchronizing `value`/`defaultValue` on a
+        // dirty control must keep the user's unfinished edit buffer and
+        // `badInput` intact (Chrome 159).
+        if type_changed || (update_form_defaults && value_replaced) {
             self.sanitize_typed_value();
         }
     }
@@ -3025,6 +3031,11 @@ impl Document {
         let id_before = (canonical.eq_ignore_ascii_case("id"))
             .then(|| self.as_element(node).and_then(|el| el.id.clone()))
             .flatten();
+        let old_kind = if canonical.eq_ignore_ascii_case("type") {
+            self.as_element(node).map(|el| el.input_kind())
+        } else {
+            None
+        };
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             let had_cssom =
@@ -3051,7 +3062,13 @@ impl Document {
             let update_val = canonical.eq_ignore_ascii_case("value")
                 || canonical.eq_ignore_ascii_case("checked")
                 || canonical.eq_ignore_ascii_case("type");
-            el.sync_fast_fields(update_val);
+            let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
+            if type_changed {
+                if let Some(old) = old_kind {
+                    el.normalize_type_change(old);
+                }
+            }
+            el.sync_fast_fields(update_val, type_changed);
         }
         self.reset_canvas_attribute(node, &canonical);
         if canonical.eq_ignore_ascii_case("class") || canonical.eq_ignore_ascii_case("style") {
@@ -3082,6 +3099,11 @@ impl Document {
         let id_before = (canonical.eq_ignore_ascii_case("id"))
             .then(|| self.as_element(node).and_then(|el| el.id.clone()))
             .flatten();
+        let old_kind = if canonical.eq_ignore_ascii_case("type") {
+            self.as_element(node).map(|el| el.input_kind())
+        } else {
+            None
+        };
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             let had_cssom =
@@ -3108,7 +3130,13 @@ impl Document {
                 el.input_value.clear();
                 el.selection = None;
             }
-            el.sync_fast_fields(false);
+            let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
+            if type_changed {
+                if let Some(old) = old_kind {
+                    el.normalize_type_change(old);
+                }
+            }
+            el.sync_fast_fields(false, type_changed);
         }
         if canonical.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {
             self.modal_dialogs.retain(|&n| n != node);
@@ -3196,6 +3224,11 @@ impl Document {
             .flatten();
         self.component_attribute_ns(node, ns, local, old_value.as_deref(), Some(value));
         self.attribute_ns_record(node, ns, local, old_value.as_deref());
+        let old_kind = if ns.is_none() && local.eq_ignore_ascii_case("type") {
+            self.as_element(node).map(|el| el.input_kind())
+        } else {
+            None
+        };
         let change = self.dirty_generation.wrapping_add(1);
         let mut stored_qname = None;
         if let Some(el) = self.as_element_mut(node) {
@@ -3236,7 +3269,13 @@ impl Document {
                 && (local.eq_ignore_ascii_case("value")
                     || local.eq_ignore_ascii_case("checked")
                     || local.eq_ignore_ascii_case("type"));
-            el.sync_fast_fields(update_val);
+            let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
+            if type_changed {
+                if let Some(old) = old_kind {
+                    el.normalize_type_change(old);
+                }
+            }
+            el.sync_fast_fields(update_val, type_changed);
         }
         if ns.is_none() {
             self.reset_canvas_attribute(node, local);
@@ -3277,6 +3316,11 @@ impl Document {
         let id_before = (ns.is_none() && local_name.eq_ignore_ascii_case("id"))
             .then(|| self.as_element(node).and_then(|el| el.id.clone()))
             .flatten();
+        let old_kind = if ns.is_none() && local_name.eq_ignore_ascii_case("type") {
+            self.as_element(node).map(|el| el.input_kind())
+        } else {
+            None
+        };
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             if ns.is_none() && local_name.eq_ignore_ascii_case("style") {
@@ -3298,7 +3342,13 @@ impl Document {
                 el.input_value.clear();
                 el.selection = None;
             }
-            el.sync_fast_fields(false);
+            let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
+            if type_changed {
+                if let Some(old) = old_kind {
+                    el.normalize_type_change(old);
+                }
+            }
+            el.sync_fast_fields(false, type_changed);
         }
         if ns.is_none() {
             if local_name.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {

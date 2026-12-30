@@ -200,8 +200,18 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
         ) {
             if let Some(n) = e.parse_numeric_value(&text) {
                 if let Some((min, max)) = e.numeric_bounds() {
-                    flags[5] = n < min;
-                    flags[6] = n > max;
+                    if kind == "time" && min > max {
+                        // `<input type=time>` has a periodic 24-hour domain:
+                        // min later than max wraps through midnight, and
+                        // Chrome reports both range flags for values outside
+                        // the wrapped interval.
+                        let outside = !(n >= min || n <= max);
+                        flags[5] = outside;
+                        flags[6] = outside;
+                    } else {
+                        flags[5] = n < min;
+                        flags[6] = n > max;
+                    }
                 }
                 flags[7] = e.numeric_step_mismatch(n);
             } else {

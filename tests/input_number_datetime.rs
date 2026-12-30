@@ -1016,6 +1016,432 @@ fn time_seconds_arrow_uses_chrome_default_and_explicit_step() {
 }
 
 #[test]
+fn number_selection_caret_delete_and_beforeinput_match_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <script>
+        window.log = [];
+        window.fmt = value => value === null ? 'null' : JSON.stringify(value);
+        window.watch = function (i) {
+          i.addEventListener('beforeinput', e => log.push('b:' + e.inputType + ':' + fmt(e.data) + ':' + e.cancelable));
+          i.addEventListener('input', e => log.push('i:' + e.inputType + ':' + fmt(e.data)));
+          i.addEventListener('change', () => log.push('c:' + i.value));
+        };
+        </script>
+        <input id="n" type="number" value="123">
+        </body>"#,
+    );
+    p.eval("window.n = document.getElementById('n'); watch(n); n.focus()");
+    // Chrome 159 codex199_159 / codex199b_159: JS focus on a parsed value puts
+    // the caret at the start; typing inserts there.
+    p.type_char('4');
+    assert_eq!(p.eval("n.value"), "4123");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        r#"b:insertText:"4":true|i:insertText:"4""#
+    );
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    p.eval("n.value = '123'; n.focus(); log.length = 0");
+    p.key(Key::Char('a'), 65, ctrl, None);
+    p.type_char('4');
+    assert_eq!(p.eval("n.value"), "4");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        r#"b:insertText:"4":true|i:insertText:"4""#
+    );
+
+    p.eval("n.value = '123'; n.focus(); log.length = 0");
+    p.key(Key::Char('a'), 65, ctrl, None);
+    p.press(Key::Backspace, 8);
+    assert_eq!(p.eval("n.value"), "");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        "b:deleteContentBackward:null:true|i:deleteContentBackward:null"
+    );
+
+    p.eval("n.value = '123'; n.focus(); log.length = 0");
+    p.key(Key::Char('a'), 65, ctrl, None);
+    p.press(Key::Delete, 46);
+    assert_eq!(p.eval("n.value"), "");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        "b:deleteContentForward:null:true|i:deleteContentForward:null"
+    );
+
+    p.eval("n.value = '123'; n.focus(); log.length = 0");
+    p.press(Key::Home, 36);
+    p.press(Key::Right, 39);
+    p.type_char('4');
+    p.type_char('5');
+    assert_eq!(p.eval("n.value"), "14523");
+
+    p.eval("n.value = '123'; n.focus(); log.length = 0");
+    p.press(Key::Home, 36);
+    p.press(Key::Right, 39);
+    p.press(Key::Backspace, 8);
+    assert_eq!(p.eval("n.value"), "23");
+    p.type_char('4');
+    assert_eq!(p.eval("n.value"), "423");
+
+    p.eval("n.value = '123'; n.focus(); log.length = 0");
+    p.press(Key::Home, 36);
+    p.press(Key::Right, 39);
+    p.press(Key::Delete, 46);
+    assert_eq!(p.eval("n.value"), "13");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        "b:deleteContentForward:null:true|i:deleteContentForward:null"
+    );
+    p.type_char('4');
+    assert_eq!(p.eval("n.value"), "143");
+
+    p.eval("n.value = '123'; n.focus(); log.length = 0");
+    p.press(Key::End, 35);
+    p.eval("log.length = 0");
+    p.press(Key::Delete, 46);
+    assert_eq!(p.eval("n.value"), "123");
+    assert_eq!(p.eval("log.join('|')"), "b:deleteContentForward:null:true");
+
+    p.eval("n.value = '123'; n.focus(); log.length = 0");
+    p.press(Key::Home, 36);
+    p.eval("log.length = 0");
+    p.press(Key::Backspace, 8);
+    assert_eq!(p.eval("n.value"), "123");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        "b:deleteContentBackward:null:true"
+    );
+
+    // Canceling beforeinput rejects typing, deletion, selection replacement
+    // and arrow stepping without firing input/change events.
+    p.eval(
+        "window.cancelBI = e => { log.push('cancel'); e.preventDefault(); }; n.addEventListener('beforeinput', cancelBI); n.value = '123'; n.focus(); log.length = 0",
+    );
+    p.type_char('4');
+    assert_eq!(p.eval("n.value"), "123");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        r#"b:insertText:"4":true|cancel"#
+    );
+    p.eval("log.length = 0");
+    p.press(Key::Backspace, 8);
+    assert_eq!(p.eval("n.value"), "123");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        "b:deleteContentBackward:null:true|cancel"
+    );
+    p.eval("log.length = 0; n.value = '123'; n.focus();");
+    p.press(Key::Home, 36);
+    p.eval("log.length = 0");
+    p.press(Key::Delete, 46);
+    assert_eq!(p.eval("n.value"), "123");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        "b:deleteContentForward:null:true|cancel"
+    );
+    p.eval("log.length = 0; n.value = '123'; n.focus();");
+    p.key(Key::Char('a'), 65, ctrl, None);
+    p.type_char('4');
+    assert_eq!(p.eval("n.value"), "123");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        r#"b:insertText:"4":true|cancel"#
+    );
+    p.eval("log.length = 0; n.value = '123'; n.focus();");
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("n.value"), "123");
+    assert_eq!(
+        p.eval("log.join('|')"),
+        r#"b:insertText:"124":true|cancel"#
+    );
+
+    p.eval("n.removeEventListener('beforeinput', cancelBI); n.value = '123'; n.focus(); log.length = 0");
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("n.value"), "124");
+    assert_eq!(p.eval("log[0]"), r#"b:insertText:"124":true"#);
+}
+
+#[test]
+fn number_dirty_edit_buffers_and_type_changes_match_chrome_159() {
+    let mut p = Page::new("<!doctype html><body></body>");
+    p.eval(
+        r#"window.mk = function (type, attrs) {
+            const i = document.createElement('input');
+            i.type = type;
+            if (attrs) for (const k of Object.keys(attrs)) i.setAttribute(k, attrs[k]);
+            document.body.appendChild(i);
+            return i;
+        }"#,
+    );
+
+    // chrome199_159 / chrome199b_159: unfinished `1e` buffer survives
+    // defaultValue and value attribute synchronization while dirty.
+    p.eval("window.i = mk('number'); i.focus()");
+    p.type_char('1');
+    p.type_char('e');
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.defaultValue, i.getAttribute('value')])"),
+        r#"["",true,"",null]"#
+    );
+    p.eval("i.defaultValue = '42'");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.getAttribute('value'), i.defaultValue])"),
+        r#"["",true,"42","42"]"#
+    );
+    p.eval("i.setAttribute('value', '7')");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.getAttribute('value'), i.defaultValue])"),
+        r#"["",true,"7","7"]"#
+    );
+    p.type_char('3');
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput])"),
+        r#"["1e3",false]"#
+    );
+    p.eval("i.removeAttribute('value')");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.getAttribute('value'), i.validity.badInput])"),
+        r#"["1e3",null,false]"#
+    );
+
+    // Valid dirty value and a trailing decimal separator are preserved too.
+    p.eval("window.i = mk('number'); i.focus()");
+    p.type_char('5');
+    p.type_char('.');
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput])"),
+        r#"["5",false]"#
+    );
+    p.eval("i.defaultValue = '42'");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.getAttribute('value')])"),
+        r#"["5",false,"42"]"#
+    );
+    p.type_char('3');
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput])"),
+        r#"["5.3",false]"#
+    );
+
+    // Chrome 159 type changes expose the current IDL value to the new type.
+    p.eval("window.i = mk('number'); i.focus()");
+    p.type_char('5');
+    p.type_char('e');
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput])"),
+        r#"["",true]"#
+    );
+    p.eval("i.setAttribute('type', 'text')");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.type])"),
+        r#"["",false,"text"]"#
+    );
+
+    p.eval("window.i = mk('number'); i.focus()");
+    p.type_char('5');
+    p.eval("i.setAttribute('type', 'text')");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.type])"),
+        r#"["5",false,"text"]"#
+    );
+
+    p.eval("window.i = mk('number'); i.focus()");
+    p.type_char('5');
+    p.eval("i.setAttribute('type', 'date')");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.type])"),
+        r#"["",false,"date"]"#
+    );
+
+    p.eval("window.i = mk('text', { value: 'abc' }); i.setAttribute('type', 'number')");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.type])"),
+        r#"["",false,"number"]"#
+    );
+    p.eval("window.i = mk('text', { value: '5' }); i.setAttribute('type', 'number')");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.type])"),
+        r#"["5",false,"number"]"#
+    );
+    p.eval("window.i = mk('number', { value: '1e' })");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput, i.getAttribute('value')])"),
+        r#"["",false,"1e"]"#
+    );
+    p.eval("window.i = mk('number'); i.focus()");
+    p.type_char('1');
+    p.type_char('e');
+    p.eval("i.value = '42'");
+    assert_eq!(
+        p.eval("JSON.stringify([i.value, i.validity.badInput])"),
+        r#"["42",false]"#
+    );
+}
+
+#[test]
+fn time_wrapped_range_validity_matches_chrome_159() {
+    let mut p = Page::new("<!doctype html><body></body>");
+    let got = p.eval(
+        r#"(() => {
+            const f = (attrs, val) => {
+                const i = document.createElement('input');
+                i.type = 'time';
+                for (const k of Object.keys(attrs)) i.setAttribute(k, attrs[k]);
+                document.body.appendChild(i);
+                i.value = val;
+                const v = i.validity;
+                const out = [i.value, v.valid, v.rangeUnderflow, v.rangeOverflow, v.stepMismatch, i.checkValidity()].join(',');
+                i.remove();
+                return out;
+            };
+            const out = [];
+            for (const val of ['23:00', '23:30', '00:00', '00:30', '01:00']) out.push(f({ min: '23:00', max: '01:00' }, val));
+            for (const val of ['01:01', '22:59', '12:00']) out.push(f({ min: '23:00', max: '01:00' }, val));
+            out.push(f({ min: '23:00', max: '01:00' }, ''));
+            out.push(f({ min: '23:00', max: '01:00', step: '1800' }, '23:30'));
+            out.push(f({ min: '23:00', max: '01:00', step: '1800' }, '00:30'));
+            out.push(f({ min: '23:00', max: '01:00', step: '1800' }, '00:15'));
+            out.push(f({ min: '01:00', max: '23:00' }, '00:30'));
+            out.push(f({ min: '01:00', max: '23:00' }, '23:30'));
+            out.push(f({ min: '10:00', max: '09:00' }, '09:30'));
+            out.push(f({ min: '10:00', max: '09:00' }, '10:30'));
+            return out.join('|');
+        })()"#,
+    );
+    let expected = [
+        "23:00,true,false,false,false,true",
+        "23:30,true,false,false,false,true",
+        "00:00,true,false,false,false,true",
+        "00:30,true,false,false,false,true",
+        "01:00,true,false,false,false,true",
+        "01:01,false,true,true,false,false",
+        "22:59,false,true,true,false,false",
+        "12:00,false,true,true,false,false",
+        ",true,false,false,false,true",
+        "23:30,true,false,false,false,true",
+        "00:30,true,false,false,false,true",
+        "00:15,false,false,false,true,false",
+        "00:30,false,true,false,false,false",
+        "23:30,false,false,true,false,false",
+        "09:30,false,true,true,false,false",
+        "10:30,true,false,false,false,true",
+    ];
+    assert_eq!(got, expected.join("|"));
+    let form = p.eval(
+        r#"(() => {
+            const f = document.createElement('form');
+            const i = document.createElement('input');
+            i.type = 'time';
+            i.setAttribute('min', '23:00');
+            i.setAttribute('max', '01:00');
+            i.value = '23:30';
+            f.appendChild(i);
+            document.body.appendChild(f);
+            return JSON.stringify([i.validity.valid, i.checkValidity(), f.checkValidity()]);
+        })()"#,
+    );
+    assert_eq!(form, "[true,true,true]");
+}
+
+#[test]
+fn temporal_clearing_all_segments_clears_bad_input() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <input id="d" type="date" value="2024-01-15">
+        <input id="t" type="time" value="12:30">
+        <input id="e" type="date">
+        </body>"#,
+    );
+    p.eval(
+        r#"window.log = [];
+        window.watch = function (i) {
+          i.addEventListener('input', () => log.push('i:' + i.value));
+          i.addEventListener('change', () => log.push('c:' + i.value));
+        };
+        window.d = document.getElementById('d');
+        window.t = document.getElementById('t');
+        window.e = document.getElementById('e');
+        watch(d); watch(t); watch(e);"#,
+    );
+
+    // Chrome 159 codex199_159: deleting every date segment clears badInput
+    // only after the last populated segment is removed.
+    p.eval("log.length = 0; d.focus()");
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([d.value, d.validity.badInput, d.validity.valid, log.join(',')])"),
+        r#"["",true,false,"i:,c:"]"#
+    );
+    p.press(Key::Right, 39);
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([d.value, d.validity.badInput, d.validity.valid, log.join(',')])"),
+        r#"["",true,false,"i:,c:"]"#
+    );
+    p.press(Key::Right, 39);
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([d.value, d.validity.badInput, d.validity.valid, log.join(',')])"),
+        r#"["",false,true,"i:,c:"]"#
+    );
+
+    p.eval("log.length = 0; t.focus()");
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([t.value, t.validity.badInput, t.validity.valid, log.join(',')])"),
+        r#"["",true,false,"i:,c:"]"#
+    );
+    p.press(Key::Right, 39);
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([t.value, t.validity.badInput, t.validity.valid, log.join(',')])"),
+        r#"["",false,true,"i:,c:"]"#
+    );
+
+    p.eval("log.length = 0; e.focus()");
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([e.value, e.validity.badInput, e.validity.valid, log.join(',')])"),
+        r#"["",false,true,""]"#
+    );
+    p.press(Key::Delete, 46);
+    assert_eq!(
+        p.eval("JSON.stringify([e.value, e.validity.badInput, e.validity.valid, log.join(',')])"),
+        r#"["",false,true,""]"#
+    );
+    // Chrome 159 codex199d_159: empty ArrowUp sets badInput, a following
+    // clear (Backspace/Delete) clears it again without firing events.
+    p.press(Key::Up, 38);
+    assert_eq!(
+        p.eval("JSON.stringify([e.value, e.validity.badInput, e.validity.valid, log.join(',')])"),
+        r#"["",true,false,""]"#
+    );
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([e.value, e.validity.badInput, e.validity.valid, log.join(',')])"),
+        r#"["",false,true,""]"#
+    );
+
+    p.eval(
+        "window.q = document.createElement('input'); q.type = 'date'; document.body.appendChild(q); log.length = 0; q.focus()",
+    );
+    p.type_char('1');
+    assert_eq!(
+        p.eval("JSON.stringify([q.value, q.validity.badInput, log.join(',')])"),
+        r#"["",true,""]"#
+    );
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("JSON.stringify([q.value, q.validity.badInput, log.join(',')])"),
+        r#"["",false,""]"#
+    );
+}
+
+#[test]
 fn in_heap_iframe_keyboard_matches_main_document_model() {
     let (base, srv) = server(2, |req| {
         if req.starts_with("GET /favicon.ico ") {
@@ -1033,11 +1459,17 @@ fn in_heap_iframe_keyboard_matches_main_document_model() {
           <input id=t type=time value=10:20:30>
           <script>
             window.log=[];
+            window.bi=[];
+            window.cancelBI=false;
             for (const id of ['n','d','t']) {
               const i=document.getElementById(id);
               i.addEventListener('input',()=>log.push(id+':i:'+i.value));
               i.addEventListener('change',()=>log.push(id+':c:'+i.value));
             }
+            document.getElementById('n').addEventListener('beforeinput', e => {
+              bi.push(e.inputType);
+              if (cancelBI) e.preventDefault();
+            });
           <\/script></body>`;
         </script>
         </body>"#;
@@ -1108,5 +1540,67 @@ fn in_heap_iframe_keyboard_matches_main_document_model() {
     assert_eq!(
         p.eval("document.getElementById('f').contentDocument.getElementById('t').value"),
         "10:20:00"
+    );
+
+    // Mirrored number path preserves cancelable beforeinput and forward Delete.
+    p.eval("(() => { const d=document.getElementById('f').contentDocument; const w=document.getElementById('f').contentWindow; const n=d.getElementById('n'); w.bi.length=0; w.log.length=0; w.cancelBI=true; n.value=''; n.focus(); })()");
+    p.type_char('4');
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        ""
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.bi.join(',')"),
+        "insertText"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.log.join(',')"),
+        ""
+    );
+    p.eval("document.getElementById('f').contentWindow.cancelBI = false");
+    p.type_char('4');
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        "4"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.log.join(',')"),
+        "n:i:4"
+    );
+    p.eval("(() => { const d=document.getElementById('f').contentDocument; const w=document.getElementById('f').contentWindow; const n=d.getElementById('n'); w.bi.length=0; w.log.length=0; w.cancelBI=true; n.value='12'; n.focus(); })()");
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        "12"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.bi.join(',')"),
+        "deleteContentBackward"
+    );
+    p.eval("document.getElementById('f').contentWindow.cancelBI = false");
+    p.press(Key::Backspace, 8);
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        "1"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.log.join(',')"),
+        "n:i:1"
+    );
+    p.eval("(() => { const d=document.getElementById('f').contentDocument; const w=document.getElementById('f').contentWindow; const n=d.getElementById('n'); w.bi.length=0; w.log.length=0; n.value='12'; n.focus(); })()");
+    p.press(Key::Home, 36);
+    p.press(Key::Right, 39);
+    p.press(Key::Delete, 46);
+    assert_eq!(
+        p.eval("document.getElementById('f').contentDocument.getElementById('n').value"),
+        "1"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.log.join(',')"),
+        "n:i:1"
+    );
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.bi.join(',')"),
+        "deleteContentForward"
     );
 }
