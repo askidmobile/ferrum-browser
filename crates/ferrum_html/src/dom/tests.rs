@@ -546,3 +546,48 @@ fn stale_id_writes_are_discarded_and_cannot_link_live_nodes() {
     assert_eq!(doc.nodes[fresh.0].first_child, None);
     assert_eq!(doc.nodes[old.0].first_child, None);
 }
+
+#[test]
+fn textarea_value_follows_its_text_children() {
+    // Chrome 159 (textarea_value_159.py): the raw value is the data of the
+    // text node children, live through every mutation path, until the API
+    // value is set.
+    let mut doc = Document::new();
+    let textarea = doc.create_element("textarea", Namespace::Html, Vec::new());
+    let a = doc.create_text("a");
+    doc.append_child(textarea, a);
+    let comment = doc.alloc_node(NodeKind::Comment("c".to_owned()));
+    doc.append_child(textarea, comment);
+    let element = doc.create_element("b", Namespace::Html, Vec::new());
+    doc.append_child(textarea, element);
+    assert_eq!(doc.as_element(textarea).unwrap().input_value, "a");
+    let b = doc.create_text("b");
+    doc.insert_before(textarea, b, Some(a));
+    assert_eq!(doc.as_element(textarea).unwrap().input_value, "ba");
+    doc.set_character_data(b, "x".to_owned());
+    assert_eq!(doc.as_element(textarea).unwrap().input_value, "xa");
+    doc.detach(a);
+    assert_eq!(doc.as_element(textarea).unwrap().input_value, "x");
+    doc.as_element_mut(textarea).unwrap().assign_value("edited".into());
+    let c = doc.create_text("c");
+    doc.append_child(textarea, c);
+    assert_eq!(doc.as_element(textarea).unwrap().input_value, "edited");
+}
+
+#[test]
+fn import_mirror_preserves_textarea_value_and_selection() {
+    let mut src = Document::new();
+    let ta = src.create_element("textarea", Namespace::Html, Vec::new());
+    src.append_child(src.root(), ta);
+    let first = src.create_text("ab");
+    let second = src.create_text("cdef");
+    src.append_child(ta, first);
+    src.append_child(ta, second);
+    src.as_element_mut(ta).unwrap().selection = Some((2, 5));
+    let mut mirror = Document::new();
+    let mut map = std::collections::HashMap::new();
+    let copied = mirror.import_mirror_subtree(&src, ta, &mut map);
+    let el = mirror.as_element(copied).unwrap();
+    assert_eq!(el.input_value, "abcdef");
+    assert_eq!(el.selection, Some((2, 5)));
+}

@@ -1180,7 +1180,7 @@ fn css_supports_compat_mode_svg_dompoint_and_discrete_display_transitions() {
             ].join(',')
         "#
         ),
-        "CSS1Compat,CSS1Compat,BackCompat,CSS1Compat,BackCompat,CSS1Compat,CSS1Compat,CSS1Compat"
+        "CSS1Compat,BackCompat,BackCompat,CSS1Compat,BackCompat,CSS1Compat,CSS1Compat,CSS1Compat"
     );
 
     let mut quirks_rt = JsRuntime::new(

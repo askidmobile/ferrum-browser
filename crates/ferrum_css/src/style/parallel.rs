@@ -140,6 +140,9 @@ impl<'a> Pass<'a> {
         mut cache: Option<&mut reuse::Elements>,
         lanes: usize,
     ) -> HashMap<NodeId, ComputedStyle> {
+        let compat_mode = self
+            .doc
+            .compat_mode(doc_root, self.doc.doc_content_type(doc_root));
         let children = self.doc.element_children(doc_root);
         let Some(html) = children
             .iter()
@@ -173,6 +176,7 @@ impl<'a> Pass<'a> {
             filter_tree,
             plan.as_mut(),
             &mut rows,
+            compat_mode,
         );
 
         if let Some(plan) = plan
@@ -180,11 +184,11 @@ impl<'a> Pass<'a> {
         {
             let count = lanes.min(plan.jobs.len());
             let jobs = Mutex::new(plan.jobs);
-            let drain = |out: &mut Vec<Row>| {
+            let drain = |out: &mut Vec<Row>, compat_mode: ferrum_html::CompatMode| {
                 loop {
                     let job = jobs.lock().unwrap().pop();
                     let Some(job) = job else { break };
-                    self.walk(job, snapshot, filter_tree, None, out);
+                    self.walk(job, snapshot, filter_tree, None, out, compat_mode);
                 }
             };
             thread::scope(|scope| {
@@ -196,14 +200,14 @@ impl<'a> Pass<'a> {
                         .stack_size(8 * 1024 * 1024);
                     let Ok(handle) = worker.spawn_scoped(scope, || {
                         let mut local = Vec::new();
-                        drain(&mut local);
+                        drain(&mut local, compat_mode);
                         local
                     }) else {
                         break;
                     };
                     helpers.push(handle);
                 }
-                drain(&mut rows);
+                drain(&mut rows, compat_mode);
                 for helper in helpers {
                     rows.append(&mut helper.join().unwrap());
                 }
@@ -237,6 +241,7 @@ impl<'a> Pass<'a> {
         filter_tree: bool,
         mut partition: Option<&mut Partition<'a>>,
         rows: &mut Vec<Row>,
+        compat_mode: ferrum_html::CompatMode,
     ) {
         let doc = self.doc;
         let mut root_font_size = branch.root_font_size;
@@ -279,6 +284,7 @@ impl<'a> Pass<'a> {
                     &mut candidates,
                     self.sheets,
                     &containers,
+                    compat_mode,
                 );
                 adjust_box(
                     doc,

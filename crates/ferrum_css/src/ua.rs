@@ -116,6 +116,8 @@ small, sub, sup { font-size: smaller; }
 sup { vertical-align: super; }
 sub { vertical-align: sub; }
 
+/* Quirks-mode `table { text-align: start; }` is applied by the cascade only
+   when the document has no standards DOCTYPE (see style.rs). */
 table {
     display: table;
     border-spacing: 2px;

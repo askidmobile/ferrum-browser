@@ -103,6 +103,8 @@ pub struct BrowserSettings {
     pub default_zoom: f32,
     pub language: Language,
     pub reduced_motion: ReducedMotionPreference,
+    /// Opt in to pointer effects on the start page while other pages follow the OS.
+    pub allow_home_motion: bool,
 }
 
 impl Default for BrowserSettings {
@@ -117,11 +119,16 @@ impl Default for BrowserSettings {
             default_zoom: 1.0,
             language: Language::En,
             reduced_motion: ReducedMotionPreference::Auto,
+            allow_home_motion: false,
         }
     }
 }
 
 impl BrowserSettings {
+    pub fn home_motion_override(&self) -> bool {
+        self.reduced_motion == ReducedMotionPreference::Auto && self.allow_home_motion
+    }
+
     pub fn effective_reduced_motion(&self) -> bool {
         self.reduced_motion.is_effective_reduced()
     }

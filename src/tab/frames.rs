@@ -816,7 +816,29 @@ impl Tab {
                     )
                 });
             }
-            Source::Inline(contents) | Source::Written(_, contents) => {
+            Source::Inline(contents) => {
+                let child_policy = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
+                    &parent_permissions,
+                    &parent_origin,
+                    container_allow.as_deref(),
+                    container_allow_fullscreen,
+                    src_origin.as_deref(),
+                    &parent_origin,
+                    opaque,
+                );
+                tab.allow_fullscreen = child_policy.allows_self("fullscreen", &parent_origin);
+                tab.permissions_policy = child_policy;
+                tab.with_parent_in_realm(inherit.parent_realm, &mut self.js, |frame| {
+                    frame.install_srcdoc_document(
+                        self.url.clone(),
+                        contents.clone(),
+                        None,
+                        self.csp.clone(),
+                        storage,
+                    )
+                });
+            }
+            Source::Written(_, contents) => {
                 let child_policy = ferrum_js::fullscreen::PermissionsPolicy::inherit_for_iframe(
                     &parent_permissions,
                     &parent_origin,
@@ -1842,7 +1864,27 @@ impl Tab {
                                 },
                             );
                         }
-                        Source::Inline(html) | Source::Written(_, html) => {
+                        Source::Inline(html) => {
+                            let html = html.clone();
+                            let parent_url = self.url.clone();
+                            let parent_csp = self.csp.clone();
+                            let parent_realm = child.parent_realm;
+                            child.tab.with_parent_in_realm(
+                                parent_realm,
+                                &mut self.js,
+                                |frame| {
+                                    frame.install_srcdoc_document(
+                                        parent_url,
+                                        html,
+                                        None,
+                                        parent_csp,
+                                        storage,
+                                    )
+                                },
+                            );
+                            ran_inline = true;
+                        }
+                        Source::Written(_, html) => {
                             let html = html.clone();
                             let parent_url = self.url.clone();
                             let parent_csp = self.csp.clone();

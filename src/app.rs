@@ -1469,19 +1469,17 @@ impl BrowserApp {
     }
 
     pub fn set_reduced_motion(&mut self, pref: crate::storage::ReducedMotionPreference) {
+        let previous_home_override = self.storage.settings.home_motion_override();
         self.storage.settings.reduced_motion = pref;
-        self.settings_saved = self.storage.save_settings();
+        let refresh_home = previous_home_override != self.storage.settings.home_motion_override();
         let effective = self.storage.settings.effective_reduced_motion();
         self.last_effective_reduced_motion = effective;
         self.last_reduced_motion_check = Some(Instant::now());
         for tab in &mut self.tabs {
             tab.change_reduced_motion(effective);
-            if tab.url.scheme == "about" && tab.url.opaque.as_deref() == Some("settings") {
-                tab.reload(&mut self.storage);
-            }
         }
+        self.update_preferences(refresh_home);
         self.top_chrome_dirty = true;
-        self.needs_redraw = true;
     }
 
     fn sync_os_reduced_motion(&mut self) {

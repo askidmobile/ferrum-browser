@@ -58,6 +58,7 @@ impl BrowserSettings {
                     settings.custom_search_template = Some(value.clone())
                 }
                 "js_enabled" => settings.js_enabled = value == "true",
+                "allow_home_motion" => settings.allow_home_motion = value == "true",
                 "show_bookmark_bar" => settings.show_bookmark_bar = value != "false",
                 "default_zoom" => {
                     if let Ok(z) = value.parse::<f32>()
@@ -98,6 +99,9 @@ impl BrowserSettings {
             self.language.code(),
             self.reduced_motion.as_str(),
         );
+        if self.allow_home_motion {
+            rows.push_str("allow_home_motion\ttrue\n");
+        }
         if let Some(other) = &self.custom_search_template {
             rows.push_str(&format!(
                 "custom_search_template\t{}\n",
@@ -175,6 +179,17 @@ mod tests {
         assert!(saved.select_engine(ENGINES.len()));
         assert_eq!(saved.search_template, before);
         assert!(!saved.select_engine(usize::MAX));
+    }
+
+    #[test]
+    fn start_page_motion_is_an_opt_in_for_auto_only() {
+        let mut s = parse("reduced_motion\tauto\n");
+        assert!(!s.home_motion_override());
+        s.allow_home_motion = true;
+        assert!(parse(&s.serialize()).home_motion_override());
+        assert!(s.reduced_motion.resolve(Some(true)));
+        s.reduced_motion = ReducedMotionPreference::Reduce;
+        assert!(!parse(&s.serialize()).home_motion_override());
     }
 
     #[test]
