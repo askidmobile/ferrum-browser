@@ -184,7 +184,7 @@
 | MED-05 | GLSL ES 1.00 / 3.00 | 🟡 частично | `glsl.rs`; uniform blocks и часть GLSL ES 3.00 не поддержаны |
 | MED-06 | WebGPU | ❌ нет | `navigator.gpu` отсутствует |
 | MED-07 | SVG DOM / SMIL | 🟡 частично | `SVGElement/SVGSVGElement/SVGRect/SVGLength`; нет `SVGPathElement`, `getTotalLength`, `SVGMatrix`, SMIL |
-| MED-08 | HTMLMediaElement `<video>/<audio>`, события, `requestVideoFrameCallback` | ✅ есть | `media.rs`, `tests/media_playback.rs`, вывод звука через WASAPI; сверено с Chrome 159 на W3C `mediaevents.html` (загрузка `<source>`, `load()`, `currentSrc`/`networkState`, `abort`/`emptied`/`suspend`, `volume` double, `width`/`height`, `textTracks` как пустой `TextTrackList`); нет `<track>`/`addTextTrack`/cues |
+| MED-08 | HTMLMediaElement `<video>/<audio>`, события, `requestVideoFrameCallback` | ✅ есть | `media.rs`, `tests/media_playback.rs`, вывод звука через WASAPI; сверено с Chrome 159 на W3C `mediaevents.html` (загрузка `<source>`, `load()`, `currentSrc`/`networkState`, `abort`/`emptied`/`suspend`, `volume` double, `width`/`height`, `textTracks` как пустой `TextTrackList` (EventTarget)); нет `<track>`/`addTextTrack`/cues |
 | MED-09 | Media Source Extensions (MSE) | ✅ есть | `media/mse.rs`, `tests/media_playback.rs`; ограничения Ogg MSE, многоканальный Vorbis |
 | MED-10 | Кодеки: MP4/fMP4, WebM, Ogg, WAV/MP3/AAC-ADTS, FLAC/Vorbis | 🟡 частично | `ferrum_media`; H.264/HEVC/AV1/VP8/VP9/AAC/AC-3/MP3/Opus через Windows Media Foundation; на не-Windows платформенных декодеров нет |
 | MED-11 | WebCodecs (`EncodedVideoChunk`, `VideoDecoder`, `VideoFrame`) | 🟡 частично | `web_apis/codecs.rs`; нет encoder, audio, обрезки/конвертации/передачи кадров |
