@@ -530,7 +530,9 @@ pub(crate) fn script_text(
     key: &str,
     value: &JsVal,
 ) -> Result<String, JsVal> {
-    let val = if key == "textContent" && matches!(value, JsVal::Null) {
+    let val = if key == "textContent"
+        && matches!(value, JsVal::Null | JsVal::Undefined)
+    {
         &JsVal::str("")
     } else {
         value

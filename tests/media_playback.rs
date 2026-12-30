@@ -1195,3 +1195,101 @@ fn media_error_hides_diagnostics_for_cross_origin_tainted_init_failures() {
     same_handle.join().unwrap();
     cross_handle.join().unwrap();
 }
+
+#[test]
+fn preload_none_selects_source_and_explicit_load_reloads_media() {
+    let first = base64::encode(&wav());
+    let mut second_bytes = wav();
+    *second_bytes.last_mut().unwrap() = 1;
+    let second = base64::encode(&second_bytes);
+    let mut rt = runtime(&format!(
+        "<!doctype html><body><audio id=p muted preload=none><source id=s src=\"data:audio/wav;base64,{first}\"></audio>"
+    ));
+    rt.tick_timers_and_raf();
+    assert_eq!(
+        run(
+            &mut rt,
+            "[p.currentSrc.startsWith('data:audio/wav'),p.networkState,p.readyState,p.paused].join('|')"
+        ),
+        "true|1|0|true"
+    );
+    run(
+        &mut rt,
+        "var ev=[];for(let n of ['loadstart','abort','emptied','loadedmetadata','loadeddata','canplay','ratechange','suspend'])p.addEventListener(n,()=>ev.push(n));",
+    );
+    run(&mut rt, "p.load()");
+    wait(&mut rt, "p.readyState===4 && !isNaN(p.duration)");
+    assert_eq!(
+        run(
+            &mut rt,
+            "[ev.includes('abort'),ev.includes('emptied'),ev.includes('loadstart'),ev.includes('loadedmetadata'),ev.includes('loadeddata'),ev.includes('canplay')].join('|')"
+        ),
+        "true|true|true|true|true|true"
+    );
+    run(
+        &mut rt,
+        &format!(
+            "p.playbackRate=2;s.src='data:audio/wav;base64,{second}';ev=[];p.load()"
+        ),
+    );
+    wait(
+        &mut rt,
+        &format!("p.readyState===4 && p.currentSrc.indexOf('{second}')>=0 && p.playbackRate===1"),
+    );
+    assert_eq!(
+        run(
+            &mut rt,
+            "[ev.includes('abort'),ev.includes('emptied'),ev.includes('ratechange'),ev.includes('loadstart')].join('|')"
+        ),
+        "true|true|true|true"
+    );
+}
+
+#[test]
+fn media_idl_width_height_volume_tracks_and_text_coercion_follow_chrome_159() {
+    let mut rt = runtime(
+        "<!doctype html><body><video id=a></video><video id=b width=100 height=50></video>",
+    );
+    assert_eq!(run(&mut rt, "[a.width,a.height,b.width,b.height].join('|')"), "0|0|100|50");
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            a.volume=0.9;
+            var list=a.textTracks;
+            [a.volume,list instanceof TextTrackList,list===a.textTracks,list.length,
+             Object.prototype.toString.call(list),list.item(0)===null,
+             list.getTrackById('x')===null,typeof a.audioTracks,typeof a.videoTracks].join('|')
+            "#
+        ),
+        "0.9|true|true|0|[object TextTrackList]|true|true|undefined|undefined"
+    );
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            var d=document.createElement('div');d.textContent='x';d.textContent=undefined;
+            var t=document.createTextNode('x');t.data=undefined;
+            var n=document.createTextNode('x');n.nodeValue=undefined;
+            [d.textContent,d.childNodes.length,t.data,n.nodeValue].join('|')
+            "#
+        ),
+        "|0|undefined|"
+    );
+}
+
+#[test]
+fn seek_reports_seeked_before_canplay_and_canplaythrough_like_chrome_159() {
+    let mut rt = runtime("<!doctype html><body><audio id=p muted></audio>");
+    run(
+        &mut rt,
+        &format!(
+            "p.src='data:audio/wav;base64,{}'; var ev=[]; for(let n of ['seeking','seeked','canplay','canplaythrough']) p.addEventListener(n,()=>ev.push(n));",
+            base64::encode(&wav())
+        ),
+    );
+    wait(&mut rt, "p.readyState===4");
+    run(&mut rt, "ev=[]; p.currentTime=0.5");
+    wait(&mut rt, "!p.seeking && ev.includes('canplaythrough')");
+    assert_eq!(run(&mut rt, "ev.join('|')"), "seeking|seeked|canplay|canplaythrough");
+}

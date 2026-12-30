@@ -8012,7 +8012,14 @@ pub fn set_dom_node_prop(
             }
             let s = rt.val_to_string(&val);
             if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
-                let data = if matches!(val, JsVal::Null) { String::new() } else { s };
+                let data = if (key == "nodeValue"
+                    && matches!(val, JsVal::Null | JsVal::Undefined))
+                    || (key == "data" && matches!(val, JsVal::Null))
+                {
+                    String::new()
+                } else {
+                    s
+                };
                 let len = crate::dom_traversal_range::node_length(&rt.doc, nid);
                 crate::character_data::replace_data_with_mirror(rt, nid, 0, len, &data)?;
                 rt.dom_mutated = true;
