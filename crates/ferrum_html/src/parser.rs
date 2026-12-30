@@ -341,15 +341,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 // fall, unless it is the raw text of an element or lies inside
                 // template contents (Chrome 159).
                 let in_template = open_stack.iter().any(|&id| doc.template_contents(id).is_some());
-                let raw_parent = open_stack
-                    .last()
-                    .and_then(|&id| doc.as_element(id))
-                    .is_some_and(|el| {
-                        el.namespace == Namespace::Html
-                            && (crate::tokenizer::raw_text_element(&el.tag_name)
-                                || matches!(el.tag_name.as_str(), "textarea" | "title" | "plaintext")
-                                || (el.tag_name == "noscript" && scripting))
-                    });
+                let raw_parent = current_raw_text_parent(doc, &open_stack, scripting);
                 if !t.trim_ascii().is_empty() && !in_template && !raw_parent {
                     frameset_ok = false;
                 }
@@ -362,7 +354,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         current_integration,
                         IntegrationPoint::Html | IntegrationPoint::MathText
                     );
-                if in_foreign || legacy_colgroup {
+                if in_foreign || legacy_colgroup || raw_parent {
                     let parent = *open_stack.last().unwrap_or(&body_id);
                     let tid = doc.alloc_node(NodeKind::Text(t));
                     sink.append(doc, parent, tid);
@@ -1141,7 +1133,8 @@ pub(crate) fn fragment_roots(
                         current_integration,
                         IntegrationPoint::Html | IntegrationPoint::MathText
                     );
-                if in_foreign || legacy_colgroup {
+                let raw_parent = current_raw_text_parent(doc, &open_stack, scripting);
+                if in_foreign || legacy_colgroup || raw_parent {
                     let tid = doc.alloc_node(NodeKind::Text(t));
                     let parent = *open_stack.last().unwrap();
                     sink.append(doc, parent, tid);
@@ -1186,12 +1179,6 @@ pub(crate) fn fragment_roots(
                     && context.namespace == Namespace::Html
                     && context.tag_name == "colgroup"
                     && !matches!(name.as_str(), "col" | "template")
-                {
-                    continue;
-                }
-                if !IN_HEAD_START_TAGS.contains(&name.as_str())
-                    && let Some(mode) = template_modes.last_mut()
-                    && *mode
                 {
                     continue;
                 }
@@ -2057,6 +2044,18 @@ fn apply_template_start_plan(
     if let Some(mode) = template_modes.last_mut() {
         *mode = plan.mode;
     }
+}
+
+fn current_raw_text_parent(doc: &Document, stack: &[NodeId], scripting: bool) -> bool {
+    stack
+        .last()
+        .and_then(|&id| doc.as_element(id))
+        .is_some_and(|el| {
+            el.namespace == Namespace::Html
+                && (crate::tokenizer::raw_text_element(&el.tag_name)
+                    || matches!(el.tag_name.as_str(), "textarea" | "title" | "plaintext")
+                    || (el.tag_name == "noscript" && scripting))
+        })
 }
 
 fn current_adjusted(

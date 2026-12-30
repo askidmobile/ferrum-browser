@@ -1542,7 +1542,7 @@ mod tests {
         in_context!("<template><tbody><col>", Namespace::Html, "td", "<template><tbody></tbody><colgroup><col></colgroup></template>");
         in_context!("<template><tbody><col>", Namespace::Html, "template", "<template><tbody></tbody><colgroup><col></colgroup></template>");
         in_context!("<template><tbody><col>", Namespace::Html, "frameset", "");
-        in_context!("<template><tbody><col>", Namespace::Html, "svg", "<template><tbody><col></col></tbody></template>");
+        in_context!("<template><tbody><col>", Namespace::Svg, "svg", "<template><tbody><col></col></tbody></template>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
