@@ -4054,6 +4054,29 @@ impl Tab {
         self.install_document(final_url, html, doc, fallback_title, csp, storage);
     }
 
+    /// Installs an `about:srcdoc` document; its compatibility mode is fixed to
+    /// no-quirks regardless of doctype or `document.open()/write()/close()`.
+    fn install_srcdoc_document(
+        &mut self,
+        final_url: Url,
+        html: String,
+        fallback_title: Option<String>,
+        csp: Option<CspPolicy>,
+        storage: &mut BrowserStorage,
+    ) {
+        let mut doc = parse_html(&html);
+        let url_str = final_url.to_string();
+        doc.set_doc_meta(
+            doc.root(),
+            "text/html",
+            &url_str,
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
+        doc.set_fixed_no_quirks(doc.root(), true);
+        self.install_document(final_url, html, doc, fallback_title, csp, storage);
+    }
+
     fn install_document(
         &mut self,
         final_url: Url,
@@ -4919,7 +4942,9 @@ impl Tab {
                 } else if !has_blocking_ext && !rt.has_drainable_microtask_checkpoint() {
                     if rt.script_can_execute_in_current_doc(script_nid) {
                         let saved_cs = rt.push_current_script(Some(script_nid));
+                        rt.begin_parser_script(script_nid);
                         let _ = rt.eval_script(&inline_code);
+                        rt.end_parser_script();
                         rt.pop_current_script(saved_cs);
                     }
                     rt.clear_write_cursor(script_nid);
@@ -5677,7 +5702,7 @@ impl Tab {
                             });
                             self.deferred_tick_work = true;
                         } else if let Some(js) = &mut self.js {
-                            Self::run_external_script(js, script_nid, ready_script);
+                            Self::run_external_script(js, script_nid, ready_script, false);
                             let mut script_visual = false;
                             if js.focus_changed {
                                 js.focus_changed = false;
@@ -6019,7 +6044,7 @@ impl Tab {
                 break;
             };
             let entry = self.pending_async_scripts.remove(index);
-            Self::run_external_script(js, entry.nid, entry.ready);
+            Self::run_external_script(js, entry.nid, entry.ready, false);
             replayed = true;
         }
         if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
@@ -6498,7 +6523,7 @@ impl Tab {
                         0
                     };
                     let entry = self.pending_async_scripts.remove(index);
-                    Self::run_external_script(js, entry.nid, entry.ready);
+                    Self::run_external_script(js, entry.nid, entry.ready, false);
                     replayed = true;
                 }
             }
@@ -9224,22 +9249,36 @@ impl Tab {
         }
     }
 
-    fn run_external_script(js: &mut JsRuntime, nid: NodeId, ready: ReadyScript) {
+    fn run_external_script(
+        js: &mut JsRuntime,
+        nid: NodeId,
+        ready: ReadyScript,
+        parser_blocking: bool,
+    ) {
         if ferrum_js::Interrupt::requested() {
             return;
         }
+        let stream_token = js.begin_written_script_write(nid);
         if !js.script_can_execute_in_current_doc(nid) {
             if !ferrum_js::Interrupt::requested() {
                 js.finish_child_external_script(nid);
             }
+            js.finish_written_script_write(stream_token);
             return;
         }
         let Some(prev_realm) = js.enter_script_node_realm(nid) else {
             if !ferrum_js::Interrupt::requested() {
                 js.finish_child_external_script(nid);
             }
+            js.finish_written_script_write(stream_token);
             return;
         };
+        // A parser-blocking script (including its load event and microtask
+        // checkpoint) makes document.open() on its document a no-op; close
+        // events and the stream tail resumed below run outside that scope.
+        if parser_blocking {
+            js.begin_parser_script(nid);
+        }
         match ready {
             ReadyScript::PreParsed(parsed, muted) => {
                 let saved_cs = js.push_current_script(Some(nid));
@@ -9318,10 +9357,14 @@ impl Tab {
                 );
             }
         }
+        if parser_blocking {
+            js.end_parser_script();
+        }
         js.leave_realm(prev_realm);
         if !ferrum_js::Interrupt::requested() {
             js.finish_child_external_script(nid);
         }
+        js.finish_written_script_write(stream_token);
     }
 
     /// Executes ready parser-inserted blocking, deferred, and ordered dynamic `<script>` elements
@@ -9398,11 +9441,13 @@ impl Tab {
                             }
                             barrier_static = self.static_parser_barriers.remove(&nid);
                             let saved_cs = js.push_current_script(Some(nid));
+                            js.begin_parser_script(nid);
                             if let Some(parsed) = parsed {
                                 let _ = js.eval_pre_parsed_result(parsed);
                             } else {
                                 let _ = js.eval_script(&code);
                             }
+                            js.end_parser_script();
                             js.pop_current_script(saved_cs);
                         } else {
                             if self.pending_barrier_completion
@@ -9428,7 +9473,7 @@ impl Tab {
                             self.parser_barriers_done += 1;
                         }
                         barrier_static = self.static_parser_barriers.remove(&nid);
-                        Self::run_external_script(js, nid, ready);
+                        Self::run_external_script(js, nid, ready, true);
                         ran_any = true;
                     }
                 }
@@ -9570,7 +9615,7 @@ impl Tab {
                     .scripts_ready
                     .remove(&seq)
                     .unwrap_or(ReadyScript::Failed(None));
-                Self::run_external_script(js, nid, ready);
+                Self::run_external_script(js, nid, ready, false);
                 ran_any = true;
             }
         }
@@ -9615,7 +9660,8 @@ impl Tab {
                         .scripts_ready
                         .remove(&seq)
                         .unwrap_or(ReadyScript::Failed(None));
-                    Self::run_external_script(js, nid, ready);
+                    let parser_blocking = js.take_parser_blocking_script(nid);
+                    Self::run_external_script(js, nid, ready, parser_blocking);
                     ran_any = true;
                     progressed = true;
                 }
@@ -9637,6 +9683,23 @@ impl Tab {
 
         if ferrum_js::Interrupt::requested() {
             return;
+        }
+
+        if js.pending_root_close.is_some()
+            && self.ordered_scripts.is_empty()
+            && self.defer_scripts.is_empty()
+            && self.dynamic_ordered_scripts.is_empty()
+            && self.pending_async_scripts.is_empty()
+            && js.written_scripts.is_empty()
+            && !js.modules_pending()
+        {
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
+            if js.finish_pending_root_close() {
+                ran_any = true;
+            }
         }
 
         if self.ordered_scripts.is_empty()
@@ -17368,6 +17431,134 @@ mod scroll_blit_tests {
             let row = r.y as u32;
             assert!(spans.iter().any(|&(a, b)| a <= row && row < b), "row {row} dropped");
         }
+    }
+
+    #[test]
+    fn blank_top_level_and_host_managed_documents_follow_doctype_for_compat_mode() {
+        let mut storage = BrowserStorage::in_memory();
+        let blank_url = Url::parse("about:blank").unwrap();
+
+        // Top-level / host-managed `about:blank` without a DOCTYPE is quirks.
+        let mut blank_tab = Tab::empty(
+            1,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        blank_tab.install_html_document(
+            blank_url.clone(),
+            String::from("<html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let blank_mode = {
+            let js = blank_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(blank_mode, "BackCompat");
+
+        // With a DOCTYPE it resolves to standards.
+        let mut doctype_tab = Tab::empty(
+            2,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        doctype_tab.install_html_document(
+            blank_url.clone(),
+            String::from("<!doctype html><html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let doctype_mode = {
+            let js = doctype_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(doctype_mode, "CSS1Compat");
+
+        // Host-managed `about:srcdoc` is fixed to no-quirks even without a
+        // DOCTYPE and survives document.open()/write()/close().
+        let mut srcdoc_tab = Tab::empty(
+            3,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        srcdoc_tab.install_srcdoc_document(
+            blank_url.clone(),
+            String::from("<p>no doctype</p>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let srcdoc_mode = {
+            let js = srcdoc_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(srcdoc_mode, "CSS1Compat");
+        let srcdoc_after_open = {
+            let js = srcdoc_tab.js.as_mut().unwrap();
+            let v = js
+                .eval_script(
+                    "document.open(); document.write('<p>x</p>'); document.close(); document.compatMode",
+                )
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(srcdoc_after_open, "CSS1Compat");
+
+        // A top-level about:blank resets to no-quirks on document.open(), and
+        // close() decides mode from the written DOCTYPE.
+        let mut open_blank = Tab::empty(
+            4,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        open_blank.install_html_document(
+            blank_url.clone(),
+            String::from("<html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let open_mode = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js.eval_script("document.open(); document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(open_mode, "CSS1Compat");
+        let closed_no_doctype = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js
+                .eval_script("document.write('<p>y</p>'); document.close(); document.compatMode")
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(closed_no_doctype, "BackCompat");
+        let closed_doctype = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js
+                .eval_script(
+                    "document.open(); document.write('<!doctype html><p>z</p>'); document.close(); document.compatMode",
+                )
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(closed_doctype, "CSS1Compat");
     }
 
     #[test]

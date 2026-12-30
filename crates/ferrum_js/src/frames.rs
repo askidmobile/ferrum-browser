@@ -762,6 +762,24 @@ fn decode_endpoint(rt: &JsRuntime, handler: ObjId) -> Option<Endpoint> {
     })
 }
 
+/// Returns the normalized `about:blank` URL for an empty (already trimmed)
+/// or `about:blank` URL optionally followed by `?query` or `#fragment`. All
+/// such URLs load the same blank document as in Chrome; the query/fragment is
+/// kept in the resulting URL string.
+pub fn normalize_about_blank_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Some(String::from("about:blank"));
+    }
+    if trimmed.len() > 11
+        && trimmed.as_bytes()[..11].eq_ignore_ascii_case(b"about:blank")
+        && matches!(trimmed.as_bytes()[11], b'?' | b'#')
+    {
+        return Some(format!("about:blank{}", &trimmed[11..]));
+    }
+    None
+}
+
 pub fn schedule_child_nav(rt: &mut JsRuntime, frame: NodeId, url: Url) {
     schedule_child_nav_with_referrer(rt, frame, url, None);
 }

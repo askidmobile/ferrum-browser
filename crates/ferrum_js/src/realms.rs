@@ -1303,7 +1303,7 @@ impl RealmTable {
             .flat_map(|m| [m.from_realm, m.to_realm])
     }
 
-    pub(crate) fn sweep(&mut self, realm_marked: &[bool], doc: &mut Document, open_doc_buffers: &mut HashMap<NodeId, String>, dropped_docs: &mut Vec<NodeId>) {
+    pub(crate) fn sweep(&mut self, realm_marked: &[bool], doc: &mut Document, open_doc_buffers: &mut HashMap<NodeId, crate::document_write::WriteStream>, dropped_docs: &mut Vec<NodeId>) {
         for r in 1..self.slots.len() {
             if realm_marked.get(r).copied().unwrap_or(false) {
                 continue;
@@ -1759,7 +1759,7 @@ pub(crate) fn is_restricted_iframe(rt: &JsRuntime, frame: NodeId) -> bool {
         return false;
     }
     let src = el.get_attr("src").unwrap_or("").trim();
-    if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
+    if src.is_empty() || crate::frames::normalize_about_blank_url(src).is_some() {
         return false;
     }
     match rt.node_base_url(frame).join_subresource(src) {
@@ -1772,7 +1772,7 @@ pub(crate) fn is_restricted_iframe(rt: &JsRuntime, frame: NodeId) -> bool {
 }
 
 /// Returns `true` if `frame` is an `<iframe>` with no `srcdoc` and empty or
-/// `about:blank` `src` (ignoring `sandbox`).
+/// `about:blank`-like `src` (ignoring `sandbox`).
 pub(crate) fn is_blank_iframe_spec(doc: &Document, frame: NodeId) -> bool {
     let Some(el) = doc.as_element(frame) else {
         return false;
@@ -1781,7 +1781,7 @@ pub(crate) fn is_blank_iframe_spec(doc: &Document, frame: NodeId) -> bool {
         return false;
     }
     let src = el.get_attr("src").unwrap_or("").trim();
-    src.is_empty() || src.eq_ignore_ascii_case("about:blank")
+    src.is_empty() || crate::frames::normalize_about_blank_url(src).is_some()
 }
 
 /// Returns the active realm owning `node`'s connected document root, if any.
@@ -2808,9 +2808,20 @@ fn create_child_realm_named(
         id
     };
 
-    // Allocate the child Document root and populate its initial tree.
+    // Compatibility mode never inherits from the embedding document: the
+    // child document resolves it from its own content/origin (Chrome model).
+    // An `about:srcdoc` document is always no-quirks (HTML §13.2.6.4.1); an
+    // initial `about:blank` has no DOCTYPE and is therefore quirks.
     let sub_doc = if let Some(html) = initial_html {
         let doc_nid = rt.doc.alloc_node(NodeKind::Document);
+        rt.doc.set_doc_meta(
+            doc_nid,
+            "text/html",
+            doc_url,
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
+        rt.doc.set_fixed_no_quirks(doc_nid, true);
         let parsed = ferrum_html::parse_html(html);
         for child in parsed.children(parsed.root()) {
             let imp = rt.doc.import_subtree(&parsed, child);
@@ -2819,7 +2830,15 @@ fn create_child_realm_named(
         }
         doc_nid
     } else {
-        create_blank_html_subdoc(rt, "")
+        let doc_nid = create_blank_html_subdoc(rt, "");
+        rt.doc.set_doc_meta(
+            doc_nid,
+            "text/html",
+            doc_url,
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
+        doc_nid
     };
 
     let parent_global = rt
@@ -2922,13 +2941,8 @@ fn create_child_realm_named(
         JsVal::Object(id) => id,
         _ => ObjId::new(0),
     };
-    if doc_obj.0 != 0 {
-        if initial_html.is_some() {
-            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
-        } else {
-            // HTML §7.5.2: the initial `about:blank` document is always in no-quirks mode.
-            rt.set_hidden(doc_obj, "@@no_quirks_blank", JsVal::Bool(true));
-        }
+    if doc_obj.0 != 0 && initial_html.is_some() {
+        rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
     }
 
     if let Some(Some(slot)) = rt.realms.slots.get_mut(new_id as usize) {
@@ -4257,6 +4271,18 @@ pub(crate) fn location_set_prop(
 
 pub(crate) fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) -> u64 {
     let mut hash = rt.doc.tree_mutation_generation(sub_doc);
+    // document.open()/close() changes the resolved compatibility mode without
+    // a tree mutation (e.g. document.open() on an empty document), so include
+    // the mode in mirrored layout/style cache keys.
+    let compat_bits: u64 = match rt
+        .doc
+        .compat_mode(sub_doc, rt.doc.doc_content_type(sub_doc))
+    {
+        ferrum_html::CompatMode::Quirks => 0x1,
+        ferrum_html::CompatMode::LimitedQuirks => 0x2,
+        ferrum_html::CompatMode::Standards => 0x4,
+    };
+    hash ^= compat_bits.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     if !rt.doc.canvas_versions.is_empty() {
         for (&nid, &ver) in &rt.doc.canvas_versions {
             if rt.doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == sub_doc) {
@@ -4389,6 +4415,28 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
     let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
     let src_iframes = connected_iframes_in(&rt.doc, meta.document_root);
     let mut out = Document::new();
+    let live_root = meta.document_root;
+    out.set_doc_meta(
+        out.root(),
+        rt.doc.doc_content_type(live_root),
+        rt.doc.doc_url(live_root).unwrap_or("about:blank"),
+        rt.doc.is_html_doc(live_root),
+        rt.doc.doc_wrapper_kind(live_root),
+    );
+    // Preserve the source document's own resolved compatibility mode and its
+    // `about:srcdoc` fixed-mode flag so CSS in the mirror matches the live
+    // document (never the embedding document).
+    out.set_fixed_no_quirks(
+        out.root(),
+        rt.doc.is_fixed_no_quirks(live_root),
+    );
+    out.set_compat_override(
+        out.root(),
+        Some(
+            rt.doc
+                .compat_mode(live_root, rt.doc.doc_content_type(live_root)),
+        ),
+    );
     let mut mirror_to_live = HashMap::new();
     mirror_to_live.insert(out.root(), meta.document_root);
     for c in rt.doc.children(meta.document_root) {
@@ -4705,6 +4753,7 @@ pub(crate) fn run_parsed_subdoc_scripts(
                     blocking.push_back(ChildParserScript::WaitForStyles(seen_styles.clone()));
                 }
                 blocking.push_back(ChildParserScript::External(sid));
+                rt.mark_parser_blocking_script(sid);
             }
         } else {
             if !seen_styles.is_empty() {
@@ -4741,6 +4790,7 @@ pub(crate) fn queue_child_written_scripts(
     if scripts.is_empty() || !rt.realms.is_active(realm) {
         return;
     }
+    let mut external_ids = Vec::new();
     let awaiting = {
         let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
             return;
@@ -4751,6 +4801,7 @@ pub(crate) fn queue_child_written_scripts(
             .min(slot.meta.pending_parser_scripts.len());
         for (nid, is_external) in scripts {
             let item = if is_external {
+                external_ids.push(nid);
                 ChildParserScript::External(nid)
             } else {
                 ChildParserScript::Inline(nid)
@@ -4761,6 +4812,9 @@ pub(crate) fn queue_child_written_scripts(
         slot.meta.written_insert_pos = idx;
         slot.meta.awaiting_script.is_some()
     };
+    for nid in external_ids {
+        rt.mark_parser_blocking_script(nid);
+    }
     if !awaiting {
         let _ = advance_child_parser_scripts(rt, realm);
     }
@@ -4856,7 +4910,9 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                         return;
                     }
                     let saved = rt.push_current_script(Some(sid));
+                    rt.begin_parser_script(sid);
                     let _ = rt.eval_script(&code);
+                    rt.end_parser_script();
                     rt.pop_current_script(saved);
                     rt.clear_write_cursor(sid);
                 });
