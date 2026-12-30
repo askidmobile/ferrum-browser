@@ -27,6 +27,7 @@ const RESOLVED: &[&str] = &[
     "background-position",
     "background-position-x",
     "background-position-y",
+    "backdrop-filter",
     "border-bottom-color",
     "border-bottom-left-radius",
     "border-bottom-right-radius",
@@ -44,6 +45,7 @@ const RESOLVED: &[&str] = &[
     "box-sizing",
     "clip-path",
     "color",
+    "color-scheme",
     "column-count",
     "column-fill",
     "column-width",
@@ -108,6 +110,8 @@ const RESOLVED: &[&str] = &[
     "reading-order",
     "right",
     "row-gap",
+    "scrollbar-color",
+    "scrollbar-gutter",
     "scrollbar-width",
     "stroke",
     "stroke-dasharray",
@@ -467,6 +471,10 @@ fn is_layout_independent_computed_prop(k: &str) -> bool {
             | "overflow-x"
             | "overflow-y"
             | "scrollbar-width"
+            | "scrollbar-color"
+            | "scrollbar-gutter"
+            | "color-scheme"
+            | "backdrop-filter"
             | "cursor"
             | "pointer-events"
             | "box-sizing"
@@ -1002,6 +1010,10 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "filter" | "-webkit-filter" | "webkit-filter" => {
             ferrum_css::effects::css_text(s.filters.as_ref())
         }
+        "backdrop-filter" | "-webkit-backdrop-filter" | "webkit-backdrop-filter" => {
+            ferrum_css::effects::css_text(s.backdrop_filters.as_ref())
+        }
+        "color-scheme" => s.color_scheme.css_text().to_owned(),
         "clip-path" | "-webkit-clip-path" | "webkit-clip-path" => s
             .clip_path
             .as_deref()
@@ -1354,6 +1366,15 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "overflow" | "overflow-x" => keyword(s.overflow_x),
         "overflow-y" => keyword(s.overflow_y),
         "scrollbar-width" => keyword(s.scrollbar_width),
+        "scrollbar-color" => match s.scrollbar_color {
+            Some((thumb, track)) => format!("{} {}", color(thumb), color(track)),
+            None => "auto".into(),
+        },
+        "scrollbar-gutter" => match s.scrollbar_gutter {
+            ferrum_css::style::ScrollbarGutter::BothEdges => "stable both-edges".into(),
+            ferrum_css::style::ScrollbarGutter::Stable => "stable".into(),
+            ferrum_css::style::ScrollbarGutter::Auto => "auto".into(),
+        },
         "transform" | "-webkit-transform" => s.transforms.css_transform(width, height),
         "transform-origin" | "-webkit-transform-origin" => {
             let (x, y) = s.transforms.pivot(width, height);

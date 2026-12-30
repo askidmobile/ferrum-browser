@@ -910,6 +910,23 @@ impl Painter {
         *self.clip_stack.last().unwrap()
     }
 
+    /// Anti-aliased coverage of the active clip stack (rectangular clips plus
+    /// rounded/shape curves) at a device-space pixel centre.
+    pub fn clip_coverage(&self, x: f32, y: f32) -> f32 {
+        let clip = self.current_clip();
+        if x < clip.x0 as f32 || x >= clip.x1 as f32 || y < clip.y0 as f32 || y >= clip.y1 as f32 {
+            return 0.;
+        }
+        let mut cov = 1.0f32;
+        for (_, shape) in &self.curves[self.curve_base..] {
+            cov = cov.min(shape.coverage(x, y));
+            if cov <= 0. {
+                return 0.;
+            }
+        }
+        cov
+    }
+
     #[inline]
     fn push_clip_inner(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let next = ClipRect {

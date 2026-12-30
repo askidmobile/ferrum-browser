@@ -104,6 +104,89 @@ pub enum ScrollbarWidth {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollbarGutter {
+    #[default]
+    Auto,
+    Stable,
+    BothEdges,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorScheme {
+    #[default]
+    Normal,
+    Light,
+    Dark,
+    LightDark,
+}
+
+impl ColorScheme {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut light = false;
+        let mut dark = false;
+        let mut any = false;
+        for tok in raw.split_ascii_whitespace() {
+            match tok.to_ascii_lowercase().as_str() {
+                "normal" => {
+                    if any {
+                        return None;
+                    }
+                    return Some(Self::Normal);
+                }
+                "only" => {}
+                "light" => {
+                    light = true;
+                    any = true;
+                }
+                "dark" => {
+                    dark = true;
+                    any = true;
+                }
+                _ => return None,
+            }
+        }
+        if !any {
+            return None;
+        }
+        Some(match (light, dark) {
+            (true, true) => Self::LightDark,
+            (false, true) => Self::Dark,
+            _ => Self::Light,
+        })
+    }
+
+    pub fn css_text(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::LightDark => "light dark",
+        }
+    }
+
+    pub fn effective_dark(self, viewport_dark: bool) -> bool {
+        match self {
+            Self::Dark => true,
+            Self::LightDark => viewport_dark,
+            Self::Normal | Self::Light => false,
+        }
+    }
+}
+
+/// Computed values of the legacy `::-webkit-scrollbar*` pseudo-elements.
+/// Only the properties that the scrollbar painter understands are retained.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WebkitScrollbarStyle {
+    pub hide_x: bool,
+    pub hide_y: bool,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub thumb_color: Option<CssColor>,
+    pub track_color: Option<CssColor>,
+    pub corner_color: Option<CssColor>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
 impl Overflow {
@@ -1259,6 +1342,7 @@ pub struct StyleData {
     pub vector: Option<std::sync::Arc<VectorStyle>>,
     pub opacity: f32,
     pub filters: Option<crate::effects::Filters>,
+    pub backdrop_filters: Option<crate::effects::Filters>,
     pub visibility_hidden: bool,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
@@ -1281,7 +1365,9 @@ pub struct StyleData {
     pub text_overflow_ellipsis: bool,
     pub overflow_y_scrollable: bool,
     pub scrollbar_width: ScrollbarWidth,
-    webkit_scrollbar_hidden: (bool, bool),
+    pub scrollbar_color: Option<(CssColor, CssColor)>,
+    pub scrollbar_gutter: ScrollbarGutter,
+    pub webkit_scrollbar: WebkitScrollbarStyle,
 
     pub font_family: String,
     pub font_size: f32,
@@ -1340,6 +1426,7 @@ pub struct StyleData {
     pub grid_column: GridPlacement,
     pub grid_row: GridPlacement,
     pub dark_color_scheme: bool,
+    pub color_scheme: ColorScheme,
 
     pub list_style_type: ListStyleType,
     pub border_collapse: bool,
@@ -1484,6 +1571,7 @@ impl Default for StyleData {
             vector: None,
             opacity: 1.0,
             filters: None,
+            backdrop_filters: None,
             visibility_hidden: false,
             overflow_x:Overflow::Visible,
             overflow_y:Overflow::Visible,
@@ -1506,7 +1594,9 @@ impl Default for StyleData {
             text_overflow_ellipsis: false,
             overflow_y_scrollable: false,
             scrollbar_width: ScrollbarWidth::Auto,
-            webkit_scrollbar_hidden: (false, false),
+            scrollbar_color: None,
+            scrollbar_gutter: ScrollbarGutter::Auto,
+            webkit_scrollbar: WebkitScrollbarStyle::default(),
 
             font_family: String::from("Segoe UI"),
             font_size: 16.0,
@@ -1565,6 +1655,7 @@ impl Default for StyleData {
             grid_column: GridPlacement::default(),
             grid_row: GridPlacement::default(),
             dark_color_scheme: false,
+            color_scheme: ColorScheme::Normal,
 
             list_style_type: ListStyleType::Disc,
             border_collapse: false,
@@ -1618,7 +1709,10 @@ impl StyleData {
         let (hide_x, hide_y) = match self.scrollbar_width {
             ScrollbarWidth::None => return (false, false),
             ScrollbarWidth::Thin => (false, false),
-            ScrollbarWidth::Auto => self.webkit_scrollbar_hidden,
+            ScrollbarWidth::Auto => (
+                self.webkit_scrollbar.hide_x,
+                self.webkit_scrollbar.hide_y,
+            ),
         };
         (
             !hide_x && matches!(self.overflow_x, Overflow::Auto | Overflow::Scroll),
@@ -1655,6 +1749,101 @@ impl StyleData {
             self.overscroll_behavior_x
         } else {
             self.overscroll_behavior_y
+        }
+    }
+
+    /// Whether the legacy `::-webkit-scrollbar*` or `scrollbar-gutter`
+    /// properties ask for a classic, space-reserving scrollbar.
+    pub fn classic_scrollbar_active(&self) -> bool {
+        self.scrollbar_width != ScrollbarWidth::None
+            && (self.scrollbar_gutter != ScrollbarGutter::Auto
+                || self.webkit_scrollbar.width.is_some_and(|w| w > 0.)
+                || self.webkit_scrollbar.height.is_some_and(|h| h > 0.))
+    }
+
+    /// Classic scrollbar thickness in CSS pixels (Chrome 159 on Windows:
+    /// 15 px for `auto`, 10 px for `thin`, overridden by an explicit
+    /// `::-webkit-scrollbar { width/height }`).
+    pub fn classic_scrollbar_thickness(&self, horizontal: bool) -> f32 {
+        let explicit = if horizontal {
+            self.webkit_scrollbar.height
+        } else {
+            self.webkit_scrollbar.width
+        };
+        explicit.unwrap_or(if self.scrollbar_width == ScrollbarWidth::Thin {
+            10.
+        } else {
+            15.
+        })
+    }
+
+    /// Layout reserves classic scrollbar gutters inside the border box on
+    /// these edges: `(left, top, right, bottom)` in CSS pixels.
+    pub fn scrollbar_gutter_insets(&self) -> (f32, f32, f32, f32) {
+        if !self.classic_scrollbar_active() {
+            return (0., 0., 0., 0.);
+        }
+        let gutter = self.scrollbar_gutter != ScrollbarGutter::Auto;
+        let scroll_container = matches!(
+            self.overflow_y,
+            Overflow::Auto | Overflow::Scroll | Overflow::Hidden
+        ) || matches!(
+            self.overflow_x,
+            Overflow::Auto | Overflow::Scroll | Overflow::Hidden
+        );
+        let v_reserve = if gutter {
+            scroll_container
+        } else {
+            matches!(self.overflow_y, Overflow::Scroll)
+        };
+        let mut left = 0.;
+        let mut right = 0.;
+        let mut bottom = 0.;
+        if v_reserve {
+            let t = self.classic_scrollbar_thickness(false);
+            if self.scrollbar_gutter == ScrollbarGutter::BothEdges {
+                left = t;
+                right = t;
+            } else if self.direction_rtl {
+                left = t;
+            } else {
+                right = t;
+            }
+        }
+        if matches!(self.overflow_x, Overflow::Scroll) {
+            bottom = self.classic_scrollbar_thickness(true);
+        }
+        (left, 0., right, bottom)
+    }
+
+    /// Resolved `(thumb, track)` scrollbar colors (RGBA). Standard
+    /// `scrollbar-color` overrides `::-webkit-scrollbar*` colors; otherwise
+    /// the defaults follow the element's effective `color-scheme`.
+    pub fn scrollbar_colors(&self) -> ([u8; 4], [u8; 4]) {
+        let (mut thumb, mut track) = if self.dark_color_scheme {
+            ([159, 159, 159, 255], [44, 44, 44, 255])
+        } else {
+            ([139, 139, 139, 255], [252, 252, 252, 255])
+        };
+        if let Some((t, tr)) = self.scrollbar_color {
+            thumb = t.to_rgba_array();
+            track = tr.to_rgba_array();
+        } else {
+            if let Some(c) = self.webkit_scrollbar.thumb_color {
+                thumb = c.to_rgba_array();
+            }
+            if let Some(c) = self.webkit_scrollbar.track_color {
+                track = c.to_rgba_array();
+            }
+        }
+        (thumb, track)
+    }
+
+    pub fn scrollbar_corner_color(&self) -> [u8; 4] {
+        if let Some(c) = self.webkit_scrollbar.corner_color {
+            c.to_rgba_array()
+        } else {
+            self.scrollbar_colors().1
         }
     }
 
@@ -1946,6 +2135,8 @@ impl ComputedStyle {
             pointer_events: parent.pointer_events,
             accent_color: parent.accent_color,
             dark_color_scheme: parent.dark_color_scheme,
+            color_scheme: parent.color_scheme,
+            scrollbar_color: parent.scrollbar_color,
             custom_props: parent.custom_props.clone(),
             ..StyleData::default()
         }))
@@ -2725,6 +2916,8 @@ pub(crate) fn inherited_only_color_diff(old: &ComputedStyle, new: &ComputedStyle
         && old.pointer_events == new.pointer_events
         && old.accent_color == new.accent_color
         && old.dark_color_scheme == new.dark_color_scheme
+        && old.color_scheme == new.color_scheme
+        && old.scrollbar_color == new.scrollbar_color
 }
 
 /// True when a style has no fields whose computed value may embed the
@@ -2738,6 +2931,7 @@ pub(crate) fn can_patch_inherited_color(st: &ComputedStyle) -> bool {
         && st.first_letter.is_none()
         && st.first_line.is_none()
         && st.filters.is_none()
+        && st.backdrop_filters.is_none()
         && st.text_shadow.is_none()
         && st.box_shadows.is_empty()
         && st.background_gradient.is_none()
@@ -3021,7 +3215,7 @@ fn compute_node<'a, 'b>(
         rollback_levels.sort_unstable();
         rollback_levels.dedup();
     }
-    let mut ua_b: Option<(f32, bool, bool)> = None;
+    let mut ua_b: Option<(f32, bool, bool, ColorScheme)> = None;
     let mut sheet_b = layers::Rollback::new(&rollback_levels);
     for m in &matched {
         if m.pseudo_el.is_some() {
@@ -3029,16 +3223,38 @@ fn compute_node<'a, 'b>(
         }
         if has_revert {
             if ua_b.is_none() && m.key.0 >= 1 {
-                ua_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
+                ua_b = Some((
+                    style.font_size,
+                    style.dark_color_scheme,
+                    style.direction_rtl,
+                    style.color_scheme,
+                ));
             }
-            sheet_b.enter(m, || (style.font_size, style.dark_color_scheme, style.direction_rtl));
+            sheet_b.enter(m, || {
+                (
+                    style.font_size,
+                    style.dark_color_scheme,
+                    style.direction_rtl,
+                    style.color_scheme,
+                )
+            });
         }
-        let revert_target = |v: &str| -> Option<(f32, bool, bool)> {
+        let revert_target = |v: &str| -> Option<(f32, bool, bool, ColorScheme)> {
             if v.eq_ignore_ascii_case("revert") {
-                Some(ua_b.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
+                Some(ua_b.unwrap_or((
+                    parent_style.font_size,
+                    parent_style.dark_color_scheme,
+                    parent_style.direction_rtl,
+                    parent_style.color_scheme,
+                )))
             } else if v.eq_ignore_ascii_case("revert-layer") {
                 let snap = sheet_b.before(m).copied().or(ua_b);
-                Some(snap.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
+                Some(snap.unwrap_or((
+                    parent_style.font_size,
+                    parent_style.dark_color_scheme,
+                    parent_style.direction_rtl,
+                    parent_style.color_scheme,
+                )))
             } else {
                 None
             }
@@ -3048,7 +3264,7 @@ fn compute_node<'a, 'b>(
             // even if direction comes last in the declaration list.
             let value = style.custom_props.substitute(&m.decl.value);
             let trimmed = value.trim();
-            if let Some((_, _, rtl)) = revert_target(trimmed) {
+            if let Some((_, _, rtl, _)) = revert_target(trimmed) {
                 style.direction_rtl = rtl;
             } else {
                 style.direction_rtl = match trimmed.to_ascii_lowercase().as_str() {
@@ -3061,18 +3277,21 @@ fn compute_node<'a, 'b>(
         } else if m.decl.property == "all" {
             let value = style.custom_props.substitute(&m.decl.value);
             let value = value.trim();
-            if let Some((fs, dark, _)) = revert_target(value) {
+            if let Some((fs, dark, _, scheme)) = revert_target(value) {
                 style.font_size = fs;
                 style.dark_color_scheme = dark;
                 style.writing_mode = parent_style.writing_mode;
+                style.color_scheme = scheme;
             } else if value.eq_ignore_ascii_case("initial") {
                 style.font_size = 16.0;
                 style.dark_color_scheme = false;
                 style.writing_mode = WritingMode::HorizontalTb;
+                style.color_scheme = ColorScheme::Normal;
             } else if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
                 style.font_size = parent_style.font_size;
                 style.dark_color_scheme = parent_style.dark_color_scheme;
                 style.writing_mode = parent_style.writing_mode;
+                style.color_scheme = parent_style.color_scheme;
             }
         } else if m.decl.property == "writing-mode" {
             // Logical sizing and edges map against this element's own final
@@ -3089,22 +3308,23 @@ fn compute_node<'a, 'b>(
         } else if m.decl.property == "color-scheme" {
             let val = style.custom_props.substitute(&m.decl.value);
             let trimmed = val.trim();
-            if let Some((_, dark, _)) = revert_target(trimmed) {
+            if let Some((_, dark, _, scheme)) = revert_target(trimmed) {
                 style.dark_color_scheme = dark;
-            } else {
-                let low = trimmed.to_ascii_lowercase();
-                if low == "dark" || (low.contains("dark") && viewport.dark_mode) {
-                    style.dark_color_scheme = true;
-                } else if low == "inherit" || low == "unset" {
-                    style.dark_color_scheme = parent_style.dark_color_scheme;
-                } else if low == "light" || low == "normal" || low == "initial" {
-                    style.dark_color_scheme = false;
-                }
+                style.color_scheme = scheme;
+            } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
+                style.dark_color_scheme = parent_style.dark_color_scheme;
+                style.color_scheme = parent_style.color_scheme;
+            } else if trimmed.eq_ignore_ascii_case("initial") {
+                style.dark_color_scheme = false;
+                style.color_scheme = ColorScheme::Normal;
+            } else if let Some(scheme) = ColorScheme::parse(trimmed) {
+                style.color_scheme = scheme;
+                style.dark_color_scheme = scheme.effective_dark(viewport.dark_mode);
             }
         } else if m.decl.property == "font-size" {
             let val = style.custom_props.substitute(&m.decl.value);
             let trimmed = val.trim();
-            if let Some((fs, _, _)) = revert_target(trimmed) {
+            if let Some((fs, _, _, _)) = revert_target(trimmed) {
                 style.font_size = fs;
             } else if let Some(fs) = resolve_font_size(trimmed, parent_unit_ctx) {
                 style.font_size = fs.clamp(0.0, 400.0);
@@ -3112,7 +3332,7 @@ fn compute_node<'a, 'b>(
         } else if m.decl.property == "font" {
             let val = style.custom_props.substitute(&m.decl.value);
             let trimmed = val.trim();
-            if let Some((fs, _, _)) = revert_target(trimmed) {
+            if let Some((fs, _, _, _)) = revert_target(trimmed) {
                 style.font_size = fs;
             } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
                 style.font_size = parent_style.font_size;
@@ -3153,7 +3373,7 @@ fn compute_node<'a, 'b>(
     let mut legacy_clamp = false;
     let mut after_pos_decl: Option<PositionedPseudo> = None;
     let mut placeholder_decls = Vec::new();
-    let mut scrollbar_decls = Vec::new();
+    let mut scrollbar_decls: Vec<(PseudoElement, &Declaration)> = Vec::new();
     let mut before_decls: Vec<&Declaration> = Vec::new();
     let mut after_decls: Vec<&Declaration> = Vec::new();
     let mut first_letter_decls: Vec<&Declaration> = Vec::new();
@@ -3177,8 +3397,11 @@ fn compute_node<'a, 'b>(
         if let Some(pe) = m.pseudo_el {
             match pe {
                 PseudoElement::Placeholder => continue,
-                PseudoElement::WebkitScrollbar => {
-                    scrollbar_decls.push(m.decl);
+                PseudoElement::WebkitScrollbar
+                | PseudoElement::WebkitScrollbarThumb
+                | PseudoElement::WebkitScrollbarTrack
+                | PseudoElement::WebkitScrollbarCorner => {
+                    scrollbar_decls.push((pe, m.decl));
                     continue;
                 }
                 PseudoElement::Before => before_decls.push(m.decl),
@@ -3285,6 +3508,9 @@ fn compute_node<'a, 'b>(
                 match pe {
                     PseudoElement::Placeholder
                     | PseudoElement::WebkitScrollbar
+                    | PseudoElement::WebkitScrollbarThumb
+                    | PseudoElement::WebkitScrollbarTrack
+                    | PseudoElement::WebkitScrollbarCorner
                     | PseudoElement::FirstLetter
                     | PseudoElement::FirstLine => continue,
                     PseudoElement::Before => {
@@ -3496,28 +3722,101 @@ fn compute_node<'a, 'b>(
     finish_text_decoration(&mut style, parent_style);
     finalize_box_paint(&mut style);
     // The pseudo-element has its own cascade, even when the host uses all:inherit.
-    style.webkit_scrollbar_hidden = if scrollbar_decls.is_empty() {
-        (false, false)
-    } else {
-        let mut bar = ComputedStyle::inherit_from(&style);
-        bar.custom_props.cascade(scrollbar_decls.iter()
-            .filter(|d| d.property.starts_with("--"))
-            .map(|d| (d.property.as_str(), d.value.as_str())));
-        let bar_ctx = resolve_pseudo_unit_ctx(
-            &mut bar, &style, &scrollbar_decls, unit_ctx, viewport.dark_mode,
-        );
-        for decl in scrollbar_decls {
-            let prop = decl.property.as_str();
-            if matches!(prop, "all" | "display" | "width" | "height" | "inline-size" | "block-size") {
-                let value = bar.custom_props.substitute(&decl.value);
-                apply_declaration(&mut bar, &style, prop, value.trim(), bar_ctx, unit_ctx);
+    if !scrollbar_decls.is_empty() {
+        let mut webkit = WebkitScrollbarStyle::default();
+        for pe in [
+            PseudoElement::WebkitScrollbar,
+            PseudoElement::WebkitScrollbarThumb,
+            PseudoElement::WebkitScrollbarTrack,
+            PseudoElement::WebkitScrollbarCorner,
+        ] {
+            let decls: Vec<&Declaration> = scrollbar_decls
+                .iter()
+                .filter(|(part, _)| *part == pe)
+                .map(|(_, decl)| *decl)
+                .collect();
+            if decls.is_empty() {
+                continue;
+            }
+            let mut pseudo = ComputedStyle::inherit_from(&style);
+            pseudo.custom_props.cascade(
+                decls
+                    .iter()
+                    .filter(|d| d.property.starts_with("--"))
+                    .map(|d| (d.property.as_str(), d.value.as_str())),
+            );
+            let pseudo_ctx = resolve_pseudo_unit_ctx(
+                &mut pseudo,
+                &style,
+                &decls,
+                unit_ctx,
+                viewport.dark_mode,
+            );
+            for decl in decls {
+                let prop = decl.property.as_str();
+                if prop.starts_with("--") {
+                    continue;
+                }
+                if !matches!(
+                    prop,
+                    "all"
+                        | "display"
+                        | "width"
+                        | "height"
+                        | "inline-size"
+                        | "block-size"
+                        | "background"
+                        | "background-color"
+                        | "border-radius"
+                        | "border-top-left-radius"
+                        | "border-top-right-radius"
+                        | "border-bottom-right-radius"
+                        | "border-bottom-left-radius"
+                ) {
+                    continue;
+                }
+                let value = pseudo.custom_props.substitute(&decl.value);
+                apply_declaration(&mut pseudo, &style, prop, value.trim(), pseudo_ctx, unit_ctx);
+            }
+            style.parent_dependent |= pseudo.parent_dependent;
+            match pe {
+                PseudoElement::WebkitScrollbar => {
+                    let hidden = pseudo.display == Display::None;
+                    // The horizontal bar's thickness is its height,
+                    // the vertical one's its width.
+                    webkit.hide_x = hidden || pseudo.height == LengthVal::zero();
+                    webkit.hide_y = hidden || pseudo.width == LengthVal::zero();
+                    if let LengthVal::Px(w) = pseudo.width
+                        && w > 0.
+                    {
+                        webkit.width = Some(w);
+                    }
+                    if let LengthVal::Px(h) = pseudo.height
+                        && h > 0.
+                    {
+                        webkit.height = Some(h);
+                    }
+                }
+                PseudoElement::WebkitScrollbarThumb => {
+                    if pseudo.background_color.a > 0 {
+                        webkit.thumb_color = Some(pseudo.background_color);
+                    }
+                }
+                PseudoElement::WebkitScrollbarTrack => {
+                    if pseudo.background_color.a > 0 {
+                        webkit.track_color = Some(pseudo.background_color);
+                    }
+                }
+                PseudoElement::WebkitScrollbarCorner => {
+                    if pseudo.background_color.a > 0 {
+                        webkit.corner_color = Some(pseudo.background_color);
+                    }
+                }
+                _ => {}
             }
         }
-        style.parent_dependent |= bar.parent_dependent;
-        let hidden = bar.display == Display::None;
-        // The horizontal bar's thickness is its height, the vertical one's its width.
-        (hidden || bar.height == LengthVal::zero(), hidden || bar.width == LengthVal::zero())
-    };
+        style.webkit_scrollbar = webkit;
+    }
     if style.after_out_of_flow
         && let Some(ap) = after_pos_decl
         && !ap.content.is_empty()
@@ -4055,6 +4354,7 @@ fn resolve_pseudo_unit_ctx(
                 if trimmed.eq_ignore_ascii_case("initial") {
                     pseudo.font_size = 16.0;
                     pseudo.dark_color_scheme = false;
+                    pseudo.color_scheme = ColorScheme::Normal;
                 } else if trimmed.eq_ignore_ascii_case("inherit")
                     || trimmed.eq_ignore_ascii_case("unset")
                     || trimmed.eq_ignore_ascii_case("revert")
@@ -4062,17 +4362,25 @@ fn resolve_pseudo_unit_ctx(
                 {
                     pseudo.font_size = parent.font_size;
                     pseudo.dark_color_scheme = parent.dark_color_scheme;
+                    pseudo.color_scheme = parent.color_scheme;
                 }
             }
             "color-scheme" => {
                 let val = pseudo.custom_props.substitute(&decl.value);
-                let low = val.trim().to_ascii_lowercase();
-                if low == "dark" || (low.contains("dark") && viewport_dark_mode) {
-                    pseudo.dark_color_scheme = true;
-                } else if matches!(low.as_str(), "inherit" | "unset" | "revert" | "revert-layer") {
+                let trimmed = val.trim();
+                if trimmed.eq_ignore_ascii_case("inherit")
+                    || trimmed.eq_ignore_ascii_case("unset")
+                    || trimmed.eq_ignore_ascii_case("revert")
+                    || trimmed.eq_ignore_ascii_case("revert-layer")
+                {
                     pseudo.dark_color_scheme = parent.dark_color_scheme;
-                } else if matches!(low.as_str(), "light" | "normal" | "initial") {
+                    pseudo.color_scheme = parent.color_scheme;
+                } else if trimmed.eq_ignore_ascii_case("initial") {
                     pseudo.dark_color_scheme = false;
+                    pseudo.color_scheme = ColorScheme::Normal;
+                } else if let Some(scheme) = ColorScheme::parse(trimmed) {
+                    pseudo.color_scheme = scheme;
+                    pseudo.dark_color_scheme = scheme.effective_dark(viewport_dark_mode);
                 }
             }
             "font-size" => {
@@ -4582,8 +4890,15 @@ fn apply_declaration(
             let low = ascii_lower(val.trim());
             if low == "none" {
                 st.has_backdrop_filter = false;
-            } else if crate::effects::parse(val, cc, ctx).is_some() || extract_css_url(val).is_some() {
+                st.backdrop_filters = None;
+            } else if let Some(filters) = crate::effects::parse(val, cc, ctx) {
                 st.has_backdrop_filter = true;
+                st.backdrop_filters = Some(filters);
+            } else if extract_css_url(val).is_some() {
+                // `url()` references are not resolved yet; keep the stacking
+                // context flag without painting a filter chain.
+                st.has_backdrop_filter = true;
+                st.backdrop_filters = None;
             }
         }
         "clip" => {
@@ -5710,6 +6025,51 @@ fn apply_declaration(
                 "thin" => ScrollbarWidth::Thin,
                 _ => ScrollbarWidth::Auto,
             };
+        }
+        "scrollbar-color" => {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                st.scrollbar_color = None;
+            } else {
+                let parts = split_top_level_spaces(trimmed);
+                if parts.len() == 2
+                    && let (Some(thumb), Some(track)) = (
+                        parse_color_themed(parts[0], cc, dark),
+                        parse_color_themed(parts[1], cc, dark),
+                    )
+                {
+                    st.scrollbar_color = Some((thumb, track));
+                }
+            }
+        }
+        "scrollbar-gutter" => {
+            let low = ascii_lower(val.trim());
+            let mut stable = false;
+            let mut both = false;
+            let mut valid = true;
+            for tok in low.split_ascii_whitespace() {
+                match tok {
+                    "auto" => {
+                        stable = false;
+                        both = false;
+                    }
+                    "stable" => stable = true,
+                    "both-edges" => both = true,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                st.scrollbar_gutter = if stable && both {
+                    ScrollbarGutter::BothEdges
+                } else if stable {
+                    ScrollbarGutter::Stable
+                } else {
+                    ScrollbarGutter::Auto
+                };
+            }
         }
         "overflow" | "overflow-x" | "overflow-y" => {
             let lower=ascii_lower(val);

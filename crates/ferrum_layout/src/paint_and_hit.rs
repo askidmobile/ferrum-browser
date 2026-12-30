@@ -388,6 +388,7 @@ fn paint_placed_clip(
             && (step.group_end as usize <= index
                 || (item.opacity >= 1.0 && !sn.has_filter
                     && placed.node(step.index).style.mask_gradients.is_none()));
+        let mut backdrop_applied = false;
         let (place, cur_vp, image_transform) = if fast_no_layer {
             if item.opacity <= 0.002 || item.clip.width <= 0. || item.clip.height <= 0. {
                 continue;
@@ -474,6 +475,7 @@ fn paint_placed_clip(
                 skip_until = step.group_end as usize;
                 continue;
             };
+            backdrop_applied = layers.backdrop_applied_for(step.index);
             place.opacity = opacity;
             let cur_vp = layers.viewport(vp);
             let image_transform = if direct {
@@ -631,6 +633,7 @@ fn paint_placed_clip(
             (skip_body_bg && body_id == place.node.dom_node)
                 || (skip_html_bg && html_id == place.node.dom_node),
             sn,
+            backdrop_applied,
         );
         for _ in 0..count {
             painter.pop_clip();
@@ -744,6 +747,7 @@ fn paint_node_pass(
     image_transform: Affine,
     skip_propagated_body_bg: bool,
     geometry: &crate::stacking::StaticNode,
+    backdrop_applied: bool,
 ) {
     let ln = place.node;
     let opacity = place.opacity;
@@ -776,6 +780,15 @@ fn paint_node_pass(
     ];
 
     if phase == Phase::Box && !ln.style.visibility_hidden {
+        // 0. `backdrop-filter` samples the already-painted backdrop before
+        //    the element's own shadows/background/border/content paint on top.
+        if !backdrop_applied
+            && let Some(filters) = &ln.style.backdrop_filters
+        {
+            crate::effects::backdrop::apply(
+                painter, sx, sy, sw, sh, radii, filters, z,
+            );
+        }
         // 1. Box shadows
         for sh_spec in &ln.style.box_shadows {
             if !sh_spec.inset {
@@ -1143,43 +1156,154 @@ fn paint_node_pass(
     }
 
     if phase == Phase::Scrollbar && sh > 16. && sw > 16. {
-        let (limit_x, limit_y) = geometry.scroll_limits;
-        let client = geometry.padding_box;
-        let width = client.width * z;
-        let height = client.height * z;
-        let x = sx + ln.dims.border.left * z;
-        let y = sy + ln.dims.border.top * z;
-        let (show_x, show_y) = ln.overlay_scrollbars(geometry.scroll_limits);
-        let vertical = show_y && height > 36. && width > 16.;
-        let horizontal = show_x && width > 36. && height > 16.;
-        let thickness = if ln.style.scrollbar_width == ferrum_css::style::ScrollbarWidth::Thin {
-            3.
-        } else {
-            5.
-        };
-        let radii = [thickness * 0.5; 4];
-        // Overlay tracks share a corner. Keep both thumbs inside the
-        // padding box, including asymmetric borders and non-integer zoom.
-        let inset = if horizontal && vertical { thickness + 2. } else { 0. };
-        let thumb = |client: f32, limit: f32, current: f32| {
-            let track = (client * z - 8. - inset).max(1.);
-            let length = (client / (client + limit.abs()) * track).clamp(24f32.min(track), track);
-            let fraction = ((current - limit.min(0.)) / limit.abs()).clamp(0., 1.);
-            (4. + fraction * (track - length), length)
-        };
-        let color = [100, 116, 139, 150];
-        if vertical {
-            let (offset, length) = thumb(client.height, limit_y, local_sy);
-            painter.fill_rounded_rect(x + width - thickness - 3., y + offset, thickness, length, radii, color);
-        }
-        if horizontal {
-            let (offset, length) = thumb(client.width, limit_x, place.local_x);
-            painter.fill_rounded_rect(x + offset, y + height - thickness - 3., length, thickness, radii, color);
-        }
+        paint_scrollbars(painter, ln, place, geometry, sx, sy, local_sy, z);
     }
 
     if clip_inner {
         painter.pop_clip();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_scrollbars(
+    painter: &mut Painter,
+    ln: &LayoutNode,
+    place: &Placement<'_>,
+    geometry: &crate::stacking::StaticNode,
+    sx: f32,
+    sy: f32,
+    local_sy: f32,
+    z: f32,
+) {
+    let (limit_x, limit_y) = geometry.scroll_limits;
+    let (axes_x, axes_y) = ln.style.scrollbar_axes();
+    let classic_active = ln.style.classic_scrollbar_active();
+    let (mut show_x, mut show_y) = ln.overlay_scrollbars(geometry.scroll_limits);
+    if classic_active {
+        show_x |= axes_x
+            && matches!(ln.style.overflow_x, ferrum_css::style::Overflow::Scroll);
+        show_y |= axes_y
+            && matches!(ln.style.overflow_y, ferrum_css::style::Overflow::Scroll);
+    }
+    let (thumb_color, track_color) = ln.style.scrollbar_colors();
+    let corner_color = ln.style.scrollbar_corner_color();
+    let sb = ln.dims.scrollbar;
+    let pad_box = ln.dims.padding_box();
+    let pad_w = pad_box.width * z;
+    let pad_h = pad_box.height * z;
+    let pad_x = sx + (ln.dims.border.left + sb.left) * z;
+    let pad_y = sy + (ln.dims.border.top + sb.top) * z;
+    let custom = ln.style.scrollbar_color.is_some()
+        || ln.style.webkit_scrollbar.thumb_color.is_some()
+        || ln.style.webkit_scrollbar.track_color.is_some();
+    let classic = sb.left > 0. || sb.right > 0. || sb.bottom > 0.;
+    if classic {
+        let inner_x0 = pad_x - sb.left * z;
+        let inner_x1 = pad_x + pad_w + sb.right * z;
+        let inner_y1 = pad_y + pad_h + sb.bottom * z;
+        let end_left = ln.style.direction_rtl;
+        let v_strip_w = (if end_left { sb.left } else { sb.right }) * z;
+        let v_strip_x = if end_left { inner_x0 } else { inner_x1 - v_strip_w };
+        let h_strip_h = sb.bottom * z;
+        let h_strip_y = inner_y1 - h_strip_h;
+        let (hx0, hx1) = if v_strip_w > 0. {
+            if end_left {
+                (inner_x0 + v_strip_w, inner_x1)
+            } else {
+                (inner_x0, inner_x1 - v_strip_w)
+            }
+        } else {
+            (inner_x0, inner_x1)
+        };
+        let vertical = show_y && v_strip_w > 0.5 && pad_h > 24.;
+        let horizontal = show_x && h_strip_h > 0.5 && pad_w > 24.;
+        if vertical && track_color[3] > 0 {
+            painter.fill_rect(v_strip_x, pad_y, v_strip_w, pad_h, track_color);
+        }
+        if horizontal && track_color[3] > 0 {
+            painter.fill_rect(hx0, h_strip_y, (hx1 - hx0).max(0.), h_strip_h, track_color);
+        }
+        if v_strip_w > 0.5
+            && h_strip_h > 0.5
+            && (vertical || horizontal)
+            && corner_color[3] > 0
+        {
+            painter.fill_rect(v_strip_x, h_strip_y, v_strip_w, h_strip_h, corner_color);
+        }
+        let inset = 2.0 * z;
+        let radius = [3.0 * z; 4];
+        let thumb = |viewport: f32, limit: f32, current: f32, track: f32, start: f32| {
+            let avail = (track - 2. * inset).max(1.);
+            let length = (viewport / (viewport + limit.abs()).max(0.001) * avail)
+                .clamp((20.0 * z).min(avail), avail);
+            let fraction = ((current - limit.min(0.)) / limit.abs().max(0.001)).clamp(0., 1.);
+            (start + inset + fraction * (avail - length), length)
+        };
+        if vertical && thumb_color[3] > 0 {
+            let viewport = pad_box.height.max(0.01);
+            let (offset, length) = thumb(viewport, limit_y, local_sy, pad_h, pad_y);
+            painter.fill_rounded_rect(
+                v_strip_x + inset,
+                offset,
+                (v_strip_w - 2. * inset).max(1.),
+                length,
+                radius,
+                thumb_color,
+            );
+        }
+        if horizontal && thumb_color[3] > 0 {
+            let viewport = pad_box.width.max(0.01);
+            let (offset, length) = thumb(viewport, limit_x, place.local_x, hx1 - hx0, hx0);
+            painter.fill_rounded_rect(
+                offset,
+                h_strip_y + inset,
+                length,
+                (h_strip_h - 2. * inset).max(1.),
+                radius,
+                thumb_color,
+            );
+        }
+        return;
+    }
+    // Overlay mode: compact translucent thumbs inside the padding box.
+    let x = sx + ln.dims.border.left * z;
+    let y = sy + ln.dims.border.top * z;
+    let width = pad_w;
+    let height = pad_h;
+    let vertical = show_y && height > 36. && width > 16.;
+    let horizontal = show_x && width > 36. && height > 16.;
+    let thin = ln.style.scrollbar_width == ferrum_css::style::ScrollbarWidth::Thin;
+    let thickness = if thin { 3. } else { 5. };
+    let inset = if horizontal && vertical { thickness + 2. } else { 0. };
+    let thumb = |client: f32, limit: f32, current: f32| {
+        let track = (client * z - 8. - inset).max(1.);
+        let length = (client / (client + limit.abs()) * track).clamp(24f32.min(track), track);
+        let fraction = ((current - limit.min(0.)) / limit.abs()).clamp(0., 1.);
+        (4. + fraction * (track - length), length)
+    };
+    let mut color = thumb_color;
+    if !custom {
+        color[3] = color[3].min(150);
+    }
+    if vertical {
+        let (offset, length) = thumb(pad_box.height, limit_y, local_sy);
+        let vx = if ln.style.direction_rtl {
+            x + 3.
+        } else {
+            x + width - thickness - 3.
+        };
+        painter.fill_rounded_rect(vx, y + offset, thickness, length, [thickness * 0.5; 4], color);
+    }
+    if horizontal {
+        let (offset, length) = thumb(pad_box.width, limit_x, place.local_x);
+        painter.fill_rounded_rect(
+            x + offset,
+            y + height - thickness - 3.,
+            length,
+            thickness,
+            [thickness * 0.5; 4],
+            color,
+        );
     }
 }
 

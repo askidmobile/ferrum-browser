@@ -11,6 +11,7 @@ use ferrum_render::{
     ClipRect, Painter,
     canvas::{ClipShape, RoundedClip},
 };
+pub(crate) mod backdrop;
 mod filter;
 mod surface;
 
@@ -22,6 +23,8 @@ pub(crate) struct Layers {
 }
 struct Layer {
     end: usize,
+    owner: usize,
+    backdrop_applied: bool,
     dest: ClipRect,
     parent: Painter,
     inverse: Affine,
@@ -164,6 +167,15 @@ impl Layers {
             .any(|l| l.deferred_shape_owner == Some(node_index))
     }
 
+    /// True when the top layer belongs to `node_index` and already composited
+    /// its `backdrop-filter` onto the parent surface in `begin`.
+    #[inline]
+    pub fn backdrop_applied_for(&self, node_index: usize) -> bool {
+        self.stack
+            .last()
+            .is_some_and(|l| l.owner == node_index && l.backdrop_applied)
+    }
+
     pub fn viewport(&self, root: Rect) -> Rect {
         self.stack.last().map_or(root, |layer| layer.vp)
     }
@@ -299,10 +311,49 @@ impl Layers {
         };
         inverse.e -= area.x0 as f32;
         inverse.f -= area.y0 as f32;
+        // A layer that becomes a backdrop root has no painted pixels of its
+        // own. Apply the element's backdrop-filter to the parent surface
+        // before its content is composited over it.
+        let mut backdrop_applied = false;
+        if !p.node.style.visibility_hidden
+            && let Some(filters) = &p.node.style.backdrop_filters
+        {
+            let bb = p.node.dims.border_box();
+            let rel = Rect {
+                x: bb.x - p.x_scroll,
+                y: bb.y - p.y_scroll,
+                width: bb.width,
+                height: bb.height,
+            };
+            let placed = mapped(rel, p.local);
+            let sx = vp.x + placed.x * z;
+            let sy = vp.y + placed.y * z;
+            let sw = placed.width * z;
+            let sh = placed.height * z;
+            let radii = p
+                .node
+                .style
+                .resolved_border_radius(bb.width, bb.height)
+                .map(|r| r * z);
+            let clip = rect(p.clip, z, vp, 0.).intersect(painter.current_clip());
+            if !clip.is_empty() {
+                painter.push_clip(
+                    clip.x0 as f32,
+                    clip.y0 as f32,
+                    (clip.x1 - clip.x0) as f32,
+                    (clip.y1 - clip.y0) as f32,
+                );
+                backdrop::apply(painter, sx, sy, sw, sh, radii, filters, z);
+                painter.pop_clip();
+            }
+            backdrop_applied = true;
+        }
         self.pixels += pixels;
         self.work += cost;
         self.stack.push(Layer {
             end,
+            owner: step.index,
+            backdrop_applied,
             dest,
             inverse,
             curves,

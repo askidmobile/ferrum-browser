@@ -2326,9 +2326,16 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.vector != new.vector
         || old.opacity != new.opacity
         || old.filters != new.filters
+        || old.backdrop_filters != new.backdrop_filters
+        || old.has_backdrop_filter != new.has_backdrop_filter
         || old.visibility_hidden != new.visibility_hidden
         || old.overflow_x != new.overflow_x
         || old.overflow_y != new.overflow_y
+        || old.scrollbar_width != new.scrollbar_width
+        || old.scrollbar_color != new.scrollbar_color
+        || old.scrollbar_gutter != new.scrollbar_gutter
+        || old.webkit_scrollbar != new.webkit_scrollbar
+        || old.color_scheme != new.color_scheme
         || old.font_family != new.font_family
         || old.font_size != new.font_size
         || old.font_weight != new.font_weight
@@ -3676,6 +3683,13 @@ fn inherited_props_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.pointer_events != b.pointer_events
         || a.accent_color != b.accent_color
         || a.dark_color_scheme != b.dark_color_scheme
+        || a.color_scheme != b.color_scheme
+        || a.scrollbar_color != b.scrollbar_color
+        || a.scrollbar_width != b.scrollbar_width
+        || a.scrollbar_gutter != b.scrollbar_gutter
+        || a.webkit_scrollbar != b.webkit_scrollbar
+        || a.backdrop_filters != b.backdrop_filters
+        || a.has_backdrop_filter != b.has_backdrop_filter
 }
 
 fn basic_compound_may_match(part: &CompoundSelector, el: &ElementData) -> bool {

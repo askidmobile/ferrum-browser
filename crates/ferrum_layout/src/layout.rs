@@ -1442,6 +1442,13 @@ fn is_paint_only_change_inner(
     );
     check!("content_url", old.content_url == new.content_url);
     check!("filters", old.filters == new.filters);
+    check!("backdrop_filters", old.backdrop_filters == new.backdrop_filters);
+    check!("has_backdrop_filter", old.has_backdrop_filter == new.has_backdrop_filter);
+    check!("scrollbar_width", old.scrollbar_width == new.scrollbar_width);
+    check!("scrollbar_color", old.scrollbar_color == new.scrollbar_color);
+    check!("scrollbar_gutter", old.scrollbar_gutter == new.scrollbar_gutter);
+    check!("webkit_scrollbar", old.webkit_scrollbar == new.webkit_scrollbar);
+    check!("color_scheme", old.color_scheme == new.color_scheme);
     check!("first_letter", old.first_letter == new.first_letter);
     check!("first_line", old.first_line == new.first_line);
     if (old.first_letter.is_some() || old.first_line.is_some()) && old != new {
@@ -1619,6 +1626,12 @@ impl LayoutTree {
                     || (node.style.outline_width - st.outline_width).abs() > 1e-4
                     || (node.style.outline_offset - st.outline_offset).abs() > 1e-4
                     || node.style.filters != st.filters
+                    || node.style.backdrop_filters != st.backdrop_filters
+                    || node.style.scrollbar_width != st.scrollbar_width
+                    || node.style.scrollbar_color != st.scrollbar_color
+                    || node.style.scrollbar_gutter != st.scrollbar_gutter
+                    || node.style.webkit_scrollbar != st.webkit_scrollbar
+                    || node.style.color_scheme != st.color_scheme
                     // Band simplicity depends on whether a gradient mask or
                     // text shadow is present; keep the band index consistent.
                     || node.style.mask_gradients.is_none() != st.mask_gradients.is_none()
@@ -1697,7 +1710,7 @@ impl LayoutTree {
         if st.visibility_hidden {
             return false;
         }
-        if st.filters.is_some() {
+        if st.filters.is_some() || st.backdrop_filters.is_some() {
             return true;
         }
         if st.box_shadows.iter().any(|sh| !sh.inset) {
@@ -1950,6 +1963,14 @@ impl LayoutTree {
         elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<ScrollBlitFixedPlan> {
         let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        // A `backdrop-filter` samples the pixels painted behind it; blitting
+        // shifted rows would leave a frozen backdrop under the filter, so fall
+        // back to a clipped full repaint.
+        for idx in 0..self.static_nodes.len() {
+            if placed.node(idx).style.has_backdrop_filter {
+                return None;
+            }
+        }
         let full = Rect {
             x: 0.0,
             y: 0.0,
@@ -2303,6 +2324,18 @@ impl LayoutTree {
             }
             anc = psn.parent;
         }
+        // `backdrop-filter` descendants would shift their filtered pixels
+        // with the scrollport; force a clipped repaint instead.
+        let mut cur = index + 1;
+        while let Some(csn) = self.static_nodes.get(cur) {
+            if csn.parent.is_none_or(|p| p < index) {
+                break;
+            }
+            if placed.node(cur).style.has_backdrop_filter {
+                return None;
+            }
+            cur += 1;
+        }
         let item = placed.item(index);
         if item.opacity < 0.999
             || item.curved_parent.is_some()
@@ -2655,6 +2688,13 @@ impl LayoutTree {
             }
             if node.style.opacity != style.opacity
                 || node.style.filters != style.filters
+                || node.style.backdrop_filters != style.backdrop_filters
+                || node.style.has_backdrop_filter != style.has_backdrop_filter
+                || node.style.scrollbar_width != style.scrollbar_width
+                || node.style.scrollbar_color != style.scrollbar_color
+                || node.style.scrollbar_gutter != style.scrollbar_gutter
+                || node.style.webkit_scrollbar != style.webkit_scrollbar
+                || node.style.color_scheme != style.color_scheme
                 || node.style.box_shadows != style.box_shadows
                 || node.style.has_clip_path != style.has_clip_path
                 || node.style.clip_inset != style.clip_inset
@@ -2680,6 +2720,13 @@ impl LayoutTree {
             node.style.border_radius_len = style.border_radius_len.clone();
             node.style.box_shadows = style.box_shadows.clone();
             node.style.filters = style.filters.clone();
+            node.style.backdrop_filters = style.backdrop_filters.clone();
+            node.style.has_backdrop_filter = style.has_backdrop_filter;
+            node.style.scrollbar_width = style.scrollbar_width;
+            node.style.scrollbar_color = style.scrollbar_color;
+            node.style.scrollbar_gutter = style.scrollbar_gutter;
+            node.style.webkit_scrollbar = style.webkit_scrollbar;
+            node.style.color_scheme = style.color_scheme;
             node.style.has_clip_path = style.has_clip_path;
             node.style.clip_inset = style.clip_inset.clone();
             node.style.clip_path = style.clip_path.clone();
@@ -5027,12 +5074,21 @@ fn layout_normal_flow(
         intrinsic,
         allow_auto_margins,
     );
-    let content_x = origin_x + mar.left + bdr.left + pad.left;
-    let content_y = origin_y + mar.top + bdr.top + pad.top;
+    let (sb_left, sb_top, sb_right, sb_bottom) = ln.style.scrollbar_gutter_insets();
+    let scrollbar = EdgeSizes {
+        top: sb_top,
+        right: sb_right,
+        bottom: sb_bottom,
+        left: sb_left,
+    };
+    let content_w = (content_w - scrollbar.horizontal()).max(0.0);
+    let content_x = origin_x + mar.left + bdr.left + scrollbar.left + pad.left;
+    let content_y = origin_y + mar.top + bdr.top + scrollbar.top + pad.top;
 
     ln.dims.padding = pad;
     ln.dims.border = bdr;
     ln.dims.margin = mar;
+    ln.dims.scrollbar = scrollbar;
     ln.dims.content = Rect {
         x: content_x,
         y: content_y,
@@ -5068,7 +5124,8 @@ fn layout_normal_flow(
     // min/max constraints that will also apply to the final box.
     let own_definite_h = resolve_height_len(&ln.style.height, parent_cb_h)
         .map(|_| apply_explicit_height_constraints(&ln.style, parent_cb_h, &pad, &bdr, 0.0))
-        .or(aspect_content_h);
+        .or(aspect_content_h)
+        .map(|h| if scrollbar.bottom > 0.0 { (h - scrollbar.bottom).max(0.0) } else { h });
 
     // Percentage heights in normal flow always use the content box.
     // Positioning or transforming the parent does not add its padding to
@@ -5124,13 +5181,18 @@ fn layout_normal_flow(
     } else {
         auto_h
     };
-    ln.dims.content.height = apply_explicit_height_constraints(
+    let definite_height = !ln.style.height.is_auto() || aspect_content_h.is_some();
+    let mut used_content_h = apply_explicit_height_constraints(
         &ln.style,
         parent_cb_h,
         &pad,
         &bdr,
         effective_auto_h,
     );
+    if definite_height && scrollbar.bottom > 0.0 {
+        used_content_h = (used_content_h - scrollbar.bottom).max(0.0);
+    }
+    ln.dims.content.height = used_content_h;
 
     // HTML/Blink `<button>` vertically centers its normal-flow contents inside its content box.
     // When single-line content is taller than the explicit button height (e.g. line-height

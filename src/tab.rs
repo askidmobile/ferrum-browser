@@ -7949,9 +7949,16 @@ impl Tab {
             || old.clip_path != new.clip_path
             || old.clip_inset != new.clip_inset
             || old.opacity != new.opacity
+            || old.filters != new.filters
+            || old.backdrop_filters != new.backdrop_filters
+            || old.has_backdrop_filter != new.has_backdrop_filter
             || old.visibility_hidden != new.visibility_hidden
             || old.scrollbar_width != new.scrollbar_width
             || old.scrollbar_axes() != new.scrollbar_axes()
+            || old.scrollbar_color != new.scrollbar_color
+            || old.scrollbar_gutter != new.scrollbar_gutter
+            || old.webkit_scrollbar != new.webkit_scrollbar
+            || old.color_scheme != new.color_scheme
             || old.underline != new.underline
             || old.line_through != new.line_through
             || old.text_shadow != new.text_shadow
@@ -8185,6 +8192,7 @@ impl Tab {
                         || old_st.vector != new_st.vector
                         || old_st.opacity != new_st.opacity
                         || old_st.dark_color_scheme != new_st.dark_color_scheme
+                        || old_st.color_scheme != new_st.color_scheme
                     {
                         svg_affected = true;
                     }
@@ -8308,6 +8316,7 @@ impl Tab {
                     || old_st.has_clip_path != new_st.has_clip_path
                     || old_st.mix_blend_mode_non_normal != new_st.mix_blend_mode_non_normal
                     || old_st.has_backdrop_filter != new_st.has_backdrop_filter
+                    || old_st.backdrop_filters != new_st.backdrop_filters
                     || old_st.has_mask_image != new_st.has_mask_image
                     || old_st.mask_image_url != new_st.mask_image_url
                     || old_st.mask_gradients != new_st.mask_gradients;
