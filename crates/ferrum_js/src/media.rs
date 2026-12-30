@@ -543,7 +543,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_native_method(ranges, "end", |rt, this, args| bounds(rt, this, args, true));
     let (_, text_tracks) = crate::channels::interface(rt, "TextTrackList", |rt, _, _| {
         Err(rt.throw_str("TypeError: Illegal constructor"))
-    }, false);
+    }, true);
     let tracks_length = rt.alloc_native_fn("get length", |rt, this, _| {
         if let JsVal::Object(id) = this
             && rt.media.items.values().any(|e| e.text_tracks == Some(id))

@@ -1256,13 +1256,17 @@ fn media_idl_width_height_volume_tracks_and_text_coercion_follow_chrome_159() {
             &mut rt,
             r#"
             a.volume=0.9;
-            var list=a.textTracks;
-            [a.volume,list instanceof TextTrackList,list===a.textTracks,list.length,
+            var list=a.textTracks, changed=0;
+            list.addEventListener('change',()=>changed++);
+            list.dispatchEvent(new Event('change'));
+            [a.volume,list instanceof TextTrackList,list instanceof EventTarget,changed,
+             typeof list.addEventListener,typeof list.removeEventListener,typeof list.dispatchEvent,
+             list===a.textTracks,list.length,
              Object.prototype.toString.call(list),list.item(0)===null,
              list.getTrackById('x')===null,typeof a.audioTracks,typeof a.videoTracks].join('|')
             "#
         ),
-        "0.9|true|true|0|[object TextTrackList]|true|true|undefined|undefined"
+        "0.9|true|true|1|function|function|function|true|0|[object TextTrackList]|true|true|undefined|undefined"
     );
     assert_eq!(
         run(
