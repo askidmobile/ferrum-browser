@@ -2640,7 +2640,7 @@ impl Tab {
             if !self
                 .styles
                 .get(&node.id)
-                .is_some_and(ferrum_layout::controls::indeterminate_progress_paints_animation)
+                .is_some_and(ferrum_layout::indeterminate_progress_paints_animation)
             {
                 return false;
             }
@@ -10847,7 +10847,7 @@ impl Tab {
                         if !is_indeterminate
                             || !layout.node_bounds.contains_key(&node.id)
                             || !self.styles.get(&node.id).is_some_and(
-                                ferrum_layout::controls::indeterminate_progress_paints_animation,
+                                ferrum_layout::indeterminate_progress_paints_animation,
                             )
                         {
                             continue;
