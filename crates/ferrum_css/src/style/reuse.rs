@@ -7872,7 +7872,7 @@ mod tests {
             html.push_str("<!--c-->");
         }
         html.push_str("<span id='t' class='target'>t</span></div></body></html>");
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
         let sheet = Rc::new(parse_stylesheet(".x + .target { color: rgb(1, 2, 3); }"));
         let sheets = [sheet];
         let vp = MediaViewport::default();
@@ -7895,7 +7895,7 @@ mod tests {
             html.push_str("</div>");
         }
         html.push_str("</body></html>");
-        let mut doc = parse_html(&html);
+        let doc = parse_html(&html);
         let sheet = Rc::new(parse_stylesheet(":has(+ .tail) { color: rgb(1, 2, 3); }"));
         let sheets = [sheet];
         let mut cache = StyleCache::default();
