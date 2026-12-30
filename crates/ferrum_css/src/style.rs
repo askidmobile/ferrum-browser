@@ -1267,12 +1267,12 @@ impl StyleData {
         let mut has = self.has_own_fixed_background()
             || [&self.before_block, &self.after_block]
                 .into_iter()
-                .any(|p| p.as_deref().is_some_and(StyleData::has_own_fixed_background));
+                .any(|p| p.as_deref().is_some_and(|p| p.has_own_fixed_background()));
         if let Some(p) = self.progress_webkit.as_deref() {
             has |= [p.bar.as_deref(), p.value.as_deref()]
                 .into_iter()
                 .flatten()
-                .any(StyleData::has_own_fixed_background);
+                .any(|p| p.has_own_fixed_background());
         }
         if let Some(m) = self.meter_webkit.as_deref() {
             has |= [
@@ -1283,7 +1283,7 @@ impl StyleData {
             ]
             .into_iter()
             .flatten()
-            .any(StyleData::has_own_fixed_background);
+            .any(|p| p.has_own_fixed_background());
         }
         has
     }
