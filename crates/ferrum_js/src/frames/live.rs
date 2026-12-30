@@ -619,6 +619,7 @@ pub(crate) fn read(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<Result
     if matches!(
         key,
         "value"
+            | "defaultValue"
             | "checked"
             | "selected"
             | "selectedIndex"
@@ -692,6 +693,7 @@ pub(crate) fn write(
         || !matches!(
             key,
             "value"
+                | "defaultValue"
                 | "checked"
                 | "selected"
                 | "selectedIndex"

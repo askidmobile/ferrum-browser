@@ -90,7 +90,7 @@
 | FORM-04 | input: `date`/`time`/`month`/`week`/`datetime-local`, `valueAsDate`, `indeterminate` | ❌ нет | не найдены в `web_apis.rs`/`control.rs` |
 | FORM-05 | `valueAsNumber`, `stepUp`/`stepDown`, санитайз значений | 🟡 частично | `valueAsNumber` есть; `stepUp/stepDown` только для `type=range` |
 | FORM-06 | select/option/optgroup: `multiple`, `selectedIndex`, `value`, `add`, `remove` | ✅ есть | `forms.rs`, `web_apis.rs`, `tests/interactive_controls.rs` |
-| FORM-07 | textarea: `value`, `selectionStart/End/Direction`, `setSelectionRange`, `select`, `setRangeText` | 🟡 частично | `defaultValue` не найден; raw value из текстовых детей — WIP ветка textarea |
+| FORM-07 | textarea: `value`, `selectionStart/End/Direction`, `setSelectionRange`, `select`, `setRangeText` | ✅ есть | `forms.rs`, `web_apis.rs`, `dom.rs` (`sync_textarea_value`/`textarea_raw_value`), `defaultValue` (textarea/input), тесты `url_and_forms::{textarea_raw_value_follows_text_children_like_chrome_159, textarea_default_value_is_the_raw_value_like_chrome_159}` |
 | FORM-08 | button: активация, submit/reset, disabled, value/type | 🟡 частично | `forms.rs`; `formAction`/`formMethod`/`formEnctype` не отражены |
 | FORM-09 | label: клик активирует control; `label.control`, `element.labels` | 🟡 частично | клик есть; IDL `control`/`labels` не найдены |
 | FORM-10 | fieldset/legend disabled | ✅ есть | `forms.rs`, тесты |

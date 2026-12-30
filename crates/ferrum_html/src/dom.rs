@@ -1087,6 +1087,10 @@ pub struct Document {
     /// doctype, comments, instructions or whitespace preceded the EOF and the
     /// parser synthesized the skeleton). Used by streaming document.write.
     pub parsed_html_opened: bool,
+    /// True while `import_mirror_subtree` copies children one by one: copied
+    /// textarea values and selections must not be clamped against intermediate
+    /// child prefixes.
+    suspend_textarea_sync: bool,
     /// `<img>` elements whose source selection may have changed (connected,
     /// src/picture-related attributes updated, picture source list changed)
     /// since the host last drained this queue. Entries are full `NodeId`s, so
@@ -1163,6 +1167,7 @@ impl Document {
             script_positions: HashMap::new(),
             parsed_body_opened: false,
             parsed_html_opened: false,
+            suspend_textarea_sync: false,
             pending_images: Vec::new(),
             pending_images_seen: HashSet::new(),
             pending_images_overflow: false,
@@ -2239,6 +2244,7 @@ impl Document {
             self.note_picture_images_after(parent_id, next);
         }
         self.mark_tree_dirty_for(parent_id);
+        self.sync_textarea_value(parent_id);
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
@@ -2290,6 +2296,7 @@ impl Document {
             self.mark_img_subtree(parent);
         }
         self.note_attached_images(child);
+        self.sync_textarea_value(parent);
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
@@ -2361,6 +2368,7 @@ impl Document {
         {
             self.note_picture_images_after(parent, ref_id);
         }
+        self.sync_textarea_value(parent);
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
@@ -3336,6 +3344,58 @@ impl Document {
         out
     }
 
+    /// The raw value of a `textarea`: the data of its text node children
+    /// (Chrome 159, `textarea_value_159.py`). The value is read through
+    /// `input_value`, so every change of a textarea's children or of their
+    /// data refreshes it while the API value is not dirty.
+    pub fn sync_textarea_value(&mut self, textarea: NodeId) {
+        if self.suspend_textarea_sync {
+            return;
+        }
+        let Some(el) = self.as_element(textarea) else { return };
+        if el.tag_name != "textarea" || el.namespace != Namespace::Html || el.dirty_value {
+            return;
+        }
+        let raw = self.textarea_raw_value(textarea);
+        let Some(el) = self.as_element_mut(textarea) else {
+            return;
+        };
+        if el.dirty_value || el.input_value == raw {
+            return;
+        }
+        // Selection offsets are stored as byte offsets; DOM selection positions
+        // are UTF-16 code units. Keep the positions (clamped to the new value)
+        // when the text changes, like Chrome 159.
+        let previous = el.selection.map(|(anchor, caret)| {
+            let to_utf16 = |byte: usize| {
+                let byte = el.input_value.floor_char_boundary(byte.min(el.input_value.len()));
+                el.input_value[..byte].encode_utf16().count()
+            };
+            (to_utf16(anchor), to_utf16(caret))
+        });
+        el.input_value = raw;
+        if let Some((anchor, caret)) = previous {
+            let len = el.input_value.encode_utf16().count();
+            let anchor = el.utf16_to_byte(anchor.min(len));
+            let caret = el.utf16_to_byte(caret.min(len));
+            el.selection = Some((anchor, caret));
+        }
+    }
+
+    /// The data of a `textarea`'s text node children: its raw value and its
+    /// `defaultValue` (element and comment children do not count).
+    pub fn textarea_raw_value(&self, textarea: NodeId) -> String {
+        let mut raw = String::new();
+        let mut cur = self.nodes[textarea.0].first_child;
+        while let Some(id) = cur {
+            if let Some(NodeKind::Text(data)) = self.nodes.get(id.0).map(|n| &n.kind) {
+                raw.push_str(data);
+            }
+            cur = self.nodes[id.0].next_sibling;
+        }
+        raw
+    }
+
     pub fn set_text_content(&mut self, node: NodeId, text: &str) {
         if matches!(self.nodes[node.0].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
             self.set_character_data(node, text.to_owned());
@@ -3348,11 +3408,13 @@ impl Document {
             self.append_child(node, tid);
         }
         self.end_children(node);
-        if let Some(el) = self.as_element_mut(node) {
-            if el.tag_name == "textarea" && !el.dirty_value {
-                el.input_value = text.to_owned();
-                el.selection = None;
-            }
+        self.sync_textarea_value(node);
+        if let Some(el) = self.as_element_mut(node)
+            && el.namespace == Namespace::Html
+            && el.tag_name == "textarea"
+            && !el.dirty_value
+        {
+            el.selection = None;
         }
         self.mark_tree_mutated(node);
     }
@@ -3571,6 +3633,8 @@ impl Document {
         other_id: NodeId,
         map: &mut HashMap<NodeId, NodeId>,
     ) -> NodeId {
+        let previous_suspend = self.suspend_textarea_sync;
+        self.suspend_textarea_sync = true;
         let root_new = self.alloc_mirror_shallow(other, other_id, map);
         let mut stack: Vec<(NodeId, NodeId, bool)> = vec![(other_id, root_new, false)];
         let mut manual_shadows: Vec<NodeId> = Vec::new();
@@ -3631,6 +3695,7 @@ impl Document {
                 }
             }
         }
+        self.suspend_textarea_sync = previous_suspend;
         root_new
     }
 

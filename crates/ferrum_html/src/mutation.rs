@@ -453,5 +453,10 @@ impl Document {
             self.mark_dirty();
             self.mark_node_mutated(id);
         }
+        if matches!(self.nodes[id.0].kind, NodeKind::Text(_))
+            && let Some(parent) = self.nodes[id.0].parent
+        {
+            self.sync_textarea_value(parent);
+        }
     }
 }

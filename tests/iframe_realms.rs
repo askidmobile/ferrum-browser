@@ -2727,6 +2727,41 @@ fn programmatic_form_state_changes_invalidate_visual_mirror() {
 }
 
 #[test]
+fn live_mirror_default_value_writes_reach_child_document_like_chrome_159() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:140px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = '<!doctype html><body><input id="inp"><textarea id="ta"></textarea></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut page = Page::open(&base);
+    page.tick();
+    page.eval(
+        r#"
+        (() => {
+            const d = document.getElementById('f').contentDocument;
+            d.getElementById('inp').defaultValue = 'x';
+            d.getElementById('ta').defaultValue = 'y';
+        })()
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval(
+            "(() => { const d = document.getElementById('f').contentDocument; const i = d.getElementById('inp'); const t = d.getElementById('ta'); return [i.defaultValue, i.value, i.getAttribute('value'), t.defaultValue, t.value, t.textContent].join('|'); })()"
+        ),
+        "x|x|x|y|y|y"
+    );
+    drop(root_srv);
+}
+
+#[test]
 fn child_adopted_stylesheets_render_and_update_in_visual_mirror() {
     let (base, root_srv) = server(2, |req| {
         if req.starts_with("GET /favicon.ico ") {

@@ -94,6 +94,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
 
     let mut open_stack: Vec<NodeId> = vec![html_id];
     let mut textareas = Vec::new();
+    // "In body": the first line feed after a `<textarea>`, `<pre>` or
+    // `<listing>` start tag is ignored (Chrome 159).
+    let mut skip_lf = false;
     let mut in_head = true;
     // "In head noscript" of a document without scripting: the `noscript`
     // that "in head" opened, while it is the current node.
@@ -132,6 +135,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
     for (index, tok) in tokens.into_iter().enumerate() {
         match tok {
             HtmlToken::Doctype(d) => {
+                skip_lf = false;
                 // Only the "initial" mode takes a DOCTYPE; everywhere else,
                 // in frameset content and after closing it, it is ignored
                 // (Chrome 159).
@@ -143,6 +147,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 doc.append_child(root, dt);
             }
             HtmlToken::Comment(c) => {
+                skip_lf = false;
                 let cid = doc.alloc_node(NodeKind::Comment(c));
                 // In foreign content a comment goes to the current node,
                 // whatever the insertion mode is (Chrome 159).
@@ -174,6 +179,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 }
             }
             HtmlToken::ProcessingInstruction { target, data } => {
+                skip_lf = false;
                 let id = doc.create_processing_instruction(&target, &data);
                 let (ns, integration) = current_adjusted(doc, &open_stack, None);
                 let in_foreign_content = ns != Namespace::Html
@@ -199,7 +205,15 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     doc.append_from_parser(parent, id);
                 }
             }
-            HtmlToken::Text(t) => {
+            HtmlToken::Text(mut t) => {
+                if std::mem::take(&mut skip_lf)
+                    && let Some(rest) = t.strip_prefix('\n')
+                {
+                    t = rest.to_owned();
+                }
+                if t.is_empty() {
+                    continue;
+                }
                 // "In head noscript": leading whitespace stays in the noscript,
                 // the rest closes it and goes on "in head" (Chrome 159).
                 let t = if let Some(noscript) = head_noscript
@@ -311,6 +325,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 attrs,
                 self_closing,
             } => {
+                skip_lf = false;
                 // Any start tag creates the `html` element ("before html")
                 // and leaves the "initial" mode.
                 before_html = false;
@@ -562,6 +577,8 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     doc.script_positions.insert(el_id, pos);
                 }
                 doc.append_from_parser(parent, el_id);
+                skip_lf = elem_ns == Namespace::Html
+                    && matches!(name.as_str(), "textarea" | "pre" | "listing");
                 if name == "textarea" && !in_template {
                     textareas.push(el_id);
                 }
@@ -581,6 +598,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 }
             }
             HtmlToken::EndTag(name) => {
+                skip_lf = false;
                 doctype_allowed = false;
                 // "In frameset" ignores every end tag but `</frameset>`,
                 // "after frameset" every one but `</noframes>` (Chrome 159).
@@ -846,6 +864,7 @@ pub(crate) fn fragment_roots(
     let (tokens, _) = tokenize_with_context(source, context, false, scripting, |_, _| {});
     let mut roots = Vec::new();
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
+    let mut skip_lf = false;
     // A template context starts "in template".
     let mut template_modes: Vec<bool> =
         if context.namespace == Namespace::Html && context.tag_name == "template" {
@@ -868,16 +887,26 @@ pub(crate) fn fragment_roots(
         match tok {
             HtmlToken::Doctype(_) => {}
             HtmlToken::Comment(c) => {
+                skip_lf = false;
                 let cid = doc.alloc_node(NodeKind::Comment(c));
                 let parent = *open_stack.last().unwrap();
                 append(doc, parent, cid);
             }
             HtmlToken::ProcessingInstruction { target, data } => {
+                skip_lf = false;
                 let id = doc.create_processing_instruction(&target, &data);
                 let parent = *open_stack.last().unwrap();
                 append(doc, parent, id);
             }
-            HtmlToken::Text(t) => {
+            HtmlToken::Text(mut t) => {
+                if std::mem::take(&mut skip_lf)
+                    && let Some(rest) = t.strip_prefix('\n')
+                {
+                    t = rest.to_owned();
+                }
+                if t.is_empty() {
+                    continue;
+                }
                 // "In frameset" inserts whitespace only (Chrome 159).
                 if fragment_in_frameset(doc, &open_stack, context) {
                     let spaces: String = t.chars().filter(|c| c.is_ascii_whitespace()).collect();
@@ -900,6 +929,7 @@ pub(crate) fn fragment_roots(
                 attrs,
                 self_closing,
             } => {
+                skip_lf = false;
                 if !IN_HEAD_START_TAGS.contains(&name.as_str())
                     && let Some(mode) = template_modes.last_mut()
                     && *mode
@@ -989,6 +1019,8 @@ pub(crate) fn fragment_roots(
                     form_pointer = Some(el);
                 }
                 append(doc, parent, el);
+                skip_lf = elem_ns == Namespace::Html
+                    && matches!(name.as_str(), "textarea" | "pre" | "listing");
 
                 let is_leaf = is_leaf_element(elem_ns, &name, self_closing);
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
@@ -1000,6 +1032,7 @@ pub(crate) fn fragment_roots(
                 }
             }
             HtmlToken::EndTag(name) => {
+                skip_lf = false;
                 // "In frameset" ignores every end tag but `</frameset>` and
                 // `</noframes>` (Chrome 159).
                 if fragment_in_frameset(doc, &open_stack, context)
