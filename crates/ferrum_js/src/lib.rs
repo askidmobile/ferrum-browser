@@ -31,6 +31,7 @@ mod encoding;
 mod element_maps;
 mod declarations;
 mod events;
+pub(crate) mod typed_om;
 pub mod channels;
 pub mod forms;
 mod validity;

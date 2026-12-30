@@ -8,12 +8,26 @@ pub(crate) fn cached(rt: &mut JsRuntime, node: NodeId, name: &'static str) -> Js
     if let Some(&o) = rt.dom_collections.get(&(node, name)) {
         return JsVal::Object(o);
     }
-    let kind = match name {
-        "DOMStringMap" => ObjectKind::Dataset(node),
-        "DOMTokenList" => ObjectKind::DomClassList(node),
-        _ => ObjectKind::DomStyle(node),
+    let (kind, proto_name) = match name {
+        "DOMStringMap" => (ObjectKind::Dataset(node), name),
+        "DOMTokenList" => (ObjectKind::DomClassList(node), name),
+        "StylePropertyMap" => (
+            ObjectKind::StyleMap {
+                node,
+                computed: false,
+            },
+            "StylePropertyMap",
+        ),
+        "StylePropertyMapReadOnly" => (
+            ObjectKind::StyleMap {
+                node,
+                computed: true,
+            },
+            "StylePropertyMapReadOnly",
+        ),
+        _ => (ObjectKind::DomStyle(node), name),
     };
-    let o = rt.alloc_obj(Some(rt.dom_interfaces[name]), kind);
+    let o = rt.alloc_obj(rt.dom_interfaces.get(proto_name).copied(), kind);
     rt.dom_collections.insert((node, name), o);
     JsVal::Object(o)
 }

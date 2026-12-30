@@ -4204,6 +4204,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     lists::install(rt);
     crate::element_maps::install(rt);
     crate::declarations::install(rt);
+    crate::typed_om::install(rt);
 
     // Standard `DOMException` constants
     let (dom_ex_ctor, dom_ex_proto) = crate::errors::install_dom(rt);
@@ -5480,6 +5481,18 @@ fn create_svg_animated_length(rt: &mut JsRuntime, val: f64) -> JsVal {
     JsVal::Object(wrap)
 }
 
+fn push_css_rule_block(blocks: &mut Vec<String>, seg: &str) {
+    if seg.is_empty() {
+        return;
+    }
+    if seg.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("@property"))
+        && ferrum_css::parser::parse_property_rule_text(seg).is_none()
+    {
+        return;
+    }
+    blocks.push(seg.to_owned());
+}
+
 fn split_css_rule_blocks(css: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let bytes = css.as_bytes();
@@ -5523,18 +5536,14 @@ fn split_css_rule_blocks(css: &str) -> Vec<String> {
                     depth -= 1;
                     if depth == 0 {
                         let seg = css[start..=i].trim();
-                        if !seg.is_empty() {
-                            blocks.push(seg.to_owned());
-                        }
+                        push_css_rule_block(&mut blocks, seg);
                         start = i + 1;
                     }
                 }
             }
             b';' if depth == 0 && paren_depth == 0 => {
                 let seg = css[start..=i].trim();
-                if !seg.is_empty() {
-                    blocks.push(seg.to_owned());
-                }
+                push_css_rule_block(&mut blocks, seg);
                 start = i + 1;
             }
             _ => {}
@@ -5695,6 +5704,26 @@ pub fn get_css_rule_list_prop(rt: &mut JsRuntime, style_nid: NodeId, key: &str) 
     if let Ok(idx) = key.parse::<usize>() {
         if let Some(txt) = blocks.get(idx) {
             let trimmed = txt.trim();
+            if let Some(pr) = ferrum_css::parser::parse_property_rule_text(trimmed) {
+                let rule_obj = rt.alloc_obj(
+                    Some(rt.dom_interfaces["CSSPropertyRule"]),
+                    ObjectKind::Ordinary,
+                );
+                rt.set_prop_raw(rule_obj, "name", JsVal::str(&pr.name));
+                rt.set_prop_raw(rule_obj, "syntax", JsVal::str(&pr.syntax));
+                rt.set_prop_raw(rule_obj, "inherits", JsVal::Bool(pr.inherits));
+                rt.set_prop_raw(
+                    rule_obj,
+                    "initialValue",
+                    pr.initial_value
+                        .as_deref()
+                        .map(JsVal::str)
+                        .unwrap_or(JsVal::Null),
+                );
+                rt.set_prop_raw(rule_obj, "cssText", JsVal::str(&pr.css_text));
+                rt.set_prop_raw(rule_obj, "type", JsVal::Number(0.0));
+                return JsVal::Object(rule_obj);
+            }
             let proto = if trimmed.starts_with('@') { "CSSRule" } else { "CSSStyleRule" };
             let rule_obj = rt.alloc_obj(Some(rt.dom_interfaces[proto]), ObjectKind::Ordinary);
             if proto == "CSSStyleRule" && let Some((selector, _)) = trimmed.split_once('{') {

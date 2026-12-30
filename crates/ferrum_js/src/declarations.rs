@@ -1142,6 +1142,43 @@ fn read(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) -> String 
         specified(&declarations(rt, n), canon).0
     }
 }
+pub(crate) fn resolved_property_names() -> &'static [&'static str] {
+    RESOLVED
+}
+
+pub(crate) fn inline_value(rt: &mut JsRuntime, n: NodeId, prop: &str) -> String {
+    let canon = if prop.starts_with("--") {
+        prop
+    } else {
+        canonical_property_alias(prop)
+    };
+    read(rt, n, None, canon)
+}
+
+pub(crate) fn computed_value(rt: &mut JsRuntime, n: NodeId, prop: &str) -> String {
+    let canon = if prop.starts_with("--") {
+        prop
+    } else {
+        canonical_property_alias(prop)
+    };
+    resolved(rt, n, 0, canon)
+}
+
+pub(crate) fn inline_property_names(rt: &mut JsRuntime, n: NodeId) -> Vec<String> {
+    declared_property_names(&declarations(rt, n))
+}
+
+pub(crate) fn computed_custom_property_names(rt: &mut JsRuntime, n: NodeId) -> Vec<String> {
+    rt.flush_element_style(n);
+    if let Some(st) = rt.view.styles.get(&n) {
+        return st.custom_props.keys().into_iter().map(str::to_owned).collect();
+    }
+    if let Some(st) = crate::web_apis::compute_element_style_for_js(rt, n) {
+        return st.custom_props.keys().into_iter().map(str::to_owned).collect();
+    }
+    Vec::new()
+}
+
 pub(crate) fn get(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) -> Option<JsVal> {
     let computed = pseudo.is_some();
     match key {

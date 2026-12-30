@@ -1015,6 +1015,16 @@ struct IdEntry {
 const MAX_ID_INDEX_ENTRIES: usize = 16_384;
 const MAX_ID_INDEX_BYTES: usize = 256 * 1024;
 
+/// Registered custom property (`CSS.registerProperty` or a valid `@property` rule).
+/// The CSS engine reads this table during cascade and computed-value validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredProperty {
+    pub name: String,
+    pub syntax: String,
+    pub inherits: bool,
+    pub initial_value: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub nodes: NodeArena,
@@ -1103,6 +1113,9 @@ pub struct Document {
     /// Set when `pending_images` reached its cap; the host then does one
     /// whole-arena pass to pick up images the bounded queue could not hold.
     pending_images_overflow: bool,
+    /// Custom properties registered through `CSS.registerProperty`.
+    /// `@property` rules stay on their parsed stylesheets; the cascade merges both.
+    pub css_property_registry: HashMap<String, RegisteredProperty>,
 }
 
 /// Cap for `Document::pending_images`; keeps detached-probe churn bounded.
@@ -1171,6 +1184,7 @@ impl Document {
             pending_images: Vec::new(),
             pending_images_seen: HashSet::new(),
             pending_images_overflow: false,
+            css_property_registry: HashMap::new(),
         }
     }
 

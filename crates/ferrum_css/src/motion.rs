@@ -197,6 +197,91 @@ pub enum Value {
     Transform(crate::transform::List),
     Hidden(bool),
     Display(crate::Display),
+    Custom(String),
+}
+
+fn split_custom_number(raw: &str) -> Option<(f64, &str)> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == digits {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_digits = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_digits {
+            i = save;
+        }
+    }
+    let value: f64 = s[..i].parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some((value, s[i..].trim()))
+}
+
+fn format_custom_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let rounded = (value * 1_000_000.0).round() / 1_000_000.0;
+    if rounded.fract() == 0.0 && rounded.abs() < 1e15 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded}")
+    }
+}
+
+fn interpolate_custom(a: &str, b: &str, p: f32) -> String {
+    if p <= 0.0 {
+        return a.to_owned();
+    }
+    if p >= 1.0 {
+        return b.to_owned();
+    }
+    if let (Some((x, ux)), Some((y, uy))) = (split_custom_number(a), split_custom_number(b))
+        && ux.eq_ignore_ascii_case(uy)
+    {
+        return format!("{}{ux}", format_custom_number(x + (y - x) * p as f64));
+    }
+    if let (Some(ca), Some(cb)) = (
+        parse_color(a, CssColor::BLACK),
+        parse_color(b, CssColor::BLACK),
+    ) {
+        let c = mix_color(ca, cb, p);
+        return if c.a == 255 {
+            format!("rgb({}, {}, {})", c.r, c.g, c.b)
+        } else {
+            let alpha = (c.a as f32 / 255.0 * 1000.0).round() / 1000.0;
+            format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, alpha)
+        };
+    }
+    if p < 0.5 {
+        a.to_owned()
+    } else {
+        b.to_owned()
+    }
 }
 fn mix(a: f32, b: f32, p: f32) -> f32 {
     a + (b - a) * p
@@ -403,6 +488,9 @@ macro_rules! lengths {
 impl Value {
     pub fn read(name: &str, s: &ComputedStyle) -> Option<Self> {
         let name = name.strip_prefix("-webkit-").unwrap_or(name);
+        if name.starts_with("--") {
+            return Some(Self::Custom(s.custom_props.get(name)?.to_owned()));
+        }
         Some(match name {
             "opacity" => Self::Scalar(s.opacity),
             "font-size" => Self::Scalar(s.font_size),
@@ -504,6 +592,9 @@ impl Value {
     pub fn parse(name: &str, raw: &str, s: &ComputedStyle, ctx: UnitContext) -> Option<Self> {
         let name = name.strip_prefix("-webkit-").unwrap_or(name);
         let v = raw.trim();
+        if name.starts_with("--") {
+            return Some(Self::Custom(v.to_owned()));
+        }
         Some(match name {
             "opacity" | "fill-opacity" | "stroke-opacity" => {
                 let n = if let Some(value) = v.strip_suffix('%') {
@@ -701,6 +792,7 @@ impl Value {
             (Self::ClipPath(a), Self::ClipPath(b)) => Self::ClipPath(mix_clip_path(a, b, p)),
             (Self::Transform(a), Self::Transform(b)) => Self::Transform(a.interpolate(&b, p)),
             (Self::Hidden(x), Self::Hidden(y)) => Self::Hidden(x && y),
+            (Self::Custom(a), Self::Custom(b)) => Self::Custom(interpolate_custom(&a, &b, p)),
             (Self::Display(a), Self::Display(b)) => {
                 if a == crate::Display::None && b != crate::Display::None {
                     if p > 0.0 {
@@ -732,6 +824,9 @@ impl Value {
     pub fn apply(self, name: &str, s: &mut ComputedStyle) {
         let name = name.strip_prefix("-webkit-").unwrap_or(name);
         match (name, self) {
+            (n, Self::Custom(value)) if n.starts_with("--") => {
+                s.custom_props.set(n, &value);
+            }
             ("opacity", Self::Scalar(n)) => s.opacity = n.clamp(0., 1.),
             ("font-size", Self::Scalar(n)) => s.font_size = n.max(0.),
             ("fill-opacity", Self::Scalar(n)) => s.set_fill_opacity(n),

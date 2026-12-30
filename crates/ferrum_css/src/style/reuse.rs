@@ -1048,6 +1048,23 @@ impl StyleCache {
         self.line_height_epoch = Some(epoch);
     }
 
+    /// Looks up a registered custom property from the active `@property` rules.
+    pub fn registered_property(&self, name: &str) -> Option<ferrum_html::RegisteredProperty> {
+        self.index.registered.get(name).cloned()
+    }
+
+    /// Drops cached cascade entries after `CSS.registerProperty` changed the
+    /// document-wide registration table.
+    pub fn invalidate_property_registry(&mut self) {
+        if !self.nodes.entries.is_empty() {
+            self.nodes.invalidate_all(&self.siblings);
+        }
+        self.summary = StyleSummary::default();
+        self.summary_valid = false;
+        self.line_height_epoch = None;
+        self.last_fresh.clear();
+    }
+
     pub fn covers(&self, sheets: &[Rc<Stylesheet>], viewport: MediaViewport) -> bool {
         self.viewport == Some((viewport.width, viewport.height, viewport.dark_mode, viewport.reduced_motion))
             && self.sheets.len() == sheets.len()

@@ -166,7 +166,7 @@
 | CSS-29 | `@media print`, `@page`, `window.print` | ❌ нет | print-пайплайна нет |
 | CSS-30 | View Transitions API | ❌ нет | не найдено |
 | CSS-31 | Scroll-driven animations (`animation-timeline`, `scroll()/view()`) | ❌ нет | только имена свойств в списке CSSStyleDeclaration |
-| CSS-32 | CSS Typed OM / Houdini (`CSS.registerProperty`, `CSS.paint`, worklets) | ❌ нет | не найдено |
+| CSS-32 | CSS Typed OM / Houdini (`CSS.registerProperty`, `CSS.paint`, worklets) | 🟡 частично | `crates/ferrum_js/src/typed_om.rs`, `crates/ferrum_css/src/registered.rs`: Typed OM Level 1 (`CSSStyleValue`, `CSSKeywordValue`, `CSSUnitValue`, `CSSNumericValue`, `CSSMath*`, `CSSVariableReferenceValue`, `CSSUnparsedValue`, `CSSImageValue`, `CSSPositionValue`, `CSSTransformValue` + transform-компоненты), `attributeStyleMap`/`computedStyleMap()`, `@property` (парсер `ferrum_css/parser.rs`, `CSSPropertyRule` в CSSOM) и `CSS.registerProperty` с syntax/inherits/initial-value, валидацией вычисленных значений, наследованием и анимациями custom properties; нет Houdini worklets/`CSS.paint`/`registerPaint` (`CSS.paintWorklet` отсутствует), typed-преобразование покрывает основные свойства (для остальных — CSSStyleValue/plain), `computedStyleMap()` перечисляет поддерживаемый движком набор свойств, `@property` внутри `@media`/`@container` не учитывает условие группы, а вычисленный `transform` в `computedStyleMap()` представлен одним `CSSMatrixComponent` из матрицы движка |
 | CSS-33 | MathML DOM/вёрстка | ❌ нет | только namespace в парсере |
 | CSS-34 | `scroll-snap`, `overscroll-behavior` | ❌ нет | не найдены |
 | CSS-35 | CSS anchor positioning / `popover` UA-стили | 🟡 частично | только UA-правило `[popover]:not(:popover-open)` |
@@ -385,7 +385,7 @@
 - [ ] **P1-08 Touch Events и touch-жесты** (EV-04, APP-19).
 - [ ] **P1-09 beforeunload/unload** (EV-16).
 - [ ] **P1-10 Scoped custom element registries** (DOM-06, DOM-23).
-- [ ] **P1-11 CSS Typed OM / Houdini / worklets** (CSS-32, NET-26).
+- [ ] **P1-11 CSS Typed OM / Houdini / worklets** (CSS-32, NET-26) — Typed OM, `StylePropertyMap`, `@property`/`CSS.registerProperty` и анимации custom properties реализованы; Houdini worklets и `CSS.paint()` остаются.
 - [ ] **P1-12 View Transitions и scroll-driven animations** (CSS-30, CSS-31).
 - [ ] **P1-13 CSS writing modes и переносы текста** (CSS-17, CSS-19).
 - [ ] **P1-14 Псевдоэлементы `::selection`, `::marker`, `::backdrop`** (CSS-28).
