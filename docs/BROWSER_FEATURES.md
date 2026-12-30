@@ -76,7 +76,7 @@
 | DOM-24 | ElementInternals / form-associated custom elements | ❌ нет | см. раздел форм |
 | DOM-25 | Selectionchange / CharacterData (`normalize`, `splitText`) | ✅ есть | `selection.rs`, `character_data.rs`, `tests/js_selection_and_character_data.rs` |
 | DOM-26 | Contenteditable / editing host / designMode / execCommand | ✅ есть | `content_editable.rs`, `editing.rs`, `tests/content_editable.rs` |
-| DOM-27 | HTML-токенизатор/построитель (EOF, foreign content, tables, frameset, CDATA, PI, XMLSerializer, CR-нормализация) | 🟡 частично | `crates/ferrum_html`, 25 кругов #187; 95 отложенных случаев foster parenting/reconstruction/adoption agency/табличных режимов; CR-нормализация реализована (`cr_newline_normalization_follows_chrome_159`) |
+| DOM-27 | HTML-токенизатор/построитель (EOF, foreign content, tables, frameset, CDATA, PI, XMLSerializer, CR-нормализация) | 🟡 частично | `crates/ferrum_html`, 25 кругов #187; реализованы foster parenting, реконструкция активных элементов форматирования, adoption agency и табличные режимы вставки (отложенных случаев в `count_deferred.py` — 0; ранее отложенные 95 случаев перенесены в тесты); остаток: сохранено прежнее поведение Ferrum для чужого содержимого открытого `colgroup` (`span`/`div`/текст остаются внутри таблицы, как ждут регрессионные тесты, в отличие от Chrome); CR-нормализация реализована (`cr_newline_normalization_follows_chrome_159`) |
 
 ---
 
@@ -402,7 +402,7 @@
 - [ ] **P1-25 Прокси/PAC/VPN, DoH/DNSSEC, Web Locks, Compression Streams, URLPattern, CookieStore** (NET-17, NET-16, NET-22, NET-19, STO-12, STO-07).
 - [ ] **P1-26 Device APIs: Geolocation, Notifications, File System Access pickers, Clipboard полностью, Screen Orientation lock, Battery/Vibration/Wake Lock/NetworkInformation, аппаратные API, WebXR, Payment, Speech, WebTransport** (DEV-01…DEV-29, NET-07).
 - [ ] **P1-27 Медиа-покрытие: WebCodecs encoder/audio, Web Audio live/AudioWorklet, кодеки на не-Windows** (MED-10, MED-11, MED-12).
-- [ ] **P1-28 Остаточные Test262/WPT-пробелы и 95 случаев режимов вставки HTML** (JS-20, JS-21, DOM-27).
+- [ ] **P1-28 Остаточные Test262/WPT-пробелы** (JS-20, JS-21; DOM-27 — режимы вставки HTML закрыты, остаётся поведение `colgroup` из регрессионных тестов).
 - [ ] **P1-29 Touch/pinch/swipe, spellcheck, расширенное управление вкладками, кроссплатформенность** (APP-19, APP-26, APP-27, APP-29).
 - [ ] **P1-30 Медиа-страница W3C `mediaevents.html` — приёмочная сверка с Chrome 159** (MED-08).
 

@@ -3,9 +3,11 @@
 
 use crate::dom::{is_void_element, Document, ElementData, Namespace, NodeId, NodeKind};
 use crate::foreign::{
-    auto_close_html, element_integration, html_start_tag_namespace, integration_point,
-    is_leaf_element, start_tag_rule, table_context, IntegrationPoint, StartTagRule,
-    TableContext, TABLE_PARTS, MAX_DOM_DEPTH,
+    active_template_table_scope, auto_close_html, element_integration, html_start_tag_namespace,
+    integration_point, is_leaf_element, is_special_element, start_tag_rule, table_context,
+    template_table_end, template_table_start, ImpliedTable, IntegrationPoint, StartTagRule,
+    TableContext, TemplateEndPlan, TemplateMode, TemplateStartPlan, FORMATTING_TAGS, MAX_DOM_DEPTH,
+    TABLE_PARTS,
 };
 use crate::tokenizer::{tokenize_with_context, tokenize_with_script_offsets, HtmlToken};
 
@@ -100,11 +102,14 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
     let mut head_noscript: Option<NodeId> = None;
     // Chrome leaves "before head" at the first element or non-space text.
     let mut before_head = true;
-    // "In template" per open template: its insertion mode is still the one
-    // its start tag switched to.
-    let mut template_modes: Vec<bool> = Vec::new();
-    // Per template: whether its mode still takes table parts.
-    let mut template_tables: Vec<bool> = Vec::new();
+    // Insertion mode of each open template: "in template" until its first
+    // start tag that "in head" does not handle, then the table mode (or
+    // "in body") that tag switches to.
+    let mut template_modes: Vec<TemplateMode> = Vec::new();
+    // The list of active formatting elements (WHATWG §13.2.4.3); markers
+    // remember closed cells, captions, templates and applet/marquee/object.
+    let mut active_formatting: Vec<AfeEntry> = Vec::new();
+    let mut sink = Sink::default();
     // The form element pointer of the tree builder.
     let mut form_pointer: Option<NodeId> = None;
     // The frameset-ok flag: it falls at text other than HTML whitespace and at
@@ -130,6 +135,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
     let mut before_html = true;
 
     for (index, tok) in tokens.into_iter().enumerate() {
+        sync_afe_markers(&open_stack, &mut active_formatting);
         match tok {
             HtmlToken::Doctype(d) => {
                 // Only the "initial" mode takes a DOCTYPE; everywhere else,
@@ -200,6 +206,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 }
             }
             HtmlToken::Text(t) => {
+                let started_in_colgroup = top_is_colgroup(doc, &open_stack);
                 // "In head noscript": leading whitespace stays in the noscript,
                 // the rest closes it and goes on "in head" (Chrome 159).
                 let t = if let Some(noscript) = head_noscript
@@ -274,6 +281,36 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 } else {
                     t
                 };
+                // "in column group" inside a template: whitespace stays; any
+                // other text closes an open column group and continues in
+                // "in table", while a template without a column group drops
+                // it (Chrome 159, `<template><col>x` and `codex12`).
+                let in_template_colgroup = {
+                    let entry = |index: usize| open_tag(doc, &open_stack, index);
+                    active_template_table_scope(
+                        open_stack.len(),
+                        &entry,
+                        &template_modes,
+                        false,
+                    )
+                    .is_some_and(|(_, mode)| mode == TemplateMode::InColumnGroup)
+                };
+                if in_template_colgroup && !is_html_whitespace_text(&t) {
+                    if top_is_colgroup(doc, &open_stack) {
+                        open_stack.pop();
+                        if let Some(slot) = template_modes.last_mut() {
+                            *slot = TemplateMode::InTable;
+                        }
+                    } else {
+                        let spaces = leading_html_whitespace(&t);
+                        if !spaces.is_empty() {
+                            let parent = *open_stack.last().unwrap_or(&body_id);
+                            let tid = doc.alloc_node(NodeKind::Text(spaces.to_owned()));
+                            sink.append(doc, parent, tid);
+                        }
+                        continue;
+                    }
+                }
                 // "in column group": anything but whitespace leaves it.
                 if !t.trim().is_empty() && top_is_colgroup(doc, &open_stack) {
                     open_stack.pop();
@@ -302,29 +339,67 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 if !t.trim_ascii().is_empty() && !in_template && !raw_parent {
                     frameset_ok = false;
                 }
-                let parent = *open_stack.last().unwrap_or(&body_id);
-                let tid = doc.alloc_node(NodeKind::Text(t));
-                doc.append_from_parser(parent, tid);
+                let target_table = is_table_target(doc, &open_stack);
+                let legacy_colgroup = started_in_colgroup && target_table;
+                let (current_ns, current_integration) =
+                    current_adjusted(doc, &open_stack, None);
+                let in_foreign = current_ns != Namespace::Html
+                    && !matches!(
+                        current_integration,
+                        IntegrationPoint::Html | IntegrationPoint::MathText
+                    );
+                if in_foreign || legacy_colgroup {
+                    let parent = *open_stack.last().unwrap_or(&body_id);
+                    let tid = doc.alloc_node(NodeKind::Text(t));
+                    sink.append(doc, parent, tid);
+                } else if target_table && !is_html_whitespace_text(&t) {
+                    // Non-space text in "in table" is foster parented; the
+                    // active formatting elements reconstruct first (also
+                    // foster parented), so the text lands inside the clone.
+                    reconstruct_active_formatting(
+                        doc,
+                        &mut sink,
+                        &mut open_stack,
+                        &mut active_formatting,
+                        true,
+                    );
+                    let tid = doc.alloc_node(NodeKind::Text(t));
+                    if is_table_target(doc, &open_stack) {
+                        insert_node_with_foster(doc, &mut sink, &open_stack, tid, true);
+                    } else {
+                        let parent = *open_stack.last().unwrap_or(&body_id);
+                        sink.append(doc, parent, tid);
+                    }
+                } else {
+                    if !target_table {
+                        reconstruct_active_formatting(
+                            doc,
+                            &mut sink,
+                            &mut open_stack,
+                            &mut active_formatting,
+                            false,
+                        );
+                    }
+                    let tid = doc.alloc_node(NodeKind::Text(t));
+                    let parent = *open_stack.last().unwrap_or(&body_id);
+                    sink.append(doc, parent, tid);
+                }
             }
             HtmlToken::StartTag {
                 name,
                 attrs,
                 self_closing,
             } => {
+                let started_in_colgroup = top_is_colgroup(doc, &open_stack);
                 // Any start tag creates the `html` element ("before html")
                 // and leaves the "initial" mode.
                 before_html = false;
                 doctype_allowed = false;
-                if !IN_HEAD_START_TAGS.contains(&name.as_str())
-                    && let Some(mode) = template_modes.last_mut()
-                    && *mode
-                {
-                    *mode = false;
-                    // The mode turns into "in body" unless a table part
-                    // switched it: then the template is no table context.
-                    if let Some(table) = template_tables.last_mut() {
-                        *table = TABLE_PARTS.contains(&name.as_str());
-                    }
+                if let Some(mode) = template_modes.last_mut() {
+                    *mode = (*mode).after_in_template_start(
+                        &name,
+                        IN_HEAD_START_TAGS.contains(&name.as_str()),
+                    );
                 }
                 let in_template = open_stack.iter().rev().any(|&id| doc.template_contents(id).is_some());
                 if in_template && matches!(name.as_str(),"html" | "head" | "body"){continue;}
@@ -419,6 +494,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     rule = StartTagRule::Html;
                 }
 
+                let mut plan_handled = false;
                 if rule == StartTagRule::Html {
                     // The frameset-ok flag falls at the start tags the HTML
                     // rules name and at a `template` in the body; tokens inside
@@ -450,13 +526,6 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     if name == "frame" && !frameset_now {
                         continue;
                     }
-                    let table = table_context(
-                        1,
-                        open_stack.len(),
-                        |index| table_entry(doc, &open_stack, index, false, &template_tables),
-                        None,
-                    );
-
                     if !in_template && in_head {
                         let allowed_in_head = HEAD_ONLY_TAGS.contains(&name.as_str())
                             || matches!(
@@ -502,8 +571,8 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                             if !is_leaf_element(Namespace::Html, &name, self_closing) {
                                 open_stack.push(el);
                                 if name == "template" {
-                                    template_modes.push(true);
-                                    template_tables.push(true);
+                                    template_modes.push(TemplateMode::InTemplate);
+                                    push_afe_marker(&mut active_formatting, el);
                                 }
                             }
                             continue;
@@ -512,30 +581,62 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         body_open = true;
                     }
 
-                    // A table part without a table is ignored after the head
-                    // has given way to the body: `<td><title>t` puts the title
-                    // in the body, and `<td><template>` clears frameset-ok
-                    // (Chrome 159).
-                    if TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name) {
-                        continue;
-                    }
-
-                    // "In body": a nested `form` is ignored unless a template
-                    // is open, before any implied end tag.
-                    if name == "form" && form_pointer.is_some() && !in_template {
-                        continue;
-                    }
-                    // The start tags that look for an open `select`.
-                    if select_start_tag(doc, &mut open_stack, &name, false) {
-                        continue;
-                    }
-                    apply_auto_close_rules(
+                    // Table parts inside a template follow its insertion mode
+                    // (in table / table body / row / cell / caption / column
+                    // group), including implied `colgroup`, `tbody` and `tr`.
+                    if let Some(plan) = template_start_plan(
                         doc,
-                        &mut open_stack,
+                        &open_stack,
+                        &template_modes,
+                        false,
                         &name,
-                        table,
-                        |doc, parent, el| doc.append_child(parent, el),
+                    ) {
+                        apply_template_start_plan(
+                            doc,
+                            &mut sink,
+                            &mut open_stack,
+                            &mut template_modes,
+                            plan,
+                        );
+                        sync_afe_markers(&open_stack, &mut active_formatting);
+                        if plan.ignore {
+                            continue;
+                        }
+                        plan_handled = plan.handled;
+                    }
+                    let table = table_context(
+                        1,
+                        open_stack.len(),
+                        |index| table_entry(doc, &open_stack, index, false, &template_modes),
+                        None,
                     );
+                    if !plan_handled {
+                        // A table part without a table is ignored after the head
+                        // has given way to the body: `<td><title>t` puts the title
+                        // in the body, and `<td><template>` clears frameset-ok
+                        // (Chrome 159).
+                        if TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name) {
+                            continue;
+                        }
+
+                        // "In body": a nested `form` is ignored unless a template
+                        // is open, before any implied end tag.
+                        if name == "form" && form_pointer.is_some() && !in_template {
+                            continue;
+                        }
+                        // The start tags that look for an open `select`.
+                        if select_start_tag(doc, &mut open_stack, &name, false) {
+                            continue;
+                        }
+                        apply_auto_close_rules(
+                            doc,
+                            &mut sink,
+                            &mut open_stack,
+                            &name,
+                            table,
+                        );
+                        sync_afe_markers(&open_stack, &mut active_formatting);
+                    }
                 }
 
                 let elem_ns = if rule == StartTagRule::Html {
@@ -544,6 +645,27 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     current_ns
                 };
 
+                if rule == StartTagRule::Html
+                    && !plan_handled
+                    && reconstructs_before_start(&name)
+                {
+                    let foster = is_table_target(doc, &open_stack) && !started_in_colgroup;
+                    reconstruct_active_formatting(
+                        doc,
+                        &mut sink,
+                        &mut open_stack,
+                        &mut active_formatting,
+                        foster,
+                    );
+                }
+                let formatting_attrs = (rule == StartTagRule::Html
+                    && elem_ns == Namespace::Html
+                    && is_formatting_tag(&name))
+                .then(|| attrs.clone());
+                let foster = rule == StartTagRule::Html
+                    && !plan_handled
+                    && !started_in_colgroup
+                    && html_element_fosters(&name, &attrs);
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let el_id = doc.parsed_element(&name, elem_ns, attrs);
                 // Inside a template the form element pointer does not move.
@@ -561,7 +683,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 if name == "script" && let Some(&pos) = positions.get(&index) {
                     doc.script_positions.insert(el_id, pos);
                 }
-                doc.append_from_parser(parent, el_id);
+                insert_node_with_foster(doc, &mut sink, &open_stack, el_id, foster);
                 if name == "textarea" && !in_template {
                     textareas.push(el_id);
                 }
@@ -569,14 +691,29 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 let is_leaf = is_leaf_element(elem_ns, &name, self_closing);
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el_id);
-                    if name == "template" && elem_ns == Namespace::Html {
-                        template_modes.push(true);
-                        template_tables.push(true);
-                    }
-                    // "In head" without scripting opens "in head noscript"; with
-                    // scripting on the noscript is raw text and stays as it is.
-                    if name == "noscript" && elem_ns == Namespace::Html && parent == head_id && !scripting {
-                        head_noscript = Some(el_id);
+                    if elem_ns == Namespace::Html {
+                        if let Some(attrs) = formatting_attrs.as_ref() {
+                            push_active_formatting(
+                                &mut active_formatting,
+                                el_id,
+                                &name,
+                                attrs,
+                            );
+                        }
+                        if name == "template" {
+                            template_modes.push(TemplateMode::InTemplate);
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "td" | "th" | "caption" | "template" | "applet" | "marquee" | "object"
+                        ) {
+                            push_afe_marker(&mut active_formatting, el_id);
+                        }
+                        // "In head" without scripting opens "in head noscript"; with
+                        // scripting on the noscript is raw text and stays as it is.
+                        if name == "noscript" && parent == head_id && !scripting {
+                            head_noscript = Some(el_id);
+                        }
                     }
                 }
             }
@@ -701,9 +838,14 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                         if !in_template {
                             frameset_ok = false;
                         }
-                        let parent = *open_stack.last().unwrap_or(&body_id);
                         let br = doc.create_element("br", Namespace::Html, Vec::new());
-                        doc.append_from_parser(parent, br);
+                        insert_node_with_foster(
+                            doc,
+                            &mut sink,
+                            &open_stack,
+                            br,
+                            true,
+                        );
                     }
                     continue;
                 }
@@ -720,25 +862,59 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     }
                     continue;
                 }
+                if is_formatting_tag(&name) && !fresh {
+                    if let AdoptionResult::Handled = adoption_agency(
+                        doc,
+                        &mut sink,
+                        &mut open_stack,
+                        &mut active_formatting,
+                        &name,
+                    ) {
+                        continue;
+                    }
+                }
+                if let Some(plan) = template_end_plan(
+                    doc,
+                    &open_stack,
+                    &template_modes,
+                    false,
+                    &name,
+                ) && plan.handled
+                {
+                    open_stack.truncate(plan.len);
+                    if let Some(mode) = template_modes.last_mut() {
+                        *mode = plan.mode;
+                    }
+                    sync_afe_markers(&open_stack, &mut active_formatting);
+                    continue;
+                }
                 let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
                 if let Some(matched) = closed
                     && doc.template_contents(matched).is_some()
                 {
                     // "Close the template": its insertion mode goes with it.
                     template_modes.pop();
-                    template_tables.pop();
                 }
+                sync_afe_markers(&open_stack, &mut active_formatting);
                 // "In body": without a `p` in button scope, `</p>` inserts `<p></p>`.
                 // Before body parsing (or in the initial template mode) the
                 // stray end tag is ignored (Chrome 159).
                 if name == "p"
                     && closed.is_none()
                     && !fresh
-                    && (body_open || template_modes.last() == Some(&false))
+                    && (body_open
+                        || template_modes
+                            .last()
+                            .is_some_and(|mode| *mode != TemplateMode::InTemplate))
                 {
-                    let parent = *open_stack.last().unwrap_or(&body_id);
                     let p = doc.create_element("p", Namespace::Html, Vec::new());
-                    doc.append_from_parser(parent, p);
+                    insert_node_with_foster(
+                        doc,
+                        &mut sink,
+                        &open_stack,
+                        p,
+                        true,
+                    );
                 }
                 if name == "script"
                     && let Some(matched) = closed
@@ -844,72 +1020,150 @@ pub(crate) fn fragment_roots(
         }
     }
     let (tokens, _) = tokenize_with_context(source, context, false, scripting, |_, _| {});
-    let mut roots = Vec::new();
+    let mut sink = Sink {
+        fragment: true,
+        roots: Vec::new(),
+    };
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
+    let context_template =
+        context.namespace == Namespace::Html && context.tag_name == "template";
     // A template context starts "in template".
-    let mut template_modes: Vec<bool> =
-        if context.namespace == Namespace::Html && context.tag_name == "template" {
-            vec![true]
-        } else {
-            Vec::new()
-        };
-    let mut template_tables = template_modes.clone();
+    let mut template_modes: Vec<TemplateMode> = if context_template {
+        vec![TemplateMode::InTemplate]
+    } else {
+        Vec::new()
+    };
+    let mut active_formatting: Vec<AfeEntry> = Vec::new();
     // The form element pointer of the tree builder.
     let mut form_pointer: Option<NodeId> = None;
-    let mut append = |doc: &mut Document, parent, child| {
-        if parent == doc.root() {
-            roots.push(child);
-        } else {
-            doc.append_from_parser(parent, child);
-        }
-    };
 
     for tok in tokens {
+        sync_afe_markers(&open_stack, &mut active_formatting);
         match tok {
             HtmlToken::Doctype(_) => {}
             HtmlToken::Comment(c) => {
                 let cid = doc.alloc_node(NodeKind::Comment(c));
                 let parent = *open_stack.last().unwrap();
-                append(doc, parent, cid);
+                sink.append(doc, parent, cid);
             }
             HtmlToken::ProcessingInstruction { target, data } => {
                 let id = doc.create_processing_instruction(&target, &data);
                 let parent = *open_stack.last().unwrap();
-                append(doc, parent, id);
+                sink.append(doc, parent, id);
             }
             HtmlToken::Text(t) => {
+                let started_in_colgroup = top_is_colgroup(doc, &open_stack);
                 // "In frameset" inserts whitespace only (Chrome 159).
                 if fragment_in_frameset(doc, &open_stack, context) {
                     let spaces: String = t.chars().filter(|c| c.is_ascii_whitespace()).collect();
                     if !spaces.is_empty() {
                         let tid = doc.alloc_node(NodeKind::Text(spaces));
-                        append(doc, *open_stack.last().unwrap(), tid);
+                        sink.append(doc, *open_stack.last().unwrap(), tid);
                     }
                     continue;
+                }
+                // A fragment whose context is a `colgroup` takes only `col`
+                // and whitespace; other text is dropped (Chrome 159).
+                if open_stack.len() == 1
+                    && context.namespace == Namespace::Html
+                    && context.tag_name == "colgroup"
+                    && !is_html_whitespace_text(&t)
+                {
+                    continue;
+                }
+                // "in column group" inside a template (Chrome 159): drop
+                // non-space text when no column group is open.
+                let in_template_colgroup = {
+                    let entry = |index: usize| open_tag(doc, &open_stack, index);
+                    active_template_table_scope(
+                        open_stack.len(),
+                        &entry,
+                        &template_modes,
+                        context_template,
+                    )
+                    .is_some_and(|(_, mode)| mode == TemplateMode::InColumnGroup)
+                };
+                if in_template_colgroup && !is_html_whitespace_text(&t) {
+                    if top_is_colgroup(doc, &open_stack) {
+                        open_stack.pop();
+                        if let Some(slot) = template_modes.last_mut() {
+                            *slot = TemplateMode::InTable;
+                        }
+                    } else {
+                        let spaces = leading_html_whitespace(&t);
+                        if !spaces.is_empty() {
+                            let parent = *open_stack.last().unwrap();
+                            let tid = doc.alloc_node(NodeKind::Text(spaces.to_owned()));
+                            sink.append(doc, parent, tid);
+                        }
+                        continue;
+                    }
                 }
                 // "in column group": anything but whitespace leaves it.
                 if !t.trim().is_empty() && top_is_colgroup(doc, &open_stack) {
                     open_stack.pop();
                 }
-                let tid = doc.alloc_node(NodeKind::Text(t));
-                let parent = *open_stack.last().unwrap();
-                append(doc, parent, tid);
+                let target_table = is_table_target(doc, &open_stack);
+                let legacy_colgroup = started_in_colgroup && target_table;
+                let (current_ns, current_integration) =
+                    current_adjusted(doc, &open_stack, Some(context));
+                let in_foreign = current_ns != Namespace::Html
+                    && !matches!(
+                        current_integration,
+                        IntegrationPoint::Html | IntegrationPoint::MathText
+                    );
+                if in_foreign || legacy_colgroup {
+                    let tid = doc.alloc_node(NodeKind::Text(t));
+                    let parent = *open_stack.last().unwrap();
+                    sink.append(doc, parent, tid);
+                } else if target_table && !is_html_whitespace_text(&t) {
+                    reconstruct_active_formatting(
+                        doc,
+                        &mut sink,
+                        &mut open_stack,
+                        &mut active_formatting,
+                        true,
+                    );
+                    let tid = doc.alloc_node(NodeKind::Text(t));
+                    if is_table_target(doc, &open_stack) {
+                        insert_node_with_foster(doc, &mut sink, &open_stack, tid, true);
+                    } else {
+                        let parent = *open_stack.last().unwrap();
+                        sink.append(doc, parent, tid);
+                    }
+                } else {
+                    if !target_table {
+                        reconstruct_active_formatting(
+                            doc,
+                            &mut sink,
+                            &mut open_stack,
+                            &mut active_formatting,
+                            false,
+                        );
+                    }
+                    let tid = doc.alloc_node(NodeKind::Text(t));
+                    let parent = *open_stack.last().unwrap();
+                    sink.append(doc, parent, tid);
+                }
             }
             HtmlToken::StartTag {
                 name,
                 attrs,
                 self_closing,
             } => {
-                if !IN_HEAD_START_TAGS.contains(&name.as_str())
-                    && let Some(mode) = template_modes.last_mut()
-                    && *mode
+                let started_in_colgroup = top_is_colgroup(doc, &open_stack);
+                if open_stack.len() == 1
+                    && context.namespace == Namespace::Html
+                    && context.tag_name == "colgroup"
+                    && !matches!(name.as_str(), "col" | "template")
                 {
-                    *mode = false;
-                    // The mode turns into "in body" unless a table part
-                    // switched it: then the template is no table context.
-                    if let Some(table) = template_tables.last_mut() {
-                        *table = TABLE_PARTS.contains(&name.as_str());
-                    }
+                    continue;
+                }
+                if let Some(mode) = template_modes.last_mut() {
+                    *mode = (*mode).after_in_template_start(
+                        &name,
+                        IN_HEAD_START_TAGS.contains(&name.as_str()),
+                    );
                 }
                 let (adjusted_ns, adjusted_integration) =
                     current_adjusted(doc, &open_stack, Some(context));
@@ -919,14 +1173,38 @@ pub(crate) fn fragment_roots(
                     pop_foreign_boundary(doc, &mut open_stack, 1);
                     rule = StartTagRule::Html;
                 }
+                let mut plan_handled = false;
+                if rule == StartTagRule::Html
+                    && !matches!(name.as_str(), "html" | "head" | "body" | "frame" | "frameset")
+                    && let Some(plan) = template_start_plan(
+                        doc,
+                        &open_stack,
+                        &template_modes,
+                        context_template,
+                        &name,
+                    )
+                {
+                    apply_template_start_plan(
+                        doc,
+                        &mut sink,
+                        &mut open_stack,
+                        &mut template_modes,
+                        plan,
+                    );
+                    sync_afe_markers(&open_stack, &mut active_formatting);
+                    if plan.ignore {
+                        continue;
+                    }
+                    plan_handled = plan.handled;
+                }
                 let elem_ns = if rule == StartTagRule::Html {
                     // Chrome 159 ignores these in a fragment: `frame` and
                     // `frameset` need an open or context `frameset`, and in
                     // one nothing else is taken; a table part needs a table
                     // context above it or as the context element. A template
                     // context is one until its mode turns into "in body".
-                    let html_context = (context.namespace == Namespace::Html).then_some(if context.tag_name == "template"
-                        && template_tables.first() == Some(&false)
+                    let html_context = (context.namespace == Namespace::Html).then_some(if context_template
+                        && template_modes.first() == Some(&TemplateMode::InBody)
                     {
                         ""
                     } else {
@@ -935,67 +1213,122 @@ pub(crate) fn fragment_roots(
                     let table = table_context(
                         1,
                         open_stack.len(),
-                        |index| table_entry(
-                            doc,
-                            &open_stack,
-                            index,
-                            context.namespace == Namespace::Html && context.tag_name == "template",
-                            &template_tables,
-                        ),
+                        |index| {
+                            table_entry(
+                                doc,
+                                &open_stack,
+                                index,
+                                context_template,
+                                &template_modes,
+                            )
+                        },
                         html_context,
                     );
                     let frameset_now = fragment_in_frameset(doc, &open_stack, context);
-                    if (frameset_now && !matches!(name.as_str(), "frameset" | "frame" | "noframes"))
-                        || (!frameset_now
-                            && matches!(name.as_str(), "html" | "head" | "body" | "frame" | "frameset"))
-                        || (TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name))
-                        || (name == "table"
-                            && matches!(
-                                table,
-                                TableContext::ContextTable
-                                    | TableContext::ContextSection
-                                    | TableContext::ContextRow
-                                    | TableContext::ContextColgroup
-                            ))
+                    if !plan_handled
+                        && ((frameset_now
+                            && !matches!(name.as_str(), "frameset" | "frame" | "noframes"))
+                            || (!frameset_now
+                                && matches!(
+                                    name.as_str(),
+                                    "html" | "head" | "body" | "frame" | "frameset"
+                                ))
+                            || (TABLE_PARTS.contains(&name.as_str()) && !table.takes(&name))
+                            || (name == "table"
+                                && matches!(
+                                    table,
+                                    TableContext::ContextTable
+                                        | TableContext::ContextSection
+                                        | TableContext::ContextRow
+                                        | TableContext::ContextColgroup
+                                )))
                     {
                         continue;
                     }
-                    // "In body": a nested `form` is ignored unless a template
-                    // is open, before any implied end tag.
-                    if name == "form" && form_pointer.is_some() && !template_is_open(doc, &open_stack) {
-                        continue;
+                    if !plan_handled {
+                        // "In body": a nested `form` is ignored unless a template
+                        // is open, before any implied end tag.
+                        if name == "form"
+                            && form_pointer.is_some()
+                            && !template_is_open(doc, &open_stack)
+                        {
+                            continue;
+                        }
+                        // The start tags that look for an open `select`; a
+                        // fragment of a `select` is "in" one for its own tag.
+                        if select_start_tag(
+                            doc,
+                            &mut open_stack,
+                            &name,
+                            context.namespace == Namespace::Html && context.tag_name == "select",
+                        ) {
+                            continue;
+                        }
+                        apply_auto_close_rules(
+                            doc,
+                            &mut sink,
+                            &mut open_stack,
+                            &name,
+                            table,
+                        );
+                        sync_afe_markers(&open_stack, &mut active_formatting);
                     }
-                    // The start tags that look for an open `select`; a
-                    // fragment of a `select` is "in" one for its own tag.
-                    if select_start_tag(
-                        doc,
-                        &mut open_stack,
-                        &name,
-                        context.namespace == Namespace::Html && context.tag_name == "select",
-                    ) {
-                        continue;
-                    }
-                    apply_auto_close_rules(doc, &mut open_stack, &name, table, |doc, parent, el| {
-                        append(doc, parent, el)
-                    });
                     html_start_tag_namespace(&name)
                 } else {
                     adjusted_ns
                 };
-                let parent = *open_stack.last().unwrap();
+                if rule == StartTagRule::Html
+                    && !plan_handled
+                    && reconstructs_before_start(&name)
+                {
+                    let foster = is_table_target(doc, &open_stack) && !started_in_colgroup;
+                    reconstruct_active_formatting(
+                        doc,
+                        &mut sink,
+                        &mut open_stack,
+                        &mut active_formatting,
+                        foster,
+                    );
+                }
+                let formatting_attrs = (rule == StartTagRule::Html
+                    && elem_ns == Namespace::Html
+                    && is_formatting_tag(&name))
+                .then(|| attrs.clone());
+                let foster = rule == StartTagRule::Html
+                    && !plan_handled
+                    && !started_in_colgroup
+                    && html_element_fosters(&name, &attrs);
                 let el = doc.parsed_element(&name, elem_ns, attrs);
                 // Inside a template the form element pointer does not move.
-                if name == "form" && rule == StartTagRule::Html && !template_is_open(doc, &open_stack) {
+                if name == "form"
+                    && rule == StartTagRule::Html
+                    && !template_is_open(doc, &open_stack)
+                {
                     form_pointer = Some(el);
                 }
-                append(doc, parent, el);
+                insert_node_with_foster(doc, &mut sink, &open_stack, el, foster);
 
                 let is_leaf = is_leaf_element(elem_ns, &name, self_closing);
                 if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el);
-                    if name == "template" && elem_ns == Namespace::Html {
-                        template_modes.push(true);
-                        template_tables.push(true);
+                    if elem_ns == Namespace::Html {
+                        if let Some(attrs) = formatting_attrs.as_ref() {
+                            push_active_formatting(
+                                &mut active_formatting,
+                                el,
+                                &name,
+                                attrs,
+                            );
+                        }
+                        if name == "template" {
+                            template_modes.push(TemplateMode::InTemplate);
+                        }
+                        if matches!(
+                            name.as_str(),
+                            "td" | "th" | "caption" | "template" | "applet" | "marquee" | "object"
+                        ) {
+                            push_afe_marker(&mut active_formatting, el);
+                        }
                     }
                 }
             }
@@ -1015,7 +1348,7 @@ pub(crate) fn fragment_roots(
                     doc,
                     &open_stack,
                     &template_modes,
-                    context.namespace == Namespace::Html && context.tag_name == "template",
+                    context_template,
                 );
                 // "In foreign content": an end tag closes the foreign element
                 // of that name, whatever the name means in HTML (Chrome 159).
@@ -1029,9 +1362,8 @@ pub(crate) fn fragment_roots(
                 }
                 if is_void_element(&name) {
                     if name == "br" && !fresh {
-                        let parent = *open_stack.last().unwrap();
                         let br = doc.create_element("br", Namespace::Html, Vec::new());
-                        append(doc, parent, br);
+                        insert_node_with_foster(doc, &mut sink, &open_stack, br, true);
                     }
                     continue;
                 }
@@ -1048,24 +1380,644 @@ pub(crate) fn fragment_roots(
                     }
                     continue;
                 }
+                if is_formatting_tag(&name) && !fresh {
+                    if let AdoptionResult::Handled = adoption_agency(
+                        doc,
+                        &mut sink,
+                        &mut open_stack,
+                        &mut active_formatting,
+                        &name,
+                    ) {
+                        continue;
+                    }
+                }
+                if let Some(plan) = template_end_plan(
+                    doc,
+                    &open_stack,
+                    &template_modes,
+                    context_template,
+                    &name,
+                ) && plan.handled
+                {
+                    open_stack.truncate(plan.len);
+                    if let Some(mode) = template_modes.last_mut() {
+                        *mode = plan.mode;
+                    }
+                    sync_afe_markers(&open_stack, &mut active_formatting);
+                    continue;
+                }
                 let closed = close_matching_tag(doc, &mut open_stack, &name, 1);
                 if let Some(matched) = closed
                     && doc.template_contents(matched).is_some()
                 {
                     // "Close the template": its insertion mode goes with it.
                     template_modes.pop();
-                    template_tables.pop();
                 }
+                sync_afe_markers(&open_stack, &mut active_formatting);
                 if name == "p" && closed.is_none() && !fresh {
-                    let parent = *open_stack.last().unwrap();
                     let p = doc.create_element("p", Namespace::Html, Vec::new());
-                    append(doc, parent, p);
+                    insert_node_with_foster(doc, &mut sink, &open_stack, p, true);
                 }
             }
         }
     }
 
-    roots
+    sink.roots
+}
+
+/// Where parser-inserted nodes go: the DOM of the document, or the detached
+/// roots of a fragment (`parse_fragment_with_scripting` attaches them later).
+#[derive(Default)]
+struct Sink {
+    fragment: bool,
+    roots: Vec<NodeId>,
+}
+
+impl Sink {
+    fn append(&mut self, doc: &mut Document, parent: NodeId, child: NodeId) {
+        if self.fragment && parent == doc.root() {
+            self.roots.push(child);
+        } else {
+            doc.append_from_parser(parent, child);
+        }
+    }
+
+    fn insert_before(&mut self, doc: &mut Document, parent: NodeId, child: NodeId, before: NodeId) {
+        if self.fragment && parent == doc.root() {
+            self.roots.retain(|&id| id != child);
+            if let Some(index) = self.roots.iter().position(|&id| id == before) {
+                self.roots.insert(index, child);
+            } else {
+                self.roots.push(child);
+            }
+        } else {
+            let target = doc.content_target(parent);
+            doc.insert_before(target, child, Some(before));
+        }
+    }
+
+    fn detach(&mut self, doc: &mut Document, child: NodeId) {
+        if self.fragment
+            && let Some(index) = self.roots.iter().position(|&id| id == child)
+        {
+            self.roots.remove(index);
+            return;
+        }
+        doc.detach(child);
+    }
+
+    fn roots_contains(&self, id: NodeId) -> bool {
+        self.fragment && self.roots.contains(&id)
+    }
+}
+
+/// One entry of the list of active formatting elements: an HTML formatting
+/// element or a scope marker (WHATWG §13.2.4.3).
+enum AfeEntry {
+    Marker(NodeId),
+    Formatting {
+        node: NodeId,
+        tag: String,
+        attrs: Vec<(String, String)>,
+    },
+}
+
+fn same_attrs(a: &[(String, String)], b: &[(String, String)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(key, value)| b.iter().any(|(k, v)| k == key && v == value))
+}
+
+fn push_active_formatting(
+    afe: &mut Vec<AfeEntry>,
+    node: NodeId,
+    tag: &str,
+    attrs: &[(String, String)],
+) {
+    // Noah's Ark clause: at most three identical formatting elements after
+    // the last marker.
+    let mut matches = Vec::new();
+    for (index, entry) in afe.iter().enumerate().rev() {
+        match entry {
+            AfeEntry::Marker(_) => break,
+            AfeEntry::Formatting {
+                tag: seen_tag,
+                attrs: seen_attrs,
+                ..
+            } if seen_tag.as_str() == tag && same_attrs(seen_attrs, attrs) => matches.push(index),
+            _ => {}
+        }
+    }
+    if matches.len() >= 3
+        && let Some(&index) = matches.last()
+    {
+        afe.remove(index);
+    }
+    afe.push(AfeEntry::Formatting {
+        node,
+        tag: tag.to_owned(),
+        attrs: attrs.to_vec(),
+    });
+}
+
+fn push_afe_marker(afe: &mut Vec<AfeEntry>, owner: NodeId) {
+    afe.push(AfeEntry::Marker(owner));
+}
+
+/// Names of formatting elements whose end tags run the adoption agency.
+fn is_formatting_tag(name: &str) -> bool {
+    FORMATTING_TAGS.contains(&name)
+}
+
+fn afe_find_node(afe: &[AfeEntry], node: NodeId) -> Option<usize> {
+    afe.iter().rposition(|entry| {
+        matches!(entry, AfeEntry::Formatting { node: seen, .. } if *seen == node)
+    })
+}
+
+fn afe_find_formatting(afe: &[AfeEntry], tag: &str) -> Option<usize> {
+    for (index, entry) in afe.iter().enumerate().rev() {
+        match entry {
+            AfeEntry::Marker(_) => return None,
+            AfeEntry::Formatting { tag: seen, .. } if seen.as_str() == tag => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// "Clear the list of active formatting elements up to the last marker"
+/// whenever the element that owns the innermost marker left the stack.
+fn sync_afe_markers(stack: &[NodeId], afe: &mut Vec<AfeEntry>) {
+    loop {
+        let Some(position) = afe
+            .iter()
+            .rposition(|entry| matches!(entry, AfeEntry::Marker(_)))
+        else {
+            break;
+        };
+        let owner = match &afe[position] {
+            AfeEntry::Marker(owner) => *owner,
+            _ => unreachable!(),
+        };
+        if stack.contains(&owner) {
+            break;
+        }
+        afe.truncate(position);
+    }
+}
+
+fn is_html_whitespace_text(text: &str) -> bool {
+    text.chars().all(|ch| ch.is_ascii_whitespace())
+}
+
+fn leading_html_whitespace(text: &str) -> &str {
+    let end = text
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
+        .count();
+    &text[..end]
+}
+
+fn is_html_table_tag(name: &str) -> bool {
+    matches!(name, "table" | "tbody" | "tfoot" | "thead" | "tr")
+}
+
+fn is_table_target(doc: &Document, stack: &[NodeId]) -> bool {
+    stack.last().is_some_and(|&id| is_table_target_node(doc, id))
+}
+
+fn is_table_target_node(doc: &Document, id: NodeId) -> bool {
+    doc.as_element(id).is_some_and(|el| {
+        el.namespace == Namespace::Html && is_html_table_tag(&el.tag_name)
+    })
+}
+
+fn is_hidden_input(attrs: &[(String, String)]) -> bool {
+    attrs
+        .iter()
+        .find(|(key, _)| key == "type")
+        .is_some_and(|(_, value)| value.eq_ignore_ascii_case("hidden"))
+}
+
+/// Table modes insert only these tags at the current node: table parts are
+/// placed by the auto-close rules, head-like tags stay in the table, and a
+/// hidden `input` and a `form` are not fostered.
+fn html_element_fosters(name: &str, attrs: &[(String, String)]) -> bool {
+    !TABLE_PARTS.contains(&name)
+        && !matches!(name, "style" | "script" | "template" | "form")
+        && !(name == "input" && is_hidden_input(attrs))
+}
+
+/// Start tags that reconstruct the active formatting elements before they are
+/// inserted (WHATWG §13.2.6.4.7); block tags such as `p` or `div` do not.
+fn reconstructs_before_start(name: &str) -> bool {
+    !matches!(
+        name,
+        "html"
+            | "head"
+            | "body"
+            | "frameset"
+            | "frame"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "link"
+            | "meta"
+            | "title"
+            | "noframes"
+            | "style"
+            | "script"
+            | "template"
+            | "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "header"
+            | "hgroup"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "search"
+            | "section"
+            | "summary"
+            | "ul"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "pre"
+            | "listing"
+            | "form"
+            | "li"
+            | "dd"
+            | "dt"
+            | "plaintext"
+            | "table"
+            | "hr"
+            | "param"
+            | "source"
+            | "track"
+            | "textarea"
+            | "iframe"
+            | "noembed"
+            | "noscript"
+            | "caption"
+            | "col"
+            | "colgroup"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ruby"
+            | "rb"
+            | "rt"
+            | "rtc"
+            | "rp"
+    )
+}
+
+/// "Appropriate place for inserting a node" with foster parenting: before
+/// the last table, inside the last template's contents when the template is
+/// lower in the stack, or at the end of the stack's first element.
+fn foster_location(
+    doc: &Document,
+    sink: &Sink,
+    stack: &[NodeId],
+) -> (NodeId, Option<NodeId>) {
+    let mut last_template = None;
+    let mut last_table = None;
+    for (index, &id) in stack.iter().enumerate() {
+        if let Some(el) = doc.as_element(id)
+            && el.namespace == Namespace::Html
+        {
+            match el.tag_name.as_str() {
+                "template" => last_template = Some((index, id)),
+                "table" => last_table = Some((index, id)),
+                _ => {}
+            }
+        }
+    }
+    if let Some((template_index, template)) = last_template
+        && last_table.is_none_or(|(table_index, _)| template_index > table_index)
+    {
+        return (template, None);
+    }
+    match last_table {
+        None => (stack.first().copied().unwrap_or_else(|| doc.root()), None),
+        Some((_, table)) => {
+            if let Some(parent) = doc.nodes[table.0].parent {
+                (parent, Some(table))
+            } else if sink.roots_contains(table) {
+                (doc.root(), Some(table))
+            } else {
+                let index = stack.iter().position(|&id| id == table).unwrap_or(0);
+                let previous = if index > 0 { stack[index - 1] } else { stack[0] };
+                (previous, None)
+            }
+        }
+    }
+}
+
+fn insert_node_with_foster(
+    doc: &mut Document,
+    sink: &mut Sink,
+    stack: &[NodeId],
+    node: NodeId,
+    foster: bool,
+) {
+    if foster && is_table_target(doc, stack) {
+        let (parent, before) = foster_location(doc, sink, stack);
+        match before {
+            Some(reference) => sink.insert_before(doc, parent, node, reference),
+            None => sink.append(doc, parent, node),
+        }
+    } else {
+        let parent = stack.last().copied().unwrap_or_else(|| doc.root());
+        sink.append(doc, parent, node);
+    }
+}
+
+/// "Reconstruct the active formatting elements" (WHATWG §13.2.4.3).
+fn reconstruct_active_formatting(
+    doc: &mut Document,
+    sink: &mut Sink,
+    stack: &mut Vec<NodeId>,
+    afe: &mut Vec<AfeEntry>,
+    foster: bool,
+) {
+    let Some(last) = afe.last() else {
+        return;
+    };
+    match last {
+        AfeEntry::Marker(_) => return,
+        AfeEntry::Formatting { node, .. } if stack.contains(node) => return,
+        _ => {}
+    }
+    let mut start = afe.len() - 1;
+    while start > 0 {
+        let previous = start - 1;
+        match &afe[previous] {
+            AfeEntry::Marker(_) => break,
+            AfeEntry::Formatting { node, .. } if stack.contains(node) => break,
+            _ => start = previous,
+        }
+    }
+    for index in start..afe.len() {
+        let (tag, attrs) = match &afe[index] {
+            AfeEntry::Formatting { tag, attrs, .. } => (tag.clone(), attrs.clone()),
+            AfeEntry::Marker(_) => continue,
+        };
+        let node = doc.parsed_element(&tag, Namespace::Html, attrs);
+        insert_node_with_foster(doc, sink, stack, node, foster);
+        stack.push(node);
+        if let AfeEntry::Formatting { node: slot, .. } = &mut afe[index] {
+            *slot = node;
+        }
+    }
+}
+
+fn element_in_scope(doc: &Document, stack: &[NodeId], target: usize) -> bool {
+    let open = (0..stack.len())
+        .rev()
+        .filter_map(|index| open_tag(doc, stack, index).map(|(ns, name)| (index, ns, name)));
+    crate::foreign::scope_contains(open, target)
+}
+
+/// "The adoption agency algorithm" (WHATWG §13.2.6.4.7). Returns `Fallback`
+/// when no formatting element of that name is active, so the caller keeps
+/// its ordinary end-tag matching.
+enum AdoptionResult {
+    Handled,
+    Fallback,
+}
+
+fn adoption_agency(
+    doc: &mut Document,
+    sink: &mut Sink,
+    stack: &mut Vec<NodeId>,
+    afe: &mut Vec<AfeEntry>,
+    subject: &str,
+) -> AdoptionResult {
+    for _ in 0..8 {
+        let Some(fe_position) = afe_find_formatting(afe, subject) else {
+            return AdoptionResult::Fallback;
+        };
+        let fe_node = match &afe[fe_position] {
+            AfeEntry::Formatting { node, .. } => *node,
+            AfeEntry::Marker(_) => unreachable!(),
+        };
+        let Some(fe_index) = stack.iter().rposition(|&id| id == fe_node) else {
+            afe.remove(fe_position);
+            return AdoptionResult::Handled;
+        };
+        if !element_in_scope(doc, stack, fe_index) {
+            return AdoptionResult::Handled;
+        }
+        let mut furthest_index = None;
+        for index in fe_index + 1..stack.len() {
+            if doc
+                .as_element(stack[index])
+                .is_some_and(is_special_element)
+            {
+                furthest_index = Some(index);
+                break;
+            }
+        }
+        let Some(furthest_index) = furthest_index else {
+            stack.truncate(fe_index);
+            if let Some(position) = afe_find_node(afe, fe_node) {
+                afe.remove(position);
+            }
+            return AdoptionResult::Handled;
+        };
+        if fe_index == 0 {
+            return AdoptionResult::Fallback;
+        }
+        let furthest_block = stack[furthest_index];
+        let common_ancestor = stack[fe_index - 1];
+        let mut bookmark = fe_position;
+        let mut node_index = furthest_index;
+        let mut last_node = furthest_block;
+        let mut inner = 0usize;
+        loop {
+            if node_index == 0 {
+                break;
+            }
+            node_index -= 1;
+            let node = stack[node_index];
+            if node == fe_node {
+                break;
+            }
+            inner += 1;
+            if inner > 3
+                && let Some(position) = afe_find_node(afe, node)
+            {
+                afe.remove(position);
+                if position < bookmark {
+                    bookmark -= 1;
+                }
+            }
+            let Some(position) = afe_find_node(afe, node) else {
+                stack.remove(node_index);
+                continue;
+            };
+            let (tag, attrs) = match &afe[position] {
+                AfeEntry::Formatting { tag, attrs, .. } => (tag.clone(), attrs.clone()),
+                AfeEntry::Marker(_) => unreachable!(),
+            };
+            let clone = doc.parsed_element(&tag, Namespace::Html, attrs);
+            if last_node == furthest_block {
+                bookmark = position + 1;
+            }
+            if let AfeEntry::Formatting { node: slot, .. } = &mut afe[position] {
+                *slot = clone;
+            }
+            stack[node_index] = clone;
+            sink.detach(doc, last_node);
+            sink.append(doc, clone, last_node);
+            last_node = clone;
+        }
+        sink.detach(doc, last_node);
+        if is_table_target_node(doc, common_ancestor) {
+            let (parent, before) = foster_location(doc, sink, stack);
+            match before {
+                Some(reference) => sink.insert_before(doc, parent, last_node, reference),
+                None => sink.append(doc, parent, last_node),
+            }
+        } else {
+            sink.append(doc, common_ancestor, last_node);
+        }
+        let Some(fe_position) = afe_find_node(afe, fe_node) else {
+            return AdoptionResult::Handled;
+        };
+        let (fe_tag, fe_attrs) = match &afe[fe_position] {
+            AfeEntry::Formatting { tag, attrs, .. } => (tag.clone(), attrs.clone()),
+            AfeEntry::Marker(_) => unreachable!(),
+        };
+        let new_element = doc.parsed_element(&fe_tag, Namespace::Html, fe_attrs.clone());
+        let content = doc.content_target(furthest_block);
+        for child in doc.children(content) {
+            sink.append(doc, new_element, child);
+        }
+        sink.append(doc, furthest_block, new_element);
+        afe.remove(fe_position);
+        if fe_position < bookmark {
+            bookmark -= 1;
+        }
+        let insert_at = bookmark.min(afe.len());
+        afe.insert(
+            insert_at,
+            AfeEntry::Formatting {
+                node: new_element,
+                tag: fe_tag,
+                attrs: fe_attrs,
+            },
+        );
+        if let Some(position) = stack.iter().rposition(|&id| id == fe_node) {
+            stack.remove(position);
+        }
+        let insert_index = stack
+            .iter()
+            .position(|&id| id == furthest_block)
+            .map_or(stack.len(), |index| index + 1);
+        stack.insert(insert_index, new_element);
+    }
+    AdoptionResult::Handled
+}
+
+fn apply_implied_parts(
+    doc: &mut Document,
+    sink: &mut Sink,
+    stack: &mut Vec<NodeId>,
+    implied: ImpliedTable,
+) {
+    for (index, tag) in [
+        (implied.columns, "colgroup"),
+        (implied.section, "tbody"),
+    ] {
+        if let Some(index) = index {
+            let el = doc.create_element(tag, Namespace::Html, Vec::new());
+            let parent = stack
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| *stack.last().unwrap());
+            sink.append(doc, parent, el);
+            stack.push(el);
+        }
+    }
+    if implied.row {
+        let tr = doc.create_element("tr", Namespace::Html, Vec::new());
+        let parent = *stack.last().unwrap();
+        sink.append(doc, parent, tr);
+        stack.push(tr);
+    }
+}
+
+fn template_start_plan(
+    doc: &Document,
+    stack: &[NodeId],
+    template_modes: &[TemplateMode],
+    context_template: bool,
+    name: &str,
+) -> Option<TemplateStartPlan> {
+    let (boundary, mode) = {
+        let entry = |index: usize| open_tag(doc, stack, index);
+        active_template_table_scope(stack.len(), &entry, template_modes, context_template)?
+    };
+    let entry = |index: usize| open_tag(doc, stack, index);
+    Some(template_table_start(name, boundary, stack.len(), mode, &entry))
+}
+
+fn template_end_plan(
+    doc: &Document,
+    stack: &[NodeId],
+    template_modes: &[TemplateMode],
+    context_template: bool,
+    name: &str,
+) -> Option<TemplateEndPlan> {
+    let (boundary, mode) = {
+        let entry = |index: usize| open_tag(doc, stack, index);
+        active_template_table_scope(stack.len(), &entry, template_modes, context_template)?
+    };
+    let entry = |index: usize| open_tag(doc, stack, index);
+    Some(template_table_end(
+        name,
+        boundary,
+        stack.len(),
+        mode,
+        &entry,
+    ))
+}
+
+fn apply_template_start_plan(
+    doc: &mut Document,
+    sink: &mut Sink,
+    stack: &mut Vec<NodeId>,
+    template_modes: &mut [TemplateMode],
+    plan: TemplateStartPlan,
+) {
+    stack.truncate(plan.len);
+    apply_implied_parts(doc, sink, stack, plan.implied);
+    if let Some(mode) = template_modes.last_mut() {
+        *mode = plan.mode;
+    }
 }
 
 fn current_adjusted(
@@ -1243,10 +2195,10 @@ fn remove_form_from_stack(doc: &Document, stack: &mut Vec<NodeId>, form: NodeId)
 fn in_fresh_template(
     doc: &Document,
     stack: &[NodeId],
-    template_modes: &[bool],
+    template_modes: &[TemplateMode],
     context_template: bool,
 ) -> bool {
-    if template_modes.last() != Some(&true) {
+    if template_modes.last() != Some(&TemplateMode::InTemplate) {
         return false;
     }
     if stack.len() == 1 {
@@ -1316,7 +2268,7 @@ fn table_entry<'d>(
     stack: &[NodeId],
     index: usize,
     context_template: bool,
-    template_tables: &[bool],
+    template_modes: &[TemplateMode],
 ) -> Option<(Namespace, &'d str)> {
     let (ns, name) = open_tag(doc, stack, index)?;
     if name == "template" && ns == Namespace::Html {
@@ -1327,7 +2279,12 @@ fn table_entry<'d>(
                 ordinal += 1;
             }
         }
-        if !template_tables.get(ordinal.wrapping_sub(1)).copied().unwrap_or(true) {
+        if !template_modes
+            .get(ordinal.wrapping_sub(1))
+            .copied()
+            .unwrap_or(TemplateMode::InTemplate)
+            .takes_table_parts()
+        {
             return Some((ns, crate::foreign::TEMPLATE_IN_BODY));
         }
     }
@@ -1349,31 +2306,17 @@ fn top_is_colgroup(doc: &Document, stack: &[NodeId]) -> bool {
     })
 }
 
-/// `insert` places an implied table part; a fragment sends the parts implied
-/// by its context to the fragment roots.
+/// Closes the elements an HTML start tag implies and inserts the table parts
+/// it implies (`colgroup`, `tbody`, `tr`) through the active sink.
 fn apply_auto_close_rules(
     doc: &mut Document,
+    sink: &mut Sink,
     stack: &mut Vec<NodeId>,
     new_tag: &str,
     table: TableContext,
-    mut insert: impl FnMut(&mut Document, NodeId, NodeId),
 ) {
     let (len, implied) =
         auto_close_html(new_tag, 1, stack.len(), |index| open_tag(doc, stack, index), table);
     stack.truncate(len);
-    for (index, tag) in [
-        (implied.columns, "colgroup"),
-        (implied.section, "tbody"),
-    ] {
-        if let Some(index) = index {
-            let el = doc.create_element(tag, Namespace::Html, Vec::new());
-            insert(doc, stack[index], el);
-            stack.push(el);
-        }
-    }
-    if implied.row {
-        let tr = doc.create_element("tr", Namespace::Html, Vec::new());
-        insert(doc, *stack.last().unwrap(), tr);
-        stack.push(tr);
-    }
+    apply_implied_parts(doc, sink, stack, implied);
 }

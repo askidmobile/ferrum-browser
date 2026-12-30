@@ -6,8 +6,9 @@ use std::borrow::Cow;
 use crate::dom::{is_void_element, Namespace};
 use crate::entities::decode_entities;
 use crate::foreign::{
-    html_start_tag_namespace, integration_point, is_leaf_element, start_tag_rule, table_context,
-    IntegrationPoint, StartTagRule, TABLE_PARTS, MAX_DOM_DEPTH,
+    active_template_table_scope, html_start_tag_namespace, integration_point, is_leaf_element,
+    start_tag_rule, table_context, template_table_end, template_table_start, IntegrationPoint,
+    StartTagRule, TemplateMode, TABLE_PARTS, MAX_DOM_DEPTH,
 };
 use crate::parser::FragmentContext;
 
@@ -80,11 +81,11 @@ fn in_foreign_context(stack: &[OpenElement]) -> bool {
 /// Whether the template at `index` still takes table parts: "in template"
 /// turns into "in body" at its first start tag that neither "in head" nor a
 /// table part handles (Chrome 159). The context template of a fragment has
-/// the first slot of `template_tables`, like in the tree builders.
+/// the first slot of `template_modes`, like in the tree builders.
 fn template_takes_parts(
     stack: &[OpenElement],
     index: usize,
-    template_tables: &[bool],
+    template_modes: &[TemplateMode],
     context_template: bool,
 ) -> bool {
     let ordinal = usize::from(context_template)
@@ -92,7 +93,20 @@ fn template_takes_parts(
             .iter()
             .filter(|open| open.ns == Namespace::Html && open.name.as_deref() == Some("template"))
             .count();
-    template_tables.get(ordinal.wrapping_sub(1)).copied().unwrap_or(true)
+    template_modes
+        .get(ordinal.wrapping_sub(1))
+        .copied()
+        .unwrap_or(TemplateMode::InTemplate)
+        .takes_table_parts()
+}
+
+fn push_implied_element<'a>(stack: &mut Vec<OpenElement<'a>>, tag: &'static str) {
+    stack.push(OpenElement {
+        name: Some(Cow::Borrowed(tag)),
+        ns: Namespace::Html,
+        integration: IntegrationPoint::None,
+        form_id: 0,
+    });
 }
 
 /// True when an HTML `template` is open: a foreign element of that name is
@@ -153,8 +167,7 @@ fn open_start_tag<'a>(
     after_frameset: &mut bool,
     form_pointer: &mut Option<u32>,
     next_form_id: &mut u32,
-    template_modes: &mut Vec<bool>,
-    template_tables: &mut Vec<bool>,
+    template_modes: &mut Vec<TemplateMode>,
     head_closed: bool,
 ) {
     // "After frameset": a document whose frameset is closed takes no start
@@ -164,15 +177,11 @@ fn open_start_tag<'a>(
     }
     // "In template" ends at the first start tag that "in head" does not
     // handle, as in the tree builders.
-    if !crate::parser::IN_HEAD_START_TAGS.contains(&name)
-        && let Some(mode) = template_modes.last_mut()
-        && *mode
-    {
-        *mode = false;
-        // The mode turns into "in body" unless a table part switched it.
-        if let Some(table) = template_tables.last_mut() {
-            *table = TABLE_PARTS.contains(&name);
-        }
+    if let Some(mode) = template_modes.last_mut() {
+        *mode = (*mode).after_in_template_start(
+            name,
+            crate::parser::IN_HEAD_START_TAGS.contains(&name),
+        );
     }
     let mut rule = current_start_tag_rule(stack, name, attrs);
     if rule == StartTagRule::Breakout {
@@ -214,6 +223,15 @@ fn open_start_tag<'a>(
     // The document builder only merges `html`/`head`/`body` attributes and a
     // fragment drops the tags; none of them opens an element.
     if matches!(name, "html" | "head" | "body") {
+        return;
+    }
+    // A fragment whose context is a `colgroup` takes only `col` and the
+    // template head tag; everything else is dropped (Chrome 159).
+    if !document
+        && context_tag == "colgroup"
+        && stack.len() == 1
+        && !matches!(name, "col" | "template")
+    {
         return;
     }
     if rule == StartTagRule::Html
@@ -277,6 +295,48 @@ fn open_start_tag<'a>(
             }
         }
     }
+    // Mirror the template table modes of the tree builders: close sections
+    // and cells, imply `colgroup`/`tbody`/`tr`, and drop ignored table parts
+    // before the ordinary stack logic sees the token (Chrome 159).
+    let context_template = context_tag == "template";
+    let mut template_handled = false;
+    if rule == StartTagRule::Html {
+        let plan = {
+            let raw_entry = |index: usize| {
+                stack.get(index).and_then(|open| {
+                    open.name.as_deref().map(|name| (open.ns, name))
+                })
+            };
+            active_template_table_scope(
+                stack.len(),
+                &raw_entry,
+                template_modes.as_slice(),
+                context_template,
+            )
+            .map(|(boundary, mode)| {
+                template_table_start(name, boundary, stack.len(), mode, &raw_entry)
+            })
+        };
+        if let Some(plan) = plan {
+            stack.truncate(plan.len);
+            if plan.implied.columns.is_some() {
+                push_implied_element(stack, "colgroup");
+            }
+            if plan.implied.section.is_some() {
+                push_implied_element(stack, "tbody");
+            }
+            if plan.implied.row {
+                push_implied_element(stack, "tr");
+            }
+            if let Some(slot) = template_modes.last_mut() {
+                *slot = plan.mode;
+            }
+            if plan.ignore {
+                return;
+            }
+            template_handled = plan.handled;
+        }
+    }
     let ns = match rule {
         StartTagRule::Html => html_start_tag_namespace(name),
         StartTagRule::Foreign => match stack.last() {
@@ -291,7 +351,12 @@ fn open_start_tag<'a>(
                 // A template whose mode turned into "in body" is no table context.
                 let name = if name == "template"
                     && open.ns == Namespace::Html
-                    && !template_takes_parts(stack, index, template_tables, context_tag == "template")
+                    && !template_takes_parts(
+                        stack,
+                        index,
+                        template_modes.as_slice(),
+                        context_tag == "template",
+                    )
                 {
                     crate::foreign::TEMPLATE_IN_BODY
                 } else {
@@ -301,12 +366,12 @@ fn open_start_tag<'a>(
             })
         })
     };
-    if rule == StartTagRule::Html {
+    if rule == StartTagRule::Html && !template_handled {
         // Below index 1 sits the sentinel: the context of a fragment, nothing
         // that decides for a document. A template context stops being one
         // once its mode turns into "in body" (Chrome 159).
         let fallback_context = if context_tag == "template"
-            && template_tables.first() == Some(&false)
+            && template_modes.first() == Some(&TemplateMode::InBody)
         {
             ""
         } else {
@@ -340,12 +405,7 @@ fn open_start_tag<'a>(
             (implied.row, "tr"),
         ] {
             if part.0 {
-                stack.push(OpenElement {
-                    name: Some(Cow::Borrowed(part.1)),
-                    ns: Namespace::Html,
-                    integration: IntegrationPoint::None,
-                    form_id: 0,
-                });
+                push_implied_element(stack, part.1);
             }
         }
     }
@@ -366,8 +426,7 @@ fn open_start_tag<'a>(
         }
     }
     if name == "template" && ns == Namespace::Html {
-        template_modes.push(true);
-        template_tables.push(true);
+        template_modes.push(TemplateMode::InTemplate);
     }
     stack.push(OpenElement {
         name: Some(if raw.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -416,8 +475,7 @@ fn close_end_tag(
     stack: &mut Vec<OpenElement>,
     name: &str,
     form_pointer: &mut Option<u32>,
-    template_modes: &mut Vec<bool>,
-    template_tables: &mut Vec<bool>,
+    template_modes: &mut Vec<TemplateMode>,
     template_context: bool,
     context_tag: &str,
     document: bool,
@@ -436,7 +494,7 @@ fn close_end_tag(
     }
     // "In template" ignores every end tag but `</template>`; with only the
     // sentinel left, the current node is the fragment's context element.
-    if template_modes.last() == Some(&true)
+    if template_modes.last() == Some(&TemplateMode::InTemplate)
         && name != "template"
         && stack.last().is_some_and(|top| {
             top.name.as_deref() == Some("template") || (top.name.is_none() && template_context)
@@ -513,12 +571,38 @@ fn close_end_tag(
             return;
         }
     }
+    if !template_modes.is_empty() {
+        let plan = {
+            let raw_entry = |index: usize| {
+                stack.get(index).and_then(|open| {
+                    open.name.as_deref().map(|name| (open.ns, name))
+                })
+            };
+            active_template_table_scope(
+                stack.len(),
+                &raw_entry,
+                template_modes.as_slice(),
+                template_context,
+            )
+            .map(|(boundary, mode)| {
+                template_table_end(name, boundary, stack.len(), mode, &raw_entry)
+            })
+        };
+        if let Some(plan) = plan
+            && plan.handled
+        {
+            stack.truncate(plan.len);
+            if let Some(slot) = template_modes.last_mut() {
+                *slot = plan.mode;
+            }
+            return;
+        }
+    }
     let mut closed_frameset = false;
     if let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name) {
         // "Close the template": the insertion mode of that template goes with it.
         if stack[pos].ns == Namespace::Html && stack[pos].name.as_deref() == Some("template") {
             template_modes.pop();
-            template_tables.pop();
         }
         closed_frameset =
             stack[pos].ns == Namespace::Html && stack[pos].name.as_deref() == Some("frameset");
@@ -714,15 +798,14 @@ pub(crate) fn tokenize_with_context(
     let mut form_pointer: Option<u32> = None;
     let mut next_form_id = 1u32;
     // A template context starts "in template", as in the fragment builder.
-    let mut template_modes: Vec<bool> =
-        if context.namespace == Namespace::Html && context.tag_name == "template" {
-            vec![true]
-        } else {
-            Vec::new()
-        };
-    let template_context = !template_modes.is_empty();
-    // Per template: whether its mode still takes table parts.
-    let mut template_tables = template_modes.clone();
+    let context_template =
+        context.namespace == Namespace::Html && context.tag_name == "template";
+    let mut template_modes: Vec<TemplateMode> = if context_template {
+        vec![TemplateMode::InTemplate]
+    } else {
+        Vec::new()
+    };
+    let template_context = context_template;
     let mut foreign: Vec<OpenElement> = Vec::new();
     // The sentinel below every open element: the document's `html`/`body` or
     // the fragment's context element. It has no matching tag in the input.
@@ -761,7 +844,6 @@ pub(crate) fn tokenize_with_context(
                 raw_tag,
                 &mut form_pointer,
                 &mut template_modes,
-                &mut template_tables,
                 template_context,
                 context_tag,
                 document,
@@ -797,6 +879,35 @@ pub(crate) fn tokenize_with_context(
                 }
             }
             if !decoded.is_empty() {
+                // "in column group" inside a template: non-space text leaves
+                // an open column group for "in table"; without a column
+                // group the builders drop it (Chrome 159).
+                if !decoded.chars().all(|ch| ch.is_ascii_whitespace()) {
+                    let mode = {
+                        let raw_entry = |index: usize| {
+                            foreign.get(index).and_then(|open| {
+                                open.name.as_deref().map(|name| (open.ns, name))
+                            })
+                        };
+                        active_template_table_scope(
+                            foreign.len(),
+                            &raw_entry,
+                            template_modes.as_slice(),
+                            context_template,
+                        )
+                        .map(|(_, mode)| mode)
+                    };
+                    if mode == Some(TemplateMode::InColumnGroup)
+                        && foreign.last().is_some_and(|top| {
+                            top.ns == Namespace::Html && top.name.as_deref() == Some("colgroup")
+                        })
+                    {
+                        foreign.pop();
+                        if let Some(slot) = template_modes.last_mut() {
+                            *slot = TemplateMode::InTable;
+                        }
+                    }
+                }
                 // "in column group": anything but whitespace leaves it, as in
                 // the tree builders.
                 if !decoded.trim().is_empty()
@@ -1005,7 +1116,6 @@ pub(crate) fn tokenize_with_context(
                 &tag,
                 &mut form_pointer,
                 &mut template_modes,
-                &mut template_tables,
                 template_context,
                 context_tag,
                 document,
@@ -1082,7 +1192,6 @@ pub(crate) fn tokenize_with_context(
                 &mut form_pointer,
                 &mut next_form_id,
                 &mut template_modes,
-                &mut template_tables,
                 head_closed,
             );
             if enters_raw {
