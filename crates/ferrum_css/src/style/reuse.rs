@@ -7,7 +7,7 @@ use super::{
 };
 use crate::variables::{CustomProperties, name_hash};
 use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass};
-use crate::selector::{composed_focus_chain, form_state_bits, node_is_focus_within, node_is_focused};
+use crate::selector::{FormStateCache, composed_focus_chain, form_state_bits_cached, node_is_focus_within, node_is_focused};
 use crate::{
     ComputedStyle, Display, FloatMode, InteractionState, LengthVal, MediaViewport, Stylesheet,
 };
@@ -17,6 +17,61 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+
+fn pseudo_uses_form_state(ps: &PseudoClass) -> bool {
+    match ps {
+        PseudoClass::Valid
+        | PseudoClass::Invalid
+        | PseudoClass::Required
+        | PseudoClass::Optional
+        | PseudoClass::InRange
+        | PseudoClass::OutOfRange
+        | PseudoClass::Indeterminate => true,
+        PseudoClass::Not(list)
+        | PseudoClass::Is(list)
+        | PseudoClass::Where(list)
+        | PseudoClass::Host(list)
+        | PseudoClass::HostContext(list)
+        | PseudoClass::Slotted(list) => list.iter().any(complex_uses_form_state),
+        PseudoClass::Has(rel) => rel.iter().any(|r| complex_uses_form_state(&r.selector)),
+        _ => false,
+    }
+}
+
+fn complex_uses_form_state(sel: &ComplexSelector) -> bool {
+    sel.parts
+        .iter()
+        .any(|part| part.pseudos.iter().any(pseudo_uses_form_state))
+}
+
+/// Whether any selector in the active sheets needs the form validation state
+/// (`State::form_state`). Without one of these pseudo-classes the cache skips
+/// the document-wide radio-group and form scans on every element.
+fn sheets_use_form_state(sheets: &[&Stylesheet]) -> bool {
+    sheets.iter().any(|sheet| {
+        sheet
+            .scope_selectors()
+            .any(|sel| complex_uses_form_state(sel))
+            || sheet
+                .rules
+                .iter()
+                .any(|rule| rule.selectors.iter().any(complex_uses_form_state))
+    })
+}
+
+/// `None` means the active sheets do not use validation pseudo-classes and no
+/// `form_state_bits` scan is needed at all.
+fn gated_form_state_bits(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: &mut Option<FormStateCache>,
+) -> u8 {
+    match cache {
+        Some(cache) => form_state_bits_cached(doc, node, el, cache),
+        None => 0,
+    }
+}
 
 /// Case-insensitive ASCII substring check without allocating a lowercased copy.
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
@@ -632,6 +687,11 @@ pub struct StyleCache {
     /// `Document::subtree_mutation` stamp of the document node at the last pass.
     /// Any mutation inside the document tree bumps it.
     root_stamp: u64,
+    /// The active sheets contain a selector using `:valid`, `:invalid`,
+    /// `:required`, `:optional`, `:in-range`, `:out-of-range` or
+    /// `:indeterminate`. When false, cached element state skips the form
+    /// validation bits entirely.
+    uses_form_state: bool,
 }
 
 impl StyleCache {
@@ -650,6 +710,7 @@ impl StyleCache {
         self.index = RuleIndex::build(sheets, viewport);
         self.hover = HoverIndex::build(sheets, viewport);
         self.siblings = SiblingIndex::build(sheets, viewport);
+        self.uses_form_state = sheets_use_form_state(sheets);
         self.sheets = author.to_vec();
         self.viewport = Some((
             viewport.width,
@@ -756,6 +817,7 @@ impl StyleCache {
         }
         let lookup = InteractionLookup::new(doc, interaction);
         let mut relation_budget = STALE_RELATION_EVAL_LIMIT;
+        let mut form_cache = self.uses_form_state.then(FormStateCache::default);
         let mut node = id;
         loop {
             let Some(entry) = self.nodes.entries.get(&node) else {
@@ -777,7 +839,7 @@ impl StyleCache {
                 // descendant or following-sibling mutation.
                 return true;
             }
-            if self.entry_changed(doc, node, el, entry, &lookup) {
+            if self.entry_changed(doc, node, el, entry, &lookup, &mut form_cache) {
                 return true;
             }
             if self.relational_crosses_siblings() && !subtree_unchanged {
@@ -785,7 +847,13 @@ impl StyleCache {
                 // that mutated without touching this subtree.
                 return true;
             }
-            if self.preceding_siblings_restyle(doc, node, &lookup, &mut relation_budget) {
+            if self.preceding_siblings_restyle(
+                doc,
+                node,
+                &lookup,
+                &mut relation_budget,
+                &mut form_cache,
+            ) {
                 return true;
             }
             match flat_parent(doc, node) {
@@ -825,6 +893,7 @@ impl StyleCache {
         el: &ElementData,
         entry: &Entry,
         lookup: &InteractionLookup<'_>,
+        form_cache: &mut Option<FormStateCache>,
     ) -> bool {
         if positional_inline_style(el) {
             // Inline `sibling-index()` / `sibling-count()` only changes when
@@ -845,7 +914,7 @@ impl StyleCache {
             // shares the cached allocation.
             return false;
         }
-        let state = element_state(doc, node, el, lookup);
+        let state = element_state(doc, node, el, lookup, form_cache);
         if entry.state != state {
             return true;
         }
@@ -889,6 +958,7 @@ impl StyleCache {
         node: NodeId,
         lookup: &InteractionLookup<'_>,
         relation_budget: &mut usize,
+        form_cache: &mut Option<FormStateCache>,
     ) -> bool {
         if !self.siblings.tracks_sibling_changes() && self.index.relational.is_empty() {
             return false;
@@ -957,7 +1027,7 @@ impl StyleCache {
                 }
                 continue;
             }
-            if self.entry_changed(doc, id, el, entry, lookup) {
+            if self.entry_changed(doc, id, el, entry, lookup, form_cache) {
                 return true;
             }
             if !scan_all {
@@ -1219,6 +1289,7 @@ impl StyleCache {
                 &self.index.relational,
                 &self.siblings,
                 &styles,
+                self.uses_form_state,
             ) {
                 self.doc_epoch = doc.epoch.get();
             } else {
@@ -1256,6 +1327,7 @@ impl StyleCache {
             &self.index.relational,
             &self.siblings,
             &dirty_containers,
+            self.uses_form_state,
         );
         if let Some(t) = t_prepare {
             eprintln!(
@@ -1831,6 +1903,7 @@ impl StyleCache {
             interaction,
             &self.siblings,
             self.root_stamp,
+            self.uses_form_state,
         );
         let detect_ms = t_detect.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         match detection {
@@ -2610,6 +2683,7 @@ impl Elements {
         relational: &[Relation],
         siblings: &SiblingIndex,
         styles: &HashMap<NodeId, ComputedStyle>,
+        use_form_state: bool,
     ) -> bool {
         self.invalid_nodes.clear();
         self.invalid_count = 0;
@@ -2633,6 +2707,7 @@ impl Elements {
         let mut count = 0usize;
         let mut visit = vec![root];
         let mut scratch: Vec<NodeId> = Vec::new();
+        let mut form_cache = use_form_state.then(FormStateCache::default);
         while let Some(node) = visit.pop() {
             let Some(el) = doc.as_element(node) else {
                 continue;
@@ -2671,7 +2746,7 @@ impl Elements {
                     doc.is_modal_dialog(node),
                     doc.is_defined_element(node),
                 ],
-                form_state: form_state_bits(doc, node, el),
+                form_state: gated_form_state_bits(doc, node, el, &mut form_cache),
             };
             let style = styles.get(&node).cloned();
             let is_hidden = style.as_ref().is_some_and(|s| s.display == Display::None);
@@ -2725,6 +2800,7 @@ impl Elements {
         relational: &[Relation],
         siblings: &SiblingIndex,
         dirty_containers: &HashSet<NodeId>,
+        use_form_state: bool,
     ) -> bool {
         let Some(root) = doc.document_element() else {
             return false;
@@ -2754,6 +2830,7 @@ impl Elements {
         let mut visit = vec![root];
         let mut order = Vec::new();
         let mut scratch: Vec<NodeId> = Vec::new();
+        let mut form_cache = use_form_state.then(FormStateCache::default);
         while let Some(node) = visit.pop() {
             let Some(el) = doc.as_element(node) else {
                 continue;
@@ -2792,7 +2869,7 @@ impl Elements {
                     doc.is_modal_dialog(node),
                     doc.is_defined_element(node),
                 ],
-                form_state: form_state_bits(doc, node, el),
+                form_state: gated_form_state_bits(doc, node, el, &mut form_cache),
             };
             let existed = self.entries.contains_key(&node);
             if !existed {
@@ -3196,6 +3273,7 @@ fn element_state(
     node: NodeId,
     el: &ElementData,
     lookup: &InteractionLookup<'_>,
+    form_cache: &mut Option<FormStateCache>,
 ) -> State {
     State {
         namespace: el.namespace,
@@ -3219,7 +3297,7 @@ fn element_state(
             doc.is_modal_dialog(node),
             doc.is_defined_element(node),
         ],
-        form_state: form_state_bits(doc, node, el),
+        form_state: gated_form_state_bits(doc, node, el, form_cache),
     }
 }
 
@@ -3234,6 +3312,7 @@ fn detect_attribute_changes(
     interaction: &InteractionState,
     siblings: &SiblingIndex,
     last_root_stamp: u64,
+    use_form_state: bool,
 ) -> Detection {
     if doc.has_shadow_trees() {
         return Detection::Unsupported;
@@ -3272,6 +3351,7 @@ fn detect_attribute_changes(
         return Detection::Unsupported;
     }
     let lookup = InteractionLookup::new(doc, interaction);
+    let mut form_cache = use_form_state.then(FormStateCache::default);
     let mut stack = vec![html];
     let mut visited: Vec<NodeId> = Vec::new();
     let mut changes: Vec<DetectedChange> = Vec::new();
@@ -3310,7 +3390,7 @@ fn detect_attribute_changes(
         if child_index != entry.children.len() {
             return Detection::Unsupported;
         }
-        let state = element_state(doc, node, el, &lookup);
+        let state = element_state(doc, node, el, &lookup, &mut form_cache);
         if entry.state != state || positional_inline_style(el) {
             return Detection::Unsupported;
         }
@@ -7908,6 +7988,84 @@ mod tests {
         assert!(
             cache.node_style_stale(&doc, deep, &state),
             "relation evaluation budget must conservatively report stale beyond 16 ancestors"
+        );
+    }
+
+    #[test]
+    fn form_state_is_gated_and_reindexed_with_validation_selectors() {
+        let doc = parse_html(
+            r#"<!doctype html><html><body>
+            <form id='f1'><input id='req' required><input type='radio' name='g' id='r1'><input type='radio' name='g' id='r2'></form>
+            <form id='f2'><input id='f2i' required></form>
+            </body></html>"#,
+        );
+        let plain = Rc::new(parse_stylesheet(".plain { color: rgb(1, 2, 3); }"));
+        let sheets = [Rc::clone(&plain)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        cache.compute(&doc, &sheets, vp, &state);
+        assert!(!cache.uses_form_state);
+        assert!(
+            cache
+                .nodes
+                .entries
+                .values()
+                .all(|entry| entry.state.form_state == 0),
+            "without validation selectors form_state_bits must stay dormant"
+        );
+
+        let validation = Rc::new(parse_stylesheet(
+            "input:invalid { color: rgb(1, 2, 3); } input:valid { color: rgb(4, 5, 6); } \
+             form:invalid { color: rgb(7, 8, 9); } input:indeterminate { color: rgb(10, 11, 12); }",
+        ));
+        let sheets = [Rc::clone(&validation)];
+        let styled = cache.compute(&doc, &sheets, vp, &state);
+        assert!(cache.uses_form_state);
+        let req = doc.get_element_by_id("req").unwrap();
+        let r1 = doc.get_element_by_id("r1").unwrap();
+        let r2 = doc.get_element_by_id("r2").unwrap();
+        let f1 = doc.get_element_by_id("f1").unwrap();
+        let req_state = cache.nodes.entries[&req].state.form_state;
+        assert_eq!(req_state & 2, 2, "required empty input is :invalid");
+        assert_eq!(req_state & 4, 4, "required flag is tracked");
+        assert_eq!(styled[&req].color, crate::CssColor::rgb(1, 2, 3));
+        assert_eq!(
+            cache.nodes.entries[&r1].state.form_state & 64,
+            64,
+            "unchecked radio group is :indeterminate"
+        );
+        assert_eq!(cache.nodes.entries[&r2].state.form_state & 64, 64);
+        assert_eq!(styled[&r1].color, crate::CssColor::rgb(10, 11, 12));
+        assert_eq!(styled[&f1].color, crate::CssColor::rgb(7, 8, 9));
+
+        doc.set_attribute(req, "value", "x");
+        let fixed = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(fixed[&req].color, crate::CssColor::rgb(4, 5, 6));
+        assert_ne!(
+            fixed[&f1].color,
+            crate::CssColor::rgb(7, 8, 9),
+            "ancestor form becomes :valid after its control is fixed"
+        );
+
+        doc.as_element_mut(r1).unwrap().checked = true;
+        doc.mark_tree_mutated(r1);
+        let checked = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(cache.nodes.entries[&r1].state.form_state & 64, 0);
+        assert_eq!(cache.nodes.entries[&r2].state.form_state & 64, 0);
+        assert_eq!(checked[&r2].color, crate::CssColor::rgb(4, 5, 6));
+
+        let plain_again = Rc::new(parse_stylesheet(".other { color: rgb(2, 3, 4); }"));
+        let sheets = [plain_again];
+        cache.compute(&doc, &sheets, vp, &state);
+        assert!(!cache.uses_form_state);
+        assert!(
+            cache
+                .nodes
+                .entries
+                .values()
+                .all(|entry| entry.state.form_state == 0),
+            "reindexing without validation selectors must drop the bits again"
         );
     }
 }

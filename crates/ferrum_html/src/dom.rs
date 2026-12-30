@@ -763,6 +763,16 @@ impl ElementData {
     }
 
     pub fn sync_fast_fields(&mut self, update_form_defaults: bool) {
+        let previous_selection = (update_form_defaults
+            && matches!(self.tag_name.as_str(), "input" | "button")
+            && !self.dirty_value
+            && self.selection.is_some())
+        .then(|| {
+            let (start, end) = self.selection_utf16();
+            let (anchor, caret) = self.selection_ends();
+            let backward = anchor > caret || (anchor == caret && self.selection_backward);
+            (start, end, backward)
+        });
         let fields = Arc::make_mut(&mut self.0);
         let attr = |name: &str| {
             fields
@@ -797,6 +807,17 @@ impl ElementData {
                 && let Some(val) = attr("value")
             {
                 fields.input_value = val.to_owned();
+                if let Some((start, end, backward)) = previous_selection {
+                    let end_byte = utf16_offset_to_byte(&fields.input_value, end);
+                    let start_byte =
+                        utf16_offset_to_byte(&fields.input_value, start).min(end_byte);
+                    fields.selection = Some(if backward {
+                        (end_byte, start_byte)
+                    } else {
+                        (start_byte, end_byte)
+                    });
+                    fields.selection_backward = backward;
+                }
             }
             if !fields.dirty_checked {
                 fields.checked = fields.default_checked;
@@ -824,6 +845,19 @@ impl ElementData {
         }
         copy
     }
+}
+
+/// Maps a UTF-16 code-unit offset into a UTF-8 byte offset at a character
+/// boundary, clamping beyond the end to the string length.
+fn utf16_offset_to_byte(value: &str, offset: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in value.char_indices() {
+        units += c.len_utf16();
+        if units > offset {
+            return i;
+        }
+    }
+    value.len()
 }
 
 /// Bounded per-document cache of *initial* parser state. A collision can

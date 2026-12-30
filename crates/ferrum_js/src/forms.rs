@@ -709,7 +709,8 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
             rt.doc.as_element(n).is_some_and(|e| {
                 matches!(
                     e.tag_name.as_str(),
-                    "label" | "button" | "select" | "input" | "textarea" | "summary" | "a"
+                    "label" | "button" | "select" | "input" | "textarea" | "meter" | "output"
+                        | "progress" | "summary" | "a"
                 )
             })
         });
@@ -738,6 +739,11 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
         });
     }
     let toggled = kind == "checkbox" || (kind == "radio" && !checked);
+    let previous_indeterminate = if kind == "checkbox" {
+        rt.doc.as_element(node).is_some_and(|el| el.indeterminate)
+    } else {
+        false
+    };
     if toggled {
         // Chrome 159: activating an indeterminate checkbox clears the
         // indeterminate flag; setting `checked` programmatically does not.
@@ -755,6 +761,11 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     if dispatch_dom_event(rt, Some(id), init) {
         if toggled {
             set_input_checked_state(rt, node, checked);
+            if kind == "checkbox"
+                && let Some(el) = rt.doc.as_element_mut(node)
+            {
+                el.indeterminate = previous_indeterminate;
+            }
         }
         if let Some(old) = previous {
             set_input_checked_state(rt, old, true);
@@ -872,6 +883,10 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 if let Some(el) = rt.doc.as_element_mut(id) {
                     el.custom_validity = text;
                 }
+                rt.doc.mark_tree_mutated(id);
+                rt.doc.mark_style_mutated(id);
+                rt.view.invalidate();
+                rt.dom_mutated = true;
                 Ok(JsVal::Undefined)
             });
         }
@@ -1716,6 +1731,125 @@ mod tests {
                 })()"#,
             ),
             "XY:0:0:forward|X:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|IndexSizeError"
+        );
+    }
+
+    #[test]
+    fn label_activation_forwards_to_meter_output_and_progress_without_recursion() {
+        // Chrome 159 probe: target/agent-tools/chrome-compare/editing-probe/
+        // form-debt-r3/label_probe.py -> probe.out. Clicking a label whose
+        // labelled control is a meter, output or progress fires the label
+        // click, then a bubbling click on the control; it must not forward
+        // back to the ancestor label forever.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <label id="lm"><meter id="m" value="0.5"></meter></label>
+            <label id="lo"><output id="o">out</output></label>
+            <label id="lp"><progress id="p" value="0.5" max="1"></progress></label>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  function trace(fn){
+                    var seen = [];
+                    var on = function(e){ seen.push(e.target.id); };
+                    document.addEventListener('click', on);
+                    fn();
+                    document.removeEventListener('click', on);
+                    return seen.join(',');
+                  }
+                  return [
+                    trace(function(){ g('lm').click(); }),
+                    trace(function(){ g('m').click(); }),
+                    trace(function(){ g('lo').click(); }),
+                    trace(function(){ g('o').click(); }),
+                    trace(function(){ g('lp').click(); }),
+                    trace(function(){ g('p').click(); })
+                  ].join('|');
+                })()"#,
+            ),
+            "lm,m|m|lo,o|o|lp,p|p"
+        );
+    }
+
+    #[test]
+    fn canceled_checkbox_click_restores_indeterminate_state() {
+        // Chrome 159 probe: .../form-debt-r3/label_probe.py -> probe.out.
+        // A canceled click restores both checkedness and indeterminate.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <input id="c" type="checkbox">
+            <label id="lb"><input id="c2" type="checkbox"></label>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function cancel(id){
+                    var e = document.getElementById(id);
+                    e.addEventListener('click', function(ev){ ev.preventDefault(); });
+                    e.indeterminate = true;
+                    e.click();
+                    return e.indeterminate + ':' + e.checked + ':' + e.matches(':indeterminate') + ':' + e.matches(':checked');
+                  }
+                  out.push(cancel('c'));
+                  var c2 = document.getElementById('c2');
+                  c2.indeterminate = true;
+                  c2.addEventListener('click', function(ev){ ev.preventDefault(); });
+                  document.getElementById('lb').click();
+                  out.push(c2.indeterminate + ':' + c2.checked + ':' + c2.matches(':indeterminate'));
+                  var c3 = document.createElement('input');
+                  c3.type = 'checkbox';
+                  document.body.appendChild(c3);
+                  c3.indeterminate = true;
+                  c3.click();
+                  out.push(c3.indeterminate + ':' + c3.checked);
+                  return out.join('|');
+                })()"#,
+            ),
+            "true:false:true:false|true:false:true|false:true"
+        );
+    }
+
+    #[test]
+    fn attribute_value_change_remaps_utf16_selection_offsets() {
+        // Chrome 159 probe: .../form-debt-r3/label_probe.py -> probe.out.
+        // Clean value-attribute updates keep UTF-16 selection offsets (not
+        // UTF-8 byte offsets), clamping to the new value length.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <input id="s" value="abcd">
+            <input id="t" value="éx">
+            <input id="u" value="abcd">
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection; }
+                  var s = document.getElementById('s');
+                  s.setSelectionRange(2, 3, 'backward');
+                  s.defaultValue = 'éabc';
+                  out.push(s.value + '/' + sel(s));
+                  var t = document.getElementById('t');
+                  t.setSelectionRange(2, 2);
+                  t.setAttribute('value', 'abcd');
+                  out.push(t.value + '/' + sel(t));
+                  var u = document.getElementById('u');
+                  u.setSelectionRange(3, 4);
+                  u.setAttribute('value', 'é');
+                  out.push(u.value + '/' + sel(u));
+                  return out.join('|');
+                })()"#,
+            ),
+            "éabc/2:3:backward|abcd/2:2:forward|é/1:1:forward"
         );
     }
 }

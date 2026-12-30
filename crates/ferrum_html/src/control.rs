@@ -633,4 +633,33 @@ mod tests {
         assert_eq!(sh.format(sh.sanitize(1.0)), "1.5");
         assert_eq!(sh.format(sh.sanitize(1.01)), "1.5");
     }
+
+    #[test]
+    fn value_attribute_change_remaps_selection_utf16() {
+        // Chrome 159: selection offsets are UTF-16 code units and survive a
+        // clean value-attribute update even when UTF-8 byte lengths change.
+        let mut doc = parse_html(r#"<input id="s" value="abcd">"#);
+        let id = doc.get_element_by_id("s").unwrap();
+        {
+            let el = doc.as_element_mut(id).unwrap();
+            el.set_selection_utf16(2, 3, true);
+            el.selection_backward = true;
+        }
+        doc.set_attribute(id, "value", "éabc");
+        let el = doc.as_element(id).unwrap();
+        assert_eq!(el.input_value, "éabc");
+        assert_eq!(el.selection_utf16(), (2, 3));
+        assert!(el.selection_backward);
+        let (anchor, caret) = el.selection_ends();
+        assert!(anchor > caret, "backward selection direction must survive");
+
+        // Offsets clamp to the new UTF-16 length.
+        let mut doc = parse_html(r#"<input id="s" value="abcd">"#);
+        let id = doc.get_element_by_id("s").unwrap();
+        doc.as_element_mut(id).unwrap().set_selection_utf16(3, 4, false);
+        doc.set_attribute(id, "value", "é");
+        let el = doc.as_element(id).unwrap();
+        assert_eq!(el.selection_utf16(), (1, 1));
+        assert!(!el.selection_backward);
+    }
 }

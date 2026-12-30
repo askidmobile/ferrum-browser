@@ -2,7 +2,7 @@
 
 use crate::values::split_top_level_commas;
 use ferrum_html::{Document, ElementData, NodeId, NodeKind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 mod relative;
 pub use relative::RelativeSelector;
 
@@ -1616,7 +1616,84 @@ fn form_value(doc: &Document, id: NodeId) -> String {
     }
 }
 
-fn radio_group_info(doc: &Document, node: NodeId, el: &ElementData) -> (bool, bool) {
+type RadioGroupMap = HashMap<(Option<NodeId>, String), (bool, bool)>;
+
+/// Per-pass cache for the document-wide scans behind the form validation
+/// pseudo-classes: named radio group membership (`:indeterminate`, radio
+/// `:valid`/`:invalid`) and `form` validity (`:valid`/`:invalid` on a form).
+/// Without it each named radio and each form rescans the whole tree.
+#[derive(Default)]
+pub(crate) struct FormStateCache {
+    roots: HashMap<NodeId, RootFormState>,
+}
+
+#[derive(Default)]
+struct RootFormState {
+    radio_groups: RadioGroupMap,
+    invalid_forms: HashSet<NodeId>,
+}
+
+impl FormStateCache {
+    /// Builds the tables for `root` once. Later lookups are O(1) and later
+    /// calls for the same root only query the stored tables.
+    fn ensure_root(&mut self, doc: &Document, root: NodeId) {
+        if self.roots.contains_key(&root) {
+            return;
+        }
+        let mut radio_groups = RadioGroupMap::new();
+        for other in std::iter::once(root).chain(doc.descendants(root)) {
+            let Some(o) = doc.as_element(other) else {
+                continue;
+            };
+            if o.tag_name != "input" || sanitized_input_type(o) != "radio" {
+                continue;
+            }
+            let name = o.get_attr("name").unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let form = form_owner(doc, other);
+            let entry = radio_groups
+                .entry((form, name.to_owned()))
+                .or_insert((false, false));
+            entry.0 |= o.checked;
+            entry.1 |= o.get_attr("required").is_some();
+        }
+        let mut invalid_forms = HashSet::new();
+        for other in doc.descendants(root) {
+            let Some(ce) = doc.as_element(other) else {
+                continue;
+            };
+            if !matches!(
+                ce.tag_name.as_str(),
+                "input" | "button" | "select" | "textarea"
+            ) {
+                continue;
+            }
+            let Some(form) = form_owner(doc, other) else {
+                continue;
+            };
+            let st = constraint_state_with(doc, other, ce, Some(&radio_groups));
+            if st.candidate && st.flags.any() {
+                invalid_forms.insert(form);
+            }
+        }
+        self.roots.insert(
+            root,
+            RootFormState {
+                radio_groups,
+                invalid_forms,
+            },
+        );
+    }
+}
+
+fn radio_group_info_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    radio_groups: Option<&RadioGroupMap>,
+) -> (bool, bool) {
     let name = el.get_attr("name").unwrap_or("");
     if name.is_empty() {
         // HTML radio group definition: without a non-empty name the group
@@ -1626,6 +1703,11 @@ fn radio_group_info(doc: &Document, node: NodeId, el: &ElementData) -> (bool, bo
         return (el.checked, el.get_attr("required").is_some());
     }
     let form = form_owner(doc, node);
+    if let Some(radio_groups) = radio_groups
+        && let Some(&info) = radio_groups.get(&(form, name.to_owned()))
+    {
+        return info;
+    }
     let root = doc.tree_root(node);
     let mut any_checked = false;
     let mut any_required = false;
@@ -1831,7 +1913,12 @@ struct ConstraintState {
     flags: ValidityFlags,
 }
 
-fn constraint_state(doc: &Document, node: NodeId, el: &ElementData) -> ConstraintState {
+fn constraint_state_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    radio_groups: Option<&RadioGroupMap>,
+) -> ConstraintState {
     let kind = control_kind_string(el);
     let candidate = control_candidate(doc, node, el);
     let has = |name: &str| el.get_attr(name).is_some();
@@ -1850,7 +1937,8 @@ fn constraint_state(doc: &Document, node: NodeId, el: &ElementData) -> Constrain
             if name.is_empty() {
                 false
             } else {
-                let (any_checked, any_required) = radio_group_info(doc, node, el);
+                let (any_checked, any_required) =
+                    radio_group_info_with(doc, node, el, radio_groups);
                 any_required && !any_checked
             }
         }
@@ -1971,8 +2059,21 @@ fn required_matches(el: &ElementData) -> bool {
 }
 
 fn matches_choice_state(doc: &Document, node: NodeId, el: &ElementData) -> Option<bool> {
+    matches_choice_state_with(doc, node, el, None)
+}
+
+fn matches_choice_state_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: Option<&RootFormState>,
+) -> Option<bool> {
+    let radio_groups = cache.map(|state| &state.radio_groups);
     match el.tag_name.as_str() {
         "form" => {
+            if let Some(cache) = cache {
+                return Some(!cache.invalid_forms.contains(&node));
+            }
             let root = doc.tree_root(node);
             let invalid = doc.descendants(root).into_iter().any(|c| {
                 let Some(ce) = doc.as_element(c) else {
@@ -1984,7 +2085,7 @@ fn matches_choice_state(doc: &Document, node: NodeId, el: &ElementData) -> Optio
                 if form_owner(doc, c) != Some(node) {
                     return false;
                 }
-                let st = constraint_state(doc, c, ce);
+                let st = constraint_state_with(doc, c, ce, radio_groups);
                 st.candidate && st.flags.any()
             });
             Some(!invalid)
@@ -1997,13 +2098,13 @@ fn matches_choice_state(doc: &Document, node: NodeId, el: &ElementData) -> Optio
                 if !matches!(ce.tag_name.as_str(), "input" | "button" | "select" | "textarea") {
                     return false;
                 }
-                let st = constraint_state(doc, c, ce);
+                let st = constraint_state_with(doc, c, ce, radio_groups);
                 st.candidate && st.flags.any()
             });
             Some(!invalid)
         }
         "input" | "button" | "select" | "textarea" => {
-            let st = constraint_state(doc, node, el);
+            let st = constraint_state_with(doc, node, el, radio_groups);
             if !st.candidate {
                 None
             } else {
@@ -2015,6 +2116,15 @@ fn matches_choice_state(doc: &Document, node: NodeId, el: &ElementData) -> Optio
 }
 
 fn range_state(doc: &Document, node: NodeId, el: &ElementData) -> Option<(bool, bool)> {
+    range_state_with(doc, node, el, None)
+}
+
+fn range_state_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: Option<&RootFormState>,
+) -> Option<(bool, bool)> {
     let kind = control_kind_string(el);
     if !matches!(
         kind.as_str(),
@@ -2022,7 +2132,7 @@ fn range_state(doc: &Document, node: NodeId, el: &ElementData) -> Option<(bool, 
     ) {
         return None;
     }
-    let st = constraint_state(doc, node, el);
+    let st = constraint_state_with(doc, node, el, cache.map(|state| &state.radio_groups));
     if !st.candidate {
         return None;
     }
@@ -2059,11 +2169,21 @@ fn range_state(doc: &Document, node: NodeId, el: &ElementData) -> Option<(bool, 
 }
 
 fn indeterminate_matches(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    indeterminate_matches_with(doc, node, el, None)
+}
+
+fn indeterminate_matches_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: Option<&RootFormState>,
+) -> bool {
     match el.tag_name.as_str() {
         "input" => match control_kind_string(el).as_str() {
             "checkbox" => el.indeterminate,
             "radio" => {
-                let (any_checked, _) = radio_group_info(doc, node, el);
+                let (any_checked, _) =
+                    radio_group_info_with(doc, node, el, cache.map(|state| &state.radio_groups));
                 !any_checked
             }
             _ => false,
@@ -2073,11 +2193,12 @@ fn indeterminate_matches(doc: &Document, node: NodeId, el: &ElementData) -> bool
     }
 }
 
-/// Compact state of the form validation pseudo-classes, used by the style
-/// cache to detect changes that are not visible through attributes or the
-/// generic `:checked`/`:disabled` flags (exact value, range, validity,
-/// indeterminate).
-pub(crate) fn form_state_bits(doc: &Document, node: NodeId, el: &ElementData) -> u8 {
+fn form_state_bits_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: Option<&RootFormState>,
+) -> u8 {
     if !matches!(
         el.tag_name.as_str(),
         "input" | "button" | "select" | "textarea" | "form" | "fieldset" | "progress"
@@ -2086,7 +2207,7 @@ pub(crate) fn form_state_bits(doc: &Document, node: NodeId, el: &ElementData) ->
     }
     let mut bits = 0u8;
     let required = required_matches(el);
-    match matches_choice_state(doc, node, el) {
+    match matches_choice_state_with(doc, node, el, cache) {
         Some(true) => bits |= 1,
         Some(false) => bits |= 2,
         None => {}
@@ -2097,7 +2218,7 @@ pub(crate) fn form_state_bits(doc: &Document, node: NodeId, el: &ElementData) ->
     if matches!(el.tag_name.as_str(), "input" | "select" | "textarea" | "button") && !required {
         bits |= 8;
     }
-    if let Some((in_range, out_of_range)) = range_state(doc, node, el) {
+    if let Some((in_range, out_of_range)) = range_state_with(doc, node, el, cache) {
         if in_range {
             bits |= 16;
         }
@@ -2105,10 +2226,33 @@ pub(crate) fn form_state_bits(doc: &Document, node: NodeId, el: &ElementData) ->
             bits |= 32;
         }
     }
-    if indeterminate_matches(doc, node, el) {
+    if indeterminate_matches_with(doc, node, el, cache) {
         bits |= 64;
     }
     bits
+}
+
+/// Compact state of the form validation pseudo-classes, used by the style
+/// cache to detect changes that are not visible through attributes or the
+/// generic `:checked`/`:disabled` flags (exact value, range, validity,
+/// indeterminate).
+#[cfg(test)]
+pub(crate) fn form_state_bits(doc: &Document, node: NodeId, el: &ElementData) -> u8 {
+    form_state_bits_with(doc, node, el, None)
+}
+
+/// Same as `form_state_bits`, using the per-pass radio-group and form
+/// validity tables instead of rescanning the document for every element.
+pub(crate) fn form_state_bits_cached(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: &mut FormStateCache,
+) -> u8 {
+    let root = doc.tree_root(node);
+    cache.ensure_root(doc, root);
+    let state = cache.roots.get(&root);
+    form_state_bits_with(doc, node, el, state)
 }
 
 fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
@@ -2540,5 +2684,31 @@ mod active_tests {
         doc.mark_tree_mutated(cb);
         let s2 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
         assert_eq!(s2[&cb].color, CssColor::rgb(7, 8, 9));
+    }
+
+    #[test]
+    fn cached_form_state_matches_uncached_bits() {
+        let doc = parse_html(
+            r#"<!doctype html><body>
+            <form id="f1"><input id="i1" required><input type="radio" name="g" id="r1" required><input type="radio" name="g" id="r2"></form>
+            <form id="f2"><input id="i2" type="email" value="bad"></form>
+            <input id="i3" type="number" min="0" max="10" value="20">
+            <input id="r3" type="radio" name="g" form="f1">
+            <fieldset id="fs"><input required></fieldset>
+            <progress id="p"></progress>
+            <input id="cb" type="checkbox" required>
+            </body>"#,
+        );
+        let mut cache = FormStateCache::default();
+        for node in doc.descendants(doc.root()) {
+            let Some(el) = doc.as_element(node) else {
+                continue;
+            };
+            assert_eq!(
+                form_state_bits(&doc, node, el),
+                form_state_bits_cached(&doc, node, el, &mut cache),
+                "cached bits differ for node {node:?}"
+            );
+        }
     }
 }
