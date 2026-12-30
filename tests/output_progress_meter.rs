@@ -709,3 +709,34 @@ fn codex_r4_transparent_pseudo_backgrounds_match_chrome_159() {
     assert_eq!(at("mt_bar_none", 75.0, 10.0), (255, 0, 255));
     assert_ne!(at("mt_bar_none", 25.0, 10.0), (255, 0, 255));
 }
+
+#[test]
+fn codex_r5_pseudo_background_clip_and_origin_preserve_box_edges_match_chrome_159() {
+    let html = r#"<!doctype html><html><head><style>
+      #p { position:absolute; left:10px; top:10px; width:120px; height:30px; appearance:none; }
+      #p::-webkit-progress-bar { border: 6px solid transparent; background: rgb(255, 0, 0); background-clip: padding-box; }
+      #p::-webkit-progress-value { background: transparent; }
+      #m { position:absolute; left:10px; top:60px; width:120px; height:40px; appearance:none; }
+      #m::-webkit-meter-bar { border: 5px solid transparent; background: rgb(0, 0, 255); background-clip: padding-box; }
+      #m::-webkit-meter-optimum-value { background: transparent; }
+      #pc { position:absolute; left:10px; top:120px; width:120px; height:30px; appearance:none; }
+      #pc::-webkit-progress-bar { border: 4px solid transparent; padding: 6px; background: rgb(0, 180, 0); background-clip: content-box; }
+      #pc::-webkit-progress-value { background: transparent; }
+    </style></head><body style="margin:0;background:#ffffff">
+    <progress id="p" value="0.5"></progress>
+    <meter id="m" value="0.5"></meter>
+    <progress id="pc" value="0.5"></progress>
+    </body></html>"#;
+    let p = Page::new(html);
+    let at = |id: &str, dx: f32, dy: f32| -> (u8, u8, u8) {
+        let vp = p.vp();
+        let r = p.elem_rect(id);
+        p.pixel_rgb(vp.x + r.x + dx, vp.y + r.y + dy)
+    };
+    assert_eq!(at("p", 20.0, 2.0), (255, 255, 255));
+    assert_eq!(at("p", 20.0, 15.0), (255, 0, 0));
+    assert_eq!(at("m", 20.0, 12.0), (255, 255, 255));
+    assert_eq!(at("m", 20.0, 20.0), (0, 0, 255));
+    assert_eq!(at("pc", 20.0, 7.0), (255, 255, 255));
+    assert_eq!(at("pc", 20.0, 15.0), (0, 180, 0));
+}

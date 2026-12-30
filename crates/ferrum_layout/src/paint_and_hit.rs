@@ -23,13 +23,30 @@ pub(crate) fn paint_box_background(
     opacity: f32,
     style: &ComputedStyle,
 ) {
-    let zero = crate::box_model::EdgeSizes {
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-        left: 0.0,
+    let z = params.zoom.max(0.1);
+    let ref_w = (bounds.width / z).max(0.0);
+    let border = crate::box_model::EdgeSizes {
+        top: style.border_top_width,
+        right: style.border_right_width,
+        bottom: style.border_bottom_width,
+        left: style.border_left_width,
     };
-    background::paint(painter, params, bounds, radii, [zero, zero], opacity, style, true);
+    let padding = crate::box_model::EdgeSizes {
+        top: style.padding_top.resolve_or(ref_w, 0.0).max(0.0),
+        right: style.padding_right.resolve_or(ref_w, 0.0).max(0.0),
+        bottom: style.padding_bottom.resolve_or(ref_w, 0.0).max(0.0),
+        left: style.padding_left.resolve_or(ref_w, 0.0).max(0.0),
+    };
+    background::paint(
+        painter,
+        params,
+        bounds,
+        radii,
+        [border, padding],
+        opacity,
+        style,
+        true,
+    );
 }
 
 /// Cache key for rasterized inline `<svg>` elements:
