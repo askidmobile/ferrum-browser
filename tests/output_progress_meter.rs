@@ -665,3 +665,47 @@ fn codex_r3_pseudo_opacity_output_coercion_and_html_float_match_chrome_159() {
     assert_eq!(at(&p, "pf", 10.0, 10.0), (0, 128, 0));
     assert_eq!(at(&p, "pf", 75.0, 10.0), (128, 128, 128));
 }
+
+#[test]
+fn codex_r4_transparent_pseudo_backgrounds_match_chrome_159() {
+    let html = r#"<!doctype html><html><head><style>
+      progress, meter { position:absolute; left:10px; width:100px; height:20px; }
+      #pt_val { top:10px; appearance:none; }
+      #pt_val::-webkit-progress-value { background:transparent; }
+      #pt_bar { top:40px; appearance:none; }
+      #pt_bar::-webkit-progress-bar { background:transparent; }
+      #mt_val_auto { top:70px; }
+      #mt_val_auto::-webkit-meter-optimum-value { background:transparent; }
+      #mt_bar_auto { top:100px; }
+      #mt_bar_auto::-webkit-meter-bar { background:transparent; }
+      #mt_val_none { top:130px; appearance:none; }
+      #mt_val_none::-webkit-meter-optimum-value { background:transparent; }
+      #mt_bar_none { top:160px; appearance:none; }
+      #mt_bar_none::-webkit-meter-bar { background:transparent; }
+    </style></head><body style="margin:0;background:#ff00ff">
+    <progress id="pt_val" value="0.5"></progress>
+    <progress id="pt_bar" value="0.5"></progress>
+    <meter id="mt_val_auto" value="0.5"></meter>
+    <meter id="mt_bar_auto" value="0.5"></meter>
+    <meter id="mt_val_none" value="0.5"></meter>
+    <meter id="mt_bar_none" value="0.5"></meter>
+    </body></html>"#;
+    let p = Page::new(html);
+    let at = |id: &str, dx: f32, dy: f32| -> (u8, u8, u8) {
+        let vp = p.vp();
+        let r = p.elem_rect(id);
+        p.pixel_rgb(vp.x + r.x + dx, vp.y + r.y + dy)
+    };
+    assert_eq!(at("pt_val", 25.0, 10.0), (128, 128, 128));
+    assert_eq!(at("pt_val", 75.0, 10.0), (128, 128, 128));
+    assert_eq!(at("pt_bar", 25.0, 10.0), (0, 128, 0));
+    assert_eq!(at("pt_bar", 75.0, 10.0), (255, 0, 255));
+    assert_eq!(at("mt_val_auto", 25.0, 10.0), (239, 239, 239));
+    assert_eq!(at("mt_val_auto", 75.0, 10.0), (239, 239, 239));
+    assert_eq!(at("mt_bar_auto", 25.0, 10.0), (16, 124, 16));
+    assert_eq!(at("mt_bar_auto", 75.0, 10.0), (255, 0, 255));
+    assert_eq!(at("mt_val_none", 25.0, 10.0), at("mt_val_none", 75.0, 10.0));
+    assert_ne!(at("mt_val_none", 25.0, 10.0), (255, 0, 255));
+    assert_eq!(at("mt_bar_none", 75.0, 10.0), (255, 0, 255));
+    assert_ne!(at("mt_bar_none", 25.0, 10.0), (255, 0, 255));
+}

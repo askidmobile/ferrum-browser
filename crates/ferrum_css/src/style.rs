@@ -888,6 +888,7 @@ pub struct StyleData {
     pub border_radius_len: [LengthVal; 4],
 
     pub background_color: CssColor,
+    pub background_authored: bool,
     pub background_gradient: Option<std::sync::Arc<[Gradient]>>,
     pub background_image_url: Option<String>,
     pub background_layers: Vec<BackgroundLayer>,
@@ -1107,6 +1108,7 @@ impl Default for StyleData {
             ],
 
             background_color: CssColor::TRANSPARENT,
+            background_authored: false,
             background_gradient: None,
             background_image_url: None,
             background_layers: Vec::new(),
@@ -1255,6 +1257,35 @@ impl StyleData {
             !hide_x && matches!(self.overflow_x, Overflow::Auto | Overflow::Scroll),
             !hide_y && self.overflow_y_scrollable,
         )
+    }
+
+    pub fn has_own_fixed_background(&self) -> bool {
+        self.background_fixed || self.background_layers.iter().any(|layer| layer.fixed)
+    }
+
+    pub fn has_fixed_background(&self) -> bool {
+        let mut has = self.has_own_fixed_background()
+            || [&self.before_block, &self.after_block]
+                .into_iter()
+                .any(|p| p.as_deref().is_some_and(StyleData::has_own_fixed_background));
+        if let Some(p) = self.progress_webkit.as_deref() {
+            has |= [p.bar.as_deref(), p.value.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(StyleData::has_own_fixed_background);
+        }
+        if let Some(m) = self.meter_webkit.as_deref() {
+            has |= [
+                m.bar.as_deref(),
+                m.optimum_value.as_deref(),
+                m.suboptimum_value.as_deref(),
+                m.even_less_good_value.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(StyleData::has_own_fixed_background);
+        }
+        has
     }
 
     /// Returns all background image URLs referenced by this element (single-layer or multi-layer).
@@ -4712,8 +4743,10 @@ fn apply_declaration(
         "background-color" => {
             if val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset") {
                 st.background_color = CssColor::TRANSPARENT;
+                st.background_authored = true;
             } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.background_color = c;
+                st.background_authored = true;
             }
         }
         "background-image" => {
@@ -4847,6 +4880,7 @@ fn apply_declaration(
                 || val.eq_ignore_ascii_case("unset")
             {
                 st.background_color = CssColor::TRANSPARENT;
+                st.background_authored = true;
                 st.background_gradient = None;
                 st.background_image_url = None;
                 st.background_layers.clear();
@@ -4882,6 +4916,7 @@ fn apply_declaration(
                     .collect::<Option<Vec<_>>>() else { return };
                 // Shorthand resets unspecified sub-properties to initial values
                 st.background_color = CssColor::TRANSPARENT;
+                st.background_authored = true;
                 st.background_gradient = None;
                 st.background_image_url = None;
                 st.background_layers.clear();

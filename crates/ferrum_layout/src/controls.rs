@@ -522,10 +522,45 @@ fn control_author_styled(style: &ferrum_css::ComputedStyle) -> bool {
 }
 
 fn style_has_background(style: &ferrum_css::ComputedStyle) -> bool {
-    style.background_color.a > 0
+    style.background_authored
+        || style.background_color.a > 0
         || style.background_gradient.is_some()
         || style.background_image_url.is_some()
         || !style.background_layers.is_empty()
+}
+
+/// Returns whether an indeterminate `<progress>` paints a visible moving bar.
+pub fn indeterminate_progress_paints_animation(style: &ferrum_css::ComputedStyle) -> bool {
+    if style.display == ferrum_css::Display::None
+        || style.visibility_hidden
+        || style.opacity <= 0.0
+    {
+        return false;
+    }
+    if control_author_styled(style) {
+        let pseudo = style.progress_webkit.as_deref();
+        if pseudo.and_then(|p| p.bar.as_deref()).is_some_and(pseudo_hidden) {
+            return false;
+        }
+        if let Some(vs) = pseudo.and_then(|p| p.value.as_deref()) {
+            if pseudo_hidden(vs) {
+                return false;
+            }
+            let empty_authored_bg = vs.background_authored
+                && vs.background_color.a == 0
+                && vs.background_gradient.is_none()
+                && vs.background_image_url.is_none()
+                && vs.background_layers.is_empty();
+            let no_border = vs.border_top_width <= 0.05
+                && vs.border_right_width <= 0.05
+                && vs.border_bottom_width <= 0.05
+                && vs.border_left_width <= 0.05;
+            if empty_authored_bg && no_border {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// An authored pseudo-element rule that hides the pseudo box must suppress

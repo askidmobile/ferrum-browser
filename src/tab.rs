@@ -2611,8 +2611,15 @@ impl Tab {
     }
 
     fn visible_indeterminate_progress(&self) -> bool {
-        let Some(js) = &self.js else {
+        let (Some(js), Some(layout)) = (&self.js, &self.layout) else {
             return false;
+        };
+        let scale = self.zoom.max(0.1);
+        let sx = self.scroll_x / scale;
+        let sy = self.scroll_y / scale;
+        let offsets = ScrollAxes {
+            x: &self.elem_scroll_x,
+            y: &self.elem_scroll_y,
         };
         js.doc.nodes.iter().any(|node| {
             let is_indeterminate = match &node.kind {
@@ -2621,10 +2628,44 @@ impl Tab {
                 }
                 _ => false,
             };
-            is_indeterminate
-                && self.styles.get(&node.id).is_some_and(|st| {
-                    st.display != ferrum_css::Display::None && !st.visibility_hidden
-                })
+            if !is_indeterminate {
+                return false;
+            }
+            let Some(&bounds) = layout.node_bounds.get(&node.id) else {
+                return false;
+            };
+            if bounds.width <= 0.5 || bounds.height <= 0.5 {
+                return false;
+            }
+            if !self
+                .styles
+                .get(&node.id)
+                .is_some_and(ferrum_layout::controls::indeterminate_progress_paints_animation)
+            {
+                return false;
+            }
+            let mut ancestor = node.parent;
+            while let Some(pid) = ancestor {
+                if self
+                    .styles
+                    .get(&pid)
+                    .is_some_and(|st| st.opacity <= 0.0)
+                {
+                    return false;
+                }
+                ancestor = js.doc.nodes[pid.0].parent;
+            }
+            if let Some(vr) = layout.node_viewport_rect(node.id, sx, sy, Some(&offsets)) {
+                vr.width > 0.5
+                    && vr.height > 0.5
+                    && vr.right() > 0.0
+                    && vr.x < layout.viewport_width
+                    && vr.bottom() > 0.0
+                    && vr.y < layout.viewport_height
+            } else {
+                // Element has layout bounds inside a CSS filter layer; keep animating conservatively.
+                true
+            }
         })
     }
 
@@ -9118,10 +9159,10 @@ impl Tab {
         self.has_fixed_bg = if js.view.cascade.summary_valid() {
             js.view.cascade.has_fixed_background()
         } else {
-            self.styles.values().any(|s| {
-                s.background_fixed || s.background_layers.iter().any(|l| l.fixed)
-            })
+            self.styles.values().any(|s| s.has_fixed_background())
         };
+        self.progress_animation_active =
+            self.page_visible && self.visible_indeterminate_progress();
         self.pointer.request_retest();
         self.needs_style_and_layout = false;
         self.layout_deferrable = false;
@@ -10805,9 +10846,9 @@ impl Tab {
                         };
                         if !is_indeterminate
                             || !layout.node_bounds.contains_key(&node.id)
-                            || !self.styles.get(&node.id).is_some_and(|st| {
-                                st.display != ferrum_css::Display::None && !st.visibility_hidden
-                            })
+                            || !self.styles.get(&node.id).is_some_and(
+                                ferrum_layout::controls::indeterminate_progress_paints_animation,
+                            )
                         {
                             continue;
                         }
@@ -14958,6 +14999,78 @@ mod scroll_blit_tests {
             (0, 117, 255),
             "sweep must be repainted at the new animation time after scrolling"
         );
+    }
+
+    #[test]
+    fn indeterminate_progress_scheduler_stops_when_offscreen_or_hidden_and_fixed_pseudo_disables_blit() {
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let vp = Rect { x: 0.0, y: 0.0, width: 360.0, height: 240.0 };
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(360, 240);
+
+        // Offscreen indeterminate progress must not keep the animation scheduler running.
+        let url = Url::parse("https://example.test/progress-offscreen").unwrap();
+        let mut tab = Tab::empty(31, url.clone(), http.clone(), &storage, 360.0, 240.0);
+        tab.install_html_document(
+            url,
+            "<!doctype html><html><body style='margin:0'>\
+            <progress style='position:absolute;left:20px;top:800px;width:200px;height:20px'></progress>\
+            <div style='height:1400px;width:1px'></div></body></html>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.tick(&mut storage);
+        assert!(!tab.has_progress_animation());
+        assert!(!tab.has_fast_active_work());
+        tab.scroll_by(0.0, 700.0);
+        tab.tick(&mut storage);
+        assert!(tab.has_progress_animation());
+
+        // Hidden fallback bar disables animation even inside the viewport.
+        let url2 = Url::parse("https://example.test/progress-hidden-bar").unwrap();
+        let mut tab2 = Tab::empty(32, url2.clone(), http.clone(), &storage, 360.0, 240.0);
+        tab2.install_html_document(
+            url2,
+            "<!doctype html><html><head><style>\
+            #h { appearance:none; position:absolute; left:20px; top:20px; width:200px; height:20px; }\
+            #h::-webkit-progress-bar { display:none; }\
+            #v { appearance:none; position:absolute; left:20px; top:60px; width:200px; height:20px; }\
+            #v::-webkit-progress-value { opacity:0; }\
+            </style></head><body style='margin:0'>\
+            <progress id='h'></progress><progress id='v'></progress></body></html>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab2.paint(&mut painter, &mut fonts, vp, false);
+        tab2.tick(&mut storage);
+        assert!(!tab2.has_progress_animation());
+        assert!(!tab2.has_fast_active_work());
+
+        // Fixed background on a control pseudo-element must disable retained scroll-blit.
+        let url3 = Url::parse("https://example.test/progress-fixed-pseudo").unwrap();
+        let mut tab3 = Tab::empty(33, url3.clone(), http, &storage, 360.0, 240.0);
+        tab3.install_html_document(
+            url3,
+            "<!doctype html><html><head><style>\
+            #p { appearance:none; position:absolute; left:20px; top:20px; width:200px; height:20px; }\
+            #p::-webkit-progress-value { background:linear-gradient(red, blue) fixed; }\
+            </style></head><body style='margin:0'>\
+            <progress id='p' value='0.5'></progress>\
+            <div style='height:1200px;width:1px'></div></body></html>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab3.paint(&mut painter, &mut fonts, vp, false);
+        assert!(tab3.has_fixed_bg);
+        assert!(tab3.retained_scroll_bufs.is_empty());
+        tab3.scroll_by(0.0, 100.0);
+        tab3.paint(&mut painter, &mut fonts, vp, false);
+        assert!(tab3.last_paint_damage.scroll_shift.is_none());
     }
 
     #[test]

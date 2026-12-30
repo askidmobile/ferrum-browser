@@ -565,7 +565,7 @@ fn style_has_image_assets(s: &ComputedStyle) -> bool {
 }
 
 fn style_has_fixed_background(s: &ComputedStyle) -> bool {
-    s.background_fixed || s.background_layers.iter().any(|layer| layer.fixed)
+    s.has_fixed_background()
 }
 
 impl StyleSummary {
@@ -7954,5 +7954,44 @@ mod tests {
         assert_eq!(summary.image_assets, 1);
         summary.remove(&progress);
         assert_eq!(summary.image_assets, 0);
+    }
+
+    #[test]
+    fn style_summary_tracks_progress_and_meter_pseudo_fixed_backgrounds() {
+        let plain = ComputedStyle::default();
+        assert!(!style_has_fixed_background(&plain));
+
+        let mut p_val = ComputedStyle::default();
+        p_val.background_fixed = true;
+        let mut progress = ComputedStyle::default();
+        progress.progress_webkit = Some(Box::new(crate::style::ProgressWebkitStyles {
+            bar: None,
+            value: Some(Box::new(p_val)),
+        }));
+        assert!(style_has_fixed_background(&progress));
+        let mut summary = StyleSummary::default();
+        summary.add(&progress);
+        assert_eq!(summary.fixed_background, 1);
+        summary.remove(&progress);
+        assert_eq!(summary.fixed_background, 0);
+
+        let mut m_bar = ComputedStyle::default();
+        m_bar.background_layers.push(crate::BackgroundLayer {
+            image: crate::BackgroundLayerImage::Url("meter.png".into()),
+            fixed: true,
+            ..Default::default()
+        });
+        let mut meter = ComputedStyle::default();
+        meter.meter_webkit = Some(Box::new(crate::style::MeterWebkitStyles {
+            bar: Some(Box::new(m_bar)),
+            optimum_value: None,
+            suboptimum_value: None,
+            even_less_good_value: None,
+        }));
+        assert!(style_has_fixed_background(&meter));
+        summary.add(&meter);
+        assert_eq!(summary.fixed_background, 1);
+        summary.remove(&meter);
+        assert_eq!(summary.fixed_background, 0);
     }
 }
