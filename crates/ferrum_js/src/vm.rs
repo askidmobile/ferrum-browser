@@ -387,6 +387,7 @@ pub struct JsRuntime {
     pub(crate) custom: crate::components::Registry,
     pub(crate) queries:crate::media_query::Queries,
     pub(crate) animations: crate::animations::State,
+    pub(crate) view_transition: crate::view_transition::State,
     pub(crate) reads: VecDeque<crate::file_reader::Read>,
     pub node_listeners: FxHashMap<(NodeId, String), Vec<crate::events::Listener>>,
     pub doc_listeners: FxHashMap<String, Vec<crate::events::Listener>>,
@@ -923,6 +924,7 @@ impl JsRuntime {
             custom: Default::default(),
             queries:Default::default(),
             animations: Default::default(),
+            view_transition: Default::default(),
             reads: Default::default(),
             events: crate::events::State::default(),
             trusted: crate::trusted::State::default(),
@@ -2893,7 +2895,7 @@ impl JsRuntime {
             mark_obj(cb, &mut obj_marked, &mut obj_work);
         }
         if let Some(o) = self.history.object { mark_obj(o, &mut obj_marked, &mut obj_work); }
-        for id in self.timeline.roots().chain(self.view.observers.roots()).chain(self.animations.roots()){
+        for id in self.timeline.roots().chain(self.view.observers.roots()).chain(self.animations.roots()).chain(self.view_transition.roots()){
             mark_obj(id,&mut obj_marked,&mut obj_work);
         }
         for index in self.doc.mutations.roots() {
@@ -4732,6 +4734,7 @@ impl JsRuntime {
             //    guaranteed-progress slice (`0.5..=2.0ms`) so a slow rAF callback can
             //    never indefinitely starve observer-driven lazy loading during scroll.
             if self.page_visible && !crate::interrupt::yield_requested() {
+                dispatch!(crate::view_transition::tick(self));
                 dispatch!(crate::animations::tick(self, self.now_ms()));
                 if !crate::interrupt::yield_requested() {
                     let raf_budget = (frame_cap - self.now_ms()).clamp(0.5, 2.0);
@@ -5025,6 +5028,7 @@ impl JsRuntime {
         }
         dispatch!(self.flush_scroll_events());
         if self.page_visible {
+            dispatch!(crate::view_transition::tick(self));
             dispatch!(crate::animations::tick(self, self.now_ms()));
             if !crate::interrupt::yield_requested() {
                 // A visible frame shares its budget between timers, rAF and
@@ -5128,6 +5132,7 @@ impl JsRuntime {
             || !self.cleanups.is_empty()
             || self.scheduling.busy()
             || self.animations.busy()
+            || self.view_transition.busy()
             || self.waiters_ready()
             || self.workers.busy()
             || self.channels.busy()

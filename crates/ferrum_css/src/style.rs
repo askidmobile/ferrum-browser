@@ -826,6 +826,16 @@ pub struct StyleData {
     pub has_z_index: bool,
     pub transforms: crate::transform::Transforms,
     pub motion: Option<std::sync::Arc<crate::motion::Declarations>>,
+    /// `view-transition-name` (`None` = none; `Some("auto")` resolves from id).
+    pub view_transition_name: Option<String>,
+    /// Space-separated `view-transition-class` identifiers.
+    pub view_transition_class: Vec<String>,
+    /// Named scroll/view timelines declared on this scroll container.
+    pub scroll_timeline_name: Option<String>,
+    pub scroll_timeline_axis: crate::timeline::TimelineAxis,
+    pub view_timeline_name: Option<String>,
+    pub view_timeline_axis: crate::timeline::TimelineAxis,
+    pub view_timeline_inset: crate::timeline::ViewTimelineInset,
     pub isolate: bool,
     pub has_backdrop_filter: bool,
     pub has_clip_path: bool,
@@ -1038,6 +1048,13 @@ impl Default for StyleData {
             has_z_index: false,
             transforms: Default::default(),
             motion: None,
+            view_transition_name: None,
+            view_transition_class: Vec::new(),
+            scroll_timeline_name: None,
+            scroll_timeline_axis: crate::timeline::TimelineAxis::Block,
+            view_timeline_name: None,
+            view_timeline_axis: crate::timeline::TimelineAxis::Block,
+            view_timeline_inset: crate::timeline::ViewTimelineInset::default(),
             isolate: false,
             has_backdrop_filter: false,
             has_clip_path: false,
@@ -1593,6 +1610,9 @@ impl RuleIndex {
                 }
                 for (i, sel) in rule.selectors.iter().enumerate() {
                     order += 1;
+                    if sel.pseudo_element.is_some_and(PseudoElement::is_view_transition) {
+                        continue;
+                    }
                     let Some(last) = sel.parts.last() else {continue};
                     let item=IndexedRule {
                         filter: Filter::selector(sel),
@@ -2346,6 +2366,9 @@ fn append_rule_candidates<'s, 'm>(
         let sheet: &'s Stylesheet = sheets[ir.sheet as usize];
         let rule = &sheet.rules[ir.rule as usize];
         let selector = &rule.selectors[ir.selector as usize];
+        if selector.pseudo_element.is_some_and(PseudoElement::is_view_transition) {
+            continue;
+        }
         let matches = if let Some(limit) = rule.scope_limit {
             crate::selector::matches_limited_scope(
                 doc, selector_node, selector, interaction, host, projected,
@@ -2745,6 +2768,11 @@ fn compute_node<'a, 'b>(
                     first_line_decls.push(m.decl);
                     continue;
                 }
+                PseudoElement::ViewTransitionRoot
+                | PseudoElement::ViewTransitionGroup
+                | PseudoElement::ViewTransitionImagePair
+                | PseudoElement::ViewTransitionOld
+                | PseudoElement::ViewTransitionNew => continue,
             }
             if m.decl.property.starts_with("--") {
                 continue;
@@ -2840,7 +2868,12 @@ fn compute_node<'a, 'b>(
                     PseudoElement::Placeholder
                     | PseudoElement::WebkitScrollbar
                     | PseudoElement::FirstLetter
-                    | PseudoElement::FirstLine => continue,
+                    | PseudoElement::FirstLine
+                    | PseudoElement::ViewTransitionRoot
+                    | PseudoElement::ViewTransitionGroup
+                    | PseudoElement::ViewTransitionImagePair
+                    | PseudoElement::ViewTransitionOld
+                    | PseudoElement::ViewTransitionNew => continue,
                     PseudoElement::Before => {
                         before_content_url = url_opt;
                         style.before_content = parsed;
@@ -3795,6 +3828,75 @@ fn apply_declaration(
     let dark = st.dark_color_scheme;
 
     match prop {
+        "view-transition-name" => {
+            let s = val.trim();
+            st.view_transition_name = if s.eq_ignore_ascii_case("none") {
+                None
+            } else if s.eq_ignore_ascii_case("auto") {
+                Some("auto".into())
+            } else if crate::timeline::is_css_ident(s) {
+                Some(s.to_owned())
+            } else {
+                st.view_transition_name.clone()
+            };
+        }
+        "view-transition-class" => {
+            let s = val.trim();
+            st.view_transition_class = if s.eq_ignore_ascii_case("none") {
+                Vec::new()
+            } else {
+                split_top_level_spaces(s)
+                    .into_iter()
+                    .filter(|t| crate::timeline::is_css_ident(*t))
+                    .map(str::to_owned)
+                    .collect()
+            };
+        }
+        "scroll-timeline-name" | "view-timeline-name" => {
+            let s = val.trim();
+            let parsed = if s.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                s.split(',').next().map(|n| n.trim().to_owned())
+            };
+            if prop == "scroll-timeline-name" {
+                st.scroll_timeline_name = parsed;
+            } else {
+                st.view_timeline_name = parsed;
+            }
+        }
+        "scroll-timeline-axis" | "view-timeline-axis" => {
+            let axis = val
+                .split(',')
+                .next()
+                .and_then(crate::timeline::TimelineAxis::parse)
+                .unwrap_or(crate::timeline::TimelineAxis::Block);
+            if prop == "scroll-timeline-axis" {
+                st.scroll_timeline_axis = axis;
+            } else {
+                st.view_timeline_axis = axis;
+            }
+        }
+        "view-timeline-inset" => {
+            if let Some(inset) = crate::timeline::parse_inset_value(val, ctx) {
+                st.view_timeline_inset = inset;
+            }
+        }
+        "scroll-timeline" => {
+            if let Some((name, axis)) = crate::timeline::parse_scroll_timeline_shorthand(val) {
+                st.scroll_timeline_name = name;
+                st.scroll_timeline_axis = axis;
+            }
+        }
+        "view-timeline" => {
+            if let Some((name, axis, inset)) =
+                crate::timeline::parse_view_timeline_shorthand(val, ctx)
+            {
+                st.view_timeline_name = name;
+                st.view_timeline_axis = axis;
+                st.view_timeline_inset = inset;
+            }
+        }
         "container" | "container-type" | "container-name" => crate::container::apply(st, prop, val),
         "content" => {
             let trimmed = val.trim();
@@ -6939,6 +7041,235 @@ fn parse_grid_tracks(val: &str, ctx: UnitContext, depth: usize)
     }
 
     (tracks, line_names, auto_min)
+}
+
+/// Computed styles for the generated view-transition pseudo-element tree of
+/// one named participant.
+#[derive(Clone, Debug, Default)]
+pub struct ViewTransitionPseudoStyles {
+    pub group: ComputedStyle,
+    pub image_pair: ComputedStyle,
+    pub old: ComputedStyle,
+    pub new: ComputedStyle,
+}
+
+/// Computed styles for `::view-transition` plus every captured participant,
+/// along with the `@keyframes` definitions visible to the document.
+#[derive(Clone, Debug, Default)]
+pub struct ViewTransitionStyles {
+    pub root: ComputedStyle,
+    pub groups: HashMap<String, ViewTransitionPseudoStyles>,
+    pub keyframes: HashMap<String, std::sync::Arc<[crate::motion::Frame]>>,
+}
+
+struct VtCandidate<'a> {
+    important: bool,
+    origin: u8,
+    layer: u32,
+    specificity: Specificity,
+    order: u32,
+    decl: &'a Declaration,
+}
+
+fn vt_selector_matches(
+    selector: &crate::selector::ComplexSelector,
+    want: PseudoElement,
+    name: &str,
+) -> bool {
+    if selector.pseudo_element != Some(want) {
+        return false;
+    }
+    if selector.parts.len() != 1 || !selector.combinators.is_empty() {
+        return false;
+    }
+    let part = &selector.parts[0];
+    if part.id.is_some() || !part.classes.is_empty() || !part.attrs.is_empty() {
+        return false;
+    }
+    if part
+        .tag
+        .as_deref()
+        .is_some_and(|tag| !tag.eq_ignore_ascii_case("html"))
+    {
+        return false;
+    }
+    if part
+        .pseudos
+        .iter()
+        .any(|p| !matches!(p, crate::selector::PseudoClass::Root))
+    {
+        return false;
+    }
+    match want {
+        PseudoElement::ViewTransitionRoot => selector.view_transition_arg.is_none(),
+        _ => selector
+            .view_transition_arg
+            .as_deref()
+            .is_some_and(|arg| arg == "*" || arg == name),
+    }
+}
+
+fn compute_vt_pseudo(
+    sheets: &[&Stylesheet],
+    viewport: MediaViewport,
+    root_style: &ComputedStyle,
+    want: PseudoElement,
+    name: &str,
+) -> ComputedStyle {
+    let mut candidates: Vec<VtCandidate<'_>> = Vec::new();
+    let mut order = 0u32;
+    let mut media_cache: HashMap<&str, bool> = HashMap::new();
+    for (sheet_index, sheet) in sheets.iter().enumerate() {
+        for rule in &sheet.rules {
+            if let Some(cond) = &rule.media_condition {
+                let matched = *media_cache
+                    .entry(cond.as_str())
+                    .or_insert_with(|| matches_media_query(cond, viewport));
+                if !matched {
+                    continue;
+                }
+            }
+            if !rule.containers.is_empty() {
+                continue;
+            }
+            for selector in &rule.selectors {
+                order = order.wrapping_add(1);
+                if !vt_selector_matches(selector, want, name) {
+                    continue;
+                }
+                let layer = rule.layer.map_or(u32::MAX, |l| l as u32);
+                for decl in &rule.declarations {
+                    candidates.push(VtCandidate {
+                        important: decl.important,
+                        origin: sheet_index as u8,
+                        layer,
+                        specificity: selector.specificity,
+                        order,
+                        decl,
+                    });
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|c| {
+        (
+            u8::from(c.important),
+            if c.important { u8::from(c.origin == 0) } else { c.origin },
+            if c.important { u32::MAX - c.layer } else { c.layer },
+            c.specificity,
+            c.order,
+        )
+    });
+    let mut style = ComputedStyle::inherit_from(root_style);
+    let custom: Vec<(&str, &str)> = candidates
+        .iter()
+        .filter(|c| c.decl.property.starts_with("--"))
+        .map(|c| (c.decl.property.as_str(), c.decl.value.trim()))
+        .collect();
+    if !custom.is_empty() {
+        style.custom_props.cascade(custom.into_iter());
+    }
+    for candidate in candidates {
+        let prop = candidate.decl.property.as_str();
+        if prop.starts_with("--") {
+            continue;
+        }
+        let value = style
+            .custom_props
+            .substitute(&candidate.decl.value)
+            .into_owned();
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ctx = UnitContext {
+            font_size: style.font_size,
+            root_font_size: 16.0,
+            viewport_w: viewport.width,
+            viewport_h: viewport.height,
+            container: None,
+        };
+        let decl_ctx = DeclarationContext {
+            units: ctx,
+            color: style.color,
+        };
+        apply_declaration(&mut style, root_style, prop, trimmed, decl_ctx, ctx);
+    }
+    style
+}
+
+/// Computes the UA + author styles of the view-transition pseudo tree for the
+/// given participant names. Matching ignores element selectors before the
+/// pseudo-element and honours the argument (`*` or an exact name).
+pub fn compute_view_transition_styles(
+    author_sheets: &[&Stylesheet],
+    viewport: MediaViewport,
+    root_style: &ComputedStyle,
+    names: &[String],
+) -> ViewTransitionStyles {
+    let mut sheets: Vec<&Stylesheet> = Vec::with_capacity(author_sheets.len() + 1);
+    sheets.push(ua_stylesheet());
+    sheets.extend_from_slice(author_sheets);
+    let mut keyframes = HashMap::new();
+    for sheet in &sheets {
+        for kf in &sheet.keyframes {
+            if kf
+                .media
+                .as_ref()
+                .is_none_or(|q| matches_media_query(q, viewport))
+            {
+                keyframes.insert(kf.name.clone(), kf.frames.clone());
+            }
+        }
+    }
+    let root = compute_vt_pseudo(
+        &sheets,
+        viewport,
+        root_style,
+        PseudoElement::ViewTransitionRoot,
+        "",
+    );
+    let mut groups = HashMap::new();
+    for name in names {
+        groups.insert(
+            name.clone(),
+            ViewTransitionPseudoStyles {
+                group: compute_vt_pseudo(
+                    &sheets,
+                    viewport,
+                    root_style,
+                    PseudoElement::ViewTransitionGroup,
+                    name,
+                ),
+                image_pair: compute_vt_pseudo(
+                    &sheets,
+                    viewport,
+                    root_style,
+                    PseudoElement::ViewTransitionImagePair,
+                    name,
+                ),
+                old: compute_vt_pseudo(
+                    &sheets,
+                    viewport,
+                    root_style,
+                    PseudoElement::ViewTransitionOld,
+                    name,
+                ),
+                new: compute_vt_pseudo(
+                    &sheets,
+                    viewport,
+                    root_style,
+                    PseudoElement::ViewTransitionNew,
+                    name,
+                ),
+            },
+        );
+    }
+    ViewTransitionStyles {
+        root,
+        groups,
+        keyframes,
+    }
 }
 
 #[cfg(test)]

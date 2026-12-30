@@ -85,6 +85,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     crate::channels::install(rt);
     crate::realtime::install(rt);
     crate::animations::install(rt);
+    crate::view_transition::install(rt);
     crate::file_reader::install(rt);
     crate::xhr::install(rt);
     install_canvas2d_prototype(rt);

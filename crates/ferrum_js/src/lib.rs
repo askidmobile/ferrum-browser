@@ -9,6 +9,8 @@ mod workers;
 pub use interrupt::Interrupt;
 mod attributes;
 mod animations;
+mod timeline;
+mod view_transition;
 mod blob;
 mod document_write;
 mod file_reader;

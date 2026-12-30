@@ -10561,14 +10561,26 @@ impl Tab {
         self.ensure_layout(fonts);
         self.render_frames(fonts, caret_visible);
         let paint_t0 = std::time::Instant::now();
+        let vt_active = self
+            .js
+            .as_ref()
+            .is_some_and(|js| js.view_transition_needs_full_paint());
         let (did_partial, blit_hit, dirty_pct) = self.paint_after_layout(
             painter,
             fonts,
             vp_rect,
             caret_visible,
-            dirty_rect,
+            if vt_active { None } else { dirty_rect },
             prev_layout_ptr,
         );
+        if let Some(js) = &self.js {
+            js.paint_view_transition(painter, vp_rect, self.zoom);
+        }
+        if vt_active
+            && let Some(js) = &mut self.js
+        {
+            js.clear_view_transition_full_paint();
+        }
         let paint_us = paint_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
         self.note_page_paint();
         self.telemetry.paint_us = paint_us;
@@ -10689,6 +10701,7 @@ impl Tab {
             let frames_offscreen_now = frames_offscreen_at(self.scroll_y / scale);
             let scroll_blit_eligible = effective_dirty.is_none()
                 && exact_vp
+                && !js.view_transition_needs_full_paint()
                 && prev_layout_ptr.is_some()
                 && prev_layout_ptr == cur_layout_ptr
                 && !self.has_fixed_bg

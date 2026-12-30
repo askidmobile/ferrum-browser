@@ -164,8 +164,8 @@
 | CSS-27 | Псевдоэлементы `::before`/`::after`/`::placeholder`/`::first-line`/`::first-letter` | ✅ есть | `selector.rs`, `style.rs`, `leading.rs` |
 | CSS-28 | `::marker`, `::selection`, `::backdrop` | ❌ нет | не поддержаны |
 | CSS-29 | `@media print`, `@page`, `window.print` | ❌ нет | print-пайплайна нет |
-| CSS-30 | View Transitions API | ❌ нет | не найдено |
-| CSS-31 | Scroll-driven animations (`animation-timeline`, `scroll()/view()`) | ❌ нет | только имена свойств в списке CSSStyleDeclaration |
+| CSS-30 | View Transitions API | 🟡 частично | `view_transition.rs` (ferrum_js), `style.rs`/`selector.rs`/`ua.rs`, `tab.rs`: same-document `document.startViewTransition()` с `ViewTransition` (`updateCallbackDone`/`ready`/`finished`/`skipTransition`/`types`), реальные растровые снимки старого и нового состояния (весь viewport и элементы с `view-transition-name`/`auto`/`none`/`view-transition-class`), псевдодерево `::view-transition`, `::view-transition-group(*)`, `::view-transition-image-pair(*)`, `::view-transition-old(*)`, `::view-transition-new(*)` (парсинг селекторов, каскад, UA-стили и `@keyframes`, кроссфейд и transform в paint), дубликаты имён с `InvalidStateError`, ошибки callback, `prefers-reduced-motion` (мгновенный пропуск), тесты `tests/view_transitions.rs`. Ограничения: нет cross-document переходов (`@view-transition { navigation: auto }`), `:active-view-transition`/`:active-view-transition-type` и типов в селекторах, `view-transition-group`/`scope` свойства, встроенного в worker/process renderer paint, снимки обрезаются по видимому вьюпорту, псевдоэлементы не видны в `getComputedStyle` |
+| CSS-31 | Scroll-driven animations (`animation-timeline`, `scroll()/view()`) | 🟡 частично | `timeline.rs` (ferrum_css/ferrum_js), `motion.rs`, `animations.rs`, `animations/css.rs`, `view.rs`: `animation-timeline` (`auto`/`none`/`scroll()`/`view()`/`--name`), `scroll-timeline`/`scroll-timeline-name/axis`, `view-timeline`/`view-timeline-name/axis/inset`, `animation-range`/`-start`/`-end` (`normal`/`cover`/`contain`/`entry`/`exit`/`entry-crossing`/`exit-crossing`/`<length-percentage>`), scroller `root`/`auto`/`nearest`/`self`/`--name`, прогресс от скролла viewport/элемента и видимости view-timeline, computed-`animation`/`transform`/`opacity` и перерисовка при прокрутке, события `animationstart`/`iteration`/`end`/`cancel`, `@supports`/`CSS.supports`, сосуществование с time-based анимациями, тесты `tests/scroll_animations.rs`. Ограничения: нет JS-интерфейсов `ScrollTimeline`/`ViewTimeline`/`AnimationTimeline` и `timeline-scope`, `view()` прогресс ограничен 0..1 и упрощён для трансформированных/вложенных скроллпортов (без subpixel и RTL-нюансов), нет композиторного потока для scroll-driven анимаций |
 | CSS-32 | CSS Typed OM / Houdini (`CSS.registerProperty`, `CSS.paint`, worklets) | ❌ нет | не найдено |
 | CSS-33 | MathML DOM/вёрстка | ❌ нет | только namespace в парсере |
 | CSS-34 | `scroll-snap`, `overscroll-behavior` | ❌ нет | не найдены |
@@ -386,7 +386,7 @@
 - [ ] **P1-09 beforeunload/unload** (EV-16).
 - [ ] **P1-10 Scoped custom element registries** (DOM-06, DOM-23).
 - [ ] **P1-11 CSS Typed OM / Houdini / worklets** (CSS-32, NET-26).
-- [ ] **P1-12 View Transitions и scroll-driven animations** (CSS-30, CSS-31).
+- [ ] **P1-12 View Transitions и scroll-driven animations** (CSS-30, CSS-31) — same-document View Transitions и CSS scroll-driven анимации реализованы; остаются cross-document переходы, селекторы типов/активных переходов и JS-интерфейсы `ScrollTimeline`/`ViewTimeline`.
 - [ ] **P1-13 CSS writing modes и переносы текста** (CSS-17, CSS-19).
 - [ ] **P1-14 Псевдоэлементы `::selection`, `::marker`, `::backdrop`** (CSS-28).
 - [ ] **P1-15 Media Queries: print/aspect-ratio/resolution/prefers-contrast/forced-colors/scripting** (CSS-04, CSS-29, APP-16).

@@ -21,7 +21,20 @@ const RESOLVED: &[&str] = &[
     "animation-iteration-count",
     "animation-name",
     "animation-play-state",
+    "animation-range",
+    "animation-range-end",
+    "animation-range-start",
+    "animation-timeline",
     "animation-timing-function",
+    "scroll-timeline",
+    "scroll-timeline-axis",
+    "scroll-timeline-name",
+    "view-timeline",
+    "view-timeline-axis",
+    "view-timeline-inset",
+    "view-timeline-name",
+    "view-transition-class",
+    "view-transition-name",
     "background-color",
     "background-image",
     "background-position",
@@ -481,6 +494,19 @@ fn is_layout_independent_computed_prop(k: &str) -> bool {
             | "animation-direction"
             | "animation-fill-mode"
             | "animation-play-state"
+            | "animation-timeline"
+            | "animation-range"
+            | "animation-range-start"
+            | "animation-range-end"
+            | "scroll-timeline"
+            | "scroll-timeline-axis"
+            | "scroll-timeline-name"
+            | "view-timeline"
+            | "view-timeline-axis"
+            | "view-timeline-inset"
+            | "view-timeline-name"
+            | "view-transition-name"
+            | "view-transition-class"
     )
 }
 
@@ -1122,6 +1148,43 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             let (x, y) = s.transforms.pivot(width, height);
             format!("{} {}", px(x), px(y))
         }
+        "view-transition-name" => s
+            .view_transition_name
+            .clone()
+            .unwrap_or_else(|| "none".into()),
+        "view-transition-class" => {
+            if s.view_transition_class.is_empty() {
+                "none".into()
+            } else {
+                s.view_transition_class.join(" ")
+            }
+        }
+        "scroll-timeline-name" => s
+            .scroll_timeline_name
+            .clone()
+            .unwrap_or_else(|| "none".into()),
+        "view-timeline-name" => s
+            .view_timeline_name
+            .clone()
+            .unwrap_or_else(|| "none".into()),
+        "scroll-timeline-axis" => s.scroll_timeline_axis.css_text().into(),
+        "view-timeline-axis" => s.view_timeline_axis.css_text().into(),
+        "view-timeline-inset" => s.view_timeline_inset.css_text(),
+        "scroll-timeline" => match &s.scroll_timeline_name {
+            Some(name) => format!("{name} {}", s.scroll_timeline_axis.css_text()),
+            None => "none".into(),
+        },
+        "view-timeline" => match &s.view_timeline_name {
+            Some(name) => {
+                let mut out = format!("{name} {}", s.view_timeline_axis.css_text());
+                if !s.view_timeline_inset.is_auto() {
+                    out.push(' ');
+                    out.push_str(&s.view_timeline_inset.css_text());
+                }
+                out
+            }
+            None => "none".into(),
+        },
         _ => declarations(rt, n)
             .into_iter()
             .find(|d| d.property == k)

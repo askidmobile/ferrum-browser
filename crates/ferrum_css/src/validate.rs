@@ -1844,6 +1844,94 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
             }
             Some(out.join(", "))
         }
+        "animation-timeline" => {
+            let items = crate::timeline::parse_timeline_list(val, crate::UnitContext::default())?;
+            Some(
+                items
+                    .iter()
+                    .map(|item| item.css_text())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+        "animation-range-start" | "animation-range-end" => {
+            let is_start = property == "animation-range-start";
+            let boundary = crate::timeline::parse_range_boundary_value(
+                val,
+                is_start,
+                crate::UnitContext::default(),
+            )?;
+            Some(boundary.css_text(is_start))
+        }
+        "animation-range" => {
+            let (start, end) =
+                crate::timeline::parse_range_pair(val, crate::UnitContext::default())?;
+            let mut out = start.css_text(true);
+            if let Some(end) = end {
+                out.push(' ');
+                out.push_str(&end.css_text(false));
+            }
+            Some(out)
+        }
+        "view-transition-name" => {
+            let s = val.trim();
+            if s.eq_ignore_ascii_case("none") {
+                Some("none".into())
+            } else if s.eq_ignore_ascii_case("auto") {
+                Some("auto".into())
+            } else if crate::timeline::is_css_ident(s) {
+                Some(s.to_owned())
+            } else {
+                None
+            }
+        }
+        "view-transition-class" => {
+            let tokens = split_top_level_spaces(val);
+            if tokens.is_empty() {
+                return None;
+            }
+            if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+                return Some("none".into());
+            }
+            if tokens
+                .iter()
+                .all(|token| crate::timeline::is_css_ident(*token))
+            {
+                Some(tokens.join(" "))
+            } else {
+                None
+            }
+        }
+        "scroll-timeline-name" | "view-timeline-name" => {
+            crate::timeline::validate_timeline_names(val)
+        }
+        "scroll-timeline-axis" | "view-timeline-axis" => {
+            crate::timeline::validate_axis_list(val)
+        }
+        "view-timeline-inset" => {
+            let inset = crate::timeline::parse_inset_value(val, crate::UnitContext::default())?;
+            Some(inset.css_text())
+        }
+        "scroll-timeline" => {
+            let (name, axis) = crate::timeline::parse_scroll_timeline_shorthand(val)?;
+            Some(match name {
+                Some(name) => format!("{name} {}", axis.css_text()),
+                None => "none".into(),
+            })
+        }
+        "view-timeline" => {
+            let (name, axis, inset) =
+                crate::timeline::parse_view_timeline_shorthand(val, crate::UnitContext::default())?;
+            let mut out = match name {
+                Some(name) => format!("{name} {}", axis.css_text()),
+                None => "none".into(),
+            };
+            if !inset.is_auto() {
+                out.push(' ');
+                out.push_str(&inset.css_text());
+            }
+            Some(out)
+        }
         // Properties whose full grammar isn't yet restricted here pass through unchanged.
         _ => Some(val.to_owned()),
     }
@@ -2034,6 +2122,19 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "animation-direction"
             | "animation-fill-mode"
             | "animation-play-state"
+            | "animation-timeline"
+            | "animation-range"
+            | "animation-range-start"
+            | "animation-range-end"
+            | "scroll-timeline"
+            | "scroll-timeline-name"
+            | "scroll-timeline-axis"
+            | "view-timeline"
+            | "view-timeline-name"
+            | "view-timeline-axis"
+            | "view-timeline-inset"
+            | "view-transition-name"
+            | "view-transition-class"
             | "transition"
             | "transition-property"
             | "transition-duration"

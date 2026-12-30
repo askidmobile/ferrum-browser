@@ -611,6 +611,7 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
         let moved_y = update_offset(&mut rt.view.offsets, id, y.max(0.).min(max_y));
         if moved_x || moved_y {
             rt.view.pending_elements.insert(id);
+            rt.notify_scroll_changed();
         }
     } else {
         let target_realm = id.map_or(rt.realms.current, |nid| node_realm(rt, nid));
@@ -629,10 +630,14 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
             x = x.min((content.0 - vp.0).max(0.));
             y = y.min((content.1 - vp.1).max(0.));
         }
+        let previous = rt.realms.scroll_pos_for(target_realm, rt.scroll_pos);
         rt.realms
             .set_scroll_pos_for(target_realm, (x, y), &mut rt.scroll_pos);
         rt.realms
             .set_pending_scroll_for(target_realm, Some((x, y)), &mut rt.pending_scroll);
+        if previous != (x, y) {
+            rt.notify_scroll_changed();
+        }
     }
 }
 pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, v: &JsVal) -> bool {

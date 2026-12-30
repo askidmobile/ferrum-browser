@@ -20,6 +20,7 @@ struct Track {
     destination: Option<Value>,
     iteration: Option<u64>,
     ended: bool,
+    timeline: Option<ferrum_css::timeline::ScrollTimelineSpec>,
 }
 /// A CSS animation or transition lifecycle event queued by a scriptless visual
 /// mirror so `Tab` can forward it to the corresponding live node in its child realm.
@@ -55,6 +56,7 @@ pub(super) struct PreservedTrack {
     anchor: f64,
     rate: f64,
     in_active: bool,
+    timeline: Option<ferrum_css::timeline::ScrollTimelineSpec>,
 }
 #[derive(Default)]
 pub(super) struct Tracks {
@@ -108,6 +110,7 @@ impl Tracks {
                 anchor: anim.anchor,
                 rate: anim.rate,
                 in_active: rt.animations.active.contains(&track.id),
+                timeline: track.timeline.clone(),
             });
         }
         out
@@ -139,6 +142,7 @@ impl Tracks {
                 transition: item.transition_values,
                 interval_easing: ease,
                 frames: item.source.clone().unwrap_or_default(),
+                timeline: item.timeline.clone(),
             };
             let e = attach_effect(rt, eff);
             let Ok(id) = make_animation(rt, e, "", false) else {
@@ -179,6 +183,7 @@ impl Tracks {
                     destination: item.destination,
                     iteration: item.iteration,
                     ended: item.ended,
+                    timeline: item.timeline,
                 },
             );
         }
@@ -229,6 +234,7 @@ impl Tracks {
         spec: Spec,
         source: Option<Arc<[Frame]>>,
         values: Option<(Value, Value)>,
+        timeline: Option<ferrum_css::timeline::ScrollTimelineSpec>,
     ) {
         if self.tracked.len() >= MAX_ANIMATIONS || rt.animations.active.len() >= MAX_ANIMATIONS {
             return;
@@ -248,6 +254,7 @@ impl Tracks {
             transition,
             interval_easing: ease,
             frames: source.clone().unwrap_or_default(),
+            timeline: timeline.clone(),
         };
         let e = attach_effect(rt, effect);
         let Ok(id) = make_animation(rt, e, "", true) else {
@@ -281,6 +288,7 @@ impl Tracks {
                 destination,
                 iteration: None,
                 ended: false,
+                timeline,
             },
         );
     }
@@ -442,7 +450,7 @@ fn transitions(
             {
                 continue;
             }
-            tracks.add(rt, key, spec.clone(), None, Some((from, to)));
+            tracks.add(rt, key, spec.clone(), None, Some((from, to)), None);
         }
     }
 }
@@ -540,7 +548,7 @@ fn is_active_display_exit_track(rt: &JsRuntime, t: &Track) -> bool {
     let Some((_, from, to)) = &e.transition else {
         return false;
     };
-    let Some((progress, _)) = e.timing.sample(a.time(rt.now_ms())) else {
+    let Some((progress, _)) = super::effect_progress(rt, a, e, rt.now_ms()) else {
         return false;
     };
     matches!(
@@ -633,7 +641,7 @@ fn sampled_waapi_display(
         if e.target != Some(node) || e.pseudo != PseudoTarget::None {
             continue;
         }
-        let Some((progress, _)) = e.timing.sample(anim.time(now)) else {
+        let Some((progress, _)) = super::effect_progress(rt, anim, e, now) else {
             continue;
         };
         for (key, val) in ferrum_css::motion::sample(
@@ -822,6 +830,13 @@ fn sync_scope(
         }
         nodes.sort_unstable_by_key(|e| (e.0.0, e.1));
         for (n, pseudo, s, motion) in nodes {
+            let timeline_ctx = UnitContext {
+                font_size: s.font_size,
+                viewport_w: vp.width,
+                viewport_h: vp.height,
+                ..Default::default()
+            };
+            let timelines = motion.animation_timeline_specs(timeline_ctx);
             if motion.has_active_animation() {
                 let animations = motion.animations();
                 for (index, spec) in animations.iter().enumerate() {
@@ -831,6 +846,7 @@ fn sync_scope(
                     let Some(frames) = definitions.get(spec.name.as_str()) else {
                         continue;
                     };
+                    let timeline = timelines.get(index).cloned().flatten();
                     let key = Key {
                         node: n,
                         pseudo,
@@ -844,6 +860,7 @@ fn sync_scope(
                             .as_ref()
                             .is_some_and(|f| Arc::ptr_eq(f, frames) || f == frames)
                             && old.spec.timing == spec.timing
+                            && old.timeline == timeline
                         {
                             if old.spec.paused != spec.paused {
                                 old.spec.paused = spec.paused;
@@ -858,7 +875,7 @@ fn sync_scope(
                         }
                         tracks.stop(rt, &key, old);
                     }
-                    tracks.add(rt, key, spec.clone(), Some(frames.clone()), None);
+                    tracks.add(rt, key, spec.clone(), Some(frames.clone()), None, timeline);
                 }
             }
             if motion.has_active_transition() {
@@ -1030,6 +1047,13 @@ pub(super) fn sync_nodes(
         }
         nodes.sort_unstable_by_key(|e| (e.0.0, e.1));
         for (n, pseudo, s, motion) in nodes {
+            let timeline_ctx = UnitContext {
+                font_size: s.font_size,
+                viewport_w: vp.width,
+                viewport_h: vp.height,
+                ..Default::default()
+            };
+            let timelines = motion.animation_timeline_specs(timeline_ctx);
             if motion.has_active_animation() {
                 let animations = motion.animations();
                 for (index, spec) in animations.iter().enumerate() {
@@ -1039,6 +1063,7 @@ pub(super) fn sync_nodes(
                     let Some(frames) = definitions.get(spec.name.as_str()) else {
                         continue;
                     };
+                    let timeline = timelines.get(index).cloned().flatten();
                     let key = Key {
                         node: n,
                         pseudo,
@@ -1052,6 +1077,7 @@ pub(super) fn sync_nodes(
                             .as_ref()
                             .is_some_and(|f| Arc::ptr_eq(f, frames) || f == frames)
                             && old.spec.timing == spec.timing
+                            && old.timeline == timeline
                         {
                             if old.spec.paused != spec.paused {
                                 old.spec.paused = spec.paused;
@@ -1066,7 +1092,7 @@ pub(super) fn sync_nodes(
                         }
                         tracks.stop(rt, &key, old);
                     }
-                    tracks.add(rt, key, spec.clone(), Some(frames.clone()), None);
+                    tracks.add(rt, key, spec.clone(), Some(frames.clone()), None, timeline);
                 }
             }
             if motion.has_active_transition() {
@@ -1123,6 +1149,74 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     let mut keys: Vec<_> = tracks.tracked.keys().cloned().collect();
     keys.sort_by_key(|k| (k.node.0, k.pseudo, k.transition, k.index, tracks.tracked[k].id.0));
     for key in keys {
+        let scroll_driven = tracks
+            .tracked
+            .get(&key)
+            .is_some_and(|entry| entry.timeline.is_some());
+        if scroll_driven {
+            let (culled, notify_kind, notify_iter) = {
+                let Some(entry) = tracks.tracked.get_mut(&key) else {
+                    continue;
+                };
+                let culled = rt.animations.culled.contains(&entry.id);
+                let Some(a) = animation(rt, entry.id) else {
+                    continue;
+                };
+                let Some(e) = effect(rt, a.effect) else {
+                    continue;
+                };
+                let Some(state) = super::scroll_effect_state(rt, e) else {
+                    continue;
+                };
+                let q = state.q;
+                let duration = entry.spec.timing.duration;
+                let iterations = entry.spec.timing.iterations;
+                let active_ms = entry.spec.timing.active();
+                let iteration = state
+                    .sampled
+                    .map(|(_, i)| i.max(0.0) as u64)
+                    .unwrap_or_else(|| {
+                        (q.clamp(0.0, 1.0) * iterations.max(1.0).min(1e9)) as u64
+                    });
+                let mut notify_kind: Option<(&'static str, f64)> = None;
+                let mut notify_iter: Option<f64> = None;
+                if q < 0.0 {
+                    entry.iteration = None;
+                    entry.ended = false;
+                } else if q >= 1.0 {
+                    let was_started = entry.iteration.is_some();
+                    let was_ended = entry.ended;
+                    entry.iteration = Some(iteration);
+                    entry.ended = true;
+                    if !was_started {
+                        notify_kind = Some(("animationstart", 0.0));
+                    }
+                    if !was_ended {
+                        notify_kind = Some(("animationend", active_ms));
+                    }
+                } else {
+                    let previous = entry.iteration.replace(iteration);
+                    entry.ended = false;
+                    if previous.is_none() {
+                        notify_kind = Some(("animationstart", 0.0));
+                    } else if previous != Some(iteration) && !key.transition {
+                        notify_iter = Some(iteration as f64 * duration);
+                    }
+                }
+                (culled, notify_kind, notify_iter)
+            };
+            if let Some((kind, elapsed)) = notify_kind
+                && should_notify(culled, rt.scripting_enabled, kind)
+            {
+                tracks.notify(&key, kind, elapsed);
+            }
+            if let Some(elapsed) = notify_iter
+                && should_notify(culled, rt.scripting_enabled, "animationiteration")
+            {
+                tracks.notify(&key, "animationiteration", elapsed);
+            }
+            continue;
+        }
         let Some(entry) = tracks.tracked.get_mut(&key) else {
             continue;
         };

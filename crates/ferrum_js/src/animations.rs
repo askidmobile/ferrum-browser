@@ -70,6 +70,9 @@ pub struct Effect {
     interval_easing: Option<String>,
     timing: Timing,
     owner: Option<ObjId>,
+    /// CSS scroll/view timeline driving this effect; `None` is the document
+    /// timeline (`animation-timeline: auto`).
+    pub(crate) timeline: Option<ferrum_css::timeline::ScrollTimelineSpec>,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
@@ -193,6 +196,7 @@ impl JsRuntime {
             let Some(target) = e.target else { continue };
             let Some(style) = self.animations.underlying.get(&target) else { continue };
             if a.status != Status::Playing || a.rate == 0.
+                || e.timeline.is_some()
                 || e.timing.end().is_finite() || e.timing.sample(a.time(now)).is_none()
                 || e.transition.is_some() || e.pseudo != PseudoTarget::None
                 || e.frames.is_empty() || e.frames.len() > 64
@@ -250,6 +254,9 @@ pub(crate) struct State {
     mirrored: Vec<MirroredAnimation>,
     running: bool,
     notices: VecDeque<(ObjId, &'static str)>,
+    /// Last observed scroll/layout offset signature for scroll-driven CSS
+    /// animations; a change invalidates sampled styles and the paint cache.
+    scroll_signature: Option<u64>,
 }
 impl State {
     pub(crate) fn swap_realm_handles(&mut self, timeline: &mut Option<ObjId>) {
@@ -257,6 +264,9 @@ impl State {
     }
     pub(crate) fn busy(&self) -> bool {
         self.running || self.css.busy() || !self.notices.is_empty()
+    }
+    pub(crate) fn mark_scroll_dirty(&mut self) {
+        self.dirty = true;
     }
     pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         if realm == 0 {
@@ -303,6 +313,39 @@ fn effect(rt: &JsRuntime, id: ObjId) -> Option<&Effect> {
     } else {
         None
     }
+}
+
+/// Progress of an effect on its own timeline (document time or a CSS scroll /
+/// view timeline resolved against the current layout and scroll offsets).
+pub(super) fn effect_progress(
+    rt: &JsRuntime,
+    a: &Playback,
+    e: &Effect,
+    now: f64,
+) -> Option<(f64, f64)> {
+    if let Some(spec) = &e.timeline {
+        let target = e.target?;
+        let sample = crate::timeline::scroll_sample(rt, target, spec)?;
+        e.timing.sample_range(sample.q)
+    } else {
+        e.timing.sample(a.time(now))
+    }
+}
+
+/// Raw scroll timeline state for lifecycle event handling in `css::tick`.
+pub(crate) struct ScrollEffectState {
+    pub q: f64,
+    pub sampled: Option<(f64, f64)>,
+}
+
+pub(crate) fn scroll_effect_state(rt: &JsRuntime, e: &Effect) -> Option<ScrollEffectState> {
+    let spec = e.timeline.as_ref()?;
+    let target = e.target?;
+    let sample = crate::timeline::scroll_sample(rt, target, spec)?;
+    Some(ScrollEffectState {
+        q: sample.q,
+        sampled: e.timing.sample_range(sample.q),
+    })
 }
 fn effect_id(rt: &mut JsRuntime, t: JsVal) -> Result<ObjId, JsVal> {
     if let JsVal::Object(id) = t
@@ -1614,7 +1657,9 @@ fn all(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> V {
         };
         if matches_scope
             && anim.status != Status::Idle
-            && (anim.status != Status::Finished || e.timing.sample(anim.anchor).is_some())
+            && (anim.status != Status::Finished
+                || e.timeline.is_some()
+                || e.timing.sample(anim.anchor).is_some())
         {
             result.push(JsVal::Object(id));
         }
@@ -1626,6 +1671,65 @@ impl JsRuntime {
     /// rewrite computed styles after the cascade pass.
     pub fn has_active_web_animations(&self) -> bool {
         !self.animations.active.is_empty() || !self.animations.mirrored.is_empty()
+    }
+
+    /// True when at least one active animation is driven by a CSS scroll/view
+    /// timeline rather than document time.
+    pub(crate) fn has_scroll_driven_animations(&self) -> bool {
+        self.animations.active.iter().any(|&id| {
+            animation(self, id)
+                .and_then(|a| effect(self, a.effect))
+                .is_some_and(|e| e.timeline.is_some())
+        })
+    }
+
+    /// Cheap order-independent fingerprint of scroll offsets and content sizes
+    /// used to detect when scroll-driven animation sampling must refresh.
+    pub(crate) fn scroll_animation_signature(&self) -> u64 {
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        let mut h = 0xcbf29ce484222325u64;
+        mix(&mut h, self.scroll_pos.0.to_bits() as u64);
+        mix(&mut h, self.scroll_pos.1.to_bits() as u64);
+        mix(&mut h, self.view.content_size.0.to_bits() as u64);
+        mix(&mut h, self.view.content_size.1.to_bits() as u64);
+        mix(&mut h, self.viewport_size.0.to_bits() as u64);
+        mix(&mut h, self.viewport_size.1.to_bits() as u64);
+        let mut ys: Vec<(usize, u32)> = self
+            .view
+            .offsets
+            .iter()
+            .map(|(&node, &value)| (node.0, value.to_bits()))
+            .collect();
+        ys.sort_unstable();
+        mix(&mut h, ys.len() as u64);
+        for (node, value) in ys {
+            mix(&mut h, node as u64);
+            mix(&mut h, u64::from(value));
+        }
+        let mut xs: Vec<(usize, u32)> = self
+            .view
+            .offsets_x
+            .iter()
+            .map(|(&node, &value)| (node.0, value.to_bits()))
+            .collect();
+        xs.sort_unstable();
+        mix(&mut h, xs.len() as u64);
+        for (node, value) in xs {
+            mix(&mut h, node as u64);
+            mix(&mut h, u64::from(value));
+        }
+        h
+    }
+
+    /// Marks CSS scroll-driven animations for resampling after a synchronous
+    /// scroll offset change (programmatic scroll or wheel gesture).
+    pub(crate) fn notify_scroll_changed(&mut self) {
+        if self.has_scroll_driven_animations() {
+            self.animations.mark_scroll_dirty();
+        }
     }
 
     pub fn any_node_has_active_animation(&self, nodes: &HashMap<NodeId, ComputedStyle>) -> bool {
@@ -1867,7 +1971,7 @@ impl JsRuntime {
             let Some(e) = effect(self, anim.effect) else {
                 continue;
             };
-            let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
+            let Some((progress, _)) = effect_progress(self, anim, e, time) else {
                 continue;
             };
             let Some(host_style) = e.target.and_then(|n| {
@@ -2231,7 +2335,7 @@ impl JsRuntime {
             let Some(&mirror_target) = live_to_mirror.get(&live_target) else {
                 continue;
             };
-            let Some((progress, _)) = e.timing.sample(anim.time(now)) else {
+            let Some((progress, _)) = effect_progress(self, anim, e, now) else {
                 continue;
             };
             out.push(MirroredAnimation {
@@ -2271,7 +2375,7 @@ impl JsRuntime {
             {
                 continue;
             }
-            let Some((progress, _)) = e.timing.sample(anim.time(now)) else {
+            let Some((progress, _)) = effect_progress(self, anim, e, now) else {
                 continue;
             };
             let q = (progress * 10_000.0).round() as i64 as u64;
@@ -2531,7 +2635,7 @@ impl JsRuntime {
             if e.target != Some(node) || e.pseudo != want_pseudo {
                 continue;
             }
-            let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
+            let Some((progress, _)) = effect_progress(self, anim, e, time) else {
                 continue;
             };
             matched = true;
@@ -2595,7 +2699,7 @@ impl JsRuntime {
             if e.target != Some(target) {
                 continue;
             }
-            let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
+            let Some((progress, _)) = effect_progress(self, anim, e, time) else {
                 continue;
             };
             let Some(host_style) = styles.get_mut(&target) else {
@@ -2646,7 +2750,7 @@ impl JsRuntime {
             let Some(e) = effect(self, anim.effect) else {
                 continue;
             };
-            let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
+            let Some((progress, _)) = effect_progress(self, anim, e, time) else {
                 continue;
             };
             let Some(host_style) = e.target.and_then(|n| styles.get_mut(&n)) else {
@@ -2720,8 +2824,18 @@ fn apply_mirrored_list(
     }
 }
 pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
-    if !rt.animations.busy() {
+    let scroll_driven = rt.has_scroll_driven_animations();
+    if !rt.animations.busy() && !scroll_driven {
         return false;
+    }
+    let mut scroll_changed = false;
+    if scroll_driven {
+        let sig = rt.scroll_animation_signature();
+        if rt.animations.scroll_signature != Some(sig) {
+            rt.animations.scroll_signature = Some(sig);
+            rt.animations.dirty = true;
+            scroll_changed = true;
+        }
     }
     rt.animations.running = false;
     let mut child_changed = false;
@@ -2744,6 +2858,11 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
         }
         let t = a.time(now);
         let e = effect(rt, a.effect).unwrap();
+        if e.timeline.is_some() {
+            // Scroll-driven animations never complete on document time; their
+            // active/fill phase is derived from the current scroll position.
+            continue;
+        }
         let is_child = e
             .target
             .is_some_and(|n| rt.realms.is_connected_node(&rt.doc, n));
@@ -2786,6 +2905,9 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
     }
     if any_completed || child_changed {
         rt.drain_microtasks();
+    }
+    if scroll_changed {
+        any_visible_updated = true;
     }
     let css_dispatched = css::tick(rt, now);
     let count = rt.animations.notices.len();
