@@ -7252,6 +7252,14 @@ impl JsRuntime {
                         let (node,pseudo)=(*node,*pseudo);
                         if let Some(v)=crate::declarations::get(self,node,Some(pseudo),key){return Ok(v);}
                     }
+                    ObjectKind::StyleValue(v) => {
+                        if let Some(i) = array::index(key) {
+                            let cloned = (**v).clone();
+                            if let Some(val) = crate::typed_om::indexed_get(self, &cloned, i) {
+                                return Ok(val);
+                            }
+                        }
+                    }
                     ObjectKind::TreeWalker(idx) => {
                         let tw_idx = *idx;
                         if let Some(res) =
@@ -7428,6 +7436,19 @@ impl JsRuntime {
             && crate::url_api::set(self, obj_id, key, &val)? { return Ok(()); }
         if let ObjectKind::Geometry(g) = &mut self.heap[obj_id.0].kind
             && g.set(key, &val) { return Ok(()); }
+        if let Some(i) = array::index(key) {
+            let cloned = match &self.heap[obj_id.0].kind {
+                ObjectKind::StyleValue(v) => Some((**v).clone()),
+                _ => None,
+            };
+            if let Some(v) = cloned
+                && let Some(updated) = crate::typed_om::set_index(self, &v, i, &val)?
+                && let ObjectKind::StyleValue(slot) = &mut self.heap[obj_id.0].kind
+            {
+                **slot = updated;
+                return Ok(());
+            }
+        }
         if matches!(self.heap[obj_id.0].kind,ObjectKind::ModuleNamespace{..}) {
             return if strict{Err(self.throw_str("TypeError: Module namespaces are read-only"))}else{Ok(())};
         }
@@ -11277,6 +11298,9 @@ impl JsRuntime {
                     ObjectKind::DomClassList(_) => "DOMTokenList",
                     ObjectKind::Dataset(_) => "DOMStringMap",
                     ObjectKind::DomStyle(_) | ObjectKind::ResolvedStyle(..) => "CSSStyleDeclaration",
+                    ObjectKind::StyleMap { computed: true, .. } => "StylePropertyMapReadOnly",
+                    ObjectKind::StyleMap { computed: false, .. } => "StylePropertyMap",
+                    ObjectKind::StyleValue(_) => "CSSStyleValue",
                     ObjectKind::ValidityState(_) => "ValidityState",
                     ObjectKind::Boxed(JsVal::Str(_)) => "String",
                     ObjectKind::Boxed(JsVal::Bool(_)) => "Boolean",

@@ -2172,6 +2172,8 @@ struct RuleIndex {
     document: TreeRules,
     shadows: HashMap<NodeId, TreeRules>,
     relational: Vec<filter::Relation>,
+    /// Valid `@property` registrations from the parsed stylesheets.
+    registered: HashMap<String, ferrum_html::RegisteredProperty>,
 }
 #[derive(Default)]
 struct TreeRules {
@@ -2195,6 +2197,18 @@ impl RuleIndex {
         let mut order = 0u32;
         let mut media = HashMap::new();
         let layer_ranks = layers::ranks(sheets, viewport);
+        for sheet in sheets {
+            for rule in &sheet.property_rules {
+                idx.registered
+                    .entry(rule.name.clone())
+                    .or_insert_with(|| ferrum_html::RegisteredProperty {
+                        name: rule.name.clone(),
+                        syntax: rule.syntax.clone(),
+                        inherits: rule.inherits,
+                        initial_value: rule.initial_value.clone(),
+                    });
+            }
+        }
         for (s, sheet) in sheets.iter().enumerate() {
             for selector in sheet.scope_selectors() {
                 filter::Relation::collect(selector, &mut idx.relational);
@@ -2999,6 +3013,50 @@ fn append_rule_candidates<'s, 'm>(
     }
 }
 
+/// Merges `@property` rules from the active stylesheets with the document's
+/// `CSS.registerProperty` registry; the script registry wins on conflicts.
+fn merged_registered<'a>(
+    doc: &'a Document,
+    index: &'a RuleIndex,
+) -> Vec<&'a ferrum_html::RegisteredProperty> {
+    if index.registered.is_empty() && doc.css_property_registry.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<&ferrum_html::RegisteredProperty> = Vec::new();
+    for reg in index.registered.values() {
+        if !doc.css_property_registry.contains_key(&reg.name) {
+            out.push(reg);
+        }
+    }
+    out.extend(doc.css_property_registry.values());
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn prepare_registered_vars(
+    props: &mut crate::variables::CustomProperties,
+    registered: &[&ferrum_html::RegisteredProperty],
+    ctx: UnitContext,
+) {
+    if !registered.is_empty() {
+        props.apply_registered_inheritance(registered, ctx);
+    }
+}
+
+fn cascade_vars<'d>(
+    props: &mut crate::variables::CustomProperties,
+    declarations: impl Iterator<Item = (&'d str, &'d str)>,
+    registered: &[&ferrum_html::RegisteredProperty],
+    parent: &crate::variables::CustomProperties,
+    ctx: UnitContext,
+) {
+    if registered.is_empty() {
+        props.cascade(declarations);
+    } else {
+        props.cascade_registered(declarations, registered, parent, ctx);
+    }
+}
+
 /// Computes the cascaded style for a single element from the rule index.
 fn compute_node<'a, 'b>(
     doc: &Document,
@@ -3166,12 +3224,6 @@ fn compute_node<'a, 'b>(
 
     // Resolve this element's custom properties before processing other
     // declarations. Descendants inherit the computed values.
-    style.custom_props.cascade(matched.iter()
-        .filter(|m| m.pseudo_el.is_none() && m.decl.property.starts_with("--"))
-        .map(|m| (m.decl.property.as_str(),m.decl.value.as_str())));
-
-    // Pass B: Resolve `color-scheme` and `font-size` (including `font` shorthand) early so
-    // `em`/`rem` units and `light-dark(...)` colors use this element's resolved context.
     let parent_unit_ctx = UnitContext {
         font_size: parent_style.font_size,
         root_font_size: *root_font_size,
@@ -3179,6 +3231,21 @@ fn compute_node<'a, 'b>(
         viewport_h: viewport.height,
         container: Some(containers.units()),
     };
+    let registered = merged_registered(doc, rule_index);
+    prepare_registered_vars(&mut style.custom_props, &registered, parent_unit_ctx);
+    cascade_vars(
+        &mut style.custom_props,
+        matched
+            .iter()
+            .filter(|m| m.pseudo_el.is_none() && m.decl.property.starts_with("--"))
+            .map(|m| (m.decl.property.as_str(), m.decl.value.as_str())),
+        &registered,
+        &parent_style.custom_props,
+        parent_unit_ctx,
+    );
+
+    // Pass B: Resolve `color-scheme` and `font-size` (including `font` shorthand) early so
+    // `em`/`rem` units and `light-dark(...)` colors use this element's resolved context.
     let has_revert = matched.iter().any(|m| {
         m.pseudo_el.is_none()
             && (m.decl.value.eq_ignore_ascii_case("revert")
@@ -3739,11 +3806,16 @@ fn compute_node<'a, 'b>(
                 continue;
             }
             let mut pseudo = ComputedStyle::inherit_from(&style);
-            pseudo.custom_props.cascade(
+            prepare_registered_vars(&mut pseudo.custom_props, &registered, unit_ctx);
+            cascade_vars(
+                &mut pseudo.custom_props,
                 decls
                     .iter()
                     .filter(|d| d.property.starts_with("--"))
                     .map(|d| (d.property.as_str(), d.value.as_str())),
+                &registered,
+                &style.custom_props,
+                unit_ctx,
             );
             let pseudo_ctx = resolve_pseudo_unit_ctx(
                 &mut pseudo,
@@ -3827,9 +3899,17 @@ fn compute_node<'a, 'b>(
         // A hint inherits from its control. Keep its declarations off the
         // input itself, including custom properties and !important values.
         let mut hint = ComputedStyle::inherit_from(&style);
-        hint.custom_props.cascade(placeholder_decls.iter()
-            .filter(|d| d.property.starts_with("--"))
-            .map(|d| (d.property.as_str(), d.value.as_str())));
+        prepare_registered_vars(&mut hint.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut hint.custom_props,
+            placeholder_decls
+                .iter()
+                .filter(|d| d.property.starts_with("--"))
+                .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
+        );
         let hint_ctx = resolve_pseudo_unit_ctx(
             &mut hint,
             &style,
@@ -3859,11 +3939,16 @@ fn compute_node<'a, 'b>(
             || before_decls.iter().any(|d| d.property == "content"))
     {
         let mut bst = ComputedStyle::inherit_from(&style);
-        bst.custom_props.cascade(
+        prepare_registered_vars(&mut bst.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut bst.custom_props,
             before_decls
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
         );
         let b_ctx = resolve_pseudo_unit_ctx(
             &mut bst,
@@ -3926,11 +4011,16 @@ fn compute_node<'a, 'b>(
             || after_decls.iter().any(|d| d.property == "content"))
     {
         let mut ast = ComputedStyle::inherit_from(&style);
-        ast.custom_props.cascade(
+        prepare_registered_vars(&mut ast.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut ast.custom_props,
             after_decls
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
         );
         let a_ctx = resolve_pseudo_unit_ctx(
             &mut ast,
@@ -4022,11 +4112,16 @@ fn compute_node<'a, 'b>(
     if !first_letter_decls.is_empty() {
         let mut fl = ComputedStyle::inherit_from(&style);
         fl.display = Display::Inline;
-        fl.custom_props.cascade(
+        prepare_registered_vars(&mut fl.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut fl.custom_props,
             first_letter_decls
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
         );
         let fl_ctx = resolve_pseudo_unit_ctx(
             &mut fl,
@@ -4056,11 +4151,16 @@ fn compute_node<'a, 'b>(
     if !first_line_decls.is_empty() {
         let mut fl = ComputedStyle::inherit_from(&style);
         fl.display = Display::Inline;
-        fl.custom_props.cascade(
+        prepare_registered_vars(&mut fl.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut fl.custom_props,
             first_line_decls
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
         );
         let fl_ctx = resolve_pseudo_unit_ctx(
             &mut fl,

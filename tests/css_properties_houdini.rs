@@ -1,0 +1,283 @@
+//! Integration tests for `@property` / `CSS.registerProperty`: validation,
+//! initial values, inheritance, computed-value substitution, CSSOM rules and
+//! interaction with CSS custom properties and Web Animations.
+//!
+//! Houdini paint worklets (`CSS.paintWorklet.addModule`) are not implemented;
+//! see `docs/BROWSER_FEATURES.md` CSS-32 for the honest partial status.
+
+use ferrum_html::parse_html;
+use ferrum_js::JsRuntime;
+use ferrum_net::{HttpClient, Url};
+
+fn make_rt(html: &str) -> JsRuntime {
+    JsRuntime::new(
+        parse_html(html),
+        Url::parse("https://test.example/").unwrap(),
+        HttpClient::new(),
+    )
+}
+
+fn eval_str(rt: &mut JsRuntime, script: &str) -> String {
+    let v = rt
+        .eval_script(script)
+        .unwrap_or_else(|e| panic!("JS error: {e}"));
+    rt.val_to_string(&v)
+}
+
+#[test]
+fn register_property_validates_descriptors_and_overrides_at_property() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --at-len { syntax: "<length>"; inherits: false; initial-value: 12px; }
+          @property --at-num { syntax: "<number>"; inherits: true; initial-value: 5; }
+        </style></head><body><div id="box"></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const errs = [];
+        for (const run of [
+            () => CSS.registerProperty({}),
+            () => CSS.registerProperty({name: '--r1', syntax: '<length>', inherits: false}),
+            () => CSS.registerProperty({name: 'r2', syntax: '<length>', inherits: false, initialValue: '1px'}),
+            () => CSS.registerProperty({name: '--r3', syntax: '<length>', inherits: false, initialValue: 'bogus'}),
+            () => CSS.registerProperty({name: '--r4', syntax: '<bogus>', inherits: false, initialValue: '1px'}),
+        ]) {
+            try { run(); errs.push('ok'); } catch (e) { errs.push(e.name); }
+        }
+        CSS.registerProperty({name: '--star', syntax: '*', inherits: false});
+        try {
+            CSS.registerProperty({name: '--star', syntax: '*', inherits: true});
+        } catch (e) { errs.push(e.name); }
+        CSS.registerProperty({name: '--numreg', syntax: '<number>', inherits: false, initialValue: '2'});
+        // Chrome allows CSS.registerProperty to override an @property registration.
+        CSS.registerProperty({name: '--at-len', syntax: '<color>', inherits: false, initialValue: 'blue'});
+        const box = document.getElementById('box');
+        const cs = getComputedStyle(box);
+        const out = [];
+        out.push(errs.join(','));
+        out.push(cs.getPropertyValue('--at-len'), cs.getPropertyValue('--at-num'),
+            cs.getPropertyValue('--numreg'), cs.getPropertyValue('--star'));
+        out.push(box.computedStyleMap().get('--star') === undefined,
+            String(box.computedStyleMap().get('--at-len')),
+            box.computedStyleMap().get('--at-len').constructor.name);
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        concat!(
+            "TypeError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,InvalidModificationError",
+            "|rgb(0, 0, 255)|5|2|",
+            "|true|rgb(0, 0, 255)|CSSStyleValue"
+        )
+    );
+}
+
+#[test]
+fn at_property_initial_inheritance_and_computed_value_validation() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --reg-len { syntax: "<length>"; inherits: false; initial-value: 12px; }
+          @property --reg-num { syntax: "<number>"; inherits: true; initial-value: 5; }
+          @property --reg-color { syntax: "<color>"; inherits: false; initial-value: red; }
+          @property --reg-pct { syntax: "<percentage>"; inherits: false; initial-value: 10%; }
+          @property --reg-lp { syntax: "<length-percentage>"; inherits: true; initial-value: 10%; }
+          #parent {
+            --reg-len: 3em;
+            --reg-num: 7;
+            --reg-color: blue;
+            --reg-pct: 25%;
+            --reg-lp: 5px;
+          }
+          #bad {
+            --reg-len: bogus;
+            --reg-num: bogus;
+            --reg-color: bogus;
+            --reg-pct: 2;
+            --reg-lp: bogus;
+          }
+          #usevar { width: var(--reg-len); }
+        </style></head><body>
+          <div id="parent"><span id="child"></span></div>
+          <div id="bad"></div>
+          <div id="usevar"></div>
+        </body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const cs = id => getComputedStyle(document.getElementById(id));
+        const v = (id, prop) => cs(id).getPropertyValue(prop);
+        const out = [];
+        out.push(v('parent', '--reg-len'), v('child', '--reg-len'),
+            v('parent', '--reg-num'), v('child', '--reg-num'),
+            v('parent', '--reg-color'), v('child', '--reg-color'),
+            v('parent', '--reg-pct'), v('child', '--reg-pct'),
+            v('parent', '--reg-lp'), v('child', '--reg-lp'));
+        out.push(v('bad', '--reg-len'), v('bad', '--reg-num'), v('bad', '--reg-color'),
+            v('bad', '--reg-pct'), v('bad', '--reg-lp'));
+        out.push(cs('usevar').width);
+        const pm = document.getElementById('parent').computedStyleMap();
+        const lv = pm.get('--reg-len');
+        const nv = pm.get('--reg-num');
+        out.push(lv.constructor.name, lv.value, lv.unit, String(lv));
+        out.push(nv.constructor.name, nv.value, nv.unit, String(nv));
+        const cv = pm.get('--reg-lp');
+        out.push(cv.constructor.name, cv.value, cv.unit, String(cv));
+        out.push(String(pm.get('--reg-color')), pm.get('--reg-color').constructor.name);
+        const childMap = document.getElementById('child').computedStyleMap();
+        out.push(String(childMap.get('--reg-len')), String(childMap.get('--reg-lp')));
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        concat!(
+            "48px|12px|7|7|rgb(0, 0, 255)|rgb(255, 0, 0)|25%|10%|5px|5px",
+            "|12px|5|rgb(255, 0, 0)|10%|10%",
+            "|12px",
+            "|CSSUnitValue|48|px|48px",
+            "|CSSUnitValue|7|number|7",
+            "|CSSUnitValue|5|px|5px",
+            "|rgb(0, 0, 255)|CSSStyleValue",
+            "|12px|5px"
+        )
+    );
+}
+
+#[test]
+fn register_property_at_runtime_invalidates_cascade_and_inheritance() {
+    let mut rt = make_rt(
+        r#"<!doctype html><body>
+          <div id="late" style="--late: bad"></div>
+          <div id="varuse" style="width: var(--late)"></div>
+          <div id="parent3" style="--ri-false: 10px; --ri-true: 11px">
+            <span id="child3"></span>
+          </div>
+        </body>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const late = document.getElementById('late');
+        const out = [];
+        out.push(getComputedStyle(late).getPropertyValue('--late'));
+        CSS.registerProperty({name: '--late', syntax: '<length>', inherits: false, initialValue: '7px'});
+        out.push(getComputedStyle(late).getPropertyValue('--late'));
+        late.style.setProperty('--late', '9px');
+        out.push(getComputedStyle(late).getPropertyValue('--late'));
+        const lv = late.computedStyleMap().get('--late');
+        out.push(lv.constructor.name, lv.value, lv.unit, String(lv));
+        late.style.setProperty('--late', 'bogus');
+        out.push(getComputedStyle(late).getPropertyValue('--late'));
+        out.push(getComputedStyle(document.getElementById('varuse')).width);
+        CSS.registerProperty({name: '--ri-false', syntax: '<length>', inherits: false, initialValue: '4px'});
+        CSS.registerProperty({name: '--ri-true', syntax: '<length>', inherits: true, initialValue: '5px'});
+        const p = document.getElementById('parent3');
+        const c = document.getElementById('child3');
+        out.push(getComputedStyle(p).getPropertyValue('--ri-false'),
+            getComputedStyle(c).getPropertyValue('--ri-false'),
+            getComputedStyle(p).getPropertyValue('--ri-true'),
+            getComputedStyle(c).getPropertyValue('--ri-true'));
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "bad|7px|9px|CSSUnitValue|9|px|9px|7px|7px|10px|4px|11px|11px"
+    );
+}
+
+#[test]
+fn at_property_rules_appear_in_cssom_and_apply_dynamically() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          #x { color: red; }
+          @property --ok { syntax: "<length>"; inherits: false; initial-value: 4px; }
+          @property --bad { syntax: "<length>"; inherits: false; }
+        </style></head><body><div id="x"></div><div id="dyn"></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const sheet = document.styleSheets[0];
+        const rules = [];
+        for (let i = 0; i < sheet.cssRules.length; i++) rules.push(sheet.cssRules[i]);
+        const out = [];
+        out.push(rules.length, rules[0].constructor.name, rules[1].constructor.name,
+            rules[1] instanceof CSSPropertyRule);
+        out.push(rules[1].name, rules[1].syntax, rules[1].inherits, rules[1].initialValue, rules[1].type);
+        out.push(rules[1].cssText);
+        const s = new CSSStyleSheet();
+        s.replaceSync('@property --a { syntax: "<number>"; inherits: true; initial-value: 3; } @property --b { syntax: "<length>"; inherits: false; }');
+        const cr = [];
+        for (let i = 0; i < s.cssRules.length; i++) cr.push(s.cssRules[i]);
+        out.push(cr.length, cr[0].constructor.name, cr[0].name, cr[0].syntax,
+            cr[0].inherits, cr[0].initialValue, cr[0].cssText);
+        const idx = s.insertRule('@property --c { syntax: "<percentage>"; inherits: false; initial-value: 5%; }', 0);
+        out.push(idx, s.cssRules.length, s.cssRules[0].constructor.name, s.cssRules[0].name);
+        let bad = '';
+        s.deleteRule(0);
+        try { s.insertRule('@property --d { syntax: "<length>"; inherits: false; }', 0); }
+        catch (e) { bad = e.name; }
+        out.push(bad, s.cssRules.length);
+        const style = document.createElement('style');
+        style.textContent = '@property --dyn { syntax: "<number>"; inherits: true; initial-value: 9; } #dyn { --dyn: 11; }';
+        document.head.appendChild(style);
+        out.push(style.sheet.cssRules[0].constructor.name,
+            getComputedStyle(document.getElementById('dyn')).getPropertyValue('--dyn'));
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        concat!(
+            "2|CSSStyleRule|CSSPropertyRule|true",
+            "|--ok|<length>|false|4px|0",
+            "|@property --ok { syntax: \"<length>\"; inherits: false; initial-value: 4px; }",
+            "|1|CSSPropertyRule|--a|<number>|true|3|@property --a { syntax: \"<number>\"; inherits: true; initial-value: 3; }",
+            "|0|2|CSSPropertyRule|--c",
+            "|SyntaxError|1",
+            "|CSSPropertyRule|11"
+        )
+    );
+}
+
+#[test]
+fn registered_custom_properties_animate_and_keep_existing_custom_properties() {
+    let mut rt = make_rt(
+        r#"<!doctype html><body>
+          <div id="anim"></div>
+          <div id="plain" style="--plain: 3px"></div>
+        </body>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        CSS.registerProperty({name: '--anim', syntax: '<length>', inherits: false, initialValue: '2px'});
+        const el = document.getElementById('anim');
+        const out = [];
+        out.push(getComputedStyle(el).getPropertyValue('--anim'));
+        const anim = el.animate([{'--anim': '0px'}, {'--anim': '10px'}], {duration: 1000, fill: 'both'});
+        anim.pause();
+        anim.currentTime = 500;
+        out.push(getComputedStyle(el).getPropertyValue('--anim'));
+        anim.currentTime = 1000;
+        out.push(getComputedStyle(el).getPropertyValue('--anim'));
+        anim.cancel();
+        out.push(getComputedStyle(el).getPropertyValue('--anim'));
+        const plain = document.getElementById('plain');
+        out.push(getComputedStyle(plain).getPropertyValue('--plain'));
+        plain.style.setProperty('--plain', '4px');
+        out.push(getComputedStyle(plain).getPropertyValue('--plain'),
+            String(plain.computedStyleMap().get('--plain')),
+            plain.computedStyleMap().get('--plain').constructor.name);
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "2px|5px|10px|2px|3px|4px|4px|CSSUnparsedValue"
+    );
+}

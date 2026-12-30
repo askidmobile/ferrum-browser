@@ -14,7 +14,7 @@ pub mod xml;
 
 pub use dom::{
     is_void_element, CanvasSurface, CompatMode, DocNodeMeta, DocWrapperKind, DoctypeData, Document,
-    ElementData, Namespace, Node, NodeId, NodeKind,
+    ElementData, Namespace, Node, NodeId, NodeKind, RegisteredProperty,
 };
 pub use parser::{
     parse_fragment, parse_fragment_with_context, parse_fragment_with_scripting, parse_html,

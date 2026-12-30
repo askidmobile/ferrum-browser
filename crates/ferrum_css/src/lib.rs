@@ -9,6 +9,7 @@ pub use font_features::{FontFeatures, FontVariations};
 pub mod matrix;
 pub mod motion;
 pub mod parser;
+pub mod registered;
 pub mod selector;
 pub mod shorthand;
 pub mod style;
@@ -19,8 +20,8 @@ pub mod values;
 pub mod variables;
 
 pub use parser::{
-    Declaration, FontFace, ImportRule, MediaViewport, Stylesheet, parse_declarations,
-    parse_stylesheet,
+    Declaration, FontFace, ImportRule, MediaViewport, PropertyRule, Stylesheet,
+    parse_declarations, parse_property_rule_text, parse_stylesheet,
 };
 pub use selector::{
     element_matches_selector, query_selector, query_selector_all, InteractionState, Specificity,
