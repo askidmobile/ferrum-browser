@@ -1455,6 +1455,16 @@ impl Tab {
         if self.handle_select_popup_key_down(key) {
             return true;
         }
+        if key == Key::Escape
+            && !mods.ctrl
+            && !mods.alt
+            && let Some(js) = &mut self.js
+            && ferrum_js::forms::request_close_topmost_dialog(js)
+        {
+            self.needs_repaint = true;
+            self.sync_input();
+            return true;
+        }
         if !mods.ctrl && !mods.alt && self.js.as_mut().is_some_and(|js|js.media_key(code)) {
             self.suppress_char=matches!(key,Key::Char(_)|Key::Space);
             self.needs_repaint=true;
@@ -1538,7 +1548,11 @@ impl Tab {
                 if mods.ctrl && !mods.alt {
                     match key {
                         Key::Char('a') => {
+                            let before = el.selection;
                             el.selection = Some((0, el.input_value.len()));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                             self.needs_repaint = true;
                             return true;
                         }
@@ -1634,7 +1648,11 @@ impl Tab {
                                 }
                                 _ => line_position(&el.input_value, caret, key, mods.ctrl),
                             };
+                            let before = el.selection;
                             el.selection = Some((if mods.shift { anchor } else { to }, to));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                             self.needs_repaint = true;
                             return true;
                         }
@@ -2122,6 +2140,20 @@ impl Tab {
         if self.handle_select_popup_key_down(key) {
             return true;
         }
+        if key == Key::Escape
+            && !mods.ctrl
+            && !mods.alt
+            && let Some(js) = &mut self.js
+            && let Some(prev) = js.enter_active_realm(realm)
+        {
+            let handled = ferrum_js::forms::request_close_topmost_dialog(js);
+            js.leave_realm(prev);
+            if handled {
+                self.needs_repaint = true;
+                self.sync_input();
+                return true;
+            }
+        }
         if !mods.ctrl
             && !mods.alt
             && let Some(js) = &mut self.js
@@ -2220,7 +2252,11 @@ impl Tab {
                 match key {
                     Key::Char('a') => {
                         if let Some(el) = js.doc.as_element_mut(id) {
+                            let before = el.selection;
                             el.selection = Some((0, el.input_value.len()));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                         }
                         js.doc.mark_tree_mutated(id);
                         js.leave_realm(prev);
@@ -2297,7 +2333,11 @@ impl Tab {
                             _ => line_position(&value, caret, key, mods.ctrl),
                         };
                         if let Some(el) = js.doc.as_element_mut(id) {
+                            let before = el.selection;
                             el.selection = Some((if mods.shift { anchor } else { to }, to));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                         }
                         js.doc.mark_tree_mutated(id);
                         js.leave_realm(prev);

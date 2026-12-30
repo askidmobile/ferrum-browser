@@ -260,19 +260,39 @@ pub(super) fn install(rt: &mut JsRuntime) {
         "activeElement"
     );
 }
-/// Coalesce assignment changes made during a script before notifying
-/// listeners. Do not send a slotchange for an initial empty slot.
-pub(crate) fn notify(rt: &mut JsRuntime) -> bool {
+/// Slot distribution sampled before MutationObserver callbacks run. A slot
+/// first changed by a callback belongs to the next notification instead of
+/// overtaking promises queued by that callback (DOM notify mutation observers).
+pub(crate) struct SlotSnapshot {
+    generation: u64,
+    assignments: Vec<(NodeId, Vec<NodeId>)>,
+}
+
+pub(crate) fn snapshot_assignments(rt: &JsRuntime) -> SlotSnapshot {
+    SlotSnapshot {
+        generation: rt.doc.dirty_generation,
+        assignments: rt
+            .doc
+            .slots()
+            .iter()
+            .map(|&slot| (slot, rt.doc.assigned_nodes(slot)))
+            .collect(),
+    }
+}
+
+pub(crate) fn notify_snapshot(rt: &mut JsRuntime, snapshot: SlotSnapshot) -> bool {
     if !rt.doc.has_shadow_trees()
-        || rt.doc.dirty_generation == rt.custom.slot_generation
         || rt.custom.notifying
+        || snapshot.generation == rt.custom.slot_generation
     {
         return false;
     }
-    rt.custom.slot_generation = rt.doc.dirty_generation;
+    rt.custom.slot_generation = snapshot.generation;
     let mut changed = Vec::new();
-    for &slot in rt.doc.slots() {
-        let list = rt.doc.assigned_nodes(slot);
+    for (slot, list) in snapshot.assignments {
+        if !rt.doc.is_slot(slot) {
+            continue;
+        }
         let old = rt.custom.assignments.entry(slot).or_default();
         if list != *old {
             *old = list;
@@ -287,4 +307,17 @@ pub(crate) fn notify(rt: &mut JsRuntime) -> bool {
     }
     rt.custom.notifying = false;
     !changed.is_empty()
+}
+
+/// Coalesce assignment changes made during a script before notifying
+/// listeners. Do not send a slotchange for an initial empty slot.
+pub(crate) fn notify(rt: &mut JsRuntime) -> bool {
+    if !rt.doc.has_shadow_trees()
+        || rt.doc.dirty_generation == rt.custom.slot_generation
+        || rt.custom.notifying
+    {
+        return false;
+    }
+    let snapshot = snapshot_assignments(rt);
+    notify_snapshot(rt, snapshot)
 }

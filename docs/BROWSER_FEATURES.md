@@ -58,7 +58,7 @@
 | DOM-06 | Custom Elements (реакции, upgrade, customized built-ins, disabledFeatures) | 🟡 частично | `components.rs`; scoped registries (`new CustomElementRegistry()`) отсутствуют |
 | DOM-07 | Shadow DOM (`attachShadow`, open/closed, delegatesFocus, slotAssignment, serializable, clonable, adoptedStyleSheets) | ✅ есть | `components/shadow.rs`, `tests/web_components.rs`; `::theme` нет |
 | DOM-08 | Declarative Shadow DOM (`template[shadowrootmode]`) | ✅ есть | `dom.rs`, `component.rs`, `tests/web_components.rs` |
-| DOM-09 | `template` / `slot` / `slotchange` | ✅ есть | `component.rs`, `components/shadow.rs`, `tests/web_components.rs` |
+| DOM-09 | `template` / `slot` / `slotchange` | ✅ есть | `component.rs`, `components/shadow.rs`, `tests/web_components.rs`; `slotchange` после колбэков `MutationObserver` и раньше их промисов (`tests/event_composition.rs`) |
 | DOM-10 | `iframe`: same-origin, `srcdoc`, `sandbox`, cross-origin | ✅ есть | `realms.rs`, `tests/frames.rs`, `tests/iframe_realms.rs` |
 | DOM-11 | `window.open` / popup / browsing contexts | ✅ есть | `popup.rs`, `web_apis.rs`, `src/app.rs`, `tests/page_input.rs` |
 | DOM-12 | History API (`pushState`, `replaceState`, `popstate`, `scrollRestoration`) | ✅ есть | `history.rs`, `tests/page_input.rs`, `tests/bfcache.rs` |
@@ -68,7 +68,7 @@
 | DOM-16 | Sanitizer API (`Sanitizer`, `sanitizeFor`, `setHTMLUnsafe({sanitizer})`) | ❌ нет | `setHTMLUnsafe` с санитайзером отклоняется `NotSupportedError` |
 | DOM-17 | Trusted Types | ✅ есть | `trusted.rs`, `tests/trusted_types.rs` |
 | DOM-18 | Popover API (`popover`, `showPopover`, `hidePopover`, `togglePopover`, `:popover-open`, light-dismiss) | ❌ нет | только UA-заглушка `[popover]:not(:popover-open)` |
-| DOM-19 | `<dialog>` / `showModal` / `show` / `close` | 🟡 частично | `interfaces.rs`, `dom.rs`; нет `::backdrop`, `cancel`/Esc, `form method=dialog`, focus-trap/inert фона |
+| DOM-19 | `<dialog>` / `showModal` / `show` / `close` | 🟡 частично | `interfaces.rs`, `dom.rs`, `forms.rs`; есть `beforetoggle`/`toggle`/`close`/`cancel`, `requestClose()` и Esc (замеры Chrome 159, `tests/event_composition.rs`); нет `::backdrop`, `form method=dialog`, focus-trap/inert фона |
 | DOM-20 | `inert` | 🟡 частично | учитывается в фокусе/интерактивности (`focus.rs`); IDL-свойство `element.inert` не найдено |
 | DOM-21 | Fullscreen API | ✅ есть | `fullscreen.rs`, `src/app/fullscreen.rs`, `tests/page_input.rs` |
 | DOM-22 | CSS Highlights API (`Highlight`, `::highlight`) | ❌ нет | не найдено |
@@ -110,7 +110,7 @@
 
 | ID | Возможность | Статус | Где / комментарий |
 |---|---|---|---|
-| EV-01 | EventTarget/Event/CustomEvent, `addEventListener` options (`capture/once/passive/signal`) | ✅ есть | `events.rs`, `tests/dom_events.rs` |
+| EV-01 | EventTarget/Event/CustomEvent, `addEventListener` options (`capture/once/passive/signal`) | ✅ есть | `events.rs`, `tests/dom_events.rs`; `composed`/`bubbles` доверенных событий по замерам Chrome 159, `ToggleEvent` (`details`/`dialog`), событие `select` (`tests/event_composition.rs`) |
 | EV-02 | Mouse, pointer, keyboard, wheel, scroll, input, change, submit, focus/blur/focusin/focusout | ✅ есть | `events.rs`, `src/tab/input.rs`, `tests/page_input.rs` |
 | EV-03 | Pointer capture (`setPointerCapture` и др.) | ✅ есть | `web_apis.rs`, `tests/interactive_controls.rs` |
 | EV-04 | Touch Events (`TouchEvent`, `TouchList`, `Touch`) | ❌ нет | `maxTouchPoints = 0`; только Pointer Events |
@@ -379,7 +379,7 @@
 - [ ] **P1-02 Form-associated custom elements / ElementInternals** (DOM-24, FORM-17).
 - [ ] **P1-03 Датовые input-типы, `valueAsDate`, `stepUp/stepDown` для number, `indeterminate`, `defaultValue`** (FORM-04, FORM-05, FORM-07).
 - [ ] **P1-04 Popover API** (DOM-18).
-- [ ] **P1-05 Полнота `<dialog>`** (DOM-19) — `::backdrop`, `cancel`/Esc, `form method=dialog`, focus-trap/inert.
+- [ ] **P1-05 Полнота `<dialog>`** (DOM-19) — `::backdrop`, `form method=dialog`, focus-trap/inert (события `cancel`/Esc и `beforetoggle`/`toggle`/`close` уже есть).
 - [ ] **P1-06 Sanitizer API и parseHTMLUnsafe** (DOM-16).
 - [ ] **P1-07 Drag & Drop API** (EV-05).
 - [ ] **P1-08 Touch Events и touch-жесты** (EV-04, APP-19).
