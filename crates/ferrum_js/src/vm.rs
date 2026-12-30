@@ -350,6 +350,10 @@ pub struct JsRuntime {
     reporting_error: bool,
     pub(crate) open_doc_buffers: HashMap<NodeId, crate::document_write::WriteStream>,
     pub(crate) next_write_stream_generation: u64,
+    /// Last write-stream generation handed out per document by
+    /// `document.open()`: close-event dispatch compares it to detect a
+    /// replacement stream even after that stream has already closed.
+    pub(crate) doc_open_generations: HashMap<NodeId, u64>,
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
@@ -896,6 +900,7 @@ impl JsRuntime {
             reporting_error: false,
             open_doc_buffers: HashMap::new(),
             next_write_stream_generation: 1,
+            doc_open_generations: HashMap::new(),
             node_iterators: Vec::new(),
             tree_walkers: Vec::new(),
             ranges: Vec::new(),
@@ -3747,6 +3752,7 @@ impl JsRuntime {
         self.write_cursors
             .retain(|node, cursor| !set.contains(node) && !set.contains(cursor));
         self.open_doc_buffers.retain(|node, _| !set.contains(node));
+        self.doc_open_generations.retain(|node, _| !set.contains(node));
         self.pending_scripts.retain(|script| !set.contains(&script.node));
         self.written_scripts.retain(|script| match script {
             PendingWrittenScript::External { node, .. }

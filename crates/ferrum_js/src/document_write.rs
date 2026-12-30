@@ -408,6 +408,15 @@ fn normalize_temp_document(doc: &mut Document, final_close: bool) {
     else {
         return;
     };
+    if !final_close && !doc.parsed_html_opened {
+        // Only the initial-state tokens arrived so far (doctype, comments,
+        // instructions, whitespace): the parser synthesized `html` at EOF but
+        // Chrome leaves it unexposed until real content opens it, so a later
+        // comment before `html` or the first element must still match the
+        // prefix (Chrome 159).
+        doc.detach(html);
+        return;
+    }
     let Some(body) = doc.children(html).into_iter().find(|&id| {
         doc.as_element(id)
             .is_some_and(|el| el.namespace == Namespace::Html && el.tag_name == "body")
@@ -1254,6 +1263,7 @@ pub(crate) fn open_document(rt: &mut JsRuntime, doc_nid: NodeId) -> bool {
         crate::realms::detach_subtree(rt, child);
     }
     let generation = next_generation(rt);
+    rt.doc_open_generations.insert(doc_nid, generation);
     if doc_nid == rt.doc.root() {
         rt.doc
             .set_compat_override(doc_nid, Some(CompatMode::Standards));
@@ -1584,7 +1594,11 @@ fn dispatch_root_close_events(rt: &mut JsRuntime, doc_nid: NodeId) {
             rt.set_prop_raw(doc_obj, "readyState", crate::JsVal::str(state));
         }
     };
-    let reopened = |rt: &JsRuntime| rt.open_doc_buffers.contains_key(&doc_nid);
+    let open_generation = rt.doc_open_generations.get(&doc_nid).copied().unwrap_or(0);
+    let reopened = |rt: &JsRuntime| {
+        rt.open_doc_buffers.contains_key(&doc_nid)
+            || rt.doc_open_generations.get(&doc_nid).copied().unwrap_or(0) != open_generation
+    };
     set_state(rt, "interactive");
     let _ = dispatch_dom_event(
         rt,
@@ -2115,6 +2129,37 @@ mod tests {
         close_document(&mut rt, root);
         let v = rt.eval_script("document.readyState + '|' + document.documentElement.outerHTML").unwrap();
         assert_eq!(rt.val_to_string(&v), "complete|<html><head><title>one</title><meta id=\"m\"></head><body></body></html>");
+    }
+
+    #[test]
+    fn doctype_only_write_keeps_before_html_stream_like_chrome_159() {
+        let mut rt = runtime("");
+        let root = rt.doc.root();
+        open_document(&mut rt, root);
+        write_markup(&mut rt, root, "<!doctype html>");
+        let v = rt
+            .eval_script(
+                "[document.documentElement === null, document.head === null, document.body === null, document.readyState].join('|')",
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&v), "true|true|true|loading");
+        write_markup(&mut rt, root, "<!--x--><p id=p>x</p>");
+        let v = rt
+            .eval_script(
+                "[!!document.getElementById('p'), document.body === null, document.readyState].join('|')",
+            )
+            .unwrap();
+        assert_eq!(rt.val_to_string(&v), "true|false|loading");
+        close_document(&mut rt, root);
+        let v = rt
+            .eval_script(
+                "[document.body.innerHTML, document.documentElement.outerHTML, document.readyState, document.firstChild.nodeType, document.documentElement.previousSibling.nodeType].join('|')",
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&v),
+            "<p id=\"p\">x</p>|<html><head></head><body><p id=\"p\">x</p></body></html>|complete|10|8"
+        );
     }
 
     #[test]

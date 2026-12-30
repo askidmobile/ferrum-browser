@@ -5702,7 +5702,7 @@ impl Tab {
                             });
                             self.deferred_tick_work = true;
                         } else if let Some(js) = &mut self.js {
-                            Self::run_external_script(js, script_nid, ready_script);
+                            Self::run_external_script(js, script_nid, ready_script, false);
                             let mut script_visual = false;
                             if js.focus_changed {
                                 js.focus_changed = false;
@@ -6044,7 +6044,7 @@ impl Tab {
                 break;
             };
             let entry = self.pending_async_scripts.remove(index);
-            Self::run_external_script(js, entry.nid, entry.ready);
+            Self::run_external_script(js, entry.nid, entry.ready, false);
             replayed = true;
         }
         if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
@@ -6523,7 +6523,7 @@ impl Tab {
                         0
                     };
                     let entry = self.pending_async_scripts.remove(index);
-                    Self::run_external_script(js, entry.nid, entry.ready);
+                    Self::run_external_script(js, entry.nid, entry.ready, false);
                     replayed = true;
                 }
             }
@@ -9249,7 +9249,12 @@ impl Tab {
         }
     }
 
-    fn run_external_script(js: &mut JsRuntime, nid: NodeId, ready: ReadyScript) {
+    fn run_external_script(
+        js: &mut JsRuntime,
+        nid: NodeId,
+        ready: ReadyScript,
+        parser_blocking: bool,
+    ) {
         if ferrum_js::Interrupt::requested() {
             return;
         }
@@ -9268,6 +9273,12 @@ impl Tab {
             js.finish_written_script_write(stream_token);
             return;
         };
+        // A parser-blocking script (including its load event and microtask
+        // checkpoint) makes document.open() on its document a no-op; close
+        // events and the stream tail resumed below run outside that scope.
+        if parser_blocking {
+            js.begin_parser_script(nid);
+        }
         match ready {
             ReadyScript::PreParsed(parsed, muted) => {
                 let saved_cs = js.push_current_script(Some(nid));
@@ -9345,6 +9356,9 @@ impl Tab {
                     },
                 );
             }
+        }
+        if parser_blocking {
+            js.end_parser_script();
         }
         js.leave_realm(prev_realm);
         if !ferrum_js::Interrupt::requested() {
@@ -9459,9 +9473,7 @@ impl Tab {
                             self.parser_barriers_done += 1;
                         }
                         barrier_static = self.static_parser_barriers.remove(&nid);
-                        js.begin_parser_script(nid);
-                        Self::run_external_script(js, nid, ready);
-                        js.end_parser_script();
+                        Self::run_external_script(js, nid, ready, true);
                         ran_any = true;
                     }
                 }
@@ -9603,7 +9615,7 @@ impl Tab {
                     .scripts_ready
                     .remove(&seq)
                     .unwrap_or(ReadyScript::Failed(None));
-                Self::run_external_script(js, nid, ready);
+                Self::run_external_script(js, nid, ready, false);
                 ran_any = true;
             }
         }
@@ -9649,13 +9661,7 @@ impl Tab {
                         .remove(&seq)
                         .unwrap_or(ReadyScript::Failed(None));
                     let parser_blocking = js.take_parser_blocking_script(nid);
-                    if parser_blocking {
-                        js.begin_parser_script(nid);
-                    }
-                    Self::run_external_script(js, nid, ready);
-                    if parser_blocking {
-                        js.end_parser_script();
-                    }
+                    Self::run_external_script(js, nid, ready, parser_blocking);
                     ran_any = true;
                     progressed = true;
                 }

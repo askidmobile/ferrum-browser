@@ -766,6 +766,7 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
     }
     if root == doc.root() {
         doc.parsed_body_opened = body_open;
+        doc.parsed_html_opened = !before_html || body_open;
     }
 }
 

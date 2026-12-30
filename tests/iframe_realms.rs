@@ -9239,6 +9239,166 @@ fn reopening_document_while_stream_paused_cancels_old_script_like_chrome_159() {
 }
 
 #[test]
+fn doctype_only_write_keeps_before_html_stream_like_chrome_159() {
+    let (base, root_srv) = server(2, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    let frame = page.eval(
+        r#"(function(){
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const d = f.contentDocument;
+            const out = [];
+            d.open();
+            d.write('<!doctype html>');
+            out.push('w1:' + (d.documentElement ? d.documentElement.tagName : 'null') + ':' + (d.head ? 'head' : 'nohead') + ':' + (d.body ? 'body' : 'nobody') + ':' + d.readyState);
+            d.write('<!--x--><p id=p>x</p>');
+            out.push('w2:' + (d.getElementById('p') ? 'p' : 'nop') + ':' + (d.body ? 'body' : 'nobody') + ':' + d.readyState);
+            d.close();
+            out.push('close:' + (d.getElementById('p') ? 'p' : 'nop') + ':' + (d.body ? d.body.innerHTML : 'nobody') + ':' + (d.documentElement ? d.documentElement.outerHTML : 'null') + ':' + d.readyState);
+            return out.join('|');
+        })()"#,
+    );
+    assert_eq!(
+        frame,
+        "w1:null:nohead:nobody:loading|w2:p:body:loading|close:p:<p id=\"p\">x</p>:<html><head></head><body><p id=\"p\">x</p></body></html>:complete"
+    );
+    let root = page.eval(
+        r#"(function(){
+            const out = [];
+            document.open();
+            document.write('<!doctype html>');
+            out.push('w1:' + (document.documentElement ? document.documentElement.tagName : 'null') + ':' + (document.head ? 'head' : 'nohead') + ':' + (document.body ? 'body' : 'nobody') + ':' + document.readyState);
+            document.write('<!--x--><p id=p>x</p>');
+            out.push('w2:' + (document.getElementById('p') ? 'p' : 'nop') + ':' + (document.body ? 'body' : 'nobody') + ':' + document.readyState);
+            document.close();
+            out.push('close:' + (document.getElementById('p') ? 'p' : 'nop') + ':' + (document.body ? document.body.innerHTML : 'nobody') + ':' + (document.documentElement ? document.documentElement.outerHTML : 'null') + ':' + document.readyState);
+            return out.join('|');
+        })()"#,
+    );
+    assert_eq!(
+        root,
+        "w1:null:nohead:nobody:loading|w2:p:body:loading|close:p:<p id=\"p\">x</p>:<html><head></head><body><p id=\"p\">x</p></body></html>:complete"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn close_events_from_reopened_stream_allow_open_from_dcl_like_chrome_159() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_srv = finished.clone();
+    let (base, root_srv) = server(3, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        if req.contains("GET /slow-dcl.js") {
+            std::thread::sleep(Duration::from_millis(150));
+            finished_srv.store(true, Ordering::Release);
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__log = window.__log || [];
+document.addEventListener('DOMContentLoaded', () => {
+    window.__log.push('dcl:' + document.readyState);
+    document.open();
+    document.write('<p id="repl">repl</p>');
+    document.close();
+    window.__log.push('dcl-after:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+});
+window.addEventListener('load', () => window.__log.push('load:' + (document.body ? document.body.innerHTML : 'null')));"#,
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="init">init</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval(
+            r#"(function(){
+                document.open();
+                window.__log = [];
+                document.write('<script src="slow-dcl.js"><\/script><p id="old">old</p>');
+                document.close();
+                window.__log.push('after-close:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+                return window.__log.join('|');
+            })()"#
+        ),
+        "after-close:loading:null"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !finished.load(Ordering::Acquire) {
+        page.app.tick(&mut page.win);
+        assert!(Instant::now() < deadline, "slow script response never finished");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..30 {
+        page.app.tick(&mut page.win);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        page.eval(
+            "[window.__log.join('|'), document.readyState, document.body.innerHTML].join(';')"
+        ),
+        "after-close:loading:null|dcl:interactive|dcl-after:complete:<p id=\"repl\">repl</p>;complete;<p id=\"repl\">repl</p>"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn reentrant_open_in_dcl_aborts_outer_close_events_like_chrome_159() {
+    let (base, root_srv) = server(2, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="init">init</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    let result = page.eval(
+        r#"(function(){
+            window.__loads = 0;
+            window.__log = [];
+            window.addEventListener('load', () => { window.__loads++; window.__log.push('outerwinload'); });
+            document.open();
+            document.addEventListener('DOMContentLoaded', () => {
+                window.__log.push('dcl1:' + document.readyState);
+                document.open();
+                document.write('<p id="new">new</p>');
+                window.addEventListener('load', () => { window.__loads++; window.__log.push('repl-load'); });
+                document.close();
+                window.__log.push('dcl1-after:' + document.readyState + ':' + (document.body ? document.body.innerHTML : 'null'));
+            });
+            document.write('<p id="old">old</p>');
+            document.close();
+            return window.__log.join('|') + '|after:' + document.readyState + '|loads=' + window.__loads;
+        })()"#,
+    );
+    assert_eq!(
+        result,
+        "dcl1:interactive|repl-load|dcl1-after:complete:<p id=\"new\">new</p>|after:complete|loads=1"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
 fn parser_script_cannot_change_compat_mode_with_a_written_doctype() {
     // Chrome 159: a DOCTYPE token is ignored once the parser left its
     // "initial" state, so a script in `<body>` cannot switch a no-doctype

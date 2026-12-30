@@ -1083,6 +1083,10 @@ pub struct Document {
     /// Whether the last root document parse opened the body (false when the
     /// parser only synthesized it at EOF). Used by streaming document.write.
     pub parsed_body_opened: bool,
+    /// Whether the last root document parse opened `html` (false when only
+    /// doctype, comments, instructions or whitespace preceded the EOF and the
+    /// parser synthesized the skeleton). Used by streaming document.write.
+    pub parsed_html_opened: bool,
     /// `<img>` elements whose source selection may have changed (connected,
     /// src/picture-related attributes updated, picture source list changed)
     /// since the host last drained this queue. Entries are full `NodeId`s, so
@@ -1158,6 +1162,7 @@ impl Document {
             pi_targets: HashMap::new(),
             script_positions: HashMap::new(),
             parsed_body_opened: false,
+            parsed_html_opened: false,
             pending_images: Vec::new(),
             pending_images_seen: HashSet::new(),
             pending_images_overflow: false,
