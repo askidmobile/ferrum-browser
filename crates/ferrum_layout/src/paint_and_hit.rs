@@ -1020,44 +1020,91 @@ fn paint_node_pass(
             } else {
                 run.style.color.with_opacity(opacity).to_rgba_array()
             };
-            if let Some((sdx, sdy, scol)) = run.style.text_shadow {
-                let sc = scol.with_opacity(opacity).to_rgba_array();
-                painter.draw_styled_text(
+            if run.vertical {
+                if let Some((sdx, sdy, scol)) = run.style.text_shadow {
+                    let sc = scol.with_opacity(opacity).to_rgba_array();
+                    painter.draw_vertical_styled_text(
+                        fonts,
+                        rx + sdx * z,
+                        ry + sdy * z,
+                        rw,
+                        &run.text,
+                        &run.style,
+                        z,
+                        sc,
+                        run.vertical_rotated,
+                    );
+                }
+                let drawn_h = painter.draw_vertical_styled_text(
                     fonts,
-                    rx + sdx * z,
-                    base_y + sdy * z,
+                    rx,
+                    ry,
+                    rw,
+                    &run.text,
+                    &run.style,
+                    z,
+                    col,
+                    run.vertical_rotated,
+                );
+                let line_thick = (run.style.font_size * z * 0.07).max(1.0);
+                if run.style.underline {
+                    painter.fill_rect(
+                        rx + rw - 2.0 * z,
+                        ry,
+                        line_thick,
+                        drawn_h.max(rh),
+                        col,
+                    );
+                }
+                if run.style.line_through {
+                    painter.fill_rect(
+                        rx + rw * 0.5,
+                        ry,
+                        line_thick,
+                        drawn_h.max(rh),
+                        col,
+                    );
+                }
+            } else {
+                if let Some((sdx, sdy, scol)) = run.style.text_shadow {
+                    let sc = scol.with_opacity(opacity).to_rgba_array();
+                    painter.draw_styled_text(
+                        fonts,
+                        rx + sdx * z,
+                        base_y + sdy * z,
+                        &run.text,
+                        &run.style, z,
+                        sc,
+                    );
+                }
+                let drawn_w = painter.draw_styled_text(
+                    fonts,
+                    rx,
+                    base_y,
                     &run.text,
                     &run.style, z,
-                    sc,
+                    col,
                 );
-            }
-            let drawn_w = painter.draw_styled_text(
-                fonts,
-                rx,
-                base_y,
-                &run.text,
-                &run.style, z,
-                col,
-            );
 
-            let line_thick = (run.style.font_size * z * 0.07).max(1.0);
-            if run.style.underline {
-                painter.fill_rect(
-                    rx,
-                    base_y + (run.style.font_size * z * 0.12).max(1.5),
-                    drawn_w.max(rw),
-                    line_thick,
-                    col,
-                );
-            }
-            if run.style.line_through {
-                painter.fill_rect(
-                    rx,
-                    base_y - run.style.font_size * z * 0.3,
-                    drawn_w.max(rw),
-                    line_thick,
-                    col,
-                );
+                let line_thick = (run.style.font_size * z * 0.07).max(1.0);
+                if run.style.underline {
+                    painter.fill_rect(
+                        rx,
+                        base_y + (run.style.font_size * z * 0.12).max(1.5),
+                        drawn_w.max(rw),
+                        line_thick,
+                        col,
+                    );
+                }
+                if run.style.line_through {
+                    painter.fill_rect(
+                        rx,
+                        base_y - run.style.font_size * z * 0.3,
+                        drawn_w.max(rw),
+                        line_thick,
+                        col,
+                    );
+                }
             }
         }
     }
@@ -2149,12 +2196,24 @@ impl LayoutTree {
                     (0, try_x, item.local_x, max_x, delta.0, &mut need_x),
                     (1, try_y, item.local_y, max_y, delta.1, &mut need_y),
                 ] {
-                    if !enabled || limit == 0. {
+                    if !enabled {
                         continue;
                     }
-                    let next = (current + d / zoom).clamp(limit.min(0.), limit.max(0.));
-                    if (next - current).abs() > 0.01 || node.is_fixed {
-                        targets[axis] = Some((id, next));
+                    let blocking = node.style.overscroll_behavior_on_axis(axis)
+                        != ferrum_css::OverscrollBehavior::Auto;
+                    if limit == 0. && !blocking {
+                        continue;
+                    }
+                    let low = limit.min(0.);
+                    let high = limit.max(0.);
+                    let proposed = (current + d / zoom).clamp(low, high);
+                    if (proposed - current).abs() > 0.01 {
+                        targets[axis] = Some((id, proposed));
+                        *need = false;
+                    } else if blocking || node.is_fixed {
+                        // Consume the wheel axis at this boundary so a
+                        // containing/parent scrollport does not chain.
+                        targets[axis] = Some((id, current));
                         *need = false;
                     }
                 }

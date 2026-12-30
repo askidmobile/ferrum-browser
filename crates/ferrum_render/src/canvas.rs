@@ -289,6 +289,9 @@ struct RecordedGlyph {
     gx1: i32,
     gy1: i32,
     glyph: Arc<RasterizedGlyph>,
+    /// True when the source glyph bitmap is blitted rotated 90° clockwise
+    /// (vertical writing-mode sideways text).
+    rotate: bool,
 }
 
 pub(crate) enum PaintOp {
@@ -2634,6 +2637,7 @@ impl Painter {
                             gx1,
                             gy1,
                             glyph: g,
+                            rotate: false,
                         });
                         glyphs_count += 1;
                         min_y = min_y.min(cy0);
@@ -2713,6 +2717,164 @@ impl Painter {
         })
     }
 
+    /// Draws one vertical writing-mode text run inside `[x, x + col_width)`.
+    /// Rotated runs are shaped horizontally and blitted 90° clockwise so the
+    /// glyph tops face right; upright runs stack grapheme clusters vertically
+    /// centered in the column. Returns the total inline advance in device px.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_vertical_styled_text(
+        &mut self,
+        fonts: &mut FontSystem,
+        x: f32,
+        y: f32,
+        col_width: f32,
+        text: &str,
+        style: &ferrum_css::ComputedStyle,
+        zoom: f32,
+        rgba: [u8; 4],
+        rotated: bool,
+    ) -> f32 {
+        let size = style.font_size * zoom;
+        if rgba[3] == 0 || text.is_empty() || size <= 0.1 {
+            return 0.0;
+        }
+        let clip = self.current_clip();
+        if clip.is_empty() {
+            return 0.0;
+        }
+        let (asc, _desc) = fonts.font_vertical_metrics(
+            &style.font_family,
+            size,
+            style.font_weight,
+            style.italic,
+        );
+        if !rotated {
+            let advances = (style.font_size + style.letter_spacing).max(0.0) * zoom;
+            let bounds: Vec<usize> = crate::text::grapheme_boundaries(text).collect();
+            let mut pen_y = y;
+            let mut total = 0.0;
+            for w in bounds.windows(2) {
+                let cluster = &text[w[0]..w[1]];
+                if cluster.is_empty() {
+                    continue;
+                }
+                let cw = fonts.measure_text(
+                    cluster,
+                    &style.font_family,
+                    size,
+                    style.font_weight,
+                    style.italic,
+                    style.letter_spacing * zoom,
+                );
+                let cx = x + (col_width - cw) * 0.5;
+                self.draw_styled_text(fonts, cx, pen_y + asc, cluster, style, zoom, rgba);
+                pen_y += advances;
+                total += advances;
+            }
+            return total;
+        }
+        let run = crate::text::shape::Run {
+            family: &style.font_family,
+            size,
+            weight: style.font_weight,
+            italic: style.italic,
+            spacing: style.letter_spacing * zoom,
+            features: style.font_features,
+            rtl: Some(style.direction_rtl),
+            visual: style.unicode_bidi.is_override(),
+        };
+        let base_x = x + col_width - asc;
+        let base_x_i = base_x.round() as i32;
+        if self.recorder.is_some() {
+            let mut glyphs_start = 0usize;
+            let mut glyphs_count = 0usize;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            let width = fonts.place(text, run, |store, place| {
+                if !place.visible {
+                    return;
+                }
+                let g = place.raster_arc(store);
+                if g.width == 0 || g.height == 0 {
+                    return;
+                }
+                let pen_y_i = (y + place.x).round() as i32;
+                let py = place.y.round() as i32;
+                let gh = g.height as i32;
+                let gw = g.width as i32;
+                let gx0 = base_x_i - (py + g.ymin + gh - 1);
+                let gy0 = pen_y_i + g.xmin;
+                let gx1 = gx0 + gh;
+                let gy1 = gy0 + gw;
+                let cx0 = gx0.max(clip.x0);
+                let cy0 = gy0.max(clip.y0);
+                let cx1 = gx1.min(clip.x1);
+                let cy1 = gy1.min(clip.y1);
+                if cx1 > cx0 && cy1 > cy0 {
+                    let rec = self.recorder.as_mut().unwrap();
+                    if glyphs_count == 0 {
+                        glyphs_start = rec.glyph_arena.len();
+                    }
+                    rec.glyph_arena.push(RecordedGlyph {
+                        gx0,
+                        gy0,
+                        gx1,
+                        gy1,
+                        glyph: g,
+                        rotate: true,
+                    });
+                    glyphs_count += 1;
+                    min_y = min_y.min(cy0);
+                    max_y = max_y.max(cy1);
+                }
+            });
+            if glyphs_count > 0 {
+                let rec = self.recorder.as_mut().unwrap();
+                rec.ops.push(PaintOp::GlyphRun {
+                    y0: min_y,
+                    y1: max_y,
+                    start: glyphs_start,
+                    len: glyphs_count,
+                    rgba,
+                });
+            }
+            return width;
+        }
+        fonts.place(text, run, |store, place| {
+            if !place.visible {
+                return;
+            }
+            let pen_y_i = (y + place.x).round() as i32;
+            let py = place.y.round() as i32;
+            place.with_raster(store, |g| {
+                if g.width == 0 || g.height == 0 {
+                    return;
+                }
+                let gw = g.width as i32;
+                let gh = g.height as i32;
+                let src_w = gw as usize;
+                for sy in 0..gh {
+                    let dest_x = base_x_i - (py + g.ymin + sy);
+                    if dest_x < clip.x0 || dest_x >= clip.x1 {
+                        continue;
+                    }
+                    let row = sy as usize * src_w;
+                    for sx in 0..gw {
+                        let dest_y = pen_y_i + g.xmin + sx;
+                        if dest_y < clip.y0 || dest_y >= clip.y1 {
+                            continue;
+                        }
+                        let cov = g.bitmap[row + sx as usize];
+                        if cov > 0 {
+                            let a = (((rgba[3] as u32) * (cov as u32) + 127) / 255) as u8;
+                            self.blend_px(dest_x, dest_y, rgba[0], rgba[1], rgba[2], a);
+                        }
+                    }
+                }
+            });
+        })
+    }
+
     fn replay_glyph_run(&mut self, glyphs: &[RecordedGlyph], rgba: [u8; 4]) {
         let clip = self.current_clip();
         if clip.is_empty() || rgba[3] == 0 {
@@ -2728,6 +2890,32 @@ impl Painter {
             if cx1 > cx0 && cy1 > cy0 {
                 let g = &rg.glyph;
                 let gw = g.width as usize;
+                let gh = g.height as usize;
+                if rg.rotate {
+                    if gw == 0 || gh == 0 {
+                        continue;
+                    }
+                    for py in cy0..cy1 {
+                        let dy = (py - rg.gy0) as usize;
+                        if dy >= gw {
+                            continue;
+                        }
+                        for px in cx0..cx1 {
+                            let dx = (px - rg.gx0) as usize;
+                            if dx >= gh {
+                                continue;
+                            }
+                            let sx = dy;
+                            let sy = gh - 1 - dx;
+                            let cov = g.bitmap[sy * gw + sx];
+                            if cov > 0 {
+                                let a = (((rgba[3] as u32) * (cov as u32) + 127) / 255) as u8;
+                                self.blend_px(px, py, rgba[0], rgba[1], rgba[2], a);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if no_curves
                     || (self.full_span(cx0, cx1, cy0) && self.full_span(cx0, cx1, cy1 - 1))
                 {

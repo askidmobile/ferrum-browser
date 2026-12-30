@@ -161,6 +161,12 @@ pub struct TextRun {
     /// style during layout so paint-only updates will not clobber it with the
     /// originating element's base style.
     pub has_typographic_pseudo: bool,
+    /// True for vertical writing-mode runs: `rect.width` is the column
+    /// thickness and `rect.height` is the downward inline extent.
+    pub vertical: bool,
+    /// For vertical runs, true when the glyphs are rotated 90° clockwise
+    /// (sideways text) and false when each cluster is drawn upright.
+    pub vertical_rotated: bool,
 }
 
 impl TextRun {

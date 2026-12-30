@@ -1,0 +1,423 @@
+//! Integration tests for CSS Scroll Snap and overscroll behavior (CSS-34):
+//! computed CSSOM values, layout snap geometry (start/end/center, padding,
+//! margin, proximity threshold, mandatory nearest, snap-stop), wheel scroll
+//! snapping, root viewport snapping, programmatic `scrollTo`, and
+//! `overscroll-behavior` scroll chaining.
+
+use ferrum_browser::app::BrowserApp;
+use ferrum_css::{compute_styles, parse_stylesheet, InteractionState, MediaViewport};
+use ferrum_html::parse_html;
+use ferrum_js::JsRuntime;
+use ferrum_layout::{build_layout_tree, LayoutContext};
+use ferrum_net::{HttpClient, Url};
+use ferrum_platform::{PlatformWindow, WindowConfig};
+use ferrum_render::FontSystem;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+fn data_url(html: &str) -> String {
+    let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+    format!("data:text/html;charset=utf-8,{encoded}")
+}
+
+struct Page {
+    app: BrowserApp,
+    window: PlatformWindow,
+    vp: ferrum_layout::Rect,
+}
+
+impl Page {
+    fn open(html: &str, width: u32, height: u32) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width,
+            height,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(width, height, Some(&data_url(html)));
+        let mut page = Self {
+            app,
+            window,
+            vp: ferrum_layout::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+            },
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            page.app.tick(&mut page.window);
+            page.app.render_and_present(&mut page.window);
+            if !page.app.cur_tab().is_loading() && page.app.cur_tab().layout.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        page.app.tick(&mut page.window);
+        page.app.render_and_present(&mut page.window);
+        let (vw, vh) = {
+            let tab = page.app.cur_tab();
+            (tab.viewport_w, tab.viewport_h)
+        };
+        page.vp = ferrum_layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: vw,
+            height: vh,
+        };
+        page
+    }
+
+    fn eval(&mut self, script: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().expect("tab JS runtime");
+        let v = js
+            .eval_script(script)
+            .unwrap_or_else(|e| panic!("JS error: {e}"));
+        js.val_to_string(&v)
+    }
+
+    fn pump(&mut self) {
+        self.app.tick(&mut self.window);
+        self.app.render_and_present(&mut self.window);
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, dy: f32) {
+        let vp = self.vp;
+        self.app.cur_tab_mut().scroll_at(vp, x, y, 0.0, dy);
+    }
+}
+
+fn make_rt(html: &str) -> JsRuntime {
+    JsRuntime::new(
+        parse_html(html),
+        Url::parse("https://test.example/").unwrap(),
+        HttpClient::new(),
+    )
+}
+
+fn eval_str(rt: &mut JsRuntime, script: &str) -> String {
+    let v = rt
+        .eval_script(script)
+        .unwrap_or_else(|e| panic!("JS error: {e}"));
+    rt.val_to_string(&v)
+}
+
+#[test]
+fn scroll_snap_and_overscroll_properties_reflect_in_cssom() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          #sc {
+            scroll-snap-type: y mandatory;
+            scroll-snap-align: center;
+            scroll-snap-stop: always;
+            scroll-padding: 10px 20px 30px 40px;
+            scroll-margin-top: 7px;
+            overscroll-behavior: contain none;
+          }
+          #vertical {
+            writing-mode: vertical-rl;
+            scroll-snap-type: block mandatory;
+            scroll-snap-align: start end;
+            scroll-padding-inline-start: 13px;
+            scroll-margin-block-start: 5px;
+            overscroll-behavior-inline: contain;
+          }
+          #bad {
+            scroll-snap-type: none mandatory;
+            scroll-snap-align: start end center;
+            scroll-snap-stop: sometimes;
+            scroll-margin-top: 10%;
+            scroll-padding-top: -5px;
+          }
+        </style></head><body>
+          <div id="sc"><div id="child"></div></div>
+          <div id="vertical"></div>
+          <div id="bad"></div>
+        </body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const cs = id => getComputedStyle(document.getElementById(id));
+        const out = [];
+        out.push(
+          cs('sc').scrollSnapType, cs('sc').scrollSnapAlign, cs('sc').scrollSnapStop,
+          cs('sc').scrollPaddingTop, cs('sc').scrollPaddingRight,
+          cs('sc').scrollPaddingBottom, cs('sc').scrollPaddingLeft,
+          cs('sc').scrollMarginTop, cs('sc').overscrollBehavior,
+          cs('sc').overscrollBehaviorX, cs('sc').overscrollBehaviorY
+        );
+        out.push(
+          cs('child').scrollSnapType, cs('child').scrollSnapAlign,
+          cs('child').scrollSnapStop, cs('child').scrollPaddingTop,
+          cs('child').scrollMarginTop, cs('child').overscrollBehavior
+        );
+        out.push(
+          cs('vertical').scrollSnapType, cs('vertical').scrollSnapAlign,
+          cs('vertical').scrollPaddingTop, cs('vertical').scrollPaddingInlineStart,
+          cs('vertical').scrollMarginRight, cs('vertical').scrollMarginBlockStart,
+          cs('vertical').overscrollBehavior, cs('vertical').overscrollBehaviorX,
+          cs('vertical').overscrollBehaviorY
+        );
+        out.push(
+          cs('bad').scrollSnapType, cs('bad').scrollSnapAlign,
+          cs('bad').scrollSnapStop, cs('bad').scrollMarginTop,
+          cs('bad').scrollPaddingTop
+        );
+        out.push(
+          CSS.supports('scroll-snap-type', 'x proximity'),
+          CSS.supports('scroll-snap-type', 'none mandatory'),
+          CSS.supports('scroll-padding-top', 'calc(10px + 2%)'),
+          CSS.supports('scroll-margin-top', 'calc(10px + 2%)'),
+          CSS.supports('scroll-margin-top', '-5px')
+        );
+        out.join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "y mandatory|center|always|10px|20px|30px|40px|7px|contain none|contain|none|\
+none|none|normal|auto|0px|auto|\
+block mandatory|start end|13px|13px|5px|5px|auto contain|auto|contain|\
+none|none|normal|0px|auto|\
+true|false|true|false|true"
+    );
+}
+
+#[test]
+fn layout_snap_solver_respects_padding_margin_proximity_and_stop() {
+    let html = r#"<!doctype html><html><head><style>
+        body { margin: 0; }
+        #sc {
+            position: absolute; left: 0; top: 0; width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        .item { height: 100px; scroll-snap-align: start; }
+        #b { height: 100px; margin-top: 30px; scroll-snap-align: end; scroll-snap-stop: always; }
+        #c { height: 100px; margin-top: 70px; scroll-snap-align: start; }
+        #tail { height: 600px; }
+        #prox {
+            position: absolute; left: 220px; top: 0; width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y proximity;
+        }
+        #prox .p { height: 100px; scroll-snap-align: start; }
+        #prox .spacer { height: 300px; }
+    </style></head><body>
+        <div id="sc">
+            <div class="item"></div>
+            <div id="b" class="item"></div>
+            <div id="c"></div>
+            <div id="tail"></div>
+        </div>
+        <div id="prox">
+            <div class="p"></div>
+            <div class="spacer"></div>
+            <div class="p"></div>
+            <div style="height:600px"></div>
+        </div>
+    </body></html>"#;
+    let doc = parse_html(html);
+    let sheet = parse_stylesheet(r#"
+        body { margin: 0; }
+        #sc { position: absolute; left: 0; top: 0; width: 200px; height: 200px; overflow: auto; scroll-snap-type: y mandatory; }
+        .item { height: 100px; scroll-snap-align: start; }
+        #b { height: 100px; margin-top: 30px; scroll-snap-align: end; scroll-snap-stop: always; }
+        #c { height: 100px; margin-top: 70px; scroll-snap-align: start; }
+        #tail { height: 600px; }
+        #prox { position: absolute; left: 220px; top: 0; width: 200px; height: 200px; overflow: auto; scroll-snap-type: y proximity; }
+        #prox .p { height: 100px; scroll-snap-align: start; }
+        #prox .spacer { height: 300px; }
+    "#);
+    let styles = compute_styles(
+        &doc,
+        &[sheet],
+        MediaViewport {
+            width: 600.0,
+            height: 600.0,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let images = HashMap::new();
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &images,
+        viewport_w: 600.0,
+        viewport_h: 600.0,
+    });
+    let sc = doc.get_element_by_id("sc").unwrap();
+    let prox = doc.get_element_by_id("prox").unwrap();
+    // #item1 start=0; #b border 130..230 align end => 230-200 = 30;
+    // #c border 300..400 align start => 300.
+    assert!((tree.snap_scroll_offset(Some(sc), 1, 10.0, 0.0, 1.0, false) - 0.0).abs() < 0.5);
+    assert!((tree.snap_scroll_offset(Some(sc), 1, 20.0, 0.0, 1.0, false) - 30.0).abs() < 0.5);
+    assert!((tree.snap_scroll_offset(Some(sc), 1, 260.0, 0.0, 1.0, false) - 300.0).abs() < 0.5);
+    // scroll-snap-stop: always stops at the first always-snap area passed
+    // (30px) when jumping past it; normal snapping picks the nearest (300px).
+    assert!(
+        (tree.snap_scroll_offset(Some(sc), 1, 500.0, 0.0, 1.0, true) - 30.0).abs() < 0.5,
+        "always stop must catch #b's snap position"
+    );
+    assert!(
+        (tree.snap_scroll_offset(Some(sc), 1, 500.0, 0.0, 1.0, false) - 300.0).abs() < 0.5
+    );
+    // Proximity uses half the snapport (200 / 2 = 100px): 150px and 250px do
+    // not snap, 350px snaps to the second area at 400px.
+    assert!((tree.snap_scroll_offset(Some(prox), 1, 150.0, 0.0, 1.0, false) - 150.0).abs() < 0.5);
+    assert!((tree.snap_scroll_offset(Some(prox), 1, 250.0, 0.0, 1.0, false) - 250.0).abs() < 0.5);
+    assert!((tree.snap_scroll_offset(Some(prox), 1, 350.0, 0.0, 1.0, false) - 400.0).abs() < 0.5);
+}
+
+#[test]
+fn wheel_scroll_snaps_to_align_margin_and_padding_positions() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #stage {
+            position: absolute; left: 0; top: 0; width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory; background: #eee;
+        }
+        .item { height: 200px; scroll-snap-align: start; }
+        #item2 { scroll-margin-top: 30px; }
+        #tail { height: 400px; }
+        #pad {
+            position: absolute; left: 210px; top: 0; width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+            scroll-padding-top: 20px;
+        }
+        #pad .item { scroll-margin-top: 0px; }
+        #center {
+            position: absolute; left: 420px; top: 0; width: 160px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        #center .spacer { height: 100px; }
+        #center .area { height: 100px; scroll-snap-align: center; }
+        #center .tail { height: 500px; }
+    </style>
+    <div id="stage">
+        <div class="item" id="item1"></div>
+        <div class="item" id="item2"></div>
+        <div class="item"></div>
+        <div id="tail"></div>
+    </div>
+    <div id="pad">
+        <div class="item"></div>
+        <div class="item"></div>
+        <div class="item"></div>
+        <div id="tail"></div>
+    </div>
+    <div id="center">
+        <div class="spacer"></div>
+        <div class="area"></div>
+        <div class="tail"></div>
+    </div>"#;
+    let mut page = Page::open(html, 620, 420);
+    let sc_top = |page: &mut Page| -> f32 {
+        page.eval("document.getElementById('stage').scrollTop")
+            .parse()
+            .unwrap_or(0.0)
+    };
+    let pad_top = |page: &mut Page| -> f32 {
+        page.eval("document.getElementById('pad').scrollTop")
+            .parse()
+            .unwrap_or(0.0)
+    };
+    let center_top = |page: &mut Page| -> f32 {
+        page.eval("document.getElementById('center').scrollTop")
+            .parse()
+            .unwrap_or(0.0)
+    };
+
+    // Snap positions: item1 start=0, item2 start=(230 - 30 margin)=200,
+    // item3 start=430. Wheel 150 from 0 snaps to 200.
+    page.wheel(100.0, 100.0, 150.0);
+    page.pump();
+    assert!((sc_top(&mut page) - 200.0).abs() < 1.0, "wheel snap to margin-adjusted start");
+    page.wheel(100.0, 100.0, 230.0);
+    page.pump();
+    assert!((sc_top(&mut page) - 430.0).abs() < 1.0, "next wheel snaps to next area");
+
+    // scroll-padding-top: 20px shifts item starts to -20 (clamped 0), 180, 380.
+    page.wheel(310.0, 100.0, 170.0);
+    page.pump();
+    assert!((pad_top(&mut page) - 180.0).abs() < 1.0, "scroll-padding offsets the snap port");
+
+    // Centered area at 100..200 in a 200px port aligns center-to-center at 50.
+    page.wheel(480.0, 100.0, 40.0);
+    page.pump();
+    assert!((center_top(&mut page) - 50.0).abs() < 1.0, "scroll-snap-align: center");
+}
+
+#[test]
+fn root_viewport_snaps_for_scroll_by_and_script_scroll_to() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        html { scroll-snap-type: y mandatory; }
+        section { height: 200px; scroll-snap-align: start; }
+        #tail { height: 1200px; }
+    </style>
+    <section id="s1"></section><section id="s2"></section>
+    <section id="s3"></section><section id="s4"></section>
+    <div id="tail"></div>"#;
+    let mut page = Page::open(html, 600, 400);
+    // Page-level snap positions are 0, 200, 400, 600.
+    page.app.cur_tab_mut().scroll_by(0.0, 130.0);
+    let y = page.app.cur_tab().scroll_y;
+    assert!((y - 200.0).abs() < 1.0, "scroll_by snaps root to nearest 200px section, got {y}");
+
+    let js_y = page.eval("window.scrollTo(0, 350); window.scrollY");
+    let parsed: f32 = js_y.parse().unwrap_or(-1.0);
+    assert!(
+        (parsed - 400.0).abs() < 1.0,
+        "window.scrollTo snaps to the nearest snap position, got {js_y}"
+    );
+    page.pump();
+    let y2 = page.app.cur_tab().scroll_y;
+    assert!((y2 - 400.0).abs() < 1.0, "tab adopts snapped JS scroll, got {y2}");
+}
+
+#[test]
+fn overscroll_behavior_contain_blocks_wheel_chaining_to_the_root() {
+    let template = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #page { height: 2000px; }
+        #inner {
+            width: 150px; height: 100px;
+            overflow: auto; overscroll-behavior: %BEHAVIOR%;
+        }
+        #ic { height: 400px; }
+    </style><div id="inner"><div id="ic"></div></div><div id="page"></div>"#;
+    let mut contained = Page::open(&template.replace("%BEHAVIOR%", "contain"), 500, 400);
+    contained.wheel(40.0, 60.0, 450.0);
+    contained.pump();
+    let inner_y = |page: &mut Page| -> f32 {
+        page.eval("document.getElementById('inner').scrollTop")
+            .parse()
+            .unwrap_or(0.0)
+    };
+    assert!((inner_y(&mut contained) - 300.0).abs() < 1.0, "inner clamps at its 300px range");
+    assert_eq!(contained.app.cur_tab().scroll_y, 0.0);
+    contained.wheel(40.0, 60.0, 120.0);
+    contained.pump();
+    assert!(
+        contained.app.cur_tab().scroll_y < 0.5,
+        "overscroll-behavior: contain must not chain to the document"
+    );
+    assert!((inner_y(&mut contained) - 300.0).abs() < 1.0);
+
+    let mut chained = Page::open(&template.replace("%BEHAVIOR%", "auto"), 500, 400);
+    chained.wheel(40.0, 60.0, 450.0);
+    chained.pump();
+    assert!((inner_y(&mut chained) - 300.0).abs() < 1.0);
+    assert_eq!(chained.app.cur_tab().scroll_y, 0.0);
+    chained.wheel(40.0, 60.0, 120.0);
+    chained.pump();
+    let root_y = chained.app.cur_tab().scroll_y;
+    assert!(
+        root_y >= 119.0,
+        "overscroll-behavior: auto lets the remaining wheel chain to the root, got {root_y}"
+    );
+}

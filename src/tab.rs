@@ -862,14 +862,14 @@ impl SmoothWheelAnimator {
     }
 
     /// Advances all active scroll targets for the current vsync timestamp `now`,
-    /// returning `(target, vp_rect, screen_x, screen_y, step_x, step_y)` for each
-    /// target that moved by at least 1 integer pixel.
+    /// returning `(target, vp_rect, screen_x, screen_y, step_x, step_y, finished)`
+    /// for each target that moved by at least 1 integer pixel.
     pub fn advance_all(
         &mut self,
         now: std::time::Instant,
-    ) -> Vec<(Option<NodeId>, Rect, f32, f32, f32, f32)> {
+    ) -> Vec<(Option<NodeId>, Rect, f32, f32, f32, f32, bool)> {
         let mut steps = Vec::new();
-        let mut i = 0;
+        let mut i = 0usize;
         while i < self.entries.len() {
             let entry = &mut self.entries[i];
             if !entry.is_active() {
@@ -891,7 +891,15 @@ impl SmoothWheelAnimator {
             let active = entry.is_active();
             entry.last_step_at = if active { Some(now) } else { None };
             if sx != 0.0 || sy != 0.0 {
-                steps.push((entry.target, entry.vp_rect, entry.screen_x, entry.screen_y, sx, sy));
+                steps.push((
+                    entry.target,
+                    entry.vp_rect,
+                    entry.screen_x,
+                    entry.screen_y,
+                    sx,
+                    sy,
+                    !active,
+                ));
             }
             if !active {
                 self.entries.remove(i);
@@ -907,7 +915,7 @@ impl SmoothWheelAnimator {
         self.advance_all(now)
             .into_iter()
             .next()
-            .map(|(_, vp, x, y, sx, sy)| (vp, x, y, sx, sy))
+            .map(|(_, vp, x, y, sx, sy, _)| (vp, x, y, sx, sy))
     }
 }
 
@@ -9886,21 +9894,39 @@ impl Tab {
         }
         let mut any_moved = false;
         let z = self.zoom.max(0.1);
-        for (target, _vp_rect, _x, _y, step_x, step_y) in steps {
+        let layout_snap = self.layout.clone();
+        for (target, _vp_rect, _x, _y, step_x, step_y, finished) in steps {
             match target {
                 Some(id) => {
-                    let Some((max_x, max_y)) = self
-                        .layout
+                    let Some((max_x, max_y)) = layout_snap
                         .as_ref()
                         .and_then(|l| l.node_wheel_scroll_limits(id))
                     else {
                         self.smooth_scroll.cancel_target(Some(id));
                         continue;
                     };
+                    let snap_enabled = self.styles.get(&id).is_some_and(|st| {
+                        st.scroll_snap_type.axis != ferrum_css::ScrollSnapAxis::None
+                    });
                     let mut moved_id = false;
                     if step_x != 0.0 && max_x != 0.0 {
                         let cur = self.elem_scroll_x.get(&id).copied().unwrap_or(0.0);
-                        let next = (cur + step_x / z).clamp(max_x.min(0.0), max_x.max(0.0));
+                        let mut next = (cur + step_x / z).clamp(max_x.min(0.0), max_x.max(0.0));
+                        if finished
+                            && snap_enabled
+                            && let Some(layout) = layout_snap.as_ref()
+                        {
+                            next = layout
+                                .snap_scroll_offset(
+                                    Some(id),
+                                    0,
+                                    next,
+                                    cur,
+                                    step_x.signum(),
+                                    false,
+                                )
+                                .clamp(max_x.min(0.0), max_x.max(0.0));
+                        }
                         if (next - cur).abs() > 0.01 {
                             if next != 0.0 {
                                 self.elem_scroll_x.insert(id, next);
@@ -9915,7 +9941,22 @@ impl Tab {
                     }
                     if step_y != 0.0 && max_y != 0.0 {
                         let cur = self.elem_scroll_y.get(&id).copied().unwrap_or(0.0);
-                        let next = (cur + step_y / z).clamp(max_y.min(0.0), max_y.max(0.0));
+                        let mut next = (cur + step_y / z).clamp(max_y.min(0.0), max_y.max(0.0));
+                        if finished
+                            && snap_enabled
+                            && let Some(layout) = layout_snap.as_ref()
+                        {
+                            next = layout
+                                .snap_scroll_offset(
+                                    Some(id),
+                                    1,
+                                    next,
+                                    cur,
+                                    step_y.signum(),
+                                    false,
+                                )
+                                .clamp(max_y.min(0.0), max_y.max(0.0));
+                        }
                         if (next - cur).abs() > 0.01 {
                             if next != 0.0 {
                                 self.elem_scroll_y.insert(id, next);
@@ -9944,7 +9985,10 @@ impl Tab {
                 }
                 None => {
                     let prev_scroll = (self.scroll_x, self.scroll_y);
-                    self.scroll_by(step_x, step_y);
+                    self.scroll_by_internal(step_x, step_y);
+                    if finished {
+                        self.apply_root_snap(step_x.signum(), step_y.signum());
+                    }
                     if (self.scroll_x, self.scroll_y) != prev_scroll {
                         any_moved = true;
                         self.wheel_retest_after =
@@ -10153,12 +10197,12 @@ impl Tab {
             None
         };
         let mut smooth_target: Option<NodeId> = None;
-        let precomputed_targets = if dispatch_wheel
+        let smoothing = dispatch_wheel
             && self.smooth_wheel_enabled
             && !self.reduced_motion
             && dx == 0.0
-            && dy != 0.0
-        {
+            && dy != 0.0;
+        let precomputed_targets = if smoothing {
             let resolved = precomputed_targets.or_else(|| {
                 self.layout.as_ref().map(|layout| {
                     layout.wheel_targets(
@@ -10204,6 +10248,9 @@ impl Tab {
             let mut changed = [None, None];
             for (axis, target) in targets.into_iter().enumerate() {
                 let Some((id, next)) = target else { continue };
+                let snap_enabled = self.styles.get(&id).is_some_and(|st| {
+                    st.scroll_snap_type.axis != ferrum_css::ScrollSnapAxis::None
+                });
                 let map = if axis == 0 {
                     dx = 0.;
                     &mut self.elem_scroll_x
@@ -10211,7 +10258,20 @@ impl Tab {
                     dy = 0.;
                     &mut self.elem_scroll_y
                 };
-                if (map.get(&id).copied().unwrap_or_default() - next).abs() <= 0.01 {
+                let current = map.get(&id).copied().unwrap_or_default();
+                let next = if smoothing || !snap_enabled {
+                    next
+                } else {
+                    layout.snap_scroll_offset(
+                        Some(id),
+                        axis,
+                        next,
+                        current,
+                        (next - current).signum(),
+                        false,
+                    )
+                };
+                if (current - next).abs() <= 0.01 {
                     continue;
                 }
                 if next != 0. { map.insert(id, next); } else { map.remove(&id); }
@@ -10239,7 +10299,10 @@ impl Tab {
         }
         if dx != 0. || dy != 0. {
             let prev_scroll = (self.scroll_x, self.scroll_y);
-            self.scroll_by(dx, dy);
+            self.scroll_by_internal(dx, dy);
+            if !smoothing {
+                self.apply_root_snap(dx.signum(), dy.signum());
+            }
             if (self.scroll_x, self.scroll_y) != prev_scroll {
                 moved = true;
                 self.wheel_retest_after =
@@ -10345,9 +10408,17 @@ impl Tab {
             w.post(Command::ScrollBy(dx,dy));
             return;
         }
+        if self.scroll_by_internal(dx, dy) {
+            self.apply_root_snap(dx.signum(), dy.signum());
+        }
+    }
+
+    /// Moves the document scroll position without applying CSS scroll-snap.
+    /// Returns true when the offset changed.
+    fn scroll_by_internal(&mut self, dx: f32, dy: f32) -> bool {
         let dx = if dx != 0. && self.root_scroll_locked(true) { 0. } else { dx };
         let dy = if dy != 0. && self.root_scroll_locked(false) { 0. } else { dy };
-        if dx == 0. && dy == 0. { return; }
+        if dx == 0. && dy == 0. { return false; }
         let (old_x, old_y) = (self.scroll_x, self.scroll_y);
         self.scroll_x = (self.scroll_x + dx).max(0.0);
         let next_y = self.scroll_y + dy;
@@ -10357,7 +10428,40 @@ impl Tab {
             next_y
         };
         self.clamp_scroll();
-        if (self.scroll_y - old_y).abs() > 0.1 || (self.scroll_x - old_x).abs() > 0.1 {
+        let moved = (self.scroll_y - old_y).abs() > 0.1 || (self.scroll_x - old_x).abs() > 0.1;
+        if moved {
+            self.pointer.defer_retest(std::time::Duration::from_millis(200));
+            self.video_only_nodes.clear();
+            self.needs_repaint = true;
+            if let Some(js) = &mut self.js {
+                js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+                view::notify(js, None);
+            }
+        }
+        moved
+    }
+
+    /// Snaps the document viewport to its CSS scroll-snap positions when the
+    /// root (`html`) enables `scroll-snap-type` along an axis.
+    fn apply_root_snap(&mut self, dir_x: f32, dir_y: f32) {
+        let Some(layout) = self.layout.clone() else { return; };
+        if layout.root().style.scroll_snap_type.axis == ferrum_css::ScrollSnapAxis::None {
+            return;
+        }
+        let z = self.zoom.max(0.1);
+        let cur_x = self.scroll_x / z;
+        let cur_y = self.scroll_y / z;
+        let snap_x = layout.snap_scroll_offset(None, 0, cur_x, cur_x, dir_x, false);
+        let snap_y = layout.snap_scroll_offset(None, 1, cur_y, cur_y, dir_y, false);
+        let (old_x, old_y) = (self.scroll_x, self.scroll_y);
+        if (snap_x - cur_x).abs() > 0.001 {
+            self.scroll_x = (snap_x * z).max(0.0);
+        }
+        if (snap_y - cur_y).abs() > 0.001 {
+            self.scroll_y = (snap_y * z).max(0.0);
+        }
+        self.clamp_scroll();
+        if (self.scroll_y - old_y).abs() > 0.1 || (self.scroll_x - old_x).abs() > 0.5 {
             self.pointer.defer_retest(std::time::Duration::from_millis(200));
             self.video_only_nodes.clear();
             self.needs_repaint = true;

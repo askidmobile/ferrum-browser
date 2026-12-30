@@ -30,6 +30,8 @@ pub use style::{
     BoxSizing, BorderStyle, ClearMode, ClipPath, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
     GridPlacement, GridTrack, IntrinsicSize, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
     ReadingFlow, SizingFunctions, TextAlign, TextTransform, UnicodeBidi, VerticalAlign, WhiteSpace,
+    WordBreak, OverflowWrap, Hyphens, LineBreak, WritingMode, TextOrientation,
+    ScrollSnapAxis, SnapStrictness, ScrollSnapType, ScrollSnapAlign, OverscrollBehavior,
 };
 pub use validate::{
     eval_supports_condition, eval_supports_declaration, eval_supports_single_arg,

@@ -396,6 +396,353 @@ impl WhiteSpace {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WordBreak {
+    #[default]
+    Normal,
+    BreakAll,
+    KeepAll,
+    /// Legacy Chrome alias accepted by `word-break`; behaves like
+    /// `overflow-wrap: anywhere` for line breaking without changing min-content.
+    BreakWord,
+}
+
+impl WordBreak {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "normal" => Some(Self::Normal),
+            "break-all" => Some(Self::BreakAll),
+            "keep-all" => Some(Self::KeepAll),
+            "break-word" => Some(Self::BreakWord),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::BreakAll => "break-all",
+            Self::KeepAll => "keep-all",
+            Self::BreakWord => "break-word",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowWrap {
+    #[default]
+    Normal,
+    Anywhere,
+    BreakWord,
+}
+
+impl OverflowWrap {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "normal" => Some(Self::Normal),
+            "anywhere" => Some(Self::Anywhere),
+            "break-word" => Some(Self::BreakWord),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Anywhere => "anywhere",
+            Self::BreakWord => "break-word",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hyphens {
+    None,
+    #[default]
+    Manual,
+    Auto,
+}
+
+impl Hyphens {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "none" => Some(Self::None),
+            "manual" => Some(Self::Manual),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineBreak {
+    #[default]
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+impl LineBreak {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "auto" => Some(Self::Auto),
+            "loose" => Some(Self::Loose),
+            "normal" => Some(Self::Normal),
+            "strict" => Some(Self::Strict),
+            "anywhere" => Some(Self::Anywhere),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Loose => "loose",
+            Self::Normal => "normal",
+            Self::Strict => "strict",
+            Self::Anywhere => "anywhere",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+    SidewaysRl,
+    SidewaysLr,
+}
+
+impl WritingMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb" => Some(Self::HorizontalTb),
+            "vertical-rl" | "tb" | "tb-rl" => Some(Self::VerticalRl),
+            "vertical-lr" => Some(Self::VerticalLr),
+            "sideways-rl" => Some(Self::SidewaysRl),
+            "sideways-lr" => Some(Self::SidewaysLr),
+            _ => None,
+        }
+    }
+
+    pub fn css_text(self) -> &'static str {
+        match self {
+            Self::HorizontalTb => "horizontal-tb",
+            Self::VerticalRl => "vertical-rl",
+            Self::VerticalLr => "vertical-lr",
+            Self::SidewaysRl => "sideways-rl",
+            Self::SidewaysLr => "sideways-lr",
+        }
+    }
+
+    pub fn is_vertical(self) -> bool {
+        !matches!(self, Self::HorizontalTb)
+    }
+
+    pub fn is_sideways(self) -> bool {
+        matches!(self, Self::SidewaysRl | Self::SidewaysLr)
+    }
+
+    /// Block flow of vertical writing modes runs right-to-left for `*-rl`.
+    pub fn block_rtl(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::SidewaysRl)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextOrientation {
+    #[default]
+    Mixed,
+    Upright,
+    Sideways,
+}
+
+impl TextOrientation {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "mixed" => Some(Self::Mixed),
+            "upright" => Some(Self::Upright),
+            "sideways" => Some(Self::Sideways),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::Upright => "upright",
+            Self::Sideways => "sideways",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollSnapAxis {
+    #[default]
+    None,
+    X,
+    Y,
+    Both,
+    Block,
+    Inline,
+}
+
+impl ScrollSnapAxis {
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::X => "x",
+            Self::Y => "y",
+            Self::Both => "both",
+            Self::Block => "block",
+            Self::Inline => "inline",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnapStrictness {
+    #[default]
+    Proximity,
+    Mandatory,
+}
+
+impl SnapStrictness {
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Proximity => "proximity",
+            Self::Mandatory => "mandatory",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrollSnapType {
+    pub axis: ScrollSnapAxis,
+    pub strictness: SnapStrictness,
+}
+
+impl ScrollSnapType {
+    pub const NONE: Self = Self {
+        axis: ScrollSnapAxis::None,
+        strictness: SnapStrictness::Proximity,
+    };
+
+    pub fn css_text(self) -> String {
+        match self.axis {
+            ScrollSnapAxis::None => "none".to_owned(),
+            axis => {
+                let base = axis.css();
+                if self.strictness == SnapStrictness::Mandatory {
+                    format!("{base} mandatory")
+                } else {
+                    base.to_owned()
+                }
+            }
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut words = value.split_ascii_whitespace();
+        let first = words.next()?;
+        let axis = match ascii_lower(first).as_ref() {
+            "none" => {
+                if words.next().is_some() {
+                    return None;
+                }
+                return Some(Self::NONE);
+            }
+            "x" => ScrollSnapAxis::X,
+            "y" => ScrollSnapAxis::Y,
+            "both" => ScrollSnapAxis::Both,
+            "block" => ScrollSnapAxis::Block,
+            "inline" => ScrollSnapAxis::Inline,
+            _ => return None,
+        };
+        let strictness = match words.next() {
+            None => SnapStrictness::Proximity,
+            Some(word) => match ascii_lower(word).as_ref() {
+                "mandatory" => SnapStrictness::Mandatory,
+                "proximity" => SnapStrictness::Proximity,
+                _ => return None,
+            },
+        };
+        if words.next().is_some() {
+            return None;
+        }
+        Some(Self { axis, strictness })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollSnapAlign {
+    #[default]
+    None,
+    Start,
+    End,
+    Center,
+}
+
+impl ScrollSnapAlign {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "none" => Some(Self::None),
+            "start" => Some(Self::Start),
+            "end" => Some(Self::End),
+            "center" => Some(Self::Center),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Start => "start",
+            Self::End => "end",
+            Self::Center => "center",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverscrollBehavior {
+    #[default]
+    Auto,
+    Contain,
+    None,
+}
+
+impl OverscrollBehavior {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "auto" => Some(Self::Auto),
+            "contain" => Some(Self::Contain),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Contain => "contain",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlexDirection {
     Row,
@@ -916,6 +1263,20 @@ pub struct StyleData {
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
     pub overflow_hidden: bool,
+    pub scroll_snap_type: ScrollSnapType,
+    pub scroll_snap_align_block: ScrollSnapAlign,
+    pub scroll_snap_align_inline: ScrollSnapAlign,
+    pub scroll_snap_stop_always: bool,
+    pub scroll_padding_top: LengthVal,
+    pub scroll_padding_right: LengthVal,
+    pub scroll_padding_bottom: LengthVal,
+    pub scroll_padding_left: LengthVal,
+    pub scroll_margin_top: f32,
+    pub scroll_margin_right: f32,
+    pub scroll_margin_bottom: f32,
+    pub scroll_margin_left: f32,
+    pub overscroll_behavior_x: OverscrollBehavior,
+    pub overscroll_behavior_y: OverscrollBehavior,
     pub line_clamp: Option<usize>,
     pub text_overflow_ellipsis: bool,
     pub overflow_y_scrollable: bool,
@@ -939,6 +1300,12 @@ pub struct StyleData {
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
     pub text_wrap_balance: bool,
+    pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
+    pub hyphens: Hyphens,
+    pub line_break: LineBreak,
+    pub writing_mode: WritingMode,
+    pub text_orientation: TextOrientation,
 
     pub container_type: crate::ContainerType,
     pub container_name: String,
@@ -1121,6 +1488,20 @@ impl Default for StyleData {
             overflow_x:Overflow::Visible,
             overflow_y:Overflow::Visible,
             overflow_hidden: false,
+            scroll_snap_type: ScrollSnapType::NONE,
+            scroll_snap_align_block: ScrollSnapAlign::None,
+            scroll_snap_align_inline: ScrollSnapAlign::None,
+            scroll_snap_stop_always: false,
+            scroll_padding_top: LengthVal::Auto,
+            scroll_padding_right: LengthVal::Auto,
+            scroll_padding_bottom: LengthVal::Auto,
+            scroll_padding_left: LengthVal::Auto,
+            scroll_margin_top: 0.0,
+            scroll_margin_right: 0.0,
+            scroll_margin_bottom: 0.0,
+            scroll_margin_left: 0.0,
+            overscroll_behavior_x: OverscrollBehavior::Auto,
+            overscroll_behavior_y: OverscrollBehavior::Auto,
             line_clamp: None,
             text_overflow_ellipsis: false,
             overflow_y_scrollable: false,
@@ -1144,6 +1525,12 @@ impl Default for StyleData {
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
             text_wrap_balance: false,
+            word_break: WordBreak::Normal,
+            overflow_wrap: OverflowWrap::Normal,
+            hyphens: Hyphens::Manual,
+            line_break: LineBreak::Auto,
+            writing_mode: WritingMode::HorizontalTb,
+            text_orientation: TextOrientation::Mixed,
 
             container_type: crate::ContainerType::Normal,
             container_name: String::new(),
@@ -1237,6 +1624,38 @@ impl StyleData {
             !hide_x && matches!(self.overflow_x, Overflow::Auto | Overflow::Scroll),
             !hide_y && self.overflow_y_scrollable,
         )
+    }
+
+    /// Whether `scroll-snap-type` applies on physical axis `0 = x`, `1 = y`.
+    pub fn scroll_snap_enabled_on_axis(&self, axis: usize) -> bool {
+        let vertical = self.writing_mode.is_vertical();
+        match self.scroll_snap_type.axis {
+            ScrollSnapAxis::None => false,
+            ScrollSnapAxis::X => axis == 0,
+            ScrollSnapAxis::Y => axis == 1,
+            ScrollSnapAxis::Both => true,
+            ScrollSnapAxis::Block => axis == usize::from(!vertical),
+            ScrollSnapAxis::Inline => axis == usize::from(vertical),
+        }
+    }
+
+    /// `scroll-snap-align` for physical axis `0 = x`, `1 = y`.
+    pub fn scroll_snap_align_on_axis(&self, axis: usize) -> ScrollSnapAlign {
+        let vertical = self.writing_mode.is_vertical();
+        if (axis == 0) ^ vertical {
+            self.scroll_snap_align_inline
+        } else {
+            self.scroll_snap_align_block
+        }
+    }
+
+    /// Physical overscroll behavior for axis `0 = x`, `1 = y`.
+    pub fn overscroll_behavior_on_axis(&self, axis: usize) -> OverscrollBehavior {
+        if axis == 0 {
+            self.overscroll_behavior_x
+        } else {
+            self.overscroll_behavior_y
+        }
     }
 
     /// Returns all background image URLs referenced by this element (single-layer or multi-layer).
@@ -1510,6 +1929,12 @@ impl ComputedStyle {
             text_transform: parent.text_transform,
             white_space: parent.white_space,
             text_wrap_balance: parent.text_wrap_balance,
+            word_break: parent.word_break,
+            overflow_wrap: parent.overflow_wrap,
+            hyphens: parent.hyphens,
+            line_break: parent.line_break,
+            writing_mode: parent.writing_mode,
+            text_orientation: parent.text_orientation,
             list_style_type: parent.list_style_type,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
@@ -2283,6 +2708,12 @@ pub(crate) fn inherited_only_color_diff(old: &ComputedStyle, new: &ComputedStyle
         && old.text_transform == new.text_transform
         && old.white_space == new.white_space
         && old.text_wrap_balance == new.text_wrap_balance
+        && old.word_break == new.word_break
+        && old.overflow_wrap == new.overflow_wrap
+        && old.hyphens == new.hyphens
+        && old.line_break == new.line_break
+        && old.writing_mode == new.writing_mode
+        && old.text_orientation == new.text_orientation
         && old.list_style_type == new.list_style_type
         && old.border_collapse == new.border_collapse
         && old.border_spacing == new.border_spacing
@@ -2633,12 +3064,27 @@ fn compute_node<'a, 'b>(
             if let Some((fs, dark, _)) = revert_target(value) {
                 style.font_size = fs;
                 style.dark_color_scheme = dark;
+                style.writing_mode = parent_style.writing_mode;
             } else if value.eq_ignore_ascii_case("initial") {
                 style.font_size = 16.0;
                 style.dark_color_scheme = false;
+                style.writing_mode = WritingMode::HorizontalTb;
             } else if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
                 style.font_size = parent_style.font_size;
                 style.dark_color_scheme = parent_style.dark_color_scheme;
+                style.writing_mode = parent_style.writing_mode;
+            }
+        } else if m.decl.property == "writing-mode" {
+            // Logical sizing and edges map against this element's own final
+            // writing mode, even when `writing-mode` is declared last.
+            let value = style.custom_props.substitute(&m.decl.value);
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("initial") {
+                style.writing_mode = WritingMode::HorizontalTb;
+            } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
+                style.writing_mode = parent_style.writing_mode;
+            } else if let Some(wm) = WritingMode::parse(trimmed) {
+                style.writing_mode = wm;
             }
         } else if m.decl.property == "color-scheme" {
             let val = style.custom_props.substitute(&m.decl.value);
@@ -2780,7 +3226,7 @@ fn compute_node<'a, 'b>(
                 };
                 if let Some(owned) = inline_owned {
                     for &lh in owned {
-                        let prop = map_logical_prop(lh, style.direction_rtl);
+                        let prop = map_logical_prop(lh, style.writing_mode, style.direction_rtl);
                         wide::copy(&mut style, target_style, prop);
                         if prop == "display" {
                             legacy_box = false;
@@ -2790,7 +3236,7 @@ fn compute_node<'a, 'b>(
                     wide::copy_all(&mut style, target_style);
                     legacy_box = false;
                 } else {
-                    let prop = map_logical_prop(&m.decl.property, style.direction_rtl);
+                    let prop = map_logical_prop(&m.decl.property, style.writing_mode, style.direction_rtl);
                     wide::copy(&mut style, target_style, prop);
                     if prop == "display" {
                         legacy_box = false;
@@ -3734,31 +4180,261 @@ pub(crate) fn box_lengths(val: &str, ctx: UnitContext, max: usize, padding: bool
     }).collect()
 }
 
-fn map_logical_prop(prop: &str, rtl: bool) -> &str {
-    if rtl {
-        match prop {
-            "inset-inline-start" => "right",
-            "inset-inline-end" => "left",
-            "margin-inline-start" => "margin-right",
-            "margin-inline-end" => "margin-left",
-            "padding-inline-start" => "padding-right",
-            "padding-inline-end" => "padding-left",
-            "border-inline-start" => "border-right",
-            "border-inline-end" => "border-left",
-            "border-inline-start-width" => "border-right-width",
-            "border-inline-end-width" => "border-left-width",
-            "border-inline-start-color" => "border-right-color",
-            "border-inline-end-color" => "border-left-color",
-            _ => prop,
+/// Physical side (`top`/`right`/`bottom`/`left`) of a logical block/inline
+/// start/end edge for the element's writing mode and direction.
+fn physical_side(block: bool, start: bool, wm: WritingMode, rtl: bool) -> &'static str {
+    let vertical = wm.is_vertical();
+    match (block, vertical) {
+        // Inline axis is horizontal.
+        (false, false) => match (rtl, start) {
+            (false, true) => "left",
+            (false, false) => "right",
+            (true, true) => "right",
+            (true, false) => "left",
+        },
+        // Inline axis is vertical; `direction: rtl` reverses it.
+        (false, true) => match (rtl, start) {
+            (false, true) => "top",
+            (false, false) => "bottom",
+            (true, true) => "bottom",
+            (true, false) => "top",
+        },
+        // Block axis is vertical.
+        (true, false) => {
+            if start { "top" } else { "bottom" }
         }
-    } else {
-        match prop {
-            "border-inline-start-width" => "border-left-width",
-            "border-inline-end-width" => "border-right-width",
-            "border-inline-start-color" => "border-left-color",
-            "border-inline-end-color" => "border-right-color",
-            _ => prop,
+        // Block axis is horizontal; `vertical-rl` flows right-to-left.
+        (true, true) => {
+            if wm.block_rtl() {
+                if start { "right" } else { "left" }
+            } else if start {
+                "left"
+            } else {
+                "right"
+            }
         }
+    }
+}
+
+fn margin_side_prop(side: &str) -> &'static str {
+    match side {
+        "top" => "margin-top",
+        "right" => "margin-right",
+        "bottom" => "margin-bottom",
+        _ => "margin-left",
+    }
+}
+
+fn padding_side_prop(side: &str) -> &'static str {
+    match side {
+        "top" => "padding-top",
+        "right" => "padding-right",
+        "bottom" => "padding-bottom",
+        _ => "padding-left",
+    }
+}
+
+fn scroll_padding_side_prop(side: &str) -> &'static str {
+    match side {
+        "top" => "scroll-padding-top",
+        "right" => "scroll-padding-right",
+        "bottom" => "scroll-padding-bottom",
+        _ => "scroll-padding-left",
+    }
+}
+
+fn scroll_margin_side_prop(side: &str) -> &'static str {
+    match side {
+        "top" => "scroll-margin-top",
+        "right" => "scroll-margin-right",
+        "bottom" => "scroll-margin-bottom",
+        _ => "scroll-margin-left",
+    }
+}
+
+fn border_side_prop(side: &str, suffix: &str) -> &'static str {
+    match (side, suffix) {
+        ("top", "") => "border-top",
+        ("right", "") => "border-right",
+        ("bottom", "") => "border-bottom",
+        ("left", "") => "border-left",
+        ("top", "width") => "border-top-width",
+        ("right", "width") => "border-right-width",
+        ("bottom", "width") => "border-bottom-width",
+        ("left", "width") => "border-left-width",
+        ("top", "style") => "border-top-style",
+        ("right", "style") => "border-right-style",
+        ("bottom", "style") => "border-bottom-style",
+        ("left", "style") => "border-left-style",
+        ("top", "color") => "border-top-color",
+        ("right", "color") => "border-right-color",
+        ("bottom", "color") => "border-bottom-color",
+        _ => "border-left-color",
+    }
+}
+
+fn map_logical_prop(prop: &str, wm: WritingMode, rtl: bool) -> &str {
+    let vertical = wm.is_vertical();
+    match prop {
+        "inline-size" => if vertical { "height" } else { "width" },
+        "min-inline-size" => if vertical { "min-height" } else { "min-width" },
+        "max-inline-size" => if vertical { "max-height" } else { "max-width" },
+        "block-size" => if vertical { "width" } else { "height" },
+        "min-block-size" => if vertical { "min-width" } else { "min-height" },
+        "max-block-size" => if vertical { "max-width" } else { "max-height" },
+        "margin-inline-start" => margin_side_prop(physical_side(false, true, wm, rtl)),
+        "margin-inline-end" => margin_side_prop(physical_side(false, false, wm, rtl)),
+        "margin-block-start" => margin_side_prop(physical_side(true, true, wm, rtl)),
+        "margin-block-end" => margin_side_prop(physical_side(true, false, wm, rtl)),
+        "padding-inline-start" => padding_side_prop(physical_side(false, true, wm, rtl)),
+        "padding-inline-end" => padding_side_prop(physical_side(false, false, wm, rtl)),
+        "padding-block-start" => padding_side_prop(physical_side(true, true, wm, rtl)),
+        "padding-block-end" => padding_side_prop(physical_side(true, false, wm, rtl)),
+        "inset-inline-start" => physical_side(false, true, wm, rtl),
+        "inset-inline-end" => physical_side(false, false, wm, rtl),
+        "inset-block-start" => physical_side(true, true, wm, rtl),
+        "inset-block-end" => physical_side(true, false, wm, rtl),
+        "scroll-padding-inline-start" => scroll_padding_side_prop(physical_side(false, true, wm, rtl)),
+        "scroll-padding-inline-end" => scroll_padding_side_prop(physical_side(false, false, wm, rtl)),
+        "scroll-padding-block-start" => scroll_padding_side_prop(physical_side(true, true, wm, rtl)),
+        "scroll-padding-block-end" => scroll_padding_side_prop(physical_side(true, false, wm, rtl)),
+        "scroll-margin-inline-start" => scroll_margin_side_prop(physical_side(false, true, wm, rtl)),
+        "scroll-margin-inline-end" => scroll_margin_side_prop(physical_side(false, false, wm, rtl)),
+        "scroll-margin-block-start" => scroll_margin_side_prop(physical_side(true, true, wm, rtl)),
+        "scroll-margin-block-end" => scroll_margin_side_prop(physical_side(true, false, wm, rtl)),
+        "border-inline-start" => border_side_prop(physical_side(false, true, wm, rtl), ""),
+        "border-inline-end" => border_side_prop(physical_side(false, false, wm, rtl), ""),
+        "border-block-start" => border_side_prop(physical_side(true, true, wm, rtl), ""),
+        "border-block-end" => border_side_prop(physical_side(true, false, wm, rtl), ""),
+        "border-inline-start-width" => border_side_prop(physical_side(false, true, wm, rtl), "width"),
+        "border-inline-end-width" => border_side_prop(physical_side(false, false, wm, rtl), "width"),
+        "border-block-start-width" => border_side_prop(physical_side(true, true, wm, rtl), "width"),
+        "border-block-end-width" => border_side_prop(physical_side(true, false, wm, rtl), "width"),
+        "border-inline-start-style" => border_side_prop(physical_side(false, true, wm, rtl), "style"),
+        "border-inline-end-style" => border_side_prop(physical_side(false, false, wm, rtl), "style"),
+        "border-block-start-style" => border_side_prop(physical_side(true, true, wm, rtl), "style"),
+        "border-block-end-style" => border_side_prop(physical_side(true, false, wm, rtl), "style"),
+        "border-inline-start-color" => border_side_prop(physical_side(false, true, wm, rtl), "color"),
+        "border-inline-end-color" => border_side_prop(physical_side(false, false, wm, rtl), "color"),
+        "border-block-start-color" => border_side_prop(physical_side(true, true, wm, rtl), "color"),
+        "border-block-end-color" => border_side_prop(physical_side(true, false, wm, rtl), "color"),
+        "overscroll-behavior-block" => if vertical { "overscroll-behavior-x" } else { "overscroll-behavior-y" },
+        "overscroll-behavior-inline" => if vertical { "overscroll-behavior-y" } else { "overscroll-behavior-x" },
+        _ => prop,
+    }
+}
+
+/// Two-value logical shorthands expanded to their physical longhands.
+/// The first item is the start side, the second the end side.
+fn logical_shorthand_props(
+    prop: &str,
+    wm: WritingMode,
+    rtl: bool,
+) -> Option<(&'static str, &'static str)> {
+    let vertical = wm.is_vertical();
+    match prop {
+        "margin-inline" => Some(if vertical {
+            if rtl { ("margin-bottom", "margin-top") } else { ("margin-top", "margin-bottom") }
+        } else if rtl {
+            ("margin-right", "margin-left")
+        } else {
+            ("margin-left", "margin-right")
+        }),
+        "margin-block" => Some(if vertical {
+            if wm.block_rtl() { ("margin-right", "margin-left") } else { ("margin-left", "margin-right") }
+        } else {
+            ("margin-top", "margin-bottom")
+        }),
+        "padding-inline" => Some(if vertical {
+            if rtl { ("padding-bottom", "padding-top") } else { ("padding-top", "padding-bottom") }
+        } else if rtl {
+            ("padding-right", "padding-left")
+        } else {
+            ("padding-left", "padding-right")
+        }),
+        "padding-block" => Some(if vertical {
+            if wm.block_rtl() { ("padding-right", "padding-left") } else { ("padding-left", "padding-right") }
+        } else {
+            ("padding-top", "padding-bottom")
+        }),
+        "inset-inline" => Some(if vertical {
+            if rtl { ("bottom", "top") } else { ("top", "bottom") }
+        } else if rtl {
+            ("right", "left")
+        } else {
+            ("left", "right")
+        }),
+        "inset-block" => Some(if vertical {
+            if wm.block_rtl() { ("right", "left") } else { ("left", "right") }
+        } else {
+            ("top", "bottom")
+        }),
+        "scroll-padding-inline" => Some(if vertical {
+            if rtl {
+                ("scroll-padding-bottom", "scroll-padding-top")
+            } else {
+                ("scroll-padding-top", "scroll-padding-bottom")
+            }
+        } else if rtl {
+            ("scroll-padding-right", "scroll-padding-left")
+        } else {
+            ("scroll-padding-left", "scroll-padding-right")
+        }),
+        "scroll-padding-block" => Some(if vertical {
+            if wm.block_rtl() {
+                ("scroll-padding-right", "scroll-padding-left")
+            } else {
+                ("scroll-padding-left", "scroll-padding-right")
+            }
+        } else {
+            ("scroll-padding-top", "scroll-padding-bottom")
+        }),
+        "scroll-margin-inline" => Some(if vertical {
+            if rtl {
+                ("scroll-margin-bottom", "scroll-margin-top")
+            } else {
+                ("scroll-margin-top", "scroll-margin-bottom")
+            }
+        } else if rtl {
+            ("scroll-margin-right", "scroll-margin-left")
+        } else {
+            ("scroll-margin-left", "scroll-margin-right")
+        }),
+        "scroll-margin-block" => Some(if vertical {
+            if wm.block_rtl() {
+                ("scroll-margin-right", "scroll-margin-left")
+            } else {
+                ("scroll-margin-left", "scroll-margin-right")
+            }
+        } else {
+            ("scroll-margin-top", "scroll-margin-bottom")
+        }),
+        _ => None,
+    }
+}
+
+fn parse_scroll_padding_len(val: &str, ctx: UnitContext) -> Option<LengthVal> {
+    if val.trim().eq_ignore_ascii_case("auto") {
+        return Some(LengthVal::Auto);
+    }
+    let len = parse_length(val, ctx)?;
+    match len {
+        LengthVal::None => None,
+        LengthVal::Auto => Some(LengthVal::Auto),
+        LengthVal::Px(v) if v < 0.0 => None,
+        LengthVal::Percent(v) if v < 0.0 => None,
+        LengthVal::Calc { px, percent } if px < 0.0 || percent < 0.0 => None,
+        other => Some(other),
+    }
+}
+
+fn parse_scroll_margin_len(val: &str, ctx: UnitContext) -> Option<f32> {
+    match parse_length(val, ctx)? {
+        LengthVal::Px(v) => Some(v),
+        LengthVal::Calc { px, percent } if percent == 0.0 => Some(px),
+        LengthVal::Math(m) => m.resolve(0.0),
+        LengthVal::Ch { fallback, .. } => Some(fallback),
+        _ => None,
     }
 }
 
@@ -3770,7 +4446,21 @@ fn apply_declaration(
     context: DeclarationContext,
     parent_ctx: UnitContext,
 ) {
-    let prop = crate::shorthand::canonical_property_alias(map_logical_prop(prop, st.direction_rtl));
+    let mapped_prop = map_logical_prop(prop, st.writing_mode, st.direction_rtl);
+    if let Some((first, second)) =
+        logical_shorthand_props(mapped_prop, st.writing_mode, st.direction_rtl)
+    {
+        let parts = split_top_level_spaces(val);
+        let (a, b) = match parts.as_slice() {
+            [only] => (*only, *only),
+            [first_val, second_val] => (*first_val, *second_val),
+            _ => return,
+        };
+        apply_declaration(st, parent, first, a, context, parent_ctx);
+        apply_declaration(st, parent, second, b, context, parent_ctx);
+        return;
+    }
+    let prop = crate::shorthand::canonical_property_alias(mapped_prop);
     if val.eq_ignore_ascii_case("inherit")
         || val.eq_ignore_ascii_case("initial")
         || val.eq_ignore_ascii_case("unset")
@@ -5180,6 +5870,162 @@ fn apply_declaration(
                 "pre-wrap" | "pre-line" | "break-spaces" => WhiteSpace::PreWrap,
                 _ => st.white_space,
             };
+        }
+        "word-break" => {
+            if let Some(v) = WordBreak::parse(val) {
+                st.word_break = v;
+            }
+        }
+        "overflow-wrap" => {
+            if let Some(v) = OverflowWrap::parse(val) {
+                st.overflow_wrap = v;
+            }
+        }
+        "hyphens" => {
+            if let Some(v) = Hyphens::parse(val) {
+                st.hyphens = v;
+            }
+        }
+        "line-break" => {
+            if let Some(v) = LineBreak::parse(val) {
+                st.line_break = v;
+            }
+        }
+        "writing-mode" => {
+            if let Some(v) = WritingMode::parse(val) {
+                st.writing_mode = v;
+            }
+        }
+        "text-orientation" => {
+            if let Some(v) = TextOrientation::parse(val) {
+                st.text_orientation = v;
+            }
+        }
+        "scroll-snap-type" => {
+            if let Some(v) = ScrollSnapType::parse(val) {
+                st.scroll_snap_type = v;
+            }
+        }
+        "scroll-snap-align" => {
+            let parts = split_top_level_spaces(val);
+            match parts.as_slice() {
+                [only] => {
+                    if let Some(align) = ScrollSnapAlign::parse(*only) {
+                        st.scroll_snap_align_block = align;
+                        st.scroll_snap_align_inline = align;
+                    }
+                }
+                [block, inline] => {
+                    if let (Some(block), Some(inline)) = (
+                        ScrollSnapAlign::parse(*block),
+                        ScrollSnapAlign::parse(*inline),
+                    ) {
+                        st.scroll_snap_align_block = block;
+                        st.scroll_snap_align_inline = inline;
+                    }
+                }
+                _ => {}
+            }
+        }
+        "scroll-snap-stop" => match ascii_lower(val.trim()).as_ref() {
+            "normal" => st.scroll_snap_stop_always = false,
+            "always" => st.scroll_snap_stop_always = true,
+            _ => {}
+        },
+        "scroll-padding" => {
+            let parts: Option<Vec<LengthVal>> = split_top_level_spaces(val)
+                .into_iter()
+                .map(|part| parse_scroll_padding_len(part, ctx))
+                .collect();
+            let Some(parts) = parts else { return };
+            let Some([top, right, bottom, left]) = expand_box_4(&parts) else { return };
+            st.scroll_padding_top = top;
+            st.scroll_padding_right = right;
+            st.scroll_padding_bottom = bottom;
+            st.scroll_padding_left = left;
+        }
+        "scroll-padding-top" => {
+            if let Some(v) = parse_scroll_padding_len(val, ctx) {
+                st.scroll_padding_top = v;
+            }
+        }
+        "scroll-padding-right" => {
+            if let Some(v) = parse_scroll_padding_len(val, ctx) {
+                st.scroll_padding_right = v;
+            }
+        }
+        "scroll-padding-bottom" => {
+            if let Some(v) = parse_scroll_padding_len(val, ctx) {
+                st.scroll_padding_bottom = v;
+            }
+        }
+        "scroll-padding-left" => {
+            if let Some(v) = parse_scroll_padding_len(val, ctx) {
+                st.scroll_padding_left = v;
+            }
+        }
+        "scroll-margin" => {
+            let parts: Option<Vec<f32>> = split_top_level_spaces(val)
+                .into_iter()
+                .map(|part| parse_scroll_margin_len(part, ctx))
+                .collect();
+            let Some(parts) = parts else { return };
+            let Some([top, right, bottom, left]) = expand_box_4(&parts) else { return };
+            st.scroll_margin_top = top;
+            st.scroll_margin_right = right;
+            st.scroll_margin_bottom = bottom;
+            st.scroll_margin_left = left;
+        }
+        "scroll-margin-top" => {
+            if let Some(v) = parse_scroll_margin_len(val, ctx) {
+                st.scroll_margin_top = v;
+            }
+        }
+        "scroll-margin-right" => {
+            if let Some(v) = parse_scroll_margin_len(val, ctx) {
+                st.scroll_margin_right = v;
+            }
+        }
+        "scroll-margin-bottom" => {
+            if let Some(v) = parse_scroll_margin_len(val, ctx) {
+                st.scroll_margin_bottom = v;
+            }
+        }
+        "scroll-margin-left" => {
+            if let Some(v) = parse_scroll_margin_len(val, ctx) {
+                st.scroll_margin_left = v;
+            }
+        }
+        "overscroll-behavior" => {
+            let parts = split_top_level_spaces(val);
+            match parts.as_slice() {
+                [only] => {
+                    if let Some(v) = OverscrollBehavior::parse(only) {
+                        st.overscroll_behavior_x = v;
+                        st.overscroll_behavior_y = v;
+                    }
+                }
+                [x, y] => {
+                    if let (Some(x), Some(y)) = (
+                        OverscrollBehavior::parse(x),
+                        OverscrollBehavior::parse(y),
+                    ) {
+                        st.overscroll_behavior_x = x;
+                        st.overscroll_behavior_y = y;
+                    }
+                }
+                _ => {}
+            }
+        }
+        "overscroll-behavior-x" => {
+            if let Some(v) = OverscrollBehavior::parse(val) {
+                st.overscroll_behavior_x = v;
+            }
+        }
+        "overscroll-behavior-y" => {
+            if let Some(v) = OverscrollBehavior::parse(val) {
+                st.overscroll_behavior_y = v;
+            }
         }
         "flex-direction" => {
             if let Some(direction) = flex_direction(&ascii_lower(val)) {
@@ -7648,5 +8494,206 @@ mod stacking_and_bg_tests {
             &InteractionState::default(),
         );
         assert_eq!(doctype_styles[&table].text_align, TextAlign::Center);
+    }
+}
+
+#[cfg(test)]
+mod writing_modes_and_scroll_tests {
+    use super::*;
+    use ferrum_html::parse_html;
+
+    fn styles_for(html: &str, css: &str) -> (Document, HashMap<NodeId, ComputedStyle>) {
+        let doc = parse_html(html);
+        let sheet = parse_stylesheet(css);
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 800.0,
+                height: 600.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        (doc, styles)
+    }
+
+    #[test]
+    fn text_wrapping_properties_parse_inherit_and_default() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <div id="default"></div>
+                <div id="set">
+                    <div id="child"></div>
+                </div>
+                <div id="alias"></div>
+                <div id="bad"></div>
+            </body></html>"#,
+            r#"
+            #set {
+                word-break: break-all;
+                overflow-wrap: anywhere;
+                hyphens: auto;
+                line-break: strict;
+            }
+            #alias { word-wrap: break-word; }
+            #bad {
+                word-break: bogus;
+                overflow-wrap: bogus;
+                hyphens: bogus;
+                line-break: bogus;
+            }
+            "#,
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("default").word_break, WordBreak::Normal);
+        assert_eq!(st("default").overflow_wrap, OverflowWrap::Normal);
+        assert_eq!(st("default").hyphens, Hyphens::Manual);
+        assert_eq!(st("default").line_break, LineBreak::Auto);
+
+        assert_eq!(st("set").word_break, WordBreak::BreakAll);
+        assert_eq!(st("set").overflow_wrap, OverflowWrap::Anywhere);
+        assert_eq!(st("set").hyphens, Hyphens::Auto);
+        assert_eq!(st("set").line_break, LineBreak::Strict);
+        let child = st("child");
+        assert_eq!(child.word_break, WordBreak::BreakAll);
+        assert_eq!(child.overflow_wrap, OverflowWrap::Anywhere);
+        assert_eq!(child.hyphens, Hyphens::Auto);
+        assert_eq!(child.line_break, LineBreak::Strict);
+
+        assert_eq!(st("alias").overflow_wrap, OverflowWrap::BreakWord);
+        assert_eq!(st("bad").word_break, WordBreak::Normal);
+        assert_eq!(st("bad").overflow_wrap, OverflowWrap::Normal);
+        assert_eq!(st("bad").hyphens, Hyphens::Manual);
+        assert_eq!(st("bad").line_break, LineBreak::Auto);
+    }
+
+    #[test]
+    fn writing_mode_maps_logical_sizes_and_edges() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <div id="rl"></div>
+                <div id="lr"></div>
+                <div id="rtl"></div>
+                <div id="legacy"></div>
+            </body></html>"#,
+            r#"
+            #rl {
+                writing-mode: vertical-rl;
+                text-orientation: upright;
+                width: 120px;
+                height: 40px;
+                inline-size: 60px;
+                block-size: 70px;
+                margin-inline-start: 9px;
+                margin-block-start: 7px;
+                padding-inline-start: 5px;
+            }
+            #lr {
+                writing-mode: vertical-lr;
+                margin-block-start: 4px;
+                margin-inline-end: 3px;
+            }
+            #rtl {
+                writing-mode: vertical-rl;
+                direction: rtl;
+                margin-inline-start: 11px;
+            }
+            #legacy { writing-mode: tb-rl; }
+            "#,
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        let rl = st("rl");
+        assert_eq!(rl.writing_mode, WritingMode::VerticalRl);
+        assert_eq!(rl.text_orientation, TextOrientation::Upright);
+        assert_eq!(rl.width, LengthVal::Px(70.0));
+        assert_eq!(rl.height, LengthVal::Px(60.0));
+        assert_eq!(rl.margin_top, LengthVal::Px(9.0));
+        assert_eq!(rl.margin_right, LengthVal::Px(7.0));
+        assert_eq!(rl.padding_top, LengthVal::Px(5.0));
+
+        let lr = st("lr");
+        assert_eq!(lr.writing_mode, WritingMode::VerticalLr);
+        assert_eq!(lr.margin_left, LengthVal::Px(4.0));
+        assert_eq!(lr.margin_bottom, LengthVal::Px(3.0));
+
+        assert_eq!(st("rtl").writing_mode, WritingMode::VerticalRl);
+        assert_eq!(st("rtl").margin_bottom, LengthVal::Px(11.0));
+        assert_eq!(st("legacy").writing_mode, WritingMode::VerticalRl);
+    }
+
+    #[test]
+    fn scroll_snap_and_overscroll_properties_parse_and_map_logical_axes() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <div id="snap"></div>
+                <div id="align"></div>
+                <div id="padding"></div>
+                <div id="margin"></div>
+                <div id="vertical"></div>
+                <div id="bad"></div>
+            </body></html>"#,
+            r#"
+            #snap {
+                scroll-snap-type: y mandatory;
+                scroll-snap-stop: always;
+            }
+            #align { scroll-snap-align: start end; }
+            #padding {
+                scroll-padding: 1px 2px 3px 4px;
+                scroll-padding-inline-start: 12px;
+            }
+            #margin { scroll-margin: 5px 6px 7px 8px; }
+            #vertical {
+                writing-mode: vertical-rl;
+                scroll-snap-type: block proximity;
+                scroll-snap-align: center;
+                scroll-padding-block-start: 3px;
+                scroll-margin-inline-start: 9px;
+                overscroll-behavior-block: contain;
+                overscroll-behavior-inline: none;
+            }
+            #bad {
+                scroll-snap-type: none mandatory;
+                scroll-snap-align: start end center;
+                scroll-snap-stop: bogus;
+            }
+            "#,
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(
+            st("snap").scroll_snap_type,
+            ScrollSnapType {
+                axis: ScrollSnapAxis::Y,
+                strictness: SnapStrictness::Mandatory,
+            }
+        );
+        assert!(st("snap").scroll_snap_stop_always);
+        assert_eq!(st("align").scroll_snap_align_block, ScrollSnapAlign::Start);
+        assert_eq!(st("align").scroll_snap_align_inline, ScrollSnapAlign::End);
+        assert_eq!(st("padding").scroll_padding_top, LengthVal::Px(1.0));
+        assert_eq!(st("padding").scroll_padding_right, LengthVal::Px(2.0));
+        assert_eq!(st("padding").scroll_padding_bottom, LengthVal::Px(3.0));
+        assert_eq!(st("padding").scroll_padding_left, LengthVal::Px(12.0));
+        assert_eq!(st("margin").scroll_margin_top, 5.0);
+        assert_eq!(st("margin").scroll_margin_right, 6.0);
+        assert_eq!(st("margin").scroll_margin_bottom, 7.0);
+        assert_eq!(st("margin").scroll_margin_left, 8.0);
+
+        let v = st("vertical");
+        assert_eq!(v.scroll_snap_type.axis, ScrollSnapAxis::Block);
+        assert_eq!(v.scroll_snap_type.strictness, SnapStrictness::Proximity);
+        assert_eq!(v.scroll_snap_align_block, ScrollSnapAlign::Center);
+        assert_eq!(v.scroll_snap_align_inline, ScrollSnapAlign::Center);
+        assert_eq!(v.scroll_padding_right, LengthVal::Px(3.0));
+        assert_eq!(v.scroll_margin_top, 9.0);
+        assert_eq!(v.overscroll_behavior_x, OverscrollBehavior::Contain);
+        assert_eq!(v.overscroll_behavior_y, OverscrollBehavior::None);
+
+        let bad = st("bad");
+        assert_eq!(bad.scroll_snap_type, ScrollSnapType::NONE);
+        assert_eq!(bad.scroll_snap_align_block, ScrollSnapAlign::None);
+        assert!(!bad.scroll_snap_stop_always);
     }
 }

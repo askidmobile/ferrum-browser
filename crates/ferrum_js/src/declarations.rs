@@ -134,6 +134,42 @@ const RESOLVED: &[&str] = &[
     "white-space",
     "width",
     "z-index",
+    "word-break",
+    "overflow-wrap",
+    "hyphens",
+    "line-break",
+    "writing-mode",
+    "text-orientation",
+    "scroll-snap-type",
+    "scroll-snap-align",
+    "scroll-snap-stop",
+    "scroll-padding",
+    "scroll-padding-top",
+    "scroll-padding-right",
+    "scroll-padding-bottom",
+    "scroll-padding-left",
+    "scroll-padding-block",
+    "scroll-padding-block-start",
+    "scroll-padding-block-end",
+    "scroll-padding-inline",
+    "scroll-padding-inline-start",
+    "scroll-padding-inline-end",
+    "scroll-margin",
+    "scroll-margin-top",
+    "scroll-margin-right",
+    "scroll-margin-bottom",
+    "scroll-margin-left",
+    "scroll-margin-block",
+    "scroll-margin-block-start",
+    "scroll-margin-block-end",
+    "scroll-margin-inline",
+    "scroll-margin-inline-start",
+    "scroll-margin-inline-end",
+    "overscroll-behavior",
+    "overscroll-behavior-x",
+    "overscroll-behavior-y",
+    "overscroll-behavior-block",
+    "overscroll-behavior-inline",
 ];
 
 pub(crate) fn property(key: &str) -> String {
@@ -646,6 +682,65 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             px(v.resolve_or(parent_width, 0.))
         }
     };
+    let vertical_writing = s.writing_mode.is_vertical();
+    let phys_side = |block: bool, start: bool| -> &'static str {
+        match (block, vertical_writing) {
+            (false, false) => {
+                if s.direction_rtl {
+                    if start { "right" } else { "left" }
+                } else if start {
+                    "left"
+                } else {
+                    "right"
+                }
+            }
+            (false, true) => {
+                if s.direction_rtl {
+                    if start { "bottom" } else { "top" }
+                } else if start {
+                    "top"
+                } else {
+                    "bottom"
+                }
+            }
+            (true, false) => {
+                if start { "top" } else { "bottom" }
+            }
+            (true, true) => {
+                if s.writing_mode.block_rtl() {
+                    if start { "right" } else { "left" }
+                } else if start {
+                    "left"
+                } else {
+                    "right"
+                }
+            }
+        }
+    };
+    let margin_at = |side: &str| -> String {
+        match side {
+            "top" => margin(&s.margin_top, |m| m.top),
+            "right" => margin(&s.margin_right, |m| m.right),
+            "bottom" => margin(&s.margin_bottom, |m| m.bottom),
+            _ => margin(&s.margin_left, |m| m.left),
+        }
+    };
+    let padding_at = |side: &str| -> String {
+        match side {
+            "top" => spacing(&s.padding_top),
+            "right" => spacing(&s.padding_right),
+            "bottom" => spacing(&s.padding_bottom),
+            _ => spacing(&s.padding_left),
+        }
+    };
+    let inset_at = |side: &str| -> String {
+        match side {
+            "top" => length(&s.top),
+            "right" => length(&s.right),
+            "bottom" => length(&s.bottom),
+            _ => length(&s.left),
+        }
+    };
     if let Some(motion_val) =
         ferrum_css::motion::Declarations::computed_property(s.motion.as_deref(), k)
     {
@@ -666,6 +761,134 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "text-wrap" => ferrum_css::shorthand::serialize_text_wrap(
             s.white_space.allows_wrap(), s.text_wrap_balance,
         ).into(),
+        "word-break" => s.word_break.css().to_owned(),
+        "overflow-wrap" | "word-wrap" => s.overflow_wrap.css().to_owned(),
+        "hyphens" => s.hyphens.css().to_owned(),
+        "line-break" => s.line_break.css().to_owned(),
+        "writing-mode" | "-webkit-writing-mode" | "webkit-writing-mode" => {
+            s.writing_mode.css_text().to_owned()
+        }
+        "text-orientation" => s.text_orientation.css().to_owned(),
+        "scroll-snap-type" => s.scroll_snap_type.css_text(),
+        "scroll-snap-align" => {
+            let block = s.scroll_snap_align_block.css();
+            let inline = s.scroll_snap_align_inline.css();
+            if block == inline {
+                block.to_owned()
+            } else {
+                format!("{block} {inline}")
+            }
+        }
+        "scroll-snap-stop" => {
+            if s.scroll_snap_stop_always { "always" } else { "normal" }.to_owned()
+        }
+        "scroll-padding-top" => length(&s.scroll_padding_top),
+        "scroll-padding-right" => length(&s.scroll_padding_right),
+        "scroll-padding-bottom" => length(&s.scroll_padding_bottom),
+        "scroll-padding-left" => length(&s.scroll_padding_left),
+        "scroll-padding-block-start" | "scroll-padding-block-end" => {
+            let side = phys_side(true, k.ends_with("-start"));
+            length(match side {
+                "top" => &s.scroll_padding_top,
+                "right" => &s.scroll_padding_right,
+                "bottom" => &s.scroll_padding_bottom,
+                _ => &s.scroll_padding_left,
+            })
+        }
+        "scroll-padding-inline-start" | "scroll-padding-inline-end" => {
+            let side = phys_side(false, k.ends_with("-start"));
+            length(match side {
+                "top" => &s.scroll_padding_top,
+                "right" => &s.scroll_padding_right,
+                "bottom" => &s.scroll_padding_bottom,
+                _ => &s.scroll_padding_left,
+            })
+        }
+        "scroll-padding" => ferrum_css::shorthand::serialize_box_4(
+            &length(&s.scroll_padding_top),
+            &length(&s.scroll_padding_right),
+            &length(&s.scroll_padding_bottom),
+            &length(&s.scroll_padding_left),
+        ),
+        "scroll-padding-block" | "scroll-padding-inline" => {
+            let block = k.ends_with("-block");
+            let a_side = phys_side(block, true);
+            let b_side = phys_side(block, false);
+            let pick = |side: &str| -> String {
+                length(match side {
+                    "top" => &s.scroll_padding_top,
+                    "right" => &s.scroll_padding_right,
+                    "bottom" => &s.scroll_padding_bottom,
+                    _ => &s.scroll_padding_left,
+                })
+            };
+            let (a, b) = (pick(a_side), pick(b_side));
+            if a == b { a } else { format!("{a} {b}") }
+        }
+        "scroll-margin-top" => px(s.scroll_margin_top),
+        "scroll-margin-right" => px(s.scroll_margin_right),
+        "scroll-margin-bottom" => px(s.scroll_margin_bottom),
+        "scroll-margin-left" => px(s.scroll_margin_left),
+        "scroll-margin-block-start" | "scroll-margin-block-end" => {
+            let side = phys_side(true, k.ends_with("-start"));
+            px(match side {
+                "top" => s.scroll_margin_top,
+                "right" => s.scroll_margin_right,
+                "bottom" => s.scroll_margin_bottom,
+                _ => s.scroll_margin_left,
+            })
+        }
+        "scroll-margin-inline-start" | "scroll-margin-inline-end" => {
+            let side = phys_side(false, k.ends_with("-start"));
+            px(match side {
+                "top" => s.scroll_margin_top,
+                "right" => s.scroll_margin_right,
+                "bottom" => s.scroll_margin_bottom,
+                _ => s.scroll_margin_left,
+            })
+        }
+        "scroll-margin" => ferrum_css::shorthand::serialize_box_4(
+            &px(s.scroll_margin_top),
+            &px(s.scroll_margin_right),
+            &px(s.scroll_margin_bottom),
+            &px(s.scroll_margin_left),
+        ),
+        "scroll-margin-block" | "scroll-margin-inline" => {
+            let block = k.ends_with("-block");
+            let a_side = phys_side(block, true);
+            let b_side = phys_side(block, false);
+            let pick = |side: &str| -> String {
+                px(match side {
+                    "top" => s.scroll_margin_top,
+                    "right" => s.scroll_margin_right,
+                    "bottom" => s.scroll_margin_bottom,
+                    _ => s.scroll_margin_left,
+                })
+            };
+            let (a, b) = (pick(a_side), pick(b_side));
+            if a == b { a } else { format!("{a} {b}") }
+        }
+        "overscroll-behavior" => {
+            let x = s.overscroll_behavior_x.css();
+            let y = s.overscroll_behavior_y.css();
+            if x == y { x.to_owned() } else { format!("{x} {y}") }
+        }
+        "overscroll-behavior-x" => s.overscroll_behavior_x.css().to_owned(),
+        "overscroll-behavior-y" => s.overscroll_behavior_y.css().to_owned(),
+        "overscroll-behavior-block" => {
+            if vertical_writing {
+                s.overscroll_behavior_x.css().to_owned()
+            } else {
+                s.overscroll_behavior_y.css().to_owned()
+            }
+        }
+        "overscroll-behavior-inline" => {
+            if vertical_writing {
+                s.overscroll_behavior_y.css().to_owned()
+            } else {
+                s.overscroll_behavior_x.css().to_owned()
+            }
+        }
         "visibility" => if s.visibility_hidden {
             "hidden"
         } else {
@@ -805,36 +1028,60 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         }
         .into(),
         "box-sizing" => keyword(s.box_sizing),
-        "width" | "inline-size" if metrics.is_some() && pseudo == 0 => {
+        "width" if metrics.is_some() && pseudo == 0 => {
             px(if s.box_sizing == BoxSizing::BorderBox {
                 width
             } else {
                 metrics.unwrap().content_width
             })
         }
-        "height" | "block-size" if metrics.is_some() && pseudo == 0 => {
+        "height" if metrics.is_some() && pseudo == 0 => {
             px(if s.box_sizing == BoxSizing::BorderBox {
                 height
             } else {
                 metrics.unwrap().content_height
             })
         }
-        "width" | "inline-size" => s.format_sizing_prop("width", &s.width, s.width_intrinsic),
-        "height" | "block-size" => s.format_sizing_prop("height", &s.height, s.height_intrinsic),
-        "min-width" | "min-inline-size" => {
-            if s.min_width == LengthVal::Auto
-                && s.min_width_intrinsic == ferrum_css::IntrinsicSize::None
-            {
-                if is_flex_or_grid_item { "auto".into() } else { "0px".into() }
+        "width" => s.format_sizing_prop("width", &s.width, s.width_intrinsic),
+        "height" => s.format_sizing_prop("height", &s.height, s.height_intrinsic),
+        "inline-size" | "block-size" => {
+            let physical_width = (k == "inline-size") != vertical_writing;
+            if physical_width {
+                if metrics.is_some() && pseudo == 0 {
+                    px(if s.box_sizing == BoxSizing::BorderBox {
+                        width
+                    } else {
+                        metrics.unwrap().content_width
+                    })
+                } else {
+                    s.format_sizing_prop("width", &s.width, s.width_intrinsic)
+                }
+            } else if metrics.is_some() && pseudo == 0 {
+                px(if s.box_sizing == BoxSizing::BorderBox {
+                    height
+                } else {
+                    metrics.unwrap().content_height
+                })
             } else {
-                s.format_sizing_prop("min-width", &s.min_width, s.min_width_intrinsic)
+                s.format_sizing_prop("height", &s.height, s.height_intrinsic)
             }
         }
-        "max-width" | "max-inline-size" => {
-            s.format_sizing_prop("max-width", &s.max_width, s.max_width_intrinsic)
-        }
-        "min-height" | "min-block-size" => {
-            if s.min_height == LengthVal::Auto
+        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => {
+            let physical_width = match k {
+                "min-width" => true,
+                "min-height" => false,
+                "min-inline-size" => !vertical_writing,
+                _ => vertical_writing,
+            };
+            if physical_width {
+                if s.min_width == LengthVal::Auto
+                    && s.min_width_intrinsic == ferrum_css::IntrinsicSize::None
+                {
+                    if is_flex_or_grid_item { "auto".into() } else { "0px".into() }
+                } else {
+                    s.format_sizing_prop("min-width", &s.min_width, s.min_width_intrinsic)
+                }
+            } else if s.min_height == LengthVal::Auto
                 && s.min_height_intrinsic == ferrum_css::IntrinsicSize::None
             {
                 if is_flex_or_grid_item { "auto".into() } else { "0px".into() }
@@ -842,31 +1089,33 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
                 s.format_sizing_prop("min-height", &s.min_height, s.min_height_intrinsic)
             }
         }
-        "max-height" | "max-block-size" => {
-            s.format_sizing_prop("max-height", &s.max_height, s.max_height_intrinsic)
+        "max-width" | "max-height" | "max-inline-size" | "max-block-size" => {
+            let physical_width = match k {
+                "max-width" => true,
+                "max-height" => false,
+                "max-inline-size" => !vertical_writing,
+                _ => vertical_writing,
+            };
+            if physical_width {
+                s.format_sizing_prop("max-width", &s.max_width, s.max_width_intrinsic)
+            } else {
+                s.format_sizing_prop("max-height", &s.max_height, s.max_height_intrinsic)
+            }
         }
         "max-size" => {
             let mw = s.format_sizing_prop("max-width", &s.max_width, s.max_width_intrinsic);
             let mh = s.format_sizing_prop("max-height", &s.max_height, s.max_height_intrinsic);
             if mw == mh { mw } else { format!("{mw} {mh}") }
         }
-        "top" | "inset-block-start" => length(&s.top),
-        "bottom" | "inset-block-end" => length(&s.bottom),
+        "top" => length(&s.top),
+        "bottom" => length(&s.bottom),
         "left" => length(&s.left),
         "right" => length(&s.right),
-        "inset-inline-start" => {
-            if s.direction_rtl {
-                length(&s.right)
-            } else {
-                length(&s.left)
-            }
+        "inset-block-start" | "inset-block-end" => {
+            inset_at(phys_side(true, k.ends_with("-start")))
         }
-        "inset-inline-end" => {
-            if s.direction_rtl {
-                length(&s.left)
-            } else {
-                length(&s.right)
-            }
+        "inset-inline-start" | "inset-inline-end" => {
+            inset_at(phys_side(false, k.ends_with("-start")))
         }
         "inset" => ferrum_css::shorthand::serialize_box_4(
             &length(&s.top),
@@ -874,38 +1123,31 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             &length(&s.bottom),
             &length(&s.left),
         ),
-        "inset-block" => {
-            let a = length(&s.top);
-            let b = length(&s.bottom);
+        "inset-block" | "inset-inline" => {
+            let block = k == "inset-block";
+            let a = inset_at(phys_side(block, true));
+            let b = inset_at(phys_side(block, false));
             if a == b { a } else { format!("{a} {b}") }
         }
-        "inset-inline" => {
-            let (a, b) = if s.direction_rtl {
-                (length(&s.right), length(&s.left))
-            } else {
-                (length(&s.left), length(&s.right))
-            };
-            if a == b { a } else { format!("{a} {b}") }
+        "padding-left" => padding_at("left"),
+        "padding-right" => padding_at("right"),
+        "padding-top" => padding_at("top"),
+        "padding-bottom" => padding_at("bottom"),
+        "margin-left" => margin_at("left"),
+        "margin-right" => margin_at("right"),
+        "margin-top" => margin_at("top"),
+        "margin-bottom" => margin_at("bottom"),
+        "padding-block-start" | "padding-block-end" => {
+            padding_at(phys_side(true, k.ends_with("-start")))
         }
-        "padding-left" => spacing(&s.padding_left),
-        "padding-right" => spacing(&s.padding_right),
-        "padding-top" => spacing(&s.padding_top),
-        "padding-bottom" => spacing(&s.padding_bottom),
-        "margin-left" => margin(&s.margin_left, |m| m.left),
-        "margin-right" => margin(&s.margin_right, |m| m.right),
-        "margin-top" | "margin-block-start" => margin(&s.margin_top, |m| m.top),
-        "margin-bottom" | "margin-block-end" => margin(&s.margin_bottom, |m| m.bottom),
-        "padding-block-start" => spacing(&s.padding_top),
-        "padding-block-end" => spacing(&s.padding_bottom),
-        "margin-inline-start" | "margin-inline-end" | "padding-inline-start" | "padding-inline-end" => {
-            // Horizontal writing mode: the inline-start edge is the left edge unless `rtl`.
-            let start = k.ends_with("-start") != s.direction_rtl;
-            match (k.starts_with("margin"), start) {
-                (true, true) => margin(&s.margin_left, |m| m.left),
-                (true, false) => margin(&s.margin_right, |m| m.right),
-                (false, true) => spacing(&s.padding_left),
-                (false, false) => spacing(&s.padding_right),
-            }
+        "padding-inline-start" | "padding-inline-end" => {
+            padding_at(phys_side(false, k.ends_with("-start")))
+        }
+        "margin-block-start" | "margin-block-end" => {
+            margin_at(phys_side(true, k.ends_with("-start")))
+        }
+        "margin-inline-start" | "margin-inline-end" => {
+            margin_at(phys_side(false, k.ends_with("-start")))
         }
         "margin" => ferrum_css::shorthand::serialize_box_4(
             &margin(&s.margin_top, |m| m.top),
@@ -920,22 +1162,17 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             &spacing(&s.padding_left),
         ),
         "margin-block" | "padding-block" | "margin-inline" | "padding-inline" => {
-            let (a, b) = match k {
-                "margin-block" => (
-                    margin(&s.margin_top, |m| m.top),
-                    margin(&s.margin_bottom, |m| m.bottom),
-                ),
-                "padding-block" => (spacing(&s.padding_top), spacing(&s.padding_bottom)),
-                "margin-inline" => {
-                    let l = margin(&s.margin_left, |m| m.left);
-                    let r = margin(&s.margin_right, |m| m.right);
-                    if s.direction_rtl { (r, l) } else { (l, r) }
-                }
-                _ => {
-                    let l = spacing(&s.padding_left);
-                    let r = spacing(&s.padding_right);
-                    if s.direction_rtl { (r, l) } else { (l, r) }
-                }
+            let margin_prop = k.starts_with("margin");
+            let block = k.ends_with("-block");
+            let a = if margin_prop {
+                margin_at(phys_side(block, true))
+            } else {
+                padding_at(phys_side(block, true))
+            };
+            let b = if margin_prop {
+                margin_at(phys_side(block, false))
+            } else {
+                padding_at(phys_side(block, false))
             };
             if a == b { a } else { format!("{a} {b}") }
         }

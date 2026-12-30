@@ -2345,6 +2345,12 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.text_transform != new.text_transform
         || old.white_space != new.white_space
         || old.text_wrap_balance != new.text_wrap_balance
+        || old.word_break != new.word_break
+        || old.overflow_wrap != new.overflow_wrap
+        || old.hyphens != new.hyphens
+        || old.line_break != new.line_break
+        || old.writing_mode != new.writing_mode
+        || old.text_orientation != new.text_orientation
         || old.list_style_type != new.list_style_type
         || old.border_collapse != new.border_collapse
         || old.border_spacing != new.border_spacing
@@ -3653,6 +3659,12 @@ fn inherited_props_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.text_transform != b.text_transform
         || a.white_space != b.white_space
         || a.text_wrap_balance != b.text_wrap_balance
+        || a.word_break != b.word_break
+        || a.overflow_wrap != b.overflow_wrap
+        || a.hyphens != b.hyphens
+        || a.line_break != b.line_break
+        || a.writing_mode != b.writing_mode
+        || a.text_orientation != b.text_orientation
         || a.list_style_type != b.list_style_type
         || a.border_collapse != b.border_collapse
         || a.border_spacing != b.border_spacing
