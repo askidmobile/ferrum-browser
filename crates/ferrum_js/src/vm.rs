@@ -5029,6 +5029,8 @@ impl JsRuntime {
         if crate::interrupt::yield_requested() {
             return ran_any;
         }
+        // A select task queued before a timer is due is delivered first.
+        dispatch!(self.flush_select_events());
         dispatch!(self.run_timers(now, frame_deadline));
         if crate::interrupt::yield_requested() {
             return ran_any;

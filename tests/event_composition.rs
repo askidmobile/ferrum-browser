@@ -847,3 +847,16 @@ fn iframe_parent_listener_receives_toggle_event_state_like_chrome_159() {
         )
     );
 }
+
+#[test]
+fn pending_select_is_delivered_before_due_zero_timer_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><input id="i" value="abc"><script>
+          window.log = [];
+          i.addEventListener('select', () => log.push('select'));
+        </script></body>"#,
+    );
+    p.eval("i.setSelectionRange(1, 2); setTimeout(() => log.push('timer'), 0); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("log.join('|')"), "select|timer");
+}
