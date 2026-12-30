@@ -1513,7 +1513,13 @@ fn layout_table_model(
     }
     let table_width = offset + if widths.is_empty() { 0.0 } else { xgap };
     xs.push(table_width);
-    if !widths.is_empty() {
+    // Empty mergeable tracks collapse to zero width; when they are the only
+    // tracks they must not erase the table width already resolved from CSS
+    // (Chrome 159 keeps `width: 400px` on an empty table with a `<col>`).
+    let has_active_tracks = widths.iter().enumerate().any(|(i, &w)| {
+        !(collapsed_columns.get(i).copied().unwrap_or(false) && w <= 0.0)
+    });
+    if !widths.is_empty() && has_active_tracks {
         let width = *xs.last().unwrap();
         let content_slot = (slot_width
             - ln.dims.padding.horizontal()
@@ -2334,6 +2340,34 @@ mod tests {
                 close(b("t10").width, 600., "t10 fixed table expands to column minimum");
                 close(b("t10a").width, 300., "t10 first fixed col");
                 close(b("t10b").width, 300., "t10 second fixed col");
+            },
+        );
+    }
+
+    #[test]
+    fn empty_table_with_mergeable_columns_keeps_specified_width_like_chrome_159() {
+        // Chrome 159 (probe codex182r21_159.py): empty auto-layout tables
+        // with only mergeable `<col>` tracks still occupy their CSS width.
+        check(
+            r#"<!doctype html><body style="margin:0;width:800px">
+            <table id="t1" style="width:400px;height:40px;border-spacing:0"><col></table>
+            <table id="t2" style="width:400px;height:40px;border-spacing:0"></table>
+            <table id="t3" style="width:400px;height:40px;border-spacing:0"><col><col></table>
+            <table id="t4" style="width:400px;height:40px;border-spacing:0"><colgroup><col></colgroup></table>
+            </body>"#,
+            |b| {
+                for id in ["t1", "t2", "t3", "t4"] {
+                    assert!(
+                        (b(id).width - 400.).abs() < 0.2,
+                        "{id}: got width {}, want 400",
+                        b(id).width
+                    );
+                    assert!(
+                        (b(id).height - 40.).abs() < 0.2,
+                        "{id}: got height {}, want 40",
+                        b(id).height
+                    );
+                }
             },
         );
     }

@@ -9399,6 +9399,73 @@ fn reentrant_open_in_dcl_aborts_outer_close_events_like_chrome_159() {
 }
 
 #[test]
+fn nested_written_script_pause_survives_parent_script_like_chrome_159() {
+    let (base, root_srv) = server(4, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "");
+        }
+        if req.contains("GET /b.js") {
+            std::thread::sleep(Duration::from_millis(200));
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__log.push('b:start:' + !!document.getElementById('tail') + ':' + !!document.getElementById('mid') + ':' + document.readyState);
+document.write('<p id="binject">binject</p>');
+window.__log.push('b:after:' + (document.body ? document.body.innerHTML : 'null'));"#,
+            );
+        }
+        if req.contains("GET /a.js") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                r#"window.__log = window.__log || [];
+window.__log.push('a:start:' + !!document.getElementById('tail') + ':' + !!document.getElementById('mid') + ':' + document.readyState);
+document.write('<script src="b.js"><\/script><p id="mid">mid</p>');
+window.__log.push('a:after:' + !!document.getElementById('tail') + ':' + !!document.getElementById('mid') + ':' + document.readyState);"#,
+            );
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><p id="init">init</p></body>"#,
+        )
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval(
+            r#"(function(){
+                window.__log = [];
+                document.open();
+                document.write('<script src="a.js"><\/script><p id="tail">tail</p>');
+                document.close();
+                window.__log.push('eval:' + (document.body ? document.body.innerHTML : 'null') + ':' + document.readyState);
+                return window.__log.join('|');
+            })()"#
+        ),
+        "eval:null:loading"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        page.app.tick(&mut page.win);
+        let log = page.eval("window.__log.join('|')");
+        if log.contains("b:after:") && page.eval("document.readyState") == "complete" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "log={log:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        page.eval("window.__log.join('|')"),
+        "eval:null:loading|a:start:false:false:loading|a:after:false:false:loading|b:start:false:false:loading|b:after:<p id=\"binject\">binject</p>"
+    );
+    assert_eq!(
+        page.eval("[document.readyState, document.body.innerHTML].join('|')"),
+        "complete|<p id=\"binject\">binject</p><p id=\"mid\">mid</p><p id=\"tail\">tail</p>"
+    );
+    root_srv.join().unwrap();
+}
+
+#[test]
 fn parser_script_cannot_change_compat_mode_with_a_written_doctype() {
     // Chrome 159: a DOCTYPE token is ignored once the parser left its
     // "initial" state, so a script in `<body>` cannot switch a no-doctype

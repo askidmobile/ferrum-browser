@@ -105,6 +105,11 @@ fn doctype_states_match_chrome_159() {
         Some(("html", "-//W3C//DTD HTML 4.01 Frameset//EN", "")),
     );
     check(
+        "<!doctype html PUBLIC \"-//W3C//DTD HTML 4.01 Frameset//EN\" \"\"><p>a",
+        "BackCompat",
+        Some(("html", "-//W3C//DTD HTML 4.01 Frameset//EN", "")),
+    );
+    check(
         "<!doctype html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\"><p>a",
         "CSS1Compat",
         Some((

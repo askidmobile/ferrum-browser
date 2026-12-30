@@ -1541,22 +1541,22 @@ fn finish_closed_stream(rt: &mut JsRuntime, doc_nid: NodeId, initial_generation:
 impl JsRuntime {
     /// Restores the paused stream insertion point while a queued written
     /// external classic script executes. Returns a token for finishing it.
-    pub fn begin_written_script_write(&mut self, script_nid: NodeId) -> Option<(NodeId, u64)> {
+    pub fn begin_written_script_write(&mut self, script_nid: NodeId) -> Option<(NodeId, u64, NodeId)> {
         for (&doc_nid, stream) in self.open_doc_buffers.iter_mut() {
             if let Some((paused_nid, span)) = stream.paused_script
                 && paused_nid == script_nid
             {
                 stream.merging = true;
                 stream.splice_stack.push(span);
-                return Some((doc_nid, stream.generation));
+                return Some((doc_nid, stream.generation, script_nid));
             }
         }
         None
     }
 
-    /// Resumes a stream paused on a queued external script after it ran.
-    pub fn finish_written_script_write(&mut self, token: Option<(NodeId, u64)>) {
-        let Some((doc_nid, generation)) = token else {
+    /// Resumes a stream paused on the queued external script after it ran.
+    pub fn finish_written_script_write(&mut self, token: Option<(NodeId, u64, NodeId)>) {
+        let Some((doc_nid, generation, script_nid)) = token else {
             return;
         };
         let mut close_now = false;
@@ -1565,7 +1565,12 @@ impl JsRuntime {
         {
             stream.splice_stack.pop();
             stream.merging = false;
-            stream.paused_script = None;
+            if stream
+                .paused_script
+                .is_some_and(|(paused, _)| paused == script_nid)
+            {
+                stream.paused_script = None;
+            }
             close_now = stream.close_requested;
         }
         if self
