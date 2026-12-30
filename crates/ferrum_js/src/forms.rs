@@ -272,10 +272,32 @@ pub fn is_labelable(el: &ElementData) -> bool {
     }
 }
 
-/// Chrome 159: `<label>` association resolves inside the element's own tree
-/// (document or shadow tree), like form association. A label with a `for`
-/// attribute associates only by matching id; otherwise it must wrap the
-/// element. Labels are returned in tree order.
+/// Chrome 159: each `<label>` has at most one labeled control. A label with a
+/// `for` attribute resolves the first element with that id in its own tree
+/// (document or shadow tree) and only associates if that element is
+/// labelable; otherwise the first labelable descendant in tree order is its
+/// control. Empty `for` matches nothing and suppresses implicit association.
+pub fn label_control(doc: &Document, label: NodeId) -> Option<NodeId> {
+    let el = doc.as_element(label)?;
+    if el.tag_name != "label" {
+        return None;
+    }
+    let root = doc.tree_root(label);
+    if let Some(target) = doc.get_attribute(label, "for") {
+        if !is_document_or_shadow_root(doc, root) {
+            return None;
+        }
+        let first = find_element_by_id_in_tree(doc, root, &target)?;
+        return is_labelable(doc.as_element(first)?).then_some(first);
+    }
+    doc.descendants(label)
+        .into_iter()
+        .find(|&n| doc.as_element(n).is_some_and(is_labelable))
+}
+
+/// Chrome 159: labels resolve inside the control's own tree (document or
+/// shadow tree), like form association, and are reported in tree order only
+/// when the label's resolved control is this exact node.
 pub fn labels(doc: &Document, id: NodeId) -> Vec<NodeId> {
     let Some(el) = doc.as_element(id) else {
         return Vec::new();
@@ -283,9 +305,7 @@ pub fn labels(doc: &Document, id: NodeId) -> Vec<NodeId> {
     if !is_labelable(el) {
         return Vec::new();
     }
-    let target_id = el.id.clone();
     let root = doc.tree_root(id);
-    let ancestors = doc.ancestors(id);
     let mut candidates = Vec::new();
     if doc.as_element(root).is_some_and(|e| e.tag_name == "label") {
         candidates.push(root);
@@ -294,13 +314,8 @@ pub fn labels(doc: &Document, id: NodeId) -> Vec<NodeId> {
     candidates
         .into_iter()
         .filter(|&n| {
-            if !doc.as_element(n).is_some_and(|e| e.tag_name == "label") {
-                return false;
-            }
-            match doc.get_attribute(n, "for") {
-                Some(target) => target_id.as_deref() == Some(target.as_str()),
-                None => ancestors.contains(&n),
-            }
+            doc.as_element(n).is_some_and(|e| e.tag_name == "label")
+                && label_control(doc, n) == Some(id)
         })
         .collect()
 }
@@ -719,22 +734,14 @@ pub fn implicit_submit(rt: &mut JsRuntime, form: NodeId) {
 }
 
 fn labelled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
-    let allowed = |id: NodeId| {
+    label_control(doc, label).filter(|&id| {
         doc.as_element(id).is_some_and(|e| {
             matches!(
                 e.tag_name.as_str(),
                 "input" | "select" | "button" | "textarea"
-            ) && control_kind(e) != "hidden"
+            )
         })
-    };
-    if let Some(name) = doc.get_attribute(label, "for") {
-        let root = doc.tree_root(label);
-        if is_document_or_shadow_root(doc, root) {
-            return find_element_by_id_in_tree(doc, root, &name).filter(|&i| allowed(i));
-        }
-        return None;
-    }
-    doc.descendants(label).into_iter().find(|&id| allowed(id))
+    })
 }
 
 /// Native activation, including label forwarding and undoing the pre-click
@@ -1154,8 +1161,8 @@ mod tests {
     #[test]
     fn output_progress_meter_idl_matches_chrome_159() {
         // Probes: target/agent-tools/chrome-compare/output-progress-meter/
-        // probe_idl.py, probe_idl2.py, probe_misc.py, probe_misc2.py
-        // (Chrome 159.0.8154.113).
+        // probe_idl.py, probe_idl2.py, probe_misc.py, probe_misc2.py,
+        // probe_codex7.py (Chrome 159.0.8154.113).
         let mut rt = runtime(
             r#"<!doctype html><body>
             <label id="outer" for="so">outer</label>
@@ -1255,6 +1262,10 @@ TypeError:Failed to set the 'max' property on 'HTMLProgressElement': The provide
                   r.push(probe(mk('<meter min="-1" max="1" value="0"></meter>')));
                   r.push(probe(mk('<meter min="1" max="1" low="0" high="2" optimum="0" value="5"></meter>')));
                   r.push(probe(mk('<meter value="abc" min="abc" max="abc" low="abc" high="abc" optimum="abc"></meter>')));
+                  r.push(probe(mk('<meter min="-1" max="1"></meter>')));
+                  r.push(probe(mk('<meter min="-1" max="1" value="invalid"></meter>')));
+                  r.push(probe(mk('<meter min="0.5" max="2"></meter>')));
+                  r.push(probe(mk('<meter min="0.5" max="2" value="abc"></meter>')));
                   var e=mk('<meter></meter>');
                   e.value=0.7; r.push([e.value,e.getAttribute('value')].join(','));
                   e.value=-1; r.push([e.value,e.getAttribute('value')].join(','));
@@ -1269,9 +1280,117 @@ TypeError:Failed to set the 'max' property on 'HTMLProgressElement': The provide
             ),
             "0,0,1,0,1,0.5,false,false,false,false|0,0,0,0,0,0|2,2,2,2,2,2|0.5,0,1,0,1,0.5|0.5,0,1,1,1,0.5|\
 0.5,0,1,0,0,0.5|0.5,0,1,0.8,0.8,0.5|0.5,0,1,0,1,0|0.5,0,1,0,1,1|0,-1,1,-1,1,0|1,1,1,1,1,1|0,0,1,0,1,0.5|\
+0,-1,1,-1,1,0|0,-1,1,-1,1,0|0.5,0.5,2,0.5,2,1.25|0.5,0.5,2,0.5,2,1.25|\
 0.7,0.7|0,-1|1,2|0.6,0.2,0.6,0.3,0.5,0.4,0.8,0.2,0.6,0.3,0.5,0.4|0.2,0|\
 TypeError:Failed to set the 'min' property on 'HTMLMeterElement': The provided double value is non-finite.|\
 TypeError:Failed to set the 'value' property on 'HTMLMeterElement': The provided double value is non-finite."
+        );
+    }
+
+    #[test]
+    fn numeric_idl_setters_coerce_js_values_matches_chrome_159() {
+        // Chrome 159 (probe_codex7.py): WebIDL double conversion runs before
+        // the finite check; object valueOf/toString hooks and exceptions work.
+        let mut rt = runtime("<!doctype html><body><progress id=p></progress><meter id=m></meter></body>");
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var r=[], p=document.getElementById('p'), m=document.getElementById('m');
+                  function set(o,k,v){ try{o[k]=v; return 'ok:'+o[k];}catch(e){return e.name+':'+e.message;} }
+                  r.push(set(p,'value',new Number(0.5)));
+                  r.push(set(p,'value',{valueOf:function(){return 0.25;}}));
+                  r.push(set(p,'value',{toString:function(){return '0.3';}}));
+                  r.push(set(p,'value',{valueOf:function(){throw new RangeError('boom');}}));
+                  r.push(set(p,'value',NaN));
+                  r.push(set(p,'value',undefined));
+                  r.push(set(p,'value',null));
+                  r.push(set(p,'max',new Number(2)));
+                  r.push(set(p,'max',{valueOf:function(){throw new Error('maxboom');}}));
+                  r.push(set(m,'value',new Number(0.5)));
+                  r.push(set(m,'value',{valueOf:function(){return 0.25;}}));
+                  r.push(set(m,'value',{valueOf:function(){throw new RangeError('mboom');}}));
+                  r.push(set(m,'min',new Number(-1)));
+                  r.push(set(m,'low',{valueOf:function(){return 0.2;}}));
+                  r.push([m.value,m.min,m.low].join(','));
+                  return r.join('|');
+                })()"#
+            ),
+            "ok:0.5|ok:0.25|ok:0.3|RangeError:boom|\
+TypeError:Failed to set the 'value' property on 'HTMLProgressElement': The provided double value is non-finite.|\
+TypeError:Failed to set the 'value' property on 'HTMLProgressElement': The provided double value is non-finite.|\
+ok:0|ok:2|Error:maxboom|ok:0.5|ok:0.25|RangeError:mboom|ok:-1|ok:0.2|0.25,-1,0.2"
+        );
+    }
+
+    #[test]
+    fn output_clone_clears_default_value_override_matches_chrome_159() {
+        // Chrome 159 (probe_codex7.py): cloneNode does not copy the output
+        // defaultValue override; a clone derives it from its own text.
+        let mut rt = runtime("<!doctype html><body><form id=f></form><div id=c></div></body>");
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  function mk(){var d=document.createElement('output');document.getElementById('c').appendChild(d);return d;}
+                  function st(e){return [e.value,e.defaultValue,e.textContent].join('/');}
+                  var r=[];
+                  var a=mk(); a.textContent='A'; a.value='B';
+                  r.push(st(a),st(a.cloneNode(true)),st(a.cloneNode(false)));
+                  var b=mk(); b.textContent='A'; b.value='B'; b.defaultValue='D';
+                  r.push(st(b),st(b.cloneNode(true)),st(b.cloneNode(false)));
+                  var f=document.getElementById('f');
+                  var c=mk(); c.textContent='A'; c.value='B'; f.appendChild(c);
+                  var dc=c.cloneNode(true); f.appendChild(dc);
+                  dc.value='Z';
+                  r.push(st(dc));
+                  f.reset();
+                  r.push(st(c),st(dc));
+                  return r.join('|');
+                })()"#
+            ),
+            "B/A/B|B/B/B|//|B/D/B|B/B/B|//|Z/B/Z|A/A/A|B/B/B"
+        );
+    }
+
+    #[test]
+    fn label_resolves_single_control_by_node_identity_matches_chrome_159() {
+        // Chrome 159 (probe_codex7.py): implicit labels bind only the first
+        // labelable descendant; explicit `for` resolves the first element with
+        // that id and requires it to be labelable.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <label id="l1"><input id="i1"><output id="o1">x</output></label>
+            <label id="l2"><input id="i2"><output id="o2">x</output><input id="i3"></label>
+            <label id="l3"><output id="o3">x</output><input id="i4"></label>
+            <label id="l4" for="dup">d</label><input id="dup" class="dup1"><input id="dup" class="dup2">
+            <label id="l5" for="notlab">n</label><div id="notlab"></div><input id="notlab" class="nl2">
+            <label id="l6" for="o1">explicit</label>
+            <label id="l7"><span><input id="i5"></span></label>
+            <label id="l8"><span><meter id="m8"></meter></span><progress id="p8"></progress></label>
+            <label id="l9" FOR="o1">upper</label>
+            <label id="l10" for=""><input id="i10"></label>
+            <label id="l11"><input id="i11" type="hidden"><output id="o11">y</output></label>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  function ids(e){return Array.from(e.labels).map(function(l){return l.id}).join('+');}
+                  var q=function(s){return document.querySelectorAll(s)[0];};
+                  return [
+                    ids(document.getElementById('i1')), ids(document.getElementById('o1')),
+                    ids(document.getElementById('o2')), ids(document.getElementById('i2')),
+                    ids(document.getElementById('i3')), ids(document.getElementById('o3')),
+                    ids(document.getElementById('i4')), ids(q('.dup1')), ids(q('.dup2')),
+                    ids(q('.nl2')), ids(document.getElementById('o11')),
+                    ids(document.getElementById('i10')), ids(document.getElementById('p8')),
+                    ids(document.getElementById('m8'))
+                  ].join('|');
+                })()"#
+            ),
+            "l1|l6+l9||l2||l3||l4|||l11|||l8"
         );
     }
 
@@ -1291,7 +1410,10 @@ TypeError:Failed to set the 'value' property on 'HTMLMeterElement': The provided
             sr.innerHTML = '<output id="so">x</output><label id="sl" for="so">s</label>' +
               '<progress id="sp"></progress><label id="spl" for="sp">p</label>' +
               '<meter id="sm"></meter><label id="sml" for="sm">m</label>' +
-              '<label id="sw"><meter id="sm2"></meter></label>';
+              '<label id="sw"><meter id="sm2"></meter></label>' +
+              '<label id="sd1" for="sdup">d1</label><input id="sdup" class="s1"><input id="sdup" class="s2">' +
+              '<label id="sd2"><output id="so2">z</output><input id="si"></label>' +
+              '<label id="sd3" for="outer">wrong-tree</label>';
             "#,
         );
         assert_eq!(
@@ -1300,12 +1422,14 @@ TypeError:Failed to set the 'value' property on 'HTMLMeterElement': The provided
                 r#"(function(){
                   var sr=document.getElementById('host').shadowRoot;
                   function ids(id){return Array.from(sr.getElementById(id).labels).map(function(l){return l.id}).join('+');}
+                  function cls(c){return Array.from(sr.querySelector(c).labels).map(function(l){return l.id}).join('+');}
                   return [ids('so'),ids('sp'),ids('sm'),ids('sm2'),
+                    cls('.s1'),cls('.s2'),ids('so2'),ids('si'),
                     sr.getElementById('so').labels instanceof NodeList,
                     Object.prototype.toString.call(sr.getElementById('sp').labels)].join(',');
                 })()"#
             ),
-            "sl,spl,sml,sw,true,[object NodeList]"
+            "sl,spl,sml,sw,sd1,,sd2,,true,[object NodeList]"
         );
     }
 }

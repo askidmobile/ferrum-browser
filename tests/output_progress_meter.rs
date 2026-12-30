@@ -372,3 +372,158 @@ fn progress_and_meter_paint_light_dark_rtl_and_meter_regions() {
     assert_eq!(at(&p, "dm50", 50.0, 10.0), (116, 179, 116));
     assert_eq!(at(&p, "dm50", 150.0, 10.0), (59, 59, 59));
 }
+
+#[test]
+fn codex_p2_hidden_pseudos_meter_defaults_and_width_intrinsics_match_chrome_159() {
+    // Chrome 159 (probe_codex7.py, probe_codex7.out.txt): explicitly hidden
+    // ::-webkit-progress-*/meter-* pseudos suppress the default part, a
+    // missing/invalid meter value defaults to 0 before clamping, and a
+    // width-only override keeps the 1em height.
+    let mut p = Page::new(
+        r#"<!doctype html><html><head><style>
+        html,body{margin:0;padding:0;background:#fff;}
+        #pvalop::-webkit-progress-value{opacity:0}
+        #pvaldn::-webkit-progress-value{display:none}
+        #pvalvis::-webkit-progress-value{visibility:hidden}
+        #pbarop::-webkit-progress-bar{opacity:0}
+        #pbardn::-webkit-progress-bar{display:none}
+        #mvalop::-webkit-meter-optimum-value{opacity:0}
+        #mvaldn::-webkit-meter-optimum-value{display:none}
+        #mvalvis::-webkit-meter-optimum-value{visibility:hidden}
+        #mbarop::-webkit-meter-bar{opacity:0}
+        #mbardn::-webkit-meter-bar{display:none}
+        #mauto_valop::-webkit-meter-optimum-value{opacity:0}
+        #mauto_valdn::-webkit-meter-optimum-value{display:none}
+        #mauto_barop::-webkit-meter-bar{opacity:0}
+        #mauto_bardn::-webkit-meter-bar{display:none}
+        </style></head><body>
+        <progress id="pvalop" value="0.5" style="position:absolute;left:20px;top:20px;width:200px;height:20px;appearance:none"></progress>
+        <progress id="pvaldn" value="0.5" style="position:absolute;left:240px;top:20px;width:200px;height:20px;appearance:none"></progress>
+        <progress id="pvalvis" value="0.5" style="position:absolute;left:460px;top:20px;width:200px;height:20px;appearance:none"></progress>
+        <progress id="pbarop" value="0.5" style="position:absolute;left:680px;top:20px;width:200px;height:20px;appearance:none"></progress>
+        <progress id="pbardn" value="0.5" style="position:absolute;left:20px;top:50px;width:200px;height:20px;appearance:none"></progress>
+        <meter id="mvalop" value="0.5" style="position:absolute;left:240px;top:50px;width:200px;height:20px;appearance:none"></meter>
+        <meter id="mvaldn" value="0.5" style="position:absolute;left:460px;top:50px;width:200px;height:20px;appearance:none"></meter>
+        <meter id="mvalvis" value="0.5" style="position:absolute;left:680px;top:50px;width:200px;height:20px;appearance:none"></meter>
+        <meter id="mbarop" value="0.5" style="position:absolute;left:20px;top:80px;width:200px;height:20px;appearance:none"></meter>
+        <meter id="mbardn" value="0.5" style="position:absolute;left:240px;top:80px;width:200px;height:20px;appearance:none"></meter>
+        <meter id="mauto_valop" value="0.5" style="position:absolute;left:460px;top:80px;width:200px;height:20px"></meter>
+        <meter id="mauto_valdn" value="0.5" style="position:absolute;left:680px;top:80px;width:200px;height:20px"></meter>
+        <meter id="mauto_barop" value="0.5" style="position:absolute;left:20px;top:110px;width:200px;height:20px"></meter>
+        <meter id="mauto_bardn" value="0.5" style="position:absolute;left:240px;top:110px;width:200px;height:20px"></meter>
+        <meter id="mv1" min="-1" max="1" style="position:absolute;left:460px;top:110px;width:200px;height:20px"></meter>
+        <meter id="mv2" min="-1" max="1" value="invalid" style="position:absolute;left:680px;top:110px;width:200px;height:20px"></meter>
+        <meter id="mv3" min="0.5" max="2" style="position:absolute;left:20px;top:140px;width:200px;height:20px"></meter>
+        <meter id="mv4" min="0.5" max="2" value="abc" style="position:absolute;left:240px;top:140px;width:200px;height:20px"></meter>
+        <progress id="pwwidth" style="position:absolute;left:20px;top:180px;font-size:10px;width:200px"></progress>
+        <meter id="mwwidth" style="position:absolute;left:240px;top:180px;font-size:10px;width:200px"></meter>
+        <progress id="pwborder" style="position:absolute;left:20px;top:210px;font-size:10px;width:200px;padding:4px;border:2px solid red"></progress>
+        <meter id="mwborder" style="position:absolute;left:240px;top:210px;font-size:10px;width:200px;padding:4px;border:2px solid red"></meter>
+        </body></html>"#,
+    );
+    let at = |p: &Page, id: &str, dx: f32, dy: f32| -> (u8, u8, u8) {
+        let vp = p.vp();
+        let r = p.elem_rect(id);
+        p.pixel_rgb(vp.x + r.x + dx, vp.y + r.y + dy)
+    };
+
+    for id in ["pvalop", "pvaldn", "pvalvis"] {
+        assert_eq!(at(&p, id, 50.0, 10.0), (128, 128, 128), "{id} hides value fill");
+        assert_eq!(at(&p, id, 150.0, 10.0), (128, 128, 128), "{id} keeps bar");
+    }
+    for id in ["pbarop", "pbardn"] {
+        assert_eq!(at(&p, id, 50.0, 10.0), (255, 255, 255), "{id} hides bar and value");
+        assert_eq!(at(&p, id, 150.0, 10.0), (255, 255, 255), "{id} hides track");
+    }
+    for id in ["mvalop", "mvaldn", "mvalvis"] {
+        assert_eq!(at(&p, id, 50.0, 10.0), (204, 204, 204), "{id} hides value fill");
+        assert_eq!(at(&p, id, 150.0, 10.0), (204, 204, 204), "{id} keeps track");
+    }
+    for id in ["mbarop", "mbardn"] {
+        assert_eq!(at(&p, id, 50.0, 10.0), (255, 255, 255), "{id} hides bar and value");
+        assert_eq!(at(&p, id, 150.0, 10.0), (255, 255, 255), "{id} hides track");
+    }
+    for id in ["mauto_valop", "mauto_valdn"] {
+        assert_eq!(at(&p, id, 50.0, 10.0), (239, 239, 239), "{id} hides native fill");
+        assert_eq!(at(&p, id, 150.0, 10.0), (239, 239, 239), "{id} keeps native track");
+    }
+    for id in ["mauto_barop", "mauto_bardn"] {
+        assert_eq!(at(&p, id, 50.0, 10.0), (255, 255, 255), "{id} hides native bar and value");
+        assert_eq!(at(&p, id, 150.0, 10.0), (255, 255, 255), "{id} hides native track");
+    }
+    for id in ["mv1", "mv2"] {
+        assert_eq!(at(&p, id, 50.0, 10.0), (16, 124, 16), "{id} defaults to 0 -> half-filled");
+        assert_eq!(at(&p, id, 150.0, 10.0), (239, 239, 239), "{id} half track");
+    }
+    for id in ["mv3", "mv4"] {
+        assert_eq!(at(&p, id, 50.0, 10.0), (239, 239, 239), "{id} clamped to min -> empty");
+        assert_eq!(at(&p, id, 150.0, 10.0), (239, 239, 239), "{id} track");
+    }
+
+    let pw = p.elem_rect("pwwidth");
+    assert_eq!((pw.width, pw.height), (200.0, 10.0));
+    let mw = p.elem_rect("mwwidth");
+    assert_eq!((mw.width, mw.height), (200.0, 10.0));
+    let pwb = p.elem_rect("pwborder");
+    assert_eq!((pwb.width, pwb.height), (200.0, 12.0));
+    let mwb = p.elem_rect("mwborder");
+    assert_eq!((mwb.width, mwb.height), (200.0, 12.0));
+}
+
+#[test]
+fn codex_p2_idl_labels_clone_and_coercion_match_chrome_159() {
+    // Chrome 159 (probe_codex7.py, probe_codex7.out.txt).
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <label id="l1"><input id="i1"><output id="o1">x</output></label>
+        <label id="l2"><input id="i2"><output id="o2">x</output><input id="i3"></label>
+        <label id="l3"><output id="o3">x</output><input id="i4"></label>
+        <label id="l4" for="dup">d</label><input id="dup" class="dup1"><input id="dup" class="dup2">
+        <label id="l5" for="notlab">n</label><div id="notlab"></div><input id="notlab" class="nl2">
+        <label id="l6" for="o1">explicit</label>
+        <label id="l7"><span><input id="i5"></span></label>
+        <label id="l8"><span><meter id="m8"></meter></span><progress id="p8"></progress></label>
+        <label id="l9" FOR="o1">upper</label>
+        <label id="l10" for=""><input id="i10"></label>
+        <label id="l11"><input id="i11" type="hidden"><output id="o11">y</output></label>
+        </body>"#,
+    );
+    assert_eq!(
+        p.eval(
+            r#"(function(){
+              var r=[];
+              function ids(e){return Array.from(e.labels).map(function(l){return l.id}).join('+');}
+              var q=function(s){return document.querySelectorAll(s)[0];};
+              r.push([ids(document.getElementById('i1')),ids(document.getElementById('o1')),
+                ids(document.getElementById('i2')),ids(document.getElementById('o2')),
+                ids(document.getElementById('o3')),ids(document.getElementById('i4')),
+                ids(q('.dup1')),ids(q('.dup2')),ids(q('.nl2')),
+                ids(document.getElementById('o11'))].join(','));
+              function mkOut(){var d=document.createElement('output');document.body.appendChild(d);return d;}
+              function st(e){return [e.value,e.defaultValue,e.textContent].join('/');}
+              var a=mkOut(); a.textContent='A'; a.value='B';
+              r.push(st(a)+';'+st(a.cloneNode(true))+';'+st(a.cloneNode(false)));
+              var b=mkOut(); b.textContent='A'; b.value='B'; b.defaultValue='D';
+              r.push(st(b)+';'+st(b.cloneNode(true))+';'+st(b.cloneNode(false)));
+              var pg=document.createElement('progress'), m=document.createElement('meter');
+              document.body.appendChild(pg); document.body.appendChild(m);
+              function set(o,k,v){try{o[k]=v;return 'ok:'+o[k];}catch(e){return e.name+':'+e.message;}}
+              r.push([set(pg,'value',new Number(0.5)),
+                set(pg,'value',{valueOf:function(){return 0.25;}}),
+                set(pg,'value',{toString:function(){return '0.3';}}),
+                set(pg,'value',{valueOf:function(){throw new RangeError('boom');}}),
+                set(m,'value',new Number(0.5)),
+                set(m,'low',{valueOf:function(){return 0.2;}})].join(','));
+              function mkM(h){var d=document.createElement('div');d.innerHTML=h;document.body.appendChild(d);return d.firstElementChild;}
+              function mv(e){return [e.value,e.min,e.max,e.low,e.high,e.optimum].join(',');}
+              r.push([mv(mkM('<meter min="-1" max="1"></meter>')),
+                mv(mkM('<meter min="-1" max="1" value="invalid"></meter>')),
+                mv(mkM('<meter min="0.5" max="2"></meter>'))].join(';'));
+              return r.join('|');
+            })()"#
+        ),
+        "l1,l6+l9,l2,,l3,,l4,,,l11|B/A/B;B/B/B;//|B/D/B;B/B/B;//|\
+ok:0.5,ok:0.25,ok:0.3,RangeError:boom,ok:0.5,ok:0.2|\
+0,-1,1,-1,1,0;0,-1,1,-1,1,0;0.5,0.5,2,0.5,2,1.25"
+    );
+}

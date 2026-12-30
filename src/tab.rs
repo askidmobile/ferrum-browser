@@ -10766,8 +10766,35 @@ impl Tab {
                 let old_scroll_y = self.retained_scroll_bufs[slot_idx].scroll_y;
                 let old_anim_rects =
                     std::mem::take(&mut self.retained_scroll_bufs[slot_idx].pending_old_rects);
-                let hover_dirty_nodes =
+                let mut hover_dirty_nodes =
                     std::mem::take(&mut self.retained_scroll_bufs[slot_idx].pending_damage_nodes);
+                if self.progress_animation_active {
+                    // An indeterminate `<progress>` changes pixels every frame
+                    // without a style/layout/dirty-generation change. Treat
+                    // every painted visible one as localized damage so a
+                    // retained scroll blit repaints its sweep at the new
+                    // animation time and scroll position instead of shifting
+                    // a frozen frame.
+                    for node in &js.doc.nodes {
+                        let is_indeterminate = match &node.kind {
+                            ferrum_html::NodeKind::Element(el) => {
+                                el.tag_name == "progress" && el.get_attr("value").is_none()
+                            }
+                            _ => false,
+                        };
+                        if !is_indeterminate
+                            || !layout.node_bounds.contains_key(&node.id)
+                            || !self.styles.get(&node.id).is_some_and(|st| {
+                                st.display != ferrum_css::Display::None && !st.visibility_hidden
+                            })
+                        {
+                            continue;
+                        }
+                        if !hover_dirty_nodes.contains(&node.id) {
+                            hover_dirty_nodes.push(node.id);
+                        }
+                    }
+                }
                 let raw_dy = self.scroll_y - old_scroll_y;
                 let cur_elem = elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y);
                 let elem_changed = cur_elem != self.retained_scroll_bufs[slot_idx].elem_scroll;
@@ -14850,6 +14877,58 @@ mod scroll_blit_tests {
                 blitted_tab.scroll_y
             );
         }
+    }
+
+    #[test]
+    fn indeterminate_progress_repaints_during_retained_scroll_blit() {
+        // Chrome 159 (probe_codex7.py): the indeterminate sweep keeps moving
+        // while the page scrolls; the retained scroll blit must repaint the
+        // control at the new animation time instead of shifting a frozen frame.
+        let html = String::from(
+            "<!doctype html><html><head><style>html,body{margin:0;padding:0;background:#fff;}</style></head><body>\
+            <progress id='p' style='position:absolute;left:20px;top:200px;width:200px;height:20px'></progress>\
+            <div style='height:1200px;width:1px'></div></body></html>",
+        );
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/progress-scroll").unwrap();
+        let mut tab = Tab::empty(30, url.clone(), http, &storage, 360.0, 240.0);
+        tab.install_html_document(url, html, None, None, &mut storage);
+        let vp = Rect { x: 0.0, y: 0.0, width: 360.0, height: 240.0 };
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(360, 240);
+        let pixel = |painter: &Painter, x: usize, y: usize| -> (u8, u8, u8) {
+            let v = painter.pixels[y * painter.width as usize + x] & 0xffffff;
+            (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)
+        };
+
+        // Initial paint near animation time 0: the capsule sits at the left edge.
+        tab.js.as_mut().unwrap().start_instant = std::time::Instant::now();
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert_eq!(tab.retained_scroll_bufs.len(), 1);
+        assert_eq!(pixel(&painter, 45, 210), (0, 117, 255));
+        assert_eq!(pixel(&painter, 120, 210), (239, 239, 239));
+
+        tab.tick(&mut storage);
+        assert!(tab.has_progress_animation());
+        tab.scroll_by(0.0, 100.0);
+        tab.js.as_mut().unwrap().start_instant =
+            std::time::Instant::now() - std::time::Duration::from_millis(500);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert!(
+            tab.last_paint_damage.scroll_shift.is_some(),
+            "scroll blit stays active while progress animates"
+        );
+        assert_eq!(
+            pixel(&painter, 45, 110),
+            (239, 239, 239),
+            "left of the new capsule must be track, not the shifted old frame"
+        );
+        assert_eq!(
+            pixel(&painter, 120, 110),
+            (0, 117, 255),
+            "sweep must be repainted at the new animation time after scrolling"
+        );
     }
 
     #[test]

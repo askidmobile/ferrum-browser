@@ -7791,7 +7791,7 @@ fn set_progress_number_prop(
     key: &str,
     val: &JsVal,
 ) -> Result<bool, JsVal> {
-    let n = val.to_number();
+    let n = rt.number_checked(val)?;
     if !n.is_finite() {
         return Err(rt.throw_str(format!(
             "TypeError: Failed to set the '{key}' property on 'HTMLProgressElement': The provided double value is non-finite."
@@ -7818,7 +7818,7 @@ fn set_meter_number_prop(
     key: &str,
     val: &JsVal,
 ) -> Result<bool, JsVal> {
-    let n = val.to_number();
+    let n = rt.number_checked(val)?;
     if !n.is_finite() {
         return Err(rt.throw_str(format!(
             "TypeError: Failed to set the '{key}' property on 'HTMLMeterElement': The provided double value is non-finite."

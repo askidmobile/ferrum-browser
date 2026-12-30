@@ -528,6 +528,16 @@ fn style_has_background(style: &ferrum_css::ComputedStyle) -> bool {
         || !style.background_layers.is_empty()
 }
 
+/// An authored pseudo-element rule that hides the pseudo box must suppress
+/// the corresponding default part instead of falling back to native painting
+/// (Chrome 159: `opacity:0`, `display:none` and `visibility:hidden` all hide
+/// the value/bar).
+fn pseudo_hidden(style: &ferrum_css::ComputedStyle) -> bool {
+    style.display == ferrum_css::Display::None
+        || style.opacity <= 0.0
+        || style.visibility_hidden
+}
+
 fn pseudo_radii(style: &ferrum_css::ComputedStyle, rect: Rect, z: f32) -> [f32; 4] {
     let r = style.resolved_border_radius(
         (rect.width / z).max(0.0),
@@ -687,12 +697,18 @@ pub(crate) fn paint_progress(
     let indeterminate = el.is_indeterminate_progress();
     if fallback {
         let pseudo = style.progress_webkit.as_deref();
-        let bar_style = pseudo
-            .and_then(|p| p.bar.as_deref())
-            .filter(|s| s.display != ferrum_css::Display::None && s.opacity > 0.0);
-        let value_style = pseudo
-            .and_then(|p| p.value.as_deref())
-            .filter(|s| s.display != ferrum_css::Display::None && s.opacity > 0.0);
+        let bar_entry = pseudo.and_then(|p| p.bar.as_deref());
+        if bar_entry.is_some_and(pseudo_hidden) {
+            // Chrome hides the whole control when the progress bar pseudo is
+            // hidden, including its value child.
+            return;
+        }
+        let bar_style = bar_entry;
+        let (value_style, value_hidden) = match pseudo.and_then(|p| p.value.as_deref()) {
+            Some(s) if pseudo_hidden(s) => (None, true),
+            Some(s) => (Some(s), false),
+            None => (None, false),
+        };
         let bar_rect = rect;
         let bar_radii = bar_style
             .filter(|s| style_has_background(s))
@@ -732,7 +748,7 @@ pub(crate) fn paint_progress(
             let x = if rtl { rect.right() - fw } else { rect.x };
             (x, fw)
         };
-        if fill_w > 0.0 {
+        if fill_w > 0.0 && !value_hidden {
             let fill_rect = Rect {
                 x: fill_x,
                 y: rect.y,
@@ -879,19 +895,24 @@ pub(crate) fn paint_meter(
     let spec = el.meter_spec();
     let quality = spec.quality();
     let pseudo = style.meter_webkit.as_deref();
-    let bar_style = pseudo
-        .and_then(|p| p.bar.as_deref())
-        .filter(|s| s.display != ferrum_css::Display::None && s.opacity > 0.0);
-    let value_style = pseudo
-        .and_then(|p| {
-            use ferrum_html::MeterQuality::{EvenLessGood, Optimum};
-            match quality {
-                Optimum => p.optimum_value.as_deref(),
-                EvenLessGood => p.even_less_good_value.as_deref(),
-                _ => p.suboptimum_value.as_deref(),
-            }
-        })
-        .filter(|s| s.display != ferrum_css::Display::None && s.opacity > 0.0);
+    let bar_entry = pseudo.and_then(|p| p.bar.as_deref());
+    if bar_entry.is_some_and(pseudo_hidden) {
+        // Chrome hides the whole meter when `::-webkit-meter-bar` is hidden.
+        return;
+    }
+    let bar_style = bar_entry;
+    let (value_style, value_hidden) = match pseudo.and_then(|p| {
+        use ferrum_html::MeterQuality::{EvenLessGood, Optimum};
+        match quality {
+            Optimum => p.optimum_value.as_deref(),
+            EvenLessGood => p.even_less_good_value.as_deref(),
+            _ => p.suboptimum_value.as_deref(),
+        }
+    }) {
+        Some(s) if pseudo_hidden(s) => (None, true),
+        Some(s) => (Some(s), false),
+        None => (None, false),
+    };
     let (bar_y, bar_h, radii) = bar_geometry(rect);
     let bar_rect = Rect {
         x: rect.x,
@@ -928,7 +949,7 @@ pub(crate) fn paint_meter(
                 sample_stops(&FALLBACK_METER_TRACK, t)
             });
         }
-        if fill_w > 0.0 {
+        if fill_w > 0.0 && !value_hidden {
             let value_radii = value_style
                 .filter(|s| style_has_background(s))
                 .map(|s| pseudo_radii(s, fill_rect, z))
@@ -1008,7 +1029,7 @@ pub(crate) fn paint_meter(
     } else {
         painter.fill_rounded_rect(rect.x, bar_y, rect.width, bar_h, radii, native_track);
     }
-    if fill_w > 0.0 {
+    if fill_w > 0.0 && !value_hidden {
         painter.push_rounded_clip(rect.x, bar_y, rect.width, bar_h, radii);
         if let Some(vs) = value_style.filter(|s| style_has_background(s)) {
             crate::paint_and_hit::paint_box_background(

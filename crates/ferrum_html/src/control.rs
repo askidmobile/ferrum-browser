@@ -395,8 +395,11 @@ impl ElementData {
         let optimum = parse_finite_f64(self.get_attr("optimum"))
             .unwrap_or(midpoint)
             .clamp(min, max);
+        // HTML meter algorithm: a missing or unparseable `value` defaults to
+        // zero before clamping into [min, max] (Chrome 159: `min=-1 max=1`
+        // reports value 0 and paints half-filled, not an empty gauge).
         let value = parse_finite_f64(self.get_attr("value"))
-            .unwrap_or(min)
+            .unwrap_or(0.0)
             .clamp(min, max);
         MeterSpec {
             min,
@@ -776,7 +779,8 @@ mod tests {
 
     #[test]
     fn meter_sanitization_and_regions_match_chrome_159() {
-        // Probe: probe_idl.py, probe_idl2.py, probe_misc.py (Chrome 159.0.8154.113).
+        // Probes: probe_idl.py, probe_idl2.py, probe_misc.py, probe_codex7.py
+        // (Chrome 159.0.8154.113).
         let doc = parse_html(
             r#"
             <meter id="def"></meter>
@@ -790,6 +794,11 @@ mod tests {
             <meter id="m8" optimum="5" value="0.5"></meter>
             <meter id="m9" min="1" max="1" low="0" high="2" optimum="0" value="5"></meter>
             <meter id="m10" value="abc" min="abc" max="abc" low="abc" high="abc" optimum="abc"></meter>
+            <meter id="m11" min="-1" max="1"></meter>
+            <meter id="m12" min="-1" max="1" value="invalid"></meter>
+            <meter id="m13" min="0.5" max="2"></meter>
+            <meter id="m14" min="0.5" max="2" value="abc"></meter>
+            <meter id="m15" min="0.5" max="2" value="0"></meter>
             "#,
         );
         let el = |id: &str| doc.as_element(doc.get_element_by_id(id).unwrap()).unwrap();
@@ -815,6 +824,23 @@ mod tests {
         assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (1.0, 1.0, 1.0, 1.0, 1.0, 1.0));
         let s = el("m10").meter_spec();
         assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (0.0, 1.0, 0.0, 1.0, 0.5, 0.0));
+        // Missing/invalid value defaults to zero before clamping into [min, max]
+        // (probe_codex7.py: Chrome reports value 0 and paints half-filled).
+        let s = el("m11").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (-1.0, 1.0, -1.0, 1.0, 0.0, 0.0));
+        assert_eq!(s.fraction(), 0.5);
+        let s = el("m12").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (-1.0, 1.0, -1.0, 1.0, 0.0, 0.0));
+        assert_eq!(s.fraction(), 0.5);
+        for id in ["m13", "m14", "m15"] {
+            let s = el(id).meter_spec();
+            assert_eq!(
+                (s.min, s.max, s.low, s.high, s.optimum, s.value),
+                (0.5, 2.0, 0.5, 2.0, 1.25, 0.5),
+                "{id}"
+            );
+            assert_eq!(s.fraction(), 0.0, "{id}");
+        }
 
         // Region boundaries measured on screenshots (probe_misc.py):
         // optimum in the middle: [low, high] inclusive is optimum.
