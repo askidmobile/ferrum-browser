@@ -57,6 +57,7 @@ fn inherited(name: &str) -> bool {
             | "cursor"
             | "pointer-events"
             | "accent-color"
+            | "scrollbar-color"
     )
 }
 
@@ -184,7 +185,9 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "inset-block" => fields!(top, bottom),
         "z-index" => fields!(has_z_index, z_index),
         "isolation" => fields!(isolate),
-        "backdrop-filter" | "-webkit-backdrop-filter" => fields!(has_backdrop_filter),
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
+            fields!(has_backdrop_filter, backdrop_filters)
+        }
         "clip" => fields!(clip_rect),
         "clip-path" | "-webkit-clip-path" => fields!(has_clip_path, clip_inset, clip_path),
         "mix-blend-mode" => fields!(mix_blend_mode_non_normal),
@@ -390,7 +393,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         | "dominant-baseline" => {
             vector::copy(st, from, name)
         }
-        "color-scheme" => fields!(dark_color_scheme),
+        "color-scheme" => fields!(dark_color_scheme, color_scheme),
         "opacity" => fields!(opacity),
         "filter" | "-webkit-filter" => fields!(filters),
         "visibility" => fields!(visibility_hidden),
@@ -409,6 +412,8 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             );
         }
         "scrollbar-width" => fields!(scrollbar_width),
+        "scrollbar-color" => fields!(scrollbar_color),
+        "scrollbar-gutter" => fields!(scrollbar_gutter),
         "text-overflow" => fields!(text_overflow_ellipsis),
         "line-clamp" | "-webkit-line-clamp" => fields!(line_clamp),
         "font" => {

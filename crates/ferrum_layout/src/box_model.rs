@@ -119,6 +119,9 @@ pub struct Dimensions {
     pub padding: EdgeSizes,
     pub border: EdgeSizes,
     pub margin: EdgeSizes,
+    /// Classic scrollbar gutters reserved inside the border box, between the
+    /// padding edge and the border edge. Zero for overlay scrollbars.
+    pub scrollbar: EdgeSizes,
 }
 
 impl Dimensions {
@@ -127,7 +130,13 @@ impl Dimensions {
     }
 
     pub fn border_box(&self) -> Rect {
-        self.padding_box().expand(self.border)
+        let pb = self.padding_box();
+        Rect {
+            x: pb.x - self.border.left - self.scrollbar.left,
+            y: pb.y - self.border.top - self.scrollbar.top,
+            width: pb.width + self.border.horizontal() + self.scrollbar.horizontal(),
+            height: pb.height + self.border.vertical() + self.scrollbar.vertical(),
+        }
     }
 
     pub fn margin_box(&self) -> Rect {

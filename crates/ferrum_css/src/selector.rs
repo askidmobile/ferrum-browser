@@ -37,6 +37,9 @@ pub enum PseudoElement {
     After,
     Placeholder,
     WebkitScrollbar,
+    WebkitScrollbarThumb,
+    WebkitScrollbarTrack,
+    WebkitScrollbarCorner,
     FirstLetter,
     FirstLine,
 }
@@ -438,10 +441,19 @@ fn parse_compound(
                     i = next;
                     continue;
                 }
-                if double_colon && lname == "-webkit-scrollbar" && next == s.len() && pseudo_el.is_none() {
-                    pseudo_el = Some(PseudoElement::WebkitScrollbar);
-                    i = next;
-                    continue;
+                if double_colon && next == s.len() && pseudo_el.is_none() {
+                    let scrollbar_part = match lname.as_str() {
+                        "-webkit-scrollbar" => Some(PseudoElement::WebkitScrollbar),
+                        "-webkit-scrollbar-thumb" => Some(PseudoElement::WebkitScrollbarThumb),
+                        "-webkit-scrollbar-track" => Some(PseudoElement::WebkitScrollbarTrack),
+                        "-webkit-scrollbar-corner" => Some(PseudoElement::WebkitScrollbarCorner),
+                        _ => None,
+                    };
+                    if let Some(part) = scrollbar_part {
+                        pseudo_el = Some(part);
+                        i = next;
+                        continue;
+                    }
                 }
                 if lname == "before" {
                     pseudo_el = Some(PseudoElement::Before);

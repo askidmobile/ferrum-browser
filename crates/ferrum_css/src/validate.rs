@@ -1568,6 +1568,29 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
             let low = val.to_ascii_lowercase();
             matches!(low.as_str(), "auto" | "thin" | "none").then_some(low)
         }
+        "scrollbar-color" => {
+            if val.eq_ignore_ascii_case("auto") {
+                Some("auto".to_owned())
+            } else {
+                let parts = split_top_level_spaces(val);
+                (parts.len() == 2
+                    && parts
+                        .iter()
+                        .all(|c| crate::values::parse_color(c, crate::CssColor::BLACK).is_some()))
+                .then(|| val.to_owned())
+            }
+        }
+        "scrollbar-gutter" => {
+            let low = val.to_ascii_lowercase();
+            match low.as_str() {
+                "auto" => Some("auto".to_owned()),
+                "stable" => Some("stable".to_owned()),
+                "stable both-edges" | "both-edges stable" => Some("stable both-edges".to_owned()),
+                _ => None,
+            }
+        }
+        "color-scheme" => crate::style::ColorScheme::parse(val)
+            .map(|scheme| scheme.css_text().to_owned()),
         "overflow-x" | "overflow-y" | "overflow-inline" | "overflow-block" => {
             let low = val.to_ascii_lowercase();
             matches!(
@@ -2050,6 +2073,8 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "overflow-inline"
             | "overflow-block"
             | "scrollbar-width"
+            | "scrollbar-color"
+            | "scrollbar-gutter"
             | "font"
             | "font-family"
             | "font-size"

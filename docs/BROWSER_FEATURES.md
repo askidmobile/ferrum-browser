@@ -156,9 +156,9 @@
 | CSS-19 | `writing-mode`, `text-orientation` | ❌ нет | не найдены |
 | CSS-20 | Page zoom 50–300% | ✅ есть | `src/tab.rs`; CSS-свойство `zoom` не найдено |
 | CSS-21 | Overflow, hit-testing, sticky | ✅ есть | `style.rs`, `stacking.rs` |
-| CSS-22 | Scrollbars (нативные, `::-webkit-scrollbar` для скрытия) | 🟡 частично | нет полной стилизации, `scrollbar-color/gutter` |
+| CSS-22 | Scrollbars (нативные/кастомные, `scrollbar-color/width/gutter`, `::-webkit-scrollbar*`) | 🟡 частично | `paint_scrollbars`, `Dimensions::scrollbar`; цвет/толщина/`none`/`thin`/`gutter stable/both-edges`/`color-scheme`/RTL/уголок, WebKit thumb/track/corner; overlay-режим по умолчанию, classic-резервирование только при `gutter`/явном WebKit-размере; нет стрелок, hover-состояний и classic-резервирования `overflow:auto` без `gutter` |
 | CSS-23 | `filter` (blur, brightness, drop-shadow и др.) | ✅ есть | `effects.rs`, `effects/filter.rs` |
-| CSS-24 | `backdrop-filter` | 🟡 частично | только флаг запрета scroll-blit; blur не рендерится |
+| CSS-24 | `backdrop-filter` | ✅ есть | `effects/backdrop.rs`, `paint_and_hit.rs`, `effects.rs`; blur/матричные/drop-shadow/opacity по уже нарисованному фону с clip border-box/радиус/ancestor и записью в display-list; без `url()`-ссылок; `transform`/`opacity`-слои — приближённо (фон фильтруется на родительской поверхности) |
 | CSS-25 | SVG/CSS presentation properties | ✅ есть | `style.rs` |
 | CSS-26 | UA-стили форм и контролов | ✅ есть | `ua.rs`, `controls.rs` |
 | CSS-27 | Псевдоэлементы `::before`/`::after`/`::placeholder`/`::first-line`/`::first-letter` | ✅ есть | `selector.rs`, `style.rs`, `leading.rs` |
@@ -390,7 +390,7 @@
 - [ ] **P1-13 CSS writing modes и переносы текста** (CSS-17, CSS-19).
 - [ ] **P1-14 Псевдоэлементы `::selection`, `::marker`, `::backdrop`** (CSS-28).
 - [ ] **P1-15 Media Queries: print/aspect-ratio/resolution/prefers-contrast/forced-colors/scripting** (CSS-04, CSS-29, APP-16).
-- [ ] **P1-16 backdrop-filter, scrollbars, scroll-snap, overscroll-behavior** (CSS-24, CSS-22, CSS-34).
+- [ ] **P1-16 backdrop-filter, scrollbars, scroll-snap, overscroll-behavior** (CSS-24, CSS-22, CSS-34): `backdrop-filter` и базовые scrollbars (`scrollbar-color/width/gutter`, `::-webkit-scrollbar*`, `color-scheme`) реализованы; `scroll-snap` и `overscroll-behavior` отсутствуют.
 - [ ] **P1-17 OffscreenCanvas / ImageBitmap / createImageBitmap / ImageDecoder** (MED-02, MED-03).
 - [ ] **P1-18 SVG DOM и SMIL** (MED-07).
 - [ ] **P1-19 MathML DOM и вёрстка** (CSS-33, MED-23).
