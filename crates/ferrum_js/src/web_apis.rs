@@ -6689,6 +6689,7 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                     tag,
                     "input" | "textarea" | "select" | "option" | "button" | "li" | "meter" | "progress" | "param" | "data"
                 ),
+                "defaultValue" => matches!(tag, "input" | "textarea"),
                 "checked" | "files" | "valueAsNumber" => tag == "input",
                 "disabled" => matches!(
                     tag,
@@ -7551,6 +7552,14 @@ pub fn get_dom_node_prop(
         ))),
         "form" if rt.doc.as_element(nid).is_some_and(|e| matches!(e.tag_name.as_str(), "input" | "select" | "button" | "textarea" | "fieldset")) =>
             Some(Ok(crate::forms::owner(&rt.doc, nid).map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null))),
+        // `defaultValue` is the `value` attribute of an `input` and the raw
+        // value of a `textarea` (Chrome 159, textarea_default_159.py).
+        "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "textarea") => {
+            Some(Ok(JsVal::str(rt.doc.textarea_raw_value(nid))))
+        }
+        "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
+            Some(Ok(JsVal::str(rt.doc.get_attribute(nid, "value").unwrap_or_default())))
+        }
         "value" => Some(Ok(JsVal::str(crate::forms::value(&rt.doc, nid)))),
         "valueAsNumber" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
             let el = rt.doc.as_element(nid).unwrap();
@@ -8094,6 +8103,19 @@ pub fn set_dom_node_prop(
         }
         "maxLength" | "minLength" => {
             rt.doc.set_attribute(nid, &key.to_ascii_lowercase(), &val.to_i32().to_string());
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "textarea") => {
+            // Like `textContent`: the raw value follows unless the API value was set.
+            let s = rt.val_to_string(&val);
+            rt.doc.set_text_content(nid, &s);
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
+            let s = rt.val_to_string(&val);
+            rt.doc.set_attribute(nid, "value", &s);
             rt.dom_mutated = true;
             Ok(true)
         }

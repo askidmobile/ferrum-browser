@@ -26,6 +26,55 @@ pub use xml::parse_xml_strict;
 mod tests {
     use super::*;
 
+    // LF-TEST-START
+    #[test]
+    fn first_line_feed_after_textarea_and_pre_is_dropped_like_chrome_159() {
+        // Chrome 159 (textarea_default_159.py): "in body" ignores the first line
+        // feed after a `textarea`, `pre` or `listing` start tag; only the first
+        // one, and not after `xmp`. The same in `td` and `template` contexts.
+        // Carriage returns are not normalized yet.
+        let check = |markup: &str, expected: &str| {
+            let doc = parse_html(&format!("<!doctype html><body>{markup}"));
+            let fragment = parse_fragment(markup, Namespace::Html);
+            assert_eq!(
+                [doc.inner_html(doc.body().unwrap()), fragment.inner_html(fragment.root())],
+                [expected.to_owned(), expected.to_owned()],
+                "{markup}"
+            );
+            if let Some(textarea) = doc
+                .body()
+                .map(|body| doc.element_children(body))
+                .and_then(|children| children.first().copied())
+                && doc.as_element(textarea).is_some_and(|e| e.tag_name == "textarea")
+            {
+                assert_eq!(
+                    doc.as_element(textarea).unwrap().input_value,
+                    doc.text_content(textarea),
+                    "{markup}"
+                );
+            }
+        };
+        check("<textarea>\nabc</textarea>", "<textarea>abc</textarea>");
+        check("<textarea>\n\nabc</textarea>", "<textarea>\nabc</textarea>");
+        check("<textarea>\nabc", "<textarea>abc</textarea>");
+        check("<textarea>\n</textarea>", "<textarea></textarea>");
+        check("<textarea>\nabc<textarea>\ndef", "<textarea>abc&lt;textarea&gt;\ndef</textarea>");
+        check("<textarea>\n<!--c-->abc</textarea>", "<textarea>&lt;!--c--&gt;abc</textarea>");
+        check("<pre>\nabc</pre>", "<pre>abc</pre>");
+        check("<pre>\n\nabc</pre>", "<pre>\nabc</pre>");
+        check("<pre>a\nb</pre>", "<pre>a\nb</pre>");
+        check("<pre><b>\nabc</b></pre>", "<pre><b>\nabc</b></pre>");
+        check("<pre>\n<b>abc</b></pre>", "<pre><b>abc</b></pre>");
+        check("<listing>\nabc</listing>", "<listing>abc</listing>");
+        check("<xmp>\nabc</xmp>", "<xmp>\nabc</xmp>");
+        check("<div><pre>\nabc</pre></div>", "<div><pre>abc</pre></div>");
+        check("<table><tr><td><pre>\nabc</pre>", "<table><tbody><tr><td><pre>abc</pre></td></tr></tbody></table>");
+        check("<svg><desc><pre>\nabc</pre></desc></svg>", "<svg><desc><pre>abc</pre></desc></svg>");
+        check("<p><pre>\nabc</pre>", "<p></p><pre>abc</pre>");
+        check("<textarea>\nabc</textarea><textarea>\n", "<textarea>abc</textarea><textarea></textarea>");
+    }
+
+    // LF-TEST-END
     #[test]
     fn test_html5_auto_closing_raw_script_and_svg() {
         let html = r#"<!DOCTYPE html>
