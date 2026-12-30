@@ -768,6 +768,7 @@ fn descriptors(rt: &mut JsRuntime) {
         "seekable",
         "seeking",
         "currentSrc",
+        "textTracks",
         "error"
     );
     mutable!(

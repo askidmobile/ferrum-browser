@@ -23,6 +23,7 @@ fn main() {
     run!(fetch_headers_and_body_cross_the_renderer_boundary_in_order);
     run!(page_context_menu_is_cancelable_and_bound_to_one_gesture);
     run!(internal_settings_button_opens_only_the_native_menu);
+    run!(home_motion_in_auto_reaches_the_desktop_renderer);
     run!(encoded_media_counters_follow_the_renderer_lifetime);
     run!(indexed_db_survives_renderer_replacement_and_worker_startup);
     run!(data_panel_keeps_another_site_and_active_session_intact);
@@ -46,6 +47,88 @@ fn main() {
     run!(stop_loading_aborts_running_module_and_clears_loading_state_cleanly);
     run!(reduced_motion_ipc_and_scroll_animations_work_across_renderer);
     run!(oop_scroll_pacing_idle_wake_shm_shift_exactness_and_burst_fetch);
+}
+
+// Inspect the pixels presented by the AppContainer tab, not just inline styles.
+#[cfg(windows)]
+fn home_motion_in_auto_reaches_the_desktop_renderer() {
+    use ferrum_browser::storage::ReducedMotionPreference;
+
+    let mut d = Desktop::open("about:blank");
+    d.app.set_reduced_motion(ReducedMotionPreference::Auto);
+    let site_reduced = d.app.storage.settings.effective_reduced_motion();
+    d.key(Key::Char(','), true);
+    for _ in 0..5 {
+        d.key(Key::Down, false);
+    }
+    for key in [Key::Right, Key::End, Key::Enter, Key::Escape] {
+        d.key(key, false);
+    }
+    assert!(d.app.storage.settings.home_motion_override());
+    assert_eq!(
+        d.app.storage.settings.reduced_motion,
+        ReducedMotionPreference::Auto
+    );
+    d.navigate("about:home");
+
+    // The F stripe and the highlight occupy disjoint regions.
+    fn red_center(
+        app: &BrowserApp,
+        columns: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+    ) -> Option<usize> {
+        let top = app.chrome_layout.webpage_viewport.y as usize;
+        let mut sum = 0;
+        let mut count = 0;
+        for y in rows {
+            let row = (top + y) * app.painter.width as usize;
+            for x in columns.clone() {
+                let pixel = app.painter.pixels[row + x];
+                if (pixel >> 16) & 255 > ((pixel >> 8) & 255) + 80 {
+                    sum += x;
+                    count += 1;
+                }
+            }
+        }
+        (count > 80).then(|| sum / count)
+    }
+    let mark = |a: &BrowserApp| red_center(a, 225..325, 68..170);
+    let letters = |a: &BrowserApp| red_center(a, 325..590, 68..170);
+    // Track the snowy summit on the left. Unlike the sun or moon, this
+    // landmark is always present, regardless of the local time of day.
+    let summit = |a: &BrowserApp| {
+        let top = a.chrome_layout.webpage_viewport.y as usize;
+        (260..360).find_map(|y| {
+            let row = (top + y) * a.painter.width as usize;
+            (12..96).find(|&x| (a.painter.pixels[row + x] & 255) > 85)
+        })
+    };
+    let pointer = |x, y| WindowEvent::MouseMove {
+        x,
+        y,
+        modifiers: Modifiers::default(),
+    };
+    d.until(|a| !a.cur_tab().is_loading() && mark(a).is_some() && summit(a).is_some());
+    let logo = mark(&d.app);
+    let y = d.app.chrome_layout.webpage_viewport.y + 119.;
+    d.event(pointer(15., y));
+    d.until(|a| summit(a).is_some_and(|x| x > 61));
+    assert_eq!(mark(&d.app), logo);
+    d.event(pointer(805., y));
+    d.until(|a| summit(a).is_some_and(|x| x < 52));
+    assert_eq!(mark(&d.app), logo);
+    assert!(letters(&d.app).is_none());
+    d.event(pointer(430., y));
+    d.until(|a| letters(a).is_some_and(|x| x < 410));
+    d.until(|a| letters(a).is_some_and(|x| x > 490));
+    d.event(pointer(-1., -1.));
+    d.until(|a| mark(a) == logo && letters(a).is_none());
+
+    d.navigate(&data(
+        "<script>document.title='site-'+matchMedia('(prefers-reduced-motion: reduce)').matches</script>",
+    ));
+    let expected = format!("site-{site_reduced}");
+    d.until(|a| a.cur_tab().title == expected);
 }
 
 #[cfg(windows)]

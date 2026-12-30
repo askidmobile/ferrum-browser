@@ -438,6 +438,12 @@ pub(crate) fn clear_reopened_document_listeners(
     for nid in rt.doc.descendant_ids(doc_nid) {
         sub_nodes.insert(nid);
     }
+    if doc_nid == rt.doc.root() {
+        // Root document and Window listeners are stored per type, not in
+        // `node_listeners`; document.open() also removes them (Chrome 159).
+        rt.doc_listeners.clear();
+        rt.win_listeners.clear();
+    }
     rt.node_listeners.retain(|(nid, _), _| !sub_nodes.contains(nid));
     rt.events.rebuild_listened_nodes(&rt.node_listeners);
 

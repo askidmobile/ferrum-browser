@@ -288,6 +288,16 @@ pub struct JsRuntime {
     pub base_url: Url,
     pub document_base_url: Url,
     pub(crate) created_scripts: std::collections::HashSet<NodeId>,
+    /// Script nodes of a document replaced by `document.open()`: queued
+    /// parser scripts must not run against the new document (Chrome 159).
+    pub(crate) invalidated_scripts: std::collections::HashSet<NodeId>,
+    /// Documents whose parser-blocking script is executing (including its
+    /// load event and microtask checkpoint): `document.open()` on such a
+    /// document is a no-op while its parser is active (Chrome 159).
+    pub(crate) active_parser_docs: Vec<NodeId>,
+    /// Parser-blocking scripts queued outside the root ordered queue (in-heap
+    /// child realms): the host wraps their execution with `begin_parser_script`.
+    pub(crate) parser_blocking_scripts: std::collections::HashSet<NodeId>,
     pub(crate) force_async_scripts: std::collections::HashSet<NodeId>,
     pub(crate) script_parser_docs: FxHashMap<NodeId, NodeId>,
     pub(crate) script_prep_docs: FxHashMap<NodeId, NodeId>,
@@ -296,6 +306,9 @@ pub struct JsRuntime {
     pub(crate) design_mode_docs: FxHashMap<NodeId, bool>,
     pub pending_scripts: Vec<PendingDynamicScript>,
     pub written_scripts: VecDeque<PendingWrittenScript>,
+    /// Root document whose `document.close()` events wait for the written
+    /// script queue to drain (deferred by the host after scripts finish).
+    pub pending_root_close: Option<NodeId>,
     pub http_client: HttpClient,
     pub fonts: FontSystem,
     pub images: HashMap<String, ImageResource>,
@@ -335,7 +348,12 @@ pub struct JsRuntime {
     pub current_script: Option<NodeId>,
     pub(crate) write_cursors: HashMap<NodeId, NodeId>,
     reporting_error: bool,
-    pub open_doc_buffers: HashMap<NodeId, String>,
+    pub(crate) open_doc_buffers: HashMap<NodeId, crate::document_write::WriteStream>,
+    pub(crate) next_write_stream_generation: u64,
+    /// Last write-stream generation handed out per document by
+    /// `document.open()`: close-event dispatch compares it to detect a
+    /// replacement stream even after that stream has already closed.
+    pub(crate) doc_open_generations: HashMap<NodeId, u64>,
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
@@ -835,6 +853,9 @@ impl JsRuntime {
             document_base_url: base_url.clone(),
             base_url,
             created_scripts: Default::default(),
+            invalidated_scripts: Default::default(),
+            active_parser_docs: Vec::new(),
+            parser_blocking_scripts: Default::default(),
             force_async_scripts: Default::default(),
             script_parser_docs: fx_hash_map(),
             script_prep_docs: fx_hash_map(),
@@ -842,6 +863,7 @@ impl JsRuntime {
             design_mode_docs: fx_hash_map(),
             pending_scripts: Vec::new(),
             written_scripts: VecDeque::new(),
+            pending_root_close: None,
             http_client,
             fonts: FontSystem::new(),
             images: HashMap::new(),
@@ -877,6 +899,8 @@ impl JsRuntime {
             write_cursors: HashMap::new(),
             reporting_error: false,
             open_doc_buffers: HashMap::new(),
+            next_write_stream_generation: 1,
+            doc_open_generations: HashMap::new(),
             node_iterators: Vec::new(),
             tree_walkers: Vec::new(),
             ranges: Vec::new(),
@@ -1756,6 +1780,9 @@ impl JsRuntime {
     }
 
     pub fn script_can_execute_in_current_doc(&self, nid: NodeId) -> bool {
+        if self.invalidated_scripts.contains(&nid) {
+            return false;
+        }
         let Some(node) = self.doc.nodes.get(nid.0) else {
             return false;
         };
@@ -1771,6 +1798,27 @@ impl JsRuntime {
             return false;
         }
         true
+    }
+
+    pub fn mark_parser_blocking_script(&mut self, nid: NodeId) {
+        self.parser_blocking_scripts.insert(nid);
+    }
+
+    pub fn take_parser_blocking_script(&mut self, nid: NodeId) -> bool {
+        self.parser_blocking_scripts.remove(&nid)
+    }
+
+    pub fn begin_parser_script(&mut self, nid: NodeId) {
+        let doc = self
+            .doc
+            .nodes
+            .get(nid.0)
+            .map_or_else(|| self.doc.root(), |node| node.owner_doc);
+        self.active_parser_docs.push(doc);
+    }
+
+    pub fn end_parser_script(&mut self) {
+        self.active_parser_docs.pop();
     }
 
     pub fn push_current_script(&mut self, next: Option<NodeId>) -> SavedCurrentScript {
@@ -3626,6 +3674,9 @@ impl JsRuntime {
             live.insert(cursor);
         }
         live.extend(self.open_doc_buffers.keys().copied());
+        for stream in self.open_doc_buffers.values() {
+            live.extend(stream.written.iter().copied());
+        }
         live.extend(self.pending_scripts.iter().map(|script| script.node));
         for script in &self.written_scripts {
             match script {
@@ -3693,6 +3744,8 @@ impl JsRuntime {
         self.submitting.retain(|node| !set.contains(node));
         self.form_data_stack.retain(|node| !set.contains(node));
         self.created_scripts.retain(|node| !set.contains(node));
+        self.invalidated_scripts.retain(|node| !set.contains(node));
+        self.parser_blocking_scripts.retain(|node| !set.contains(node));
         self.force_async_scripts.retain(|node| !set.contains(node));
         self.script_parser_docs
             .retain(|node, doc| !set.contains(node) && !set.contains(doc));
@@ -3707,6 +3760,7 @@ impl JsRuntime {
         self.write_cursors
             .retain(|node, cursor| !set.contains(node) && !set.contains(cursor));
         self.open_doc_buffers.retain(|node, _| !set.contains(node));
+        self.doc_open_generations.retain(|node, _| !set.contains(node));
         self.pending_scripts.retain(|script| !set.contains(&script.node));
         self.written_scripts.retain(|script| match script {
             PendingWrittenScript::External { node, .. }

@@ -308,6 +308,18 @@ pub struct PerfSnapshot {
     pub long_tasks: Vec<PerfLongTask>,
 }
 
+/// `<link rel=stylesheet>` whose media query does not match the viewport:
+/// the parser requests it only once the parser-blocking scripts before it
+/// in document order have executed (Chrome 159, WPT preloader-link-media).
+struct DeferredMediaCss {
+    order_idx: usize,
+    url: Url,
+    link_nid: Option<NodeId>,
+    owner: (NodeId, String),
+    /// Number of initial parser-blocking scripts before this link.
+    after_barriers: usize,
+}
+
 enum PendingScript {
     WaitForStyles(usize),
     Inline {
@@ -1040,6 +1052,17 @@ pub struct Tab {
     cached_ram_bytes: (u64, u64),
 
     pub external_stylesheets: Vec<(usize, Rc<Stylesheet>)>,
+    /// `<link rel=stylesheet>` with a non-matching media query: fetched
+    /// once the parser-blocking scripts before it have executed.
+    deferred_media_css: Vec<DeferredMediaCss>,
+    /// Parser-blocking scripts from the initial document scan that have not
+    /// executed yet; their completion advances `parser_barriers_done`.
+    static_parser_barriers: HashSet<NodeId>,
+    /// Initial parser-blocking scripts completed in document order.
+    parser_barriers_done: usize,
+    /// A static barrier finished executing and its document.write scripts
+    /// must drain before stylesheets behind it are requested.
+    pending_barrier_completion: bool,
     pub(super) preserved_mirror_css: HashMap<String, Rc<Stylesheet>>,
     pub stylesheets: Vec<(usize, Rc<Stylesheet>)>,
     has_hover_rules: bool,
@@ -1763,6 +1786,10 @@ impl Tab {
             last_ram_poll: None,
             cached_ram_bytes: (0, 0),
             external_stylesheets: Vec::new(),
+            deferred_media_css: Vec::new(),
+            static_parser_barriers: HashSet::new(),
+            parser_barriers_done: 0,
+            pending_barrier_completion: false,
             preserved_mirror_css: HashMap::new(),
             stylesheets: Vec::new(),
             has_hover_rules: false,
@@ -2728,6 +2755,10 @@ impl Tab {
         self.defer_scripts.clear();
         self.dynamic_ordered_scripts.clear();
         self.scripts_ready.clear();
+        self.deferred_media_css.clear();
+        self.static_parser_barriers.clear();
+        self.parser_barriers_done = 0;
+        self.pending_barrier_completion = false;
         self.in_flight_preloads.clear();
         self.preload_consumers.clear();
         self.pending_link_events.clear();
@@ -3117,6 +3148,10 @@ impl Tab {
         self.font_set = fonts::FontSet::default();
         self.reset_or_preserve_net_logs_on_nav();
         self.external_stylesheets.clear();
+        self.deferred_media_css.clear();
+        self.static_parser_barriers.clear();
+        self.parser_barriers_done = 0;
+        self.pending_barrier_completion = false;
         self.stylesheets.clear();
         self.preloaded_resources.clear();
         self.in_flight_preloads.clear();
@@ -4019,6 +4054,29 @@ impl Tab {
         self.install_document(final_url, html, doc, fallback_title, csp, storage);
     }
 
+    /// Installs an `about:srcdoc` document; its compatibility mode is fixed to
+    /// no-quirks regardless of doctype or `document.open()/write()/close()`.
+    fn install_srcdoc_document(
+        &mut self,
+        final_url: Url,
+        html: String,
+        fallback_title: Option<String>,
+        csp: Option<CspPolicy>,
+        storage: &mut BrowserStorage,
+    ) {
+        let mut doc = parse_html(&html);
+        let url_str = final_url.to_string();
+        doc.set_doc_meta(
+            doc.root(),
+            "text/html",
+            &url_str,
+            true,
+            ferrum_html::DocWrapperKind::HtmlDocument,
+        );
+        doc.set_fixed_no_quirks(doc.root(), true);
+        self.install_document(final_url, html, doc, fallback_title, csp, storage);
+    }
+
     fn install_document(
         &mut self,
         final_url: Url,
@@ -4052,6 +4110,10 @@ impl Tab {
         self.csp = csp.clone();
         self.raw_html = html.clone();
         self.external_stylesheets.clear();
+        self.deferred_media_css.clear();
+        self.static_parser_barriers.clear();
+        self.parser_barriers_done = 0;
+        self.pending_barrier_completion = false;
         self.stylesheets.clear();
         self.preloaded_resources.clear();
         self.in_flight_preloads.clear();
@@ -4133,6 +4195,8 @@ impl Tab {
             Vec::new();
         let mut style_order = 0usize;
         let mut external_css = Vec::new();
+        let mut deferred_media_css: Vec<DeferredMediaCss> = Vec::new();
+        let mut static_parser_barriers: HashSet<NodeId> = HashSet::new();
         let mut preloads: Vec<(NodeId, Url, PreloadAs)> = Vec::new();
         let mut scripts = Vec::new();
         let mut unstarted_scripts: Vec<NodeId> = Vec::new();
@@ -4174,7 +4238,19 @@ impl Tab {
                                 if allowed {
                                     style_order += 1024;
                                     self.fetched_css_urls.insert((nid, u.to_string()));
-                                    external_css.push((style_order, u, Some(nid), (nid, href.to_owned())));
+                                    let entry = (style_order, u, Some(nid), (nid, href.to_owned()));
+                                    if self.link_media_matches(el) {
+                                        external_css.push(entry);
+                                    } else {
+                                        let (order_idx, url, link_nid, owner) = entry;
+                                        deferred_media_css.push(DeferredMediaCss {
+                                            order_idx,
+                                            url,
+                                            link_nid,
+                                            owner,
+                                            after_barriers: scripts.len(),
+                                        });
+                                    }
                                 } else {
                                     self.pending_link_events.push_back((nid, "error", None));
                                 }
@@ -4203,6 +4279,11 @@ impl Tab {
                     el.namespace_uri.as_deref(),
                     Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
                 ) => {
+                    if el.raw_text_unterminated {
+                        // EOF in the text insertion mode marks the script as
+                        // already started: reinsertion must not execute it.
+                        continue;
+                    }
                     let src_opt = ferrum_js::script_source_attr(el);
                     if src_opt.is_none() && doc.child_text_content(nid).is_empty() {
                         // HTML §4.12.1.1 Step 5: empty inline `<script></script>` returns
@@ -4705,6 +4786,8 @@ impl Tab {
             .net_waker
             .as_ref()
             .map(|_| std::time::Instant::now() + std::time::Duration::from_millis(20));
+        let mut parser_barriers = 0usize;
+        let mut barriers_at_start: Vec<usize> = Vec::with_capacity(scripts.len());
         if self.js_enabled {
             rt.set_ready_state("loading");
             let mut has_blocking_ext = false;
@@ -4717,6 +4800,7 @@ impl Tab {
             for (script_nid, block_kind, ext_opt, inline_code, is_async, is_defer, style_order) in
                 scripts
             {
+                barriers_at_start.push(parser_barriers);
                 // Position among all inline script blocks of the document
                 // (synchronous, deferred, module and import map alike), so
                 // the cache key stays stable when unrelated blocks change.
@@ -4826,6 +4910,8 @@ impl Tab {
                                     seq,
                                     nid: script_nid,
                                 });
+                                parser_barriers += 1;
+                                static_parser_barriers.insert(script_nid);
                                 self.spawn_net_task(
                                     request,
                                     NetResourceKind::ExternalScript {
@@ -4848,13 +4934,17 @@ impl Tab {
                                     seq,
                                     nid: script_nid,
                                 });
+                                parser_barriers += 1;
+                                static_parser_barriers.insert(script_nid);
                             }
                         }
                     }
                 } else if !has_blocking_ext && !rt.has_drainable_microtask_checkpoint() {
                     if rt.script_can_execute_in_current_doc(script_nid) {
                         let saved_cs = rt.push_current_script(Some(script_nid));
+                        rt.begin_parser_script(script_nid);
                         let _ = rt.eval_script(&inline_code);
+                        rt.end_parser_script();
                         rt.pop_current_script(saved_cs);
                     }
                     rt.clear_write_cursor(script_nid);
@@ -4870,6 +4960,8 @@ impl Tab {
                                         seq,
                                         nid: node,
                                     });
+                                    parser_barriers += 1;
+                                    static_parser_barriers.insert(node);
                                     self.spawn_net_task(
                                         request,
                                         NetResourceKind::ExternalScript {
@@ -4885,6 +4977,8 @@ impl Tab {
                                         code,
                                         pre_parsed: None,
                                     });
+                                    parser_barriers += 1;
+                                    static_parser_barriers.insert(node);
                                 }
                             }
                         }
@@ -4925,10 +5019,23 @@ impl Tab {
                         code: inline_code,
                         pre_parsed,
                     });
+                    parser_barriers += 1;
+                    static_parser_barriers.insert(script_nid);
                 }
             }
 
         }
+        for entry in &mut deferred_media_css {
+            entry.after_barriers = if entry.after_barriers < barriers_at_start.len() {
+                barriers_at_start[entry.after_barriers]
+            } else {
+                parser_barriers
+            };
+        }
+        self.deferred_media_css = deferred_media_css;
+        self.static_parser_barriers = static_parser_barriers;
+        self.parser_barriers_done = 0;
+        self.pending_barrier_completion = false;
 
         // With scripting enabled the ordered queue may still contain
         // parser-blocking work, even after the initial paint deadline.
@@ -5012,6 +5119,7 @@ impl Tab {
             defer_after_install |= self.deferred_tick_work || !self.ordered_scripts.is_empty();
             self.spawn_pending_dynamic_scripts();
         }
+        self.spawn_deferred_media_css();
         if self.frames.context.is_none() {
             if let Some(renderer)=&self.http.renderer{
                 let title:String=self.title.chars().take(4096).collect();
@@ -5594,7 +5702,7 @@ impl Tab {
                             });
                             self.deferred_tick_work = true;
                         } else if let Some(js) = &mut self.js {
-                            Self::run_external_script(js, script_nid, ready_script);
+                            Self::run_external_script(js, script_nid, ready_script, false);
                             let mut script_visual = false;
                             if js.focus_changed {
                                 js.focus_changed = false;
@@ -5936,7 +6044,7 @@ impl Tab {
                 break;
             };
             let entry = self.pending_async_scripts.remove(index);
-            Self::run_external_script(js, entry.nid, entry.ready);
+            Self::run_external_script(js, entry.nid, entry.ready, false);
             replayed = true;
         }
         if self.font_set.take_coalesced_flush(std::time::Instant::now()) {
@@ -6415,7 +6523,7 @@ impl Tab {
                         0
                     };
                     let entry = self.pending_async_scripts.remove(index);
-                    Self::run_external_script(js, entry.nid, entry.ready);
+                    Self::run_external_script(js, entry.nid, entry.ready, false);
                     replayed = true;
                 }
             }
@@ -9033,6 +9141,47 @@ impl Tab {
         })
     }
 
+    /// Starts stylesheet requests whose media query does not match once the
+    /// parser-blocking scripts before the link have executed, like the
+    /// parser reaching the link after those scripts (Chrome 159,
+    /// WPT preloader-link-media).
+    fn spawn_deferred_media_css(&mut self) {
+        if self.deferred_media_css.is_empty() {
+            return;
+        }
+        let done = if self.js_enabled {
+            self.parser_barriers_done
+        } else {
+            usize::MAX
+        };
+        let mut released = Vec::new();
+        let mut index = 0;
+        while index < self.deferred_media_css.len() {
+            if self.deferred_media_css[index].after_barriers <= done {
+                released.push(self.deferred_media_css.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        for entry in released {
+            let request = if let Some(link) = entry.link_nid
+                && let Some(js) = &self.js
+            {
+                js.element_request(link, entry.url.clone(), ferrum_net::ResourceKind::Style, false)
+            } else {
+                HttpRequest::subresource_get(entry.url.clone(), &self.url)
+            };
+            self.spawn_net_task(
+                request,
+                NetResourceKind::Stylesheet {
+                    order_idx: entry.order_idx,
+                    link_nid: entry.link_nid,
+                    owner: entry.owner,
+                },
+            );
+        }
+    }
+
     fn spawn_pending_dynamic_scripts(&mut self) {
         if !self.js_enabled {
             return;
@@ -9100,22 +9249,36 @@ impl Tab {
         }
     }
 
-    fn run_external_script(js: &mut JsRuntime, nid: NodeId, ready: ReadyScript) {
+    fn run_external_script(
+        js: &mut JsRuntime,
+        nid: NodeId,
+        ready: ReadyScript,
+        parser_blocking: bool,
+    ) {
         if ferrum_js::Interrupt::requested() {
             return;
         }
+        let stream_token = js.begin_written_script_write(nid);
         if !js.script_can_execute_in_current_doc(nid) {
             if !ferrum_js::Interrupt::requested() {
                 js.finish_child_external_script(nid);
             }
+            js.finish_written_script_write(stream_token);
             return;
         }
         let Some(prev_realm) = js.enter_script_node_realm(nid) else {
             if !ferrum_js::Interrupt::requested() {
                 js.finish_child_external_script(nid);
             }
+            js.finish_written_script_write(stream_token);
             return;
         };
+        // A parser-blocking script (including its load event and microtask
+        // checkpoint) makes document.open() on its document a no-op; close
+        // events and the stream tail resumed below run outside that scope.
+        if parser_blocking {
+            js.begin_parser_script(nid);
+        }
         match ready {
             ReadyScript::PreParsed(parsed, muted) => {
                 let saved_cs = js.push_current_script(Some(nid));
@@ -9194,10 +9357,14 @@ impl Tab {
                 );
             }
         }
+        if parser_blocking {
+            js.end_parser_script();
+        }
         js.leave_realm(prev_realm);
         if !ferrum_js::Interrupt::requested() {
             js.finish_child_external_script(nid);
         }
+        js.finish_written_script_write(stream_token);
     }
 
     /// Executes ready parser-inserted blocking, deferred, and ordered dynamic `<script>` elements
@@ -9238,8 +9405,15 @@ impl Tab {
                     self.deferred_tick_work = true;
                     break;
                 }
+                let barrier_static: bool;
                 match self.ordered_scripts.pop_front().unwrap() {
-                    PendingScript::WaitForStyles(_) => continue,
+                    PendingScript::WaitForStyles(_) => {
+                        if self.pending_barrier_completion {
+                            self.pending_barrier_completion = false;
+                            self.parser_barriers_done += 1;
+                        }
+                        continue;
+                    }
                     PendingScript::Inline {
                         nid,
                         code,
@@ -9259,13 +9433,30 @@ impl Tab {
                                 // Fall back to local parsing if a pool job failed.
                                 Some(Err(mpsc::TryRecvError::Disconnected)) | None => None,
                             };
+                            if self.pending_barrier_completion
+                                && self.static_parser_barriers.contains(&nid)
+                            {
+                                self.pending_barrier_completion = false;
+                                self.parser_barriers_done += 1;
+                            }
+                            barrier_static = self.static_parser_barriers.remove(&nid);
                             let saved_cs = js.push_current_script(Some(nid));
+                            js.begin_parser_script(nid);
                             if let Some(parsed) = parsed {
                                 let _ = js.eval_pre_parsed_result(parsed);
                             } else {
                                 let _ = js.eval_script(&code);
                             }
+                            js.end_parser_script();
                             js.pop_current_script(saved_cs);
+                        } else {
+                            if self.pending_barrier_completion
+                                && self.static_parser_barriers.contains(&nid)
+                            {
+                                self.pending_barrier_completion = false;
+                                self.parser_barriers_done += 1;
+                            }
+                            barrier_static = self.static_parser_barriers.remove(&nid);
                         }
                         js.clear_write_cursor(nid);
                         ran_any = true;
@@ -9275,11 +9466,26 @@ impl Tab {
                             .scripts_ready
                             .remove(&seq)
                             .unwrap_or(ReadyScript::Failed(None));
-                        Self::run_external_script(js, nid, ready);
+                        if self.pending_barrier_completion
+                            && self.static_parser_barriers.contains(&nid)
+                        {
+                            self.pending_barrier_completion = false;
+                            self.parser_barriers_done += 1;
+                        }
+                        barrier_static = self.static_parser_barriers.remove(&nid);
+                        Self::run_external_script(js, nid, ready, true);
                         ran_any = true;
                     }
                 }
-                if !js.written_scripts.is_empty() {
+                let wrote_scripts = !js.written_scripts.is_empty();
+                if barrier_static {
+                    if wrote_scripts {
+                        self.pending_barrier_completion = true;
+                    } else {
+                        self.parser_barriers_done += 1;
+                    }
+                }
+                if wrote_scripts {
                     let newly_written = std::mem::take(&mut js.written_scripts);
                     let mut prepended = Vec::with_capacity(newly_written.len());
                     for ws in newly_written {
@@ -9312,9 +9518,21 @@ impl Tab {
                 }
             }
         }
+        let at_barrier_boundary = match self.ordered_scripts.front() {
+            None => true,
+            Some(PendingScript::WaitForStyles(_)) => true,
+            Some(PendingScript::Inline { nid, .. }) | Some(PendingScript::External { nid, .. }) => {
+                self.static_parser_barriers.contains(nid)
+            }
+        };
+        if self.pending_barrier_completion && at_barrier_boundary {
+            self.pending_barrier_completion = false;
+            self.parser_barriers_done += 1;
+        }
         for (req, kind) in written_net {
             self.spawn_net_task(req, kind);
         }
+        self.spawn_deferred_media_css();
         let Some(js) = &mut self.js else {
             return;
         };
@@ -9397,7 +9615,7 @@ impl Tab {
                     .scripts_ready
                     .remove(&seq)
                     .unwrap_or(ReadyScript::Failed(None));
-                Self::run_external_script(js, nid, ready);
+                Self::run_external_script(js, nid, ready, false);
                 ran_any = true;
             }
         }
@@ -9442,7 +9660,8 @@ impl Tab {
                         .scripts_ready
                         .remove(&seq)
                         .unwrap_or(ReadyScript::Failed(None));
-                    Self::run_external_script(js, nid, ready);
+                    let parser_blocking = js.take_parser_blocking_script(nid);
+                    Self::run_external_script(js, nid, ready, parser_blocking);
                     ran_any = true;
                     progressed = true;
                 }
@@ -9464,6 +9683,23 @@ impl Tab {
 
         if ferrum_js::Interrupt::requested() {
             return;
+        }
+
+        if js.pending_root_close.is_some()
+            && self.ordered_scripts.is_empty()
+            && self.defer_scripts.is_empty()
+            && self.dynamic_ordered_scripts.is_empty()
+            && self.pending_async_scripts.is_empty()
+            && js.written_scripts.is_empty()
+            && !js.modules_pending()
+        {
+            if js.has_drainable_microtask_checkpoint() {
+                self.deferred_tick_work = true;
+                return;
+            }
+            if js.finish_pending_root_close() {
+                ran_any = true;
+            }
         }
 
         if self.ordered_scripts.is_empty()
@@ -17203,6 +17439,134 @@ mod scroll_blit_tests {
             let row = r.y as u32;
             assert!(spans.iter().any(|&(a, b)| a <= row && row < b), "row {row} dropped");
         }
+    }
+
+    #[test]
+    fn blank_top_level_and_host_managed_documents_follow_doctype_for_compat_mode() {
+        let mut storage = BrowserStorage::in_memory();
+        let blank_url = Url::parse("about:blank").unwrap();
+
+        // Top-level / host-managed `about:blank` without a DOCTYPE is quirks.
+        let mut blank_tab = Tab::empty(
+            1,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        blank_tab.install_html_document(
+            blank_url.clone(),
+            String::from("<html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let blank_mode = {
+            let js = blank_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(blank_mode, "BackCompat");
+
+        // With a DOCTYPE it resolves to standards.
+        let mut doctype_tab = Tab::empty(
+            2,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        doctype_tab.install_html_document(
+            blank_url.clone(),
+            String::from("<!doctype html><html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let doctype_mode = {
+            let js = doctype_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(doctype_mode, "CSS1Compat");
+
+        // Host-managed `about:srcdoc` is fixed to no-quirks even without a
+        // DOCTYPE and survives document.open()/write()/close().
+        let mut srcdoc_tab = Tab::empty(
+            3,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        srcdoc_tab.install_srcdoc_document(
+            blank_url.clone(),
+            String::from("<p>no doctype</p>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let srcdoc_mode = {
+            let js = srcdoc_tab.js.as_mut().unwrap();
+            let v = js.eval_script("document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(srcdoc_mode, "CSS1Compat");
+        let srcdoc_after_open = {
+            let js = srcdoc_tab.js.as_mut().unwrap();
+            let v = js
+                .eval_script(
+                    "document.open(); document.write('<p>x</p>'); document.close(); document.compatMode",
+                )
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(srcdoc_after_open, "CSS1Compat");
+
+        // A top-level about:blank resets to no-quirks on document.open(), and
+        // close() decides mode from the written DOCTYPE.
+        let mut open_blank = Tab::empty(
+            4,
+            blank_url.clone(),
+            HttpClient::new(),
+            &storage,
+            420.0,
+            320.0,
+        );
+        open_blank.install_html_document(
+            blank_url.clone(),
+            String::from("<html><body></body></html>"),
+            None,
+            None,
+            &mut storage,
+        );
+        let open_mode = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js.eval_script("document.open(); document.compatMode").unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(open_mode, "CSS1Compat");
+        let closed_no_doctype = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js
+                .eval_script("document.write('<p>y</p>'); document.close(); document.compatMode")
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(closed_no_doctype, "BackCompat");
+        let closed_doctype = {
+            let js = open_blank.js.as_mut().unwrap();
+            let v = js
+                .eval_script(
+                    "document.open(); document.write('<!doctype html><p>z</p>'); document.close(); document.compatMode",
+                )
+                .unwrap();
+            js.val_to_string(&v)
+        };
+        assert_eq!(closed_doctype, "CSS1Compat");
     }
 
     #[test]

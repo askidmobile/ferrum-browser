@@ -496,6 +496,7 @@ pub(crate) fn attribute(
         let ns = match el.namespace {
             Namespace::Html => HTML,
             Namespace::Svg => SVG,
+            Namespace::MathMl => MATH,
         };
         if let Some((ty, interface)) = attr_type(ns, &el.tag_name, &key, "") {
             return Ok(input(rt, value, ty, &format!("{interface} {key}"))?.to_string());
@@ -529,7 +530,9 @@ pub(crate) fn script_text(
     key: &str,
     value: &JsVal,
 ) -> Result<String, JsVal> {
-    let val = if key == "textContent" && matches!(value, JsVal::Null) {
+    let val = if key == "textContent"
+        && matches!(value, JsVal::Null | JsVal::Undefined)
+    {
         &JsVal::str("")
     } else {
         value
