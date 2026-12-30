@@ -700,8 +700,8 @@ pub(crate) fn labels(doc: &Document, id: NodeId) -> Vec<NodeId> {
         return vec![];
     }
     let root = doc.tree_root(id);
-    std::iter::once(root)
-        .chain(doc.descendants(root))
+    doc.descendants(root)
+        .into_iter()
         .filter(|&n| {
             doc.as_element(n).is_some_and(|e| e.tag_name == "label")
                 && labelled_control(doc, n) == Some(id)
@@ -1984,7 +1984,7 @@ mod tests {
                   return out.join(':');
                 })()"#,
             ),
-            "true:1:true:1:1:true"
+            "true:0:false:1:0:false"
         );
     }
 }
