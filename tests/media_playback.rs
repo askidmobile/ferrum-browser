@@ -1255,6 +1255,19 @@ fn media_idl_width_height_volume_tracks_and_text_coercion_follow_chrome_159() {
         run(
             &mut rt,
             r#"
+            var dims=[];
+            for(let v of ['640px',' 42','-5','+7','12abc','2147483647','2147483648','4294967295','','0x10','64.5px']){
+              let e=document.createElement('video');e.setAttribute('width',v);dims.push(e.width);
+            }
+            dims.join('|')
+            "#
+        ),
+        "640|42|0|7|12|2147483647|0|0|0|0|64"
+    );
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
             a.volume=0.9;
             var list=a.textTracks, changed=0;
             list.addEventListener('change',()=>changed++);
@@ -1296,4 +1309,62 @@ fn seek_reports_seeked_before_canplay_and_canplaythrough_like_chrome_159() {
     run(&mut rt, "ev=[]; p.currentTime=0.5");
     wait(&mut rt, "!p.seeking && ev.includes('canplaythrough')");
     assert_eq!(run(&mut rt, "ev.join('|')"), "seeking|seeked|canplay|canplaythrough");
+}
+
+#[test]
+fn deferred_source_change_keeps_pending_play_intent() {
+    let first = base64::encode(&wav());
+    let mut second_bytes = wav();
+    *second_bytes.last_mut().unwrap() = 1;
+    let second = base64::encode(&second_bytes);
+    let mut rt = runtime(&format!(
+        "<!doctype html><body><audio id=p muted preload=none><source id=s src=\"data:audio/wav;base64,{first}\"></audio>"
+    ));
+    rt.tick_timers_and_raf();
+    assert_eq!(
+        run(&mut rt, &format!("p.currentSrc.indexOf('{first}')>=0")),
+        "true"
+    );
+    run(
+        &mut rt,
+        &format!(
+            "s.src='data:audio/wav;base64,{second}'; var done=''; p.play().then(()=>done='resolved',e=>done=e.name)"
+        ),
+    );
+    wait(
+        &mut rt,
+        &format!(
+            "done==='resolved' && p.currentSrc.indexOf('{second}')>=0 && !p.paused && p.currentTime>0.02"
+        ),
+    );
+}
+
+#[test]
+fn error_recovery_reports_emptied_without_abort_like_chrome_159() {
+    let bad = base64::encode(&[0u8, 0, 0, 3, b'f', b't', b'y', b'p']);
+    let mut rt = runtime("<!doctype html><body><audio id=p muted preload=none></audio>");
+    run(
+        &mut rt,
+        &format!("p.src='data:video/mp4;base64,{bad}'; p.load()"),
+    );
+    wait(&mut rt, "p.error!==null && p.error.code===4");
+    run(
+        &mut rt,
+        "var ev=[]; for(let n of ['loadstart','emptied','abort','error']) p.addEventListener(n,()=>ev.push(n)); p.load()",
+    );
+    wait(&mut rt, "ev.includes('error')");
+    assert_eq!(
+        run(&mut rt, "[ev.includes('emptied'),ev.includes('loadstart'),ev.includes('abort'),ev.join('|')].join('|')"),
+        "true|true|false|emptied|loadstart|error"
+    );
+    run(&mut rt, "ev=[]; p.addEventListener('loadedmetadata',()=>ev.push('loadedmetadata'))");
+    run(
+        &mut rt,
+        &format!("p.src='data:audio/wav;base64,{}'", base64::encode(&wav())),
+    );
+    wait(&mut rt, "p.readyState===4 && ev.includes('loadedmetadata')");
+    assert_eq!(
+        run(&mut rt, "[ev.includes('emptied'),ev.includes('loadstart'),ev.includes('abort')].join('|')"),
+        "true|true|false"
+    );
 }

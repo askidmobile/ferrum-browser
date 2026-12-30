@@ -699,6 +699,36 @@ fn resolve_for(rt: &JsRuntime, id: NodeId, src: &str) -> String {
     Url::parse_web(src, Some(&base)).map_or_else(|_| src.to_owned(), |u| u.to_string())
 }
 
+/// HTML non-negative integer parsing for reflected `width`/`height`:
+/// leading whitespace, an optional `+`, digits up to the first non-digit;
+/// an error (missing digits, a negative sign or a value above i32::MAX) is 0.
+fn parse_reflected_dimension(raw: &str) -> u32 {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0C' | b'\r') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'+' {
+        i += 1;
+    }
+    let start = i;
+    let mut value: u64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u64::from(bytes[i] - b'0'));
+        if value > i64::from(i32::MAX) as u64 {
+            return 0;
+        }
+        i += 1;
+    }
+    if i == start {
+        0
+    } else {
+        value as u32
+    }
+}
+
 fn attached_realm(rt: &JsRuntime, id: NodeId) -> Option<u16> {
     if is_connected_to_main_doc(&rt.doc, id) {
         Some(0)
@@ -743,8 +773,7 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, key: &str) -> Option<JsVal> {
         let value = rt
             .doc
             .get_attribute(id, key)
-            .and_then(|raw| raw.trim().parse::<u32>().ok())
-            .unwrap_or(0);
+            .map_or(0, |raw| parse_reflected_dimension(&raw));
         return Some(num(value as f64));
     }
     let e = rt.media.items.get(&id);
@@ -945,11 +974,28 @@ fn reset(rt: &mut JsRuntime, id: NodeId, cause: &'static str) {
         rt.transfers.push(t.cancel(start));
         rt.media.activity_gen = rt.media.activity_gen.wrapping_add(1);
     }
-    let report_reset = e.snap.ready
-        || e.awaiting
-        || !e.selected.is_empty()
-        || e.player.is_some()
-        || e.error.is_some();
+    let report_emptied = if e.error.is_some() {
+        true
+    } else if e.snap.ready {
+        true
+    } else if e.awaiting {
+        true
+    } else if !e.selected.is_empty() {
+        true
+    } else if e.player.is_some() {
+        true
+    } else {
+        false
+    };
+    // The load algorithm fires `abort` only from NETWORK_IDLE or NETWORK_LOADING;
+    // a failed resource (NETWORK_NO_SOURCE) fires `emptied` alone.
+    let report_abort = if e.error.is_some() {
+        false
+    } else if e.snap.ready || !e.selected.is_empty() || e.player.is_some() {
+        true
+    } else {
+        e.awaiting
+    };
     let reset_rate = e.rate != e.default_rate;
     e.paused_by_user = false;
     e.want_play = false;
@@ -979,8 +1025,10 @@ fn reset(rt: &mut JsRuntime, id: NodeId, cause: &'static str) {
         rt.view.invalidate();
         rt.dom_mutated = true;
     }
-    if report_reset {
+    if report_abort {
         rt.media.post(id, "abort");
+    }
+    if report_emptied {
         rt.media.post(id, "emptied");
     }
     if reset_rate {
@@ -1211,7 +1259,17 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
         (e.selected != chosen && (!e.selected.is_empty() || e.error.is_some()))
             || (src.is_none() && (!e.selected.is_empty() || e.error.is_some() || e.player.is_some()))
     });
-    if changed {
+    // Replacing a deferred selection is not an abort: nothing was opened and
+    // a pending play() request must carry over to the new source.
+    let deferred_only = rt.media.items.get(&id).is_some_and(|e| {
+        !e.selected.is_empty()
+            && e.player.is_none()
+            && !e.awaiting
+            && !e.snap.ready
+            && e.error.is_none()
+    });
+    let has_source = src.as_deref().is_some_and(|s| !s.is_empty());
+    if changed && !(deferred_only && has_source) {
         reset(rt, id, "source_changed");
     }
     let autoplay = attached && attr(rt, id, "autoplay") && (!audible(rt, id) || rt.media.activated);
