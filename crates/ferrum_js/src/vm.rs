@@ -5514,7 +5514,7 @@ impl JsRuntime {
                     if self.doc.has_shadow_trees()
                         && crate::components::shadow::notify(self)
                     {
-                        *jobs_left -= 1;
+                        *jobs_left = jobs_left.saturating_sub(1);
                     }
                 }
                 None => {

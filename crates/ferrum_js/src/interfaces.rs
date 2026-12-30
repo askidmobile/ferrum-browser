@@ -446,6 +446,9 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         if rt.doc.get_attribute(id, "open").is_none() {
             return Ok(JsVal::Undefined);
         }
+        if !crate::forms::begin_dialog_close(rt, id) {
+            return Ok(JsVal::Undefined);
+        }
         crate::forms::dialog_before_close(rt, id);
         rt.doc.remove_attribute(id, "open");
         rt.doc.close_modal_dialog(id);
@@ -459,6 +462,7 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         rt.dom_mutated = true;
         rt.queue_toggle_event(id, "toggle", "open", "closed");
         rt.queue_toggle_event(id, "close", "open", "closed");
+        crate::forms::end_dialog_close(rt, id);
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(dialog_proto, "requestClose", |rt, this, args| {
@@ -468,7 +472,11 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         if rt.doc.get_attribute(id, "open").is_none() {
             return Ok(JsVal::Undefined);
         }
+        if !crate::forms::begin_dialog_close(rt, id) {
+            return Ok(JsVal::Undefined);
+        }
         if !crate::forms::dialog_cancel(rt, id) {
+            crate::forms::end_dialog_close(rt, id);
             return Ok(JsVal::Undefined);
         }
         crate::forms::dialog_before_close(rt, id);
@@ -484,6 +492,7 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
         rt.dom_mutated = true;
         rt.queue_toggle_event(id, "toggle", "open", "closed");
         rt.queue_toggle_event(id, "close", "open", "closed");
+        crate::forms::end_dialog_close(rt, id);
         Ok(JsVal::Undefined)
     });
     // HTMLDetailsElement.prototype.{open} — reflects the `open` attribute and

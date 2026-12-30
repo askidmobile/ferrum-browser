@@ -432,3 +432,59 @@ fn slotchange_runs_after_mutation_observer_callbacks_before_their_promises() {
         "outer-promise | after-append | mo | slotchange:true:false:true | mo-promise | sc-promise"
     );
 }
+
+#[test]
+fn pending_toggles_coalesce_across_elements_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><details id="a"></details><details id="b"></details>
+        <script>
+          window.log = [];
+          const a = document.getElementById('a');
+          const b = document.getElementById('b');
+          a.addEventListener('toggle', e => {
+            log.push('a:' + e.oldState + '>' + e.newState);
+            b.open = false;
+          });
+          b.addEventListener('toggle', e => log.push('b:' + e.oldState + '>' + e.newState));
+        </script></body>"#,
+    );
+    p.eval("a.open = true; b.open = true; 'ok'");
+    p.settle();
+    assert_eq!(p.eval("log.join('|')"), "a:closed>open|b:closed>closed");
+}
+
+#[test]
+fn nested_dialog_close_from_beforetoggle_is_guarded_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><dialog id="d">hi</dialog>
+        <script>
+          window.log = [];
+          const d = document.getElementById('d');
+          d.addEventListener('beforetoggle', e => {
+            log.push(e.type + ':' + e.oldState + '>' + e.newState);
+            if (e.newState === 'closed') d.close();
+          });
+        </script></body>"#,
+    );
+    assert_eq!(p.eval("d.showModal(); log.join('|')"), "beforetoggle:closed>open");
+    assert_eq!(
+        p.eval("d.close(); log.join('|') + '|' + d.open"),
+        "beforetoggle:closed>open|beforetoggle:open>closed|false"
+    );
+    p.settle();
+    assert_eq!(p.eval("log.join('|')"), "beforetoggle:closed>open|beforetoggle:open>closed");
+}
+
+#[test]
+fn selection_initialization_does_not_fire_select_like_chrome_159() {
+    let mut p = Page::new(r#"<!doctype html><body><input id="i" value="abc">"#);
+    p.eval(
+        "var n = 0; i.addEventListener('select', () => n++); \
+         i.setSelectionRange(0, 0); i.selectionStart = 0; i.selectionEnd = 0; 'ok'",
+    );
+    p.settle();
+    assert_eq!(p.eval("n"), "0");
+    p.eval("i.setSelectionRange(1, 2); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("n"), "1");
+}

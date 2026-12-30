@@ -100,6 +100,8 @@ pub(crate) struct State {
     /// Pending asynchronous `toggle`/`close` events (`details`, `dialog`).
     /// `(realm, node, kind, old_state, new_state)` where kind is `event_type`.
     pub(crate) pending_toggle: Vec<(u16, NodeId, &'static str, &'static str, &'static str)>,
+    /// Dialogs currently dispatching a close `beforetoggle`, guarding re-entrant closes.
+    pub(crate) closing_dialogs: HashSet<NodeId>,
     /// Conservative superset of `NodeId`s present in `JsRuntime::node_listeners`
     /// so event dispatch and wheel checks skip non-listened ancestors with zero `String` allocations.
     pub(crate) listened_nodes: HashSet<NodeId>,
@@ -782,18 +784,33 @@ impl JsRuntime {
         if self.events.pending_toggle.is_empty() || self.agent_checkpoint_pending() {
             return false;
         }
-        let queued = std::mem::take(&mut self.events.pending_toggle);
+        // Keep undispatched tasks in the queue while earlier listeners run:
+        // queue_toggle_event() must still see a pending toggle for another
+        // element so a listener changing that element coalesces its task
+        // instead of leaving a stale event behind (Chrome 159).
+        let initial: Vec<(u16, ferrum_html::NodeId, &'static str)> = self
+            .events
+            .pending_toggle
+            .iter()
+            .map(|entry| (entry.0, entry.1, entry.2))
+            .collect();
         let mut ran = false;
-        for (i, (realm, target, kind, old_state, new_state)) in
-            queued.iter().copied().enumerate()
-        {
+        for (realm, target, kind) in initial {
             if self.agent_checkpoint_pending()
                 || crate::interrupt::requested()
                 || (ran && crate::interrupt::yield_requested())
             {
-                self.events.pending_toggle = queued[i..].to_vec();
                 break;
             }
+            let Some(position) = self
+                .events
+                .pending_toggle
+                .iter()
+                .position(|entry| (entry.0, entry.1, entry.2) == (realm, target, kind))
+            else {
+                continue;
+            };
+            let (_, _, _, old_state, new_state) = self.events.pending_toggle.remove(position);
             if !self.is_live_context_realm(realm) {
                 continue;
             }

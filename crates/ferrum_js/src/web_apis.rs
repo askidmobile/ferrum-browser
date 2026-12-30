@@ -3118,9 +3118,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(nid) = unwrap_dom_node(rt, &this)
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
-            let before = el.selection;
+            let before = el.selection_ends();
             el.set_selection_utf16(start, end, backward);
-            if el.selection != before {
+            if el.selection_ends() != before {
                 rt.queue_select_event(nid);
             }
             rt.doc.mark_tree_mutated(nid);
@@ -3176,9 +3176,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(nid) = unwrap_dom_node(rt, &this)
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
-            let before = el.selection;
+            let before = el.selection_ends();
             el.selection = Some((0, el.input_value.len()));
-            if el.selection != before {
+            if el.selection_ends() != before {
                 rt.queue_select_event(nid);
             }
             rt.doc.mark_tree_mutated(nid);
@@ -3193,7 +3193,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
             let old = el.selection_range();
-            let before = el.selection;
+            let before = el.selection_ends();
             let start = args.get(1).map_or(old.start, |v| el.utf16_to_byte(v.to_number() as usize));
             let end = args.get(2).map_or(old.end, |v| el.utf16_to_byte(v.to_number() as usize));
             if start > end { return Err(rt.throw_str("IndexSizeError: invalid selection")); }
@@ -3212,7 +3212,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 "select" => (start, after), "start" => (start, start), "end" => (after, after),
                 _ => (adjust(old.start, start), adjust(old.end, after)),
             });
-            if el.selection != before {
+            if el.selection_ends() != before {
                 rt.queue_select_event(nid);
             }
             rt.doc.mark_tree_mutated(nid);
@@ -8090,13 +8090,13 @@ pub fn set_dom_node_prop(
             let backward = key == "selectionDirection" && rt.val_to_string(&val) == "backward";
             if let Some(el) = rt.doc.as_element_mut(nid).filter(|e| e.is_text_control()) {
                 let (start, end) = el.selection_utf16();
-                let before = el.selection;
+                let before = el.selection_ends();
                 match key {
                     "selectionStart" => el.set_selection_utf16(pos, pos.max(end), false),
                     "selectionEnd" => el.set_selection_utf16(start.min(pos), pos, false),
                     _ => el.set_selection_utf16(start, end, backward),
                 }
-                if el.selection != before {
+                if el.selection_ends() != before {
                     rt.queue_select_event(nid);
                 }
                 rt.doc.mark_tree_mutated(nid);

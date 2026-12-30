@@ -2140,6 +2140,20 @@ impl Tab {
         if self.handle_select_popup_key_down(key) {
             return true;
         }
+        if key == Key::Escape
+            && !mods.ctrl
+            && !mods.alt
+            && let Some(js) = &mut self.js
+            && let Some(prev) = js.enter_active_realm(realm)
+        {
+            let handled = ferrum_js::forms::request_close_topmost_dialog(js);
+            js.leave_realm(prev);
+            if handled {
+                self.needs_repaint = true;
+                self.sync_input();
+                return true;
+            }
+        }
         if !mods.ctrl
             && !mods.alt
             && let Some(js) = &mut self.js

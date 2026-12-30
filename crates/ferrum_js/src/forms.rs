@@ -319,6 +319,19 @@ pub fn dialog_cancel(rt: &mut JsRuntime, id: NodeId) -> bool {
 /// Escape on the topmost open modal dialog: dispatches `cancel` (cancelable)
 /// and, when not prevented, closes the dialog with `beforetoggle` and queued
 /// `toggle`/`close`. Returns true when a dialog was closed or consumed the key.
+pub fn dialog_closing(rt: &JsRuntime, id: NodeId) -> bool {
+    rt.events.closing_dialogs.contains(&id)
+}
+
+/// Marks a dialog as closing before its `beforetoggle` listener runs.
+pub fn begin_dialog_close(rt: &mut JsRuntime, id: NodeId) -> bool {
+    rt.events.closing_dialogs.insert(id)
+}
+
+pub fn end_dialog_close(rt: &mut JsRuntime, id: NodeId) {
+    rt.events.closing_dialogs.remove(&id);
+}
+
 pub fn request_close_topmost_dialog(rt: &mut JsRuntime) -> bool {
     let Some(&id) = rt.doc.modal_dialogs.last() else {
         return false;
@@ -328,7 +341,14 @@ pub fn request_close_topmost_dialog(rt: &mut JsRuntime) -> bool {
     }
     let realm = crate::realms::active_realm_for_node(rt, id).unwrap_or(rt.realms.current);
     rt.with_realm(realm, |rt| {
+        if dialog_closing(rt, id) {
+            return;
+        }
+        if !begin_dialog_close(rt, id) {
+            return;
+        }
         if !dialog_cancel(rt, id) {
+            end_dialog_close(rt, id);
             return;
         }
         dialog_before_close(rt, id);
@@ -337,6 +357,7 @@ pub fn request_close_topmost_dialog(rt: &mut JsRuntime) -> bool {
         rt.dom_mutated = true;
         rt.queue_toggle_event(id, "toggle", "open", "closed");
         rt.queue_toggle_event(id, "close", "open", "closed");
+        end_dialog_close(rt, id);
     });
     true
 }
