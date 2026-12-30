@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### textarea: сырое значение, defaultValue и первый LF после textarea/pre/listing (Chrome 159)
+
+- `crates/ferrum_html/src/dom.rs`: `Document::sync_textarea_value` и `textarea_raw_value` — при не «dirty» значении `value` `textarea` равно конкатенации данных его текстовых детей и обновляется при `appendChild`/`insertBefore`/`detach`/`set_character_data`/`textContent`; элементы и комментарии не входят; установка `value` фиксирует значение (`dirty_value`), сброс формы и клонирование берут сырое значение. `crates/ferrum_js/src/web_apis.rs`: `defaultValue` у `textarea` читает текстовых детей и на запись действует как `textContent`, у `input` — читает и пишет атрибут `value` (Chrome 159, замеры `textarea_value_159.py`, `textarea_default_159.py`).
+- `crates/ferrum_html/src/parser.rs`: первый `\n` сразу после старт-тега `textarea`, `pre` или `listing` отбрасывается в документе и фрагментах (Chrome 159); токены комментариев/инструкций/тегов сбрасывают ожидание.
+- Тесты: `ferrum_html::dom::tests::textarea_value_follows_its_text_children`, `tests/url_and_forms.rs::textarea_raw_value_follows_text_children_like_chrome_159`, `textarea_default_value_is_the_raw_value_like_chrome_159`.
+
 ### Стили с несовпадающим media не предзагружаются (WPT preloader-link-media)
 
 - `<link rel="stylesheet" media="print">` и другие несовпадающие media-запросы больше не ставятся в общую очередь стилей до парсер-блокирующих скриптов: они откладываются (`deferred_media_css` в `src/tab.rs`) и запрашиваются по позиции в документе — когда выполнены только предшествующие парсер-блокирующие скрипты. Ссылка до медленного скрипта грузится параллельно с ним, ссылка между скриптами стартует после предыдущего, не дожидаясь следующего. При заблокированном скрипте совпадающий стиль стартует первым, несовпадающий загружается позже, как в Chrome 159; к `window.load` обе записи присутствуют в `performance.getEntriesByType('resource')` с правильным порядком `startTime`. `Tab::stop_loading` очищает очередь отложенных стилей и счётчики барьеров, поэтому Stop не запускает новые загрузки и их `load`-обработчики.
