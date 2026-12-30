@@ -1,0 +1,366 @@
+//! Same-document View Transitions: snapshots, cross-fade/transform painting,
+//! pseudo-element cascade, promises, duplicates, callback errors, skip and
+//! `prefers-reduced-motion`.
+use ferrum_browser::app::BrowserApp;
+use ferrum_browser::storage::ReducedMotionPreference;
+use ferrum_platform::{PlatformWindow, WindowConfig};
+use std::time::{Duration, Instant};
+
+struct Harness {
+    app: BrowserApp,
+    window: PlatformWindow,
+}
+
+fn data_url(html: &str) -> String {
+    let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+    format!("data:text/html;charset=utf-8,{encoded}")
+}
+
+impl Harness {
+    fn open(html: &str) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 960,
+            height: 640,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(960, 640, Some(&data_url(html)));
+        let mut h = Self { app, window };
+        h.settle();
+        h
+    }
+
+    fn settle(&mut self) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            self.app.tick(&mut self.window);
+            self.app.render_and_present(&mut self.window);
+            if !self.app.cur_tab().is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..2 {
+            self.app.tick(&mut self.window);
+            self.app.render_and_present(&mut self.window);
+        }
+    }
+
+    fn eval(&mut self, script: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().expect("tab JS runtime");
+        let val = js
+            .eval_script(script)
+            .unwrap_or_else(|e| panic!("JS error: {e}"));
+        js.val_to_string(&val)
+    }
+
+    fn render(&mut self) {
+        self.app.tick(&mut self.window);
+        self.app.render_and_present(&mut self.window);
+    }
+
+    fn rgb_at(&self, x_css: f32, y_css: f32) -> (i32, i32, i32) {
+        let vp = self.app.chrome_layout.webpage_viewport;
+        let x = (vp.x + x_css).round() as usize;
+        let y = (vp.y + y_css).round() as usize;
+        assert!(
+            x < self.app.painter.width as usize && y < self.app.painter.height as usize,
+            "pixel ({x}, {y}) outside painter"
+        );
+        let p = self.app.painter.pixels[y * self.app.painter.width as usize + x];
+        (
+            ((p >> 16) & 0xFF) as i32,
+            ((p >> 8) & 0xFF) as i32,
+            (p & 0xFF) as i32,
+        )
+    }
+}
+
+#[test]
+fn view_transition_captures_old_and_new_snapshots_and_crossfades() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; height: 100%; background: rgb(255, 255, 255); }
+        #card {
+            position: absolute; left: 40px; top: 40px; width: 80px; height: 80px;
+            background: rgb(220, 30, 30);
+            view-transition-name: card;
+            view-transition-class: fade;
+        }
+        ::view-transition-group(card) {
+            animation-duration: 3000ms;
+            animation-timing-function: linear;
+        }
+        ::view-transition-old(card), ::view-transition-new(card) {
+            animation-duration: 3000ms;
+            animation-timing-function: linear;
+        }
+    </style><div id="card"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        r#"
+        window.__log = [];
+        window.__vt = document.startViewTransition(() => {
+            window.__updatedBefore = window.__updated === true;
+            window.__updated = true;
+            document.getElementById('card').style.background = 'rgb(30, 60, 220)';
+        });
+        window.__vt.types.add('slide');
+        window.__vt.types.add('slide');
+        window.__typesSize = window.__vt.types.size;
+        window.__typesHas = window.__vt.types.has('slide');
+        window.__vt.updateCallbackDone.then(
+            () => window.__log.push('updated:' + (window.__updated === true)),
+            e => window.__log.push('updatedErr:' + e.name)
+        );
+        window.__vt.ready.then(
+            () => window.__log.push('ready'),
+            e => window.__log.push('readyErr:' + e.name)
+        );
+        window.__vt.finished.then(
+            () => window.__log.push('finished'),
+            e => window.__log.push('finishedErr:' + e.name)
+        );
+        window.__supports = [
+            CSS.supports('view-transition-name', 'card'),
+            CSS.supports('view-transition-class', 'fade slide'),
+            CSS.supports('animation-timeline', 'scroll()'),
+            CSS.supports('animation-range', 'entry 0% cover 50%'),
+            CSS.supports('animation-timeline', 'not-a-timeline'),
+        ].join(',');
+        0"#,
+    );
+    assert_eq!(h.eval("window.__updatedBefore"), "false");
+    assert_eq!(h.eval("window.__updated"), "true");
+    assert_eq!(h.eval("window.__typesSize"), "1");
+    assert_eq!(h.eval("window.__typesHas"), "true");
+    assert_eq!(h.eval("window.__supports"), "true,true,true,true,false");
+    let log = h.eval("window.__log.join('|')");
+    assert!(
+        log.contains("updated:true") && log.contains("ready") && !log.contains("finished"),
+        "unexpected transition log: {log}"
+    );
+    assert_eq!(
+        h.eval(
+            "(() => { const cs = getComputedStyle(document.getElementById('card')); \
+             return [cs.viewTransitionName, cs.viewTransitionClass].join('|'); })()"
+        ),
+        "card|fade"
+    );
+
+    // First painted frame: the old red snapshot covers the live blue card.
+    h.render();
+    let first = h.rgb_at(80.0, 80.0);
+    let (r, g, b) = first;
+    assert!(
+        r > 140 && g < 110 && b < 120 && r > b + 25,
+        "view transition must start from the red snapshot, got ({r}, {g}, {b})"
+    );
+
+    // Mid-transition: neither endpoint color, showing a real cross-fade.
+    std::thread::sleep(Duration::from_millis(400));
+    h.render();
+    let (r, g, b) = h.rgb_at(80.0, 80.0);
+    let shift = (first.0 - r).abs() + (first.2 - b).abs();
+    assert!(
+        r > 30 && r < 220 && b > 35 && b < 220 && g < 140 && shift > 25,
+        "cross-fade midpoint should blend old red and new blue, got ({r}, {g}, {b}) from {first:?}"
+    );
+
+    // Skipping ends immediately and removes the overlay on the next full paint.
+    h.eval("window.__vt.skipTransition(); 0");
+    h.render();
+    let log = h.eval("window.__log.join('|')");
+    assert!(log.contains("finished"), "skipTransition must resolve finished: {log}");
+    let (r, g, b) = h.rgb_at(80.0, 80.0);
+    assert!(
+        r < 70 && g > 20 && b > 170,
+        "after skip the new blue page must be visible, got ({r}, {g}, {b})"
+    );
+}
+
+#[test]
+fn view_transition_duplicate_names_errors_skip_and_transform() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #a, #b { position: absolute; top: 10px; width: 30px; height: 30px; background: rgb(200, 0, 0); }
+        #a { left: 10px; view-transition-name: dup; }
+        #b { left: 60px; view-transition-name: dup; }
+        #hero { position: absolute; left: 40px; top: 100px; width: 80px; height: 80px;
+                background: rgb(220, 30, 30); view-transition-name: auto; }
+        #other { position: absolute; left: 10px; top: 200px; width: 20px; height: 20px;
+                 background: rgb(10, 160, 10); view-transition-name: none; }
+    </style><div id="a"></div><div id="b"></div><div id="hero"></div><div id="other"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        r#"
+        window.__log = [];
+        window.__vt = document.startViewTransition(() => {
+            window.__ran = (window.__ran || 0) + 1;
+        });
+        window.__vt.types.add('t1');
+        window.__vt.types.add('t2');
+        window.__vt.types.delete('t1');
+        window.__typesState = [window.__vt.types.size, window.__vt.types.has('t1'), window.__vt.types.has('t2')].join(',');
+        window.__vt.updateCallbackDone.then(
+            () => window.__log.push('done'),
+            e => window.__log.push('doneErr:' + e.name)
+        );
+        window.__vt.ready.then(
+            () => window.__log.push('ready'),
+            e => window.__log.push('readyErr:' + e.name)
+        );
+        window.__vt.finished.then(
+            () => window.__log.push('finished'),
+            e => window.__log.push('finishedErr:' + e.name)
+        );
+        window.__names = [
+            getComputedStyle(document.getElementById('a')).viewTransitionName,
+            getComputedStyle(document.getElementById('hero')).viewTransitionName,
+            getComputedStyle(document.getElementById('other')).viewTransitionName,
+        ].join(',');
+        0"#,
+    );
+    assert_eq!(h.eval("window.__ran"), "1");
+    assert_eq!(h.eval("window.__typesState"), "1,false,true");
+    assert_eq!(h.eval("window.__names"), "dup,auto,none");
+    let log = h.eval("window.__log.join('|')");
+    assert!(
+        log.contains("done") && log.contains("readyErr:InvalidStateError") && log.contains("finished"),
+        "duplicate view-transition-name must skip with InvalidStateError: {log}"
+    );
+
+    // Clear duplicate names and verify a throwing update callback rejects
+    // updateCallbackDone/ready but still settles finished.
+    h.eval(
+        r#"
+        document.getElementById('a').style.viewTransitionName = 'none';
+        document.getElementById('b').style.viewTransitionName = 'none';
+        window.__log = [];
+        window.__vt2 = document.startViewTransition(() => { throw new Error('boom'); });
+        window.__vt2.updateCallbackDone.then(
+            () => window.__log.push('done'),
+            e => window.__log.push('doneErr:' + e.message)
+        );
+        window.__vt2.ready.then(
+            () => window.__log.push('ready'),
+            e => window.__log.push('readyErr:' + e.name + ':' + e.message)
+        );
+        window.__vt2.finished.then(
+            () => window.__log.push('finished'),
+            e => window.__log.push('finishedErr:' + e.name)
+        );
+        0"#,
+    );
+    let log = h.eval("window.__log.join('|')");
+    assert!(
+        log.contains("doneErr:boom")
+            && log.contains("readyErr:Error:boom")
+            && log.contains("finished"),
+        "throwing update callback promises mismatch: {log}"
+    );
+
+    // skipTransition before the update callback microtask: callback still runs,
+    // ready rejects with AbortError and finished resolves.
+    h.eval(
+        r#"
+        window.__log = [];
+        window.__ran3 = 0;
+        window.__vt3 = document.startViewTransition(() => { window.__ran3++; });
+        window.__vt3.skipTransition();
+        window.__vt3.ready.then(
+            () => window.__log.push('ready'),
+            e => window.__log.push('readyErr:' + e.name)
+        );
+        window.__vt3.finished.then(
+            () => window.__log.push('finished'),
+            e => window.__log.push('finishedErr:' + e.name)
+        );
+        0"#,
+    );
+    h.render();
+    assert_eq!(h.eval("window.__ran3"), "1");
+    let log = h.eval("window.__log.join('|')");
+    assert!(
+        log.contains("readyErr:AbortError") && log.contains("finished"),
+        "skipTransition promise ordering mismatch: {log}"
+    );
+
+    // Geometry/transform paint: translate the old hero snapshot 100px right
+    // while the live page shows the new blue box at the original position.
+    let html2 = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #hero { position: absolute; left: 40px; top: 40px; width: 80px; height: 80px;
+                background: rgb(220, 30, 30); view-transition-name: auto; }
+        ::view-transition-group(*), ::view-transition-image-pair(*) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-group(hero) { transform: translateX(100px); }
+        ::view-transition-old(root), ::view-transition-new(root),
+        ::view-transition-old(hero), ::view-transition-new(hero) {
+            animation-name: none;
+        }
+        ::view-transition-old(root), ::view-transition-new(root) { opacity: 0; }
+        ::view-transition-old(hero) { opacity: 1; }
+        ::view-transition-new(hero) { opacity: 0; }
+    </style><div id="hero"></div>"#;
+    let mut h2 = Harness::open(html2);
+    h2.eval(
+        r#"
+        window.__vt = document.startViewTransition(() => {
+            document.getElementById('hero').style.background = 'rgb(30, 60, 220)';
+        });
+        0"#,
+    );
+    h2.render();
+    let (r, g, b) = h2.rgb_at(180.0, 80.0);
+    assert!(
+        r > 170 && g < 90 && b < 90,
+        "translated old snapshot must appear at x=180, got ({r}, {g}, {b})"
+    );
+    let (r, g, b) = h2.rgb_at(80.0, 80.0);
+    assert!(
+        r < 80 && b > 160,
+        "live new page must show blue at the original box, got ({r}, {g}, {b})"
+    );
+}
+
+#[test]
+fn view_transition_reduced_motion_skips_the_animation() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #card { position: absolute; left: 40px; top: 40px; width: 80px; height: 80px;
+                background: rgb(220, 30, 30); view-transition-name: card; }
+        ::view-transition-old(*), ::view-transition-new(*), ::view-transition-group(*) {
+            animation-duration: 4000ms;
+        }
+    </style><div id="card"></div>"#;
+    let mut h = Harness::open(html);
+    h.app.set_reduced_motion(ReducedMotionPreference::Reduce);
+    h.settle();
+    h.eval(
+        r#"
+        window.__log = [];
+        window.__vt = document.startViewTransition(() => {
+            document.getElementById('card').style.background = 'rgb(30, 60, 220)';
+        });
+        window.__vt.ready.then(
+            () => window.__log.push('ready'),
+            e => window.__log.push('readyErr:' + e.name)
+        );
+        window.__vt.finished.then(
+            () => window.__log.push('finished'),
+            e => window.__log.push('finishedErr:' + e.name)
+        );
+        0"#,
+    );
+    let log = h.eval("window.__log.join('|')");
+    assert!(
+        log.contains("ready") && log.contains("finished"),
+        "reduced motion must resolve ready/finished immediately: {log}"
+    );
+    h.render();
+    let (r, g, b) = h.rgb_at(80.0, 80.0);
+    assert!(
+        r < 70 && b > 170,
+        "reduced motion must paint the new state without an overlay, got ({r}, {g}, {b})"
+    );
+}

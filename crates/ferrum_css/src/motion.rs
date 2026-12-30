@@ -164,6 +164,49 @@ impl Timing {
         }
         Some((Easing::parse(&self.easing).unwrap_or_default().at(p), i))
     }
+
+    /// Samples a scroll-driven animation. `progress` is the active-range
+    /// progress (0 = range start, 1 = range end, outside values select the
+    /// before/after fill phases); `delay`/`duration` are ignored because the
+    /// timeline position replaces elapsed time.
+    pub fn sample_range(&self, progress: f64) -> Option<(f64, f64)> {
+        let before = progress < 0.0;
+        let after = progress > 1.0;
+        if before && self.fill != "backwards" && self.fill != "both"
+            || after && self.fill != "forwards" && self.fill != "both"
+        {
+            return None;
+        }
+        let iterations = if self.iterations.is_finite() {
+            self.iterations.max(0.0)
+        } else {
+            1.0
+        };
+        if iterations == 0.0 {
+            return None;
+        }
+        let pos = progress.clamp(0.0, 1.0) * iterations;
+        let fraction = pos + self.iteration_start;
+        let mut i = fraction.floor();
+        let mut p = fraction - i;
+        if pos >= iterations && p == 0.0 {
+            i -= 1.0;
+            p = 1.0;
+        }
+        if !p.is_finite() {
+            p = 1.0;
+        }
+        let reverse = match self.direction.as_str() {
+            "reverse" => true,
+            "alternate" => i % 2. == 1.,
+            "alternate-reverse" => i % 2. == 0.,
+            _ => false,
+        };
+        if reverse {
+            p = 1.0 - p;
+        }
+        Some((Easing::parse(&self.easing).unwrap_or_default().at(p), i))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1689,6 +1732,8 @@ impl List {
                     "-direction" => spec.timing.direction.clone(),
                     "-fill-mode" => spec.timing.fill.clone(),
                     "-play-state" => if spec.paused { "paused" } else { "running" }.into(),
+                    "-timeline" => "auto".into(),
+                    "-range-start" | "-range-end" => "normal".into(),
                     "-behavior" => if spec.allow_discrete { "allow-discrete" } else { "normal" }.into(),
                     _ => String::new(),
                 })
@@ -1780,6 +1825,8 @@ impl List {
                     "-direction" => spec.timing.direction.clone(),
                     "-fill-mode" => spec.timing.fill.clone(),
                     "-play-state" => if spec.paused { "paused" } else { "running" }.into(),
+                    "-timeline" => "auto".into(),
+                    "-range-start" | "-range-end" => "normal".into(),
                     "-behavior" => if spec.allow_discrete { "allow-discrete" } else { "normal" }.into(),
                     _ => String::new(),
                 })
@@ -1962,6 +2009,66 @@ impl Declarations {
             "animation-direction" => (false, "-direction", "normal"),
             "animation-fill-mode" => (false, "-fill-mode", "none"),
             "animation-play-state" => (false, "-play-state", "running"),
+            "animation-timeline" => (false, "-timeline", "auto"),
+            "animation-range-start" | "animation-range-end" => {
+                let is_start = key == "animation-range-start";
+                let Some(m) = motion else {
+                    return Some("normal".into());
+                };
+                let field = if is_start {
+                    "-range-start"
+                } else {
+                    "-range-end"
+                };
+                if let Some(items) = extra_field_items(&m.animations, field) {
+                    return Some(items.join(", "));
+                }
+                if let Some(items) = extra_field_items(&m.animations, "-range") {
+                    let ctx = crate::UnitContext::default();
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let (start, end) =
+                            crate::timeline::parse_range_pair(item, ctx).unwrap_or((
+                                crate::timeline::RangeBoundary::Normal,
+                                None,
+                            ));
+                        let boundary = if is_start {
+                            start
+                        } else {
+                            end.unwrap_or(crate::timeline::RangeBoundary::Normal)
+                        };
+                        out.push(boundary.css_text(is_start));
+                    }
+                    return Some(out.join(", "));
+                }
+                return Some("normal".into());
+            }
+            "animation-range" => {
+                let Some(m) = motion else {
+                    return Some("normal".into());
+                };
+                if let Some(items) = extra_field_items(&m.animations, "-range") {
+                    return Some(items.join(", "));
+                }
+                let starts = extra_field_items(&m.animations, "-range-start");
+                let ends = extra_field_items(&m.animations, "-range-end");
+                if starts.is_none() && ends.is_none() {
+                    return Some("normal".into());
+                }
+                let specs = m.animations();
+                let count = specs.len().max(1);
+                let mut out = Vec::with_capacity(count);
+                for i in 0..count {
+                    let start = starts.map_or("normal", |v| v[i % v.len()].as_str());
+                    let end = ends.map_or("normal", |v| v[i % v.len()].as_str());
+                    if start == "normal" && end == "normal" {
+                        out.push("normal".to_owned());
+                    } else {
+                        out.push(format!("{start} {end}"));
+                    }
+                }
+                return Some(out.join(", "));
+            }
             "transition-property" => (true, "-property", "all"),
             "transition-duration" => (true, "-duration", "0s"),
             "transition-timing-function" => (true, "-timing-function", "ease"),
@@ -1981,6 +2088,79 @@ impl Declarations {
                 .unwrap_or_else(|| initial.into()),
         )
     }
+
+    /// Resolves per-animation scroll timeline references and ranges. Entries
+    /// with `animation-timeline: auto` return `None` and stay on the document
+    /// timeline.
+    pub fn animation_timeline_specs(
+        &self,
+        ctx: UnitContext,
+    ) -> Vec<Option<crate::timeline::ScrollTimelineSpec>> {
+        let specs = self.animations();
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let timelines = extra_field_items(&self.animations, "-timeline");
+        let range_shorthand = extra_field_items(&self.animations, "-range");
+        let starts = extra_field_items(&self.animations, "-range-start");
+        let ends = extra_field_items(&self.animations, "-range-end");
+        let mut out = Vec::with_capacity(specs.len());
+        for i in 0..specs.len() {
+            let raw = timelines.map_or("auto", |v| v[i % v.len()].trim());
+            let reference = crate::timeline::parse_timeline_reference(raw, ctx)
+                .unwrap_or(crate::timeline::TimelineReference::Auto);
+            if matches!(&reference, crate::timeline::TimelineReference::Auto) {
+                out.push(None);
+                continue;
+            }
+            let (mut range_start, mut range_end) = match range_shorthand {
+                Some(items) => crate::timeline::parse_range_pair(
+                    items[i % items.len()].as_str(),
+                    ctx,
+                )
+                .map(|(start, end)| {
+                    (
+                        start,
+                        end.unwrap_or(crate::timeline::RangeBoundary::Normal),
+                    )
+                })
+                .unwrap_or((
+                    crate::timeline::RangeBoundary::Normal,
+                    crate::timeline::RangeBoundary::Normal,
+                )),
+                None => (
+                    crate::timeline::RangeBoundary::Normal,
+                    crate::timeline::RangeBoundary::Normal,
+                ),
+            };
+            if let Some(items) = starts {
+                range_start = crate::timeline::parse_range_boundary_value(
+                    items[i % items.len()].trim(),
+                    true,
+                    ctx,
+                )
+                .unwrap_or_default();
+            }
+            if let Some(items) = ends {
+                range_end = crate::timeline::parse_range_boundary_value(
+                    items[i % items.len()].trim(),
+                    false,
+                    ctx,
+                )
+                .unwrap_or_default();
+            }
+            out.push(Some(crate::timeline::ScrollTimelineSpec {
+                reference,
+                range_start,
+                range_end,
+            }));
+        }
+        out
+    }
+}
+
+fn extra_field_items<'a>(list: &'a List, field: &str) -> Option<&'a [String]> {
+    list.field_by_str(field).map(|value| value.items.as_slice())
 }
 
 /// Share identical motion declaration sets (a universal reduced-motion rule

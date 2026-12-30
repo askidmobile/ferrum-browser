@@ -13,6 +13,7 @@ pub mod registered;
 pub mod selector;
 pub mod shorthand;
 pub mod style;
+pub mod timeline;
 pub mod transform;
 pub mod ua;
 pub mod validate;
@@ -27,7 +28,8 @@ pub use selector::{
     element_matches_selector, query_selector, query_selector_all, InteractionState, Specificity,
 };
 pub use style::{
-    compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
+    compute_styles, compute_view_transition_styles, ViewTransitionPseudoStyles,
+    ViewTransitionStyles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
     BoxSizing, BorderStyle, ClearMode, ClipPath, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
     GridPlacement, GridTrack, IntrinsicSize, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
     ReadingFlow, SizingFunctions, TextAlign, TextTransform, UnicodeBidi, VerticalAlign, WhiteSpace,

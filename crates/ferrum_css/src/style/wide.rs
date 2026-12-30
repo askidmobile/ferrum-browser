@@ -203,6 +203,19 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "will-change" => fields!(will_change_stacking, will_change_containing_block),
         "float" => fields!(float),
         "clear" => fields!(clear),
+        "view-transition-name" => fields!(view_transition_name),
+        "view-transition-class" => fields!(view_transition_class),
+        "scroll-timeline-name" => fields!(scroll_timeline_name),
+        "scroll-timeline-axis" => fields!(scroll_timeline_axis),
+        "scroll-timeline" => fields!(scroll_timeline_name, scroll_timeline_axis),
+        "view-timeline-name" => fields!(view_timeline_name),
+        "view-timeline-axis" => fields!(view_timeline_axis),
+        "view-timeline-inset" => fields!(view_timeline_inset),
+        "view-timeline" => fields!(
+            view_timeline_name,
+            view_timeline_axis,
+            view_timeline_inset
+        ),
         "transform" | "-webkit-transform" | "translate" | "rotate" | "scale" => {
             st.transforms.set(name, from.transforms.get(name).clone());
         }
