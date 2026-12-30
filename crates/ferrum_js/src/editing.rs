@@ -969,7 +969,11 @@ fn command_select_all(rt: &mut JsRuntime, doc_nid: NodeId) -> bool {
     if let Some(f) = focused_node(rt)
         && let Some(el) = rt.doc.as_element_mut(f).filter(|el| el.is_text_control())
     {
+        let before = el.selection;
         el.selection = Some((0, el.input_value.len()));
+        if el.selection != before {
+            rt.queue_select_event(f);
+        }
         rt.doc.mark_tree_mutated(f);
         rt.dom_mutated = true;
         return true;

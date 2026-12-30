@@ -2938,7 +2938,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
         }
         let val = crate::trusted::attribute(rt, nid, &name, &args[1])?;
-        rt.doc.set_attribute(nid, &name, &val);
+        crate::attributes::set(rt, nid, &name, &val);
         if name.eq_ignore_ascii_case("async") && is_html_script(rt, nid) {
             rt.force_async_scripts.remove(&nid);
         }
@@ -3010,8 +3010,12 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             crate::attributes::validate_and_extract_attr_qname(rt, ns_opt.as_deref(), &qname)?;
         let val = crate::trusted::attribute(rt, nid, local, &args[2])?;
         let ns_is_null = ns_opt.is_none();
+        let was_open = rt.doc.get_attribute(nid, "open").is_some();
         rt.doc
             .set_attribute_ns(nid, ns_opt.as_deref(), &qname, &val);
+        if ns_is_null {
+            crate::forms::details_open_changed(rt, nid, local, was_open);
+        }
         rt.image_attr_changed(nid, &qname);
         if ns_is_null && local == "async" && is_html_script(rt, nid) {
             rt.force_async_scripts.remove(&nid);
@@ -3107,7 +3111,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(nid) = unwrap_dom_node(rt, &this)
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
+            let before = el.selection_ends();
             el.set_selection_utf16(start, end, backward);
+            if el.selection_ends() != before {
+                rt.queue_select_event(nid);
+            }
             rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
@@ -3161,7 +3169,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(nid) = unwrap_dom_node(rt, &this)
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
+            let before = el.selection_ends();
             el.selection = Some((0, el.input_value.len()));
+            if el.selection_ends() != before {
+                rt.queue_select_event(nid);
+            }
             rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
@@ -3174,6 +3186,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
             let old = el.selection_range();
+            let before = el.selection_ends();
             let start = args.get(1).map_or(old.start, |v| el.utf16_to_byte(v.to_number() as usize));
             let end = args.get(2).map_or(old.end, |v| el.utf16_to_byte(v.to_number() as usize));
             if start > end { return Err(rt.throw_str("IndexSizeError: invalid selection")); }
@@ -3192,6 +3205,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 "select" => (start, after), "start" => (start, start), "end" => (after, after),
                 _ => (adjust(old.start, start), adjust(old.end, after)),
             });
+            if el.selection_ends() != before {
+                rt.queue_select_event(nid);
+            }
             rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
@@ -3292,7 +3308,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         };
         if should_add {
             if !exists {
-                rt.doc.set_attribute(nid, &name, "");
+                crate::attributes::set(rt, nid, &name, "");
                 if name.eq_ignore_ascii_case("async") && is_html_script(rt, nid) {
                     rt.force_async_scripts.remove(&nid);
                 }
@@ -8093,10 +8109,14 @@ pub fn set_dom_node_prop(
             let backward = key == "selectionDirection" && rt.val_to_string(&val) == "backward";
             if let Some(el) = rt.doc.as_element_mut(nid).filter(|e| e.is_text_control()) {
                 let (start, end) = el.selection_utf16();
+                let before = el.selection_ends();
                 match key {
                     "selectionStart" => el.set_selection_utf16(pos, pos.max(end), false),
                     "selectionEnd" => el.set_selection_utf16(start.min(pos), pos, false),
                     _ => el.set_selection_utf16(start, end, backward),
+                }
+                if el.selection_ends() != before {
+                    rt.queue_select_event(nid);
                 }
                 rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
@@ -8448,7 +8468,11 @@ pub fn dispatch_dom_event(
     rt.set_prop_raw(ev_obj, "cancelable", JsVal::Bool(init.cancelable));
     let kind = init.event_type.as_str();
     let boundary = matches!(kind, "mouseenter" | "mouseleave" | "pointerenter" | "pointerleave");
-    rt.set_prop_raw(ev_obj, "composed", JsVal::Bool(!boundary));
+    rt.set_prop_raw(
+        ev_obj,
+        "composed",
+        JsVal::Bool(!boundary && crate::events::composed_by_default(kind)),
+    );
     if kind.starts_with("mouse")
         || kind.starts_with("pointer")
         || matches!(

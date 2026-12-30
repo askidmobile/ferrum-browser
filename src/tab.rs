@@ -12639,7 +12639,11 @@ impl Tab {
             && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, h.node, el,
                 (h.offset_x, h.offset_y), self.zoom, true)
         {
+            let before = el.selection;
             el.selection = Some((el.selection_ends().0, pos));
+            if el.selection != before {
+                js.queue_select_event(h.node);
+            }
             self.needs_repaint = true;
         }
 
@@ -13037,7 +13041,11 @@ impl Tab {
                             (h.offset_x, h.offset_y), self.zoom, self.interaction.focused == Some(id))
                     {
                         let start = if mods.shift { el.selection_ends().0 } else { pos };
+                        let before = el.selection;
                         el.selection = Some((start, pos));
+                        if el.selection != before {
+                            js.queue_select_event(id);
+                        }
                     }
                     if captured.is_none()
                         && let Some(host) = editable_host

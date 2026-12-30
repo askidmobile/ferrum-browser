@@ -93,6 +93,21 @@ pub(crate) struct State {
     anim_attr_gen: Option<u64>,
     has_anim_attr: bool,
     pub(crate) pending_scroll: Vec<(u16, Option<NodeId>)>,
+    /// Queued `select` events for text controls (`input`, `textarea`).
+    /// Each selection change queues its own event task; entries hold the
+    /// realm that was active when the change happened.
+    pub(crate) pending_select: Vec<(u16, NodeId)>,
+    /// Pending asynchronous `toggle`/`close` events (`details`, `dialog`).
+    /// `(realm, node, kind, old_state, new_state)` where kind is `event_type`.
+    pub(crate) pending_toggle: Vec<(u16, NodeId, &'static str, &'static str, &'static str)>,
+    /// Dialogs currently dispatching a close `beforetoggle`, guarding re-entrant closes.
+    pub(crate) closing_dialogs: HashSet<NodeId>,
+    /// Dialogs currently dispatching a cancel request through `requestClose()`
+    /// or Escape, guarding recursive cancellation.
+    pub(crate) canceling_dialogs: HashSet<NodeId>,
+    /// Dialogs whose cancel request was re-entered; the outer request aborts
+    /// after the cancel event (Chrome 159).
+    pub(crate) cancel_reentered_dialogs: HashSet<NodeId>,
     /// Conservative superset of `NodeId`s present in `JsRuntime::node_listeners`
     /// so event dispatch and wheel checks skip non-listened ancestors with zero `String` allocations.
     pub(crate) listened_nodes: HashSet<NodeId>,
@@ -200,6 +215,8 @@ impl State {
     }
     pub(crate) fn busy(&self) -> bool {
         !self.pending_scroll.is_empty()
+            || !self.pending_select.is_empty()
+            || !self.pending_toggle.is_empty()
             || self.signals.values().any(|s| s.deadline.is_some())
     }
 }
@@ -675,6 +692,163 @@ impl JsRuntime {
 
     pub fn has_pending_scroll_events(&self) -> bool {
         !self.events.pending_scroll.is_empty()
+    }
+
+    /// Queues a `select` event task for a text control after its selection
+    /// changed. Chrome 159 delivers it as a separate task: after promise jobs
+    /// of the current checkpoint and before later timers.
+    pub fn queue_select_event(&mut self, node: NodeId) {
+        if !self.scripting_enabled {
+            return;
+        }
+        // The event fires in the target control's realm even when the caller
+        // is currently in a parent realm (e.g. mirrored pointer selection).
+        let realm = crate::realms::active_realm_for_node(self, node)
+            .unwrap_or(self.realms.current);
+        self.events.pending_select.push((realm, node));
+    }
+
+    pub fn has_pending_select_events(&self) -> bool {
+        !self.events.pending_select.is_empty()
+    }
+
+    /// Dispatches all queued `select` events once per task turn.
+    pub fn flush_select_events(&mut self) -> bool {
+        if !self.scripting_enabled {
+            self.events.pending_select.clear();
+            return false;
+        }
+        if self.events.pending_select.is_empty() || self.agent_checkpoint_pending() {
+            return false;
+        }
+        let queued = std::mem::take(&mut self.events.pending_select);
+        let mut ran = false;
+        for (i, (realm, target)) in queued.iter().copied().enumerate() {
+            if self.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (ran && crate::interrupt::yield_requested())
+            {
+                // Keep the undispatched original events ahead of events queued
+                // by listeners of earlier iterations (Chrome 159 FIFO order).
+                let mut pending = queued[i..].to_vec();
+                pending.extend(std::mem::take(&mut self.events.pending_select));
+                self.events.pending_select = pending;
+                break;
+            }
+            if !self.is_live_context_realm(realm) {
+                continue;
+            }
+            self.with_realm(realm, |rt| {
+                let _ = crate::web_apis::dispatch_dom_event(
+                    rt,
+                    Some(target),
+                    crate::web_apis::DomEventInit {
+                        event_type: String::from("select"),
+                        bubbles: true,
+                        cancelable: false,
+                        ..Default::default()
+                    },
+                );
+            });
+            ran = true;
+        }
+        ran
+    }
+
+    /// Queues an asynchronous `toggle`/`beforetoggle`/`close` event for `node`.
+    /// Repeated `toggle` changes in the same task coalesce into one event whose
+    /// `oldState` is the state before the first change and `newState` the
+    /// current state (Chrome 159: `open=true; open=false` → `closed>closed`).
+    pub fn queue_toggle_event(
+        &mut self,
+        node: NodeId,
+        kind: &'static str,
+        old_state: &'static str,
+        new_state: &'static str,
+    ) {
+        if !self.scripting_enabled {
+            return;
+        }
+        if kind == "toggle"
+            && let Some(position) = self
+                .events
+                .pending_toggle
+                .iter()
+                .position(|(_, target, k, ..)| *target == node && *k == kind)
+        {
+            // The spec removes the existing toggle task and queues a
+            // replacement at the end of the queue, preserving oldState.
+            let (realm, _, _, old_state, _) = self.events.pending_toggle.remove(position);
+            self.events
+                .pending_toggle
+                .push((realm, node, kind, old_state, new_state));
+            return;
+        }
+        self.events
+            .pending_toggle
+            .push((self.realms.current, node, kind, old_state, new_state));
+    }
+
+    pub fn has_pending_toggle_events(&self) -> bool {
+        !self.events.pending_toggle.is_empty()
+    }
+
+    /// Dispatches all queued asynchronous `toggle`/`close` events once per
+    /// task turn, in queue order.
+    pub fn flush_toggle_events(&mut self) -> bool {
+        if !self.scripting_enabled {
+            self.events.pending_toggle.clear();
+            return false;
+        }
+        if self.events.pending_toggle.is_empty() || self.agent_checkpoint_pending() {
+            return false;
+        }
+        // Keep undispatched tasks in the queue while earlier listeners run:
+        // queue_toggle_event() must still see a pending toggle for another
+        // element so a listener changing that element coalesces its task
+        // instead of leaving a stale event behind (Chrome 159). Requeued
+        // tasks move to the back, so drain in the live queue order while
+        // limiting delivery to the tasks present when this flush started.
+        let mut queued_keys: Vec<(u16, ferrum_html::NodeId, &'static str)> = self
+            .events
+            .pending_toggle
+            .iter()
+            .map(|entry| (entry.0, entry.1, entry.2))
+            .collect();
+        let mut ran = false;
+        while !queued_keys.is_empty() {
+            if self.agent_checkpoint_pending()
+                || crate::interrupt::requested()
+                || (ran && crate::interrupt::yield_requested())
+            {
+                break;
+            }
+            let Some((position, key)) = self
+                .events
+                .pending_toggle
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| {
+                    queued_keys.contains(&(entry.0, entry.1, entry.2))
+                })
+                .map(|(i, entry)| (i, (entry.0, entry.1, entry.2)))
+            else {
+                break;
+            };
+            let (realm, target, kind, old_state, new_state) =
+                self.events.pending_toggle.remove(position);
+            if let Some(key_pos) = queued_keys.iter().position(|queued| *queued == key) {
+                queued_keys.remove(key_pos);
+            }
+            if !self.is_live_context_realm(realm) {
+                continue;
+            }
+            self.with_realm(realm, |rt| {
+                let _ = ctx_toggle(rt, target, kind, old_state, new_state);
+            });
+            ran = true;
+        }
+        ran
     }
 
     /// Dispatches all queued coalesced `scroll` events once per frame tick.
@@ -1213,6 +1387,7 @@ impl RelayEvent {
                         | "CompositionEvent"
                         | "SubmitEvent"
                         | "CustomEvent"
+                        | "ToggleEvent"
                         | "UIEvent"
                 )
             })
@@ -1220,7 +1395,7 @@ impl RelayEvent {
                 [
                     "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "FocusEvent",
                     "InputEvent", "CompositionEvent", "SubmitEvent", "CustomEvent",
-                    "UIEvent",
+                    "ToggleEvent", "UIEvent",
                 ]
                 .into_iter()
                 .find(|ty| prototype(rt, ty).is_some_and(|p| Some(p) == proto))
@@ -1232,6 +1407,7 @@ impl RelayEvent {
             "detail", "data", "inputType", "key", "code", "location", "keyCode", "charCode",
             "which", "button", "buttons", "clientX", "clientY", "screenX", "screenY",
             "deltaX", "deltaY", "deltaZ", "deltaMode", "pointerId", "pointerType",
+            "oldState", "newState",
         ].into_iter().filter_map(|key| {
             let value = own(rt, event, key);
             (!matches!(value, JsVal::Object(_) | JsVal::Symbol(_) | JsVal::Undefined))
@@ -1587,7 +1763,7 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
             "CustomEvent", "UIEvent", "ProgressEvent",
             "StorageEvent", "MessageEvent", "MediaQueryListEvent", "CloseEvent",
             "ErrorEvent", "HashChangeEvent", "PopStateEvent", "TransitionEvent",
-            "AnimationEvent", "FormDataEvent", "PageTransitionEvent", "Event",
+            "AnimationEvent", "FormDataEvent", "PageTransitionEvent", "ToggleEvent", "Event",
         ] {
             if prototype(rt, name) == Some(p) {
                 return name;
@@ -1812,9 +1988,12 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
             "lengthComputable",
             "dataTransfer",
             "clipboardData",
+            "oldState",
+            "newState",
         ] {
             if (k == "dataTransfer" && interface != "InputEvent")
                 || (k == "clipboardData" && interface != "ClipboardEvent")
+                || (k == "state" && interface == "ToggleEvent")
             {
                 continue;
             }
@@ -1985,6 +2164,60 @@ pub(crate) fn legacy_event(rt: &mut JsRuntime, args: &[JsVal]) -> JsVal {
     set_event_field(rt, ev, "__initialized", JsVal::Bool(false));
     JsVal::Object(ev)
 }
+/// `composed` flag of trusted DOM events created by the engine.
+/// Measured in Chrome 159: interaction events cross shadow boundaries;
+/// form, resource, selection and state events stay inside their tree.
+pub(crate) fn composed_by_default(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "submit"
+            | "reset"
+            | "slotchange"
+            | "select"
+            | "scroll"
+            | "load"
+            | "error"
+            | "invalid"
+            | "change"
+            | "toggle"
+            | "beforetoggle"
+            | "close"
+            | "cancel"
+    )
+}
+
+/// Creates and dispatches a ToggleEvent-shaped engine event (`toggle`,
+/// `beforetoggle`) or a plain `close` event with the historical states.
+pub(crate) fn ctx_toggle(
+    rt: &mut JsRuntime,
+    node: NodeId,
+    kind: &'static str,
+    old_state: &'static str,
+    new_state: &'static str,
+) -> bool {
+    let ev = create(rt, kind, true);
+    rt.set_prop_raw(ev, "bubbles", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "cancelable", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "composed", JsVal::Bool(false));
+    if kind != "close" {
+        set_event_state(rt, ev, old_state, new_state);
+    }
+    dispatch_dom(rt, Some(node), ev)
+}
+
+/// Fills the `oldState`/`newState` ToggleEvent fields on `ev`. Chrome 159
+/// leaves the deprecated `state` property undefined.
+pub(crate) fn set_event_state(
+    rt: &mut JsRuntime,
+    ev: ObjId,
+    old_state: &'static str,
+    new_state: &'static str,
+) {
+    set_event_field(rt, ev, "state", JsVal::Undefined);
+    set_event_field(rt, ev, "oldState", JsVal::str(old_state));
+    set_event_field(rt, ev, "newState", JsVal::str(new_state));
+}
+
 pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
     let interface = match ty {
         "click" | "auxclick" | "contextmenu" => "PointerEvent",
@@ -2012,6 +2245,7 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
         "popstate" => "PopStateEvent",
         "formdata" => "FormDataEvent",
         "pagehide" | "pageshow" => "PageTransitionEvent",
+        "toggle" | "beforetoggle" => "ToggleEvent",
         _ => "Event",
     };
     create_as(rt, interface, ty, trusted)
@@ -2041,6 +2275,7 @@ const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
     ("SubmitEvent", &[("submitter",0), ("constructor",3)]),
     ("FormDataEvent", &[("formData",0), ("constructor",3)]),
     ("PageTransitionEvent", &[("persisted",0), ("constructor",3)]),
+    ("ToggleEvent", &[("state",0), ("oldState",0), ("newState",0), ("source",0), ("constructor",3)]),
 ];
 
 
@@ -2061,6 +2296,9 @@ fn event_attr_default(interface: &str, name: &str) -> JsVal {
         ("StorageEvent", "key" | "oldValue" | "newValue") => return JsVal::Null,
         ("StorageEvent", "url") => return JsVal::str(""),
         ("PageTransitionEvent", "persisted") => return JsVal::Bool(false),
+        ("ToggleEvent", "state") => return JsVal::Undefined,
+        ("ToggleEvent", "oldState" | "newState") => return JsVal::str(""),
+        ("ToggleEvent", "source") => return JsVal::Null,
         _ => {}
     }
     match name {
@@ -2341,6 +2579,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         ("SubmitEvent", "Event"),
         ("FormDataEvent", "Event"),
         ("PageTransitionEvent", "Event"),
+        ("ToggleEvent", "Event"),
     ] {
         let base = prototype(rt, parent).unwrap_or(rt.object_proto);
         let proto = rt.alloc_obj(Some(base), ObjectKind::Ordinary);
@@ -3230,5 +3469,122 @@ mod onerror_tests {
         rt.eval_script("document.getElementById('box').removeAttribute('onwheel');")
             .unwrap();
         assert!(!rt.has_wheel_listener());
+    }
+
+    #[test]
+    fn select_yield_prepends_remaining_events_before_newly_queued() {
+        let mut rt = runtime(
+            r#"<!doctype html><html><body>
+            <input id="a" value="abcd"><input id="b" value="abcd"><input id="c" value="abcd">
+            </body></html>"#,
+        );
+        rt.eval_script(
+            r#"
+            window.__log = [];
+            const a = document.getElementById('a');
+            const b = document.getElementById('b');
+            const c = document.getElementById('c');
+            a.addEventListener('select', () => {
+                __log.push('a');
+                if (__log.length === 1) {
+                    __log.push('a-queues');
+                    c.setSelectionRange(0, 1);
+                }
+            });
+            b.addEventListener('select', () => __log.push('b'));
+            c.addEventListener('select', () => __log.push('c'));
+            a.setSelectionRange(0, 1);
+            b.setSelectionRange(0, 1);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(rt.events.pending_select.len(), 2);
+        let interrupt = crate::Interrupt::default();
+        interrupt.request_yield();
+        assert!(interrupt.run(0, || rt.flush_select_events()));
+        assert_eq!(eval_str(&mut rt, "__log.join('|')"), "a|a-queues");
+        // The remaining original event stays ahead of the listener-queued one.
+        assert_eq!(rt.events.pending_select.len(), 2);
+        interrupt.clear_yield();
+        assert!(interrupt.run(0, || rt.flush_select_events()));
+        assert!(rt.events.pending_select.is_empty());
+        assert_eq!(eval_str(&mut rt, "__log.join('|')"), "a|a-queues|b|c");
+    }
+
+    #[test]
+    fn relay_event_capture_preserves_toggle_event_state() {
+        let mut rt = runtime("<!doctype html><html><body></body></html>");
+        let event = super::create(&mut rt, "toggle", true);
+        super::set_event_state(&mut rt, event, "closed", "open");
+        let copy = super::RelayEvent::capture(&rt, event);
+        assert_eq!(copy.interface, "ToggleEvent");
+        let old = copy
+            .fields
+            .iter()
+            .find(|(name, _)| *name == "oldState")
+            .map(|(_, value)| value);
+        let new = copy
+            .fields
+            .iter()
+            .find(|(name, _)| *name == "newState")
+            .map(|(_, value)| value);
+        assert_eq!(
+            old.map(|value| rt.val_to_string(value)).as_deref(),
+            Some("closed")
+        );
+        assert_eq!(
+            new.map(|value| rt.val_to_string(value)).as_deref(),
+            Some("open")
+        );
+    }
+
+    #[test]
+    fn coalesced_toggle_requeues_at_end_with_original_old_state() {
+        let mut rt = runtime(
+            r#"<!doctype html><html><body>
+            <details id="a"><summary>A</summary></details>
+            <details id="b"><summary>B</summary></details>
+            </body></html>"#,
+        );
+        rt.eval_script(
+            r#"
+            const a = document.getElementById('a');
+            const b = document.getElementById('b');
+            a.open = true;
+            b.open = true;
+            a.open = false;
+            "#,
+        )
+        .unwrap();
+        let a = rt.doc.get_element_by_id("a").unwrap();
+        let b = rt.doc.get_element_by_id("b").unwrap();
+        assert_eq!(rt.events.pending_toggle.len(), 2);
+        let first = rt.events.pending_toggle[0];
+        let second = rt.events.pending_toggle[1];
+        assert_eq!((first.1, first.3, first.4), (b, "closed", "open"));
+        assert_eq!((second.1, second.3, second.4), (a, "closed", "closed"));
+    }
+
+    #[test]
+    fn select_event_queued_from_parent_uses_control_realm() {
+        let mut rt = runtime("<!doctype html><html><body></body></html>");
+        let value = rt
+            .eval_script(
+                r#"
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const d = f.contentDocument;
+                d.body.innerHTML = '<input id="i" value="abcdef">';
+                d.getElementById('i');
+                "#,
+            )
+            .unwrap();
+        let node = crate::web_apis::unwrap_dom_node(&rt, &value).expect("child input");
+        assert_eq!(rt.realms.current, 0);
+        rt.queue_select_event(node);
+        let (realm, target) = rt.events.pending_select[0];
+        assert_eq!(target, node);
+        assert_ne!(realm, 0, "child control must queue in its own realm");
+        assert!(rt.is_live_context_realm(realm));
     }
 }
