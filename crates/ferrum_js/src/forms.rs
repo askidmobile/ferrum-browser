@@ -619,10 +619,26 @@ fn reset(rt: &mut JsRuntime, form: NodeId) {
             vec![]
         };
         if let Some(e) = rt.doc.as_element_mut(n) {
+            let value_changed = e.input_value != value;
             e.input_value = value;
             e.dirty_value = false;
             e.user_edited = false;
-            // Chrome 159: reset() keeps the selection and indeterminate flag.
+            // Chrome 159: reset() keeps the selection only while the restored
+            // default equals the current value; replacing the value moves the
+            // caret to the end and resets the direction to forward
+            // (form-debt-r4/probe2.py -> probe2.out).
+            if value_changed
+                && (e.tag_name == "textarea"
+                    || matches!(
+                        control_kind(e).as_str(),
+                        "text" | "search" | "url" | "tel" | "password"
+                    ))
+            {
+                let end = e.input_value.len();
+                e.selection = Some((end, end));
+                e.selection_backward = false;
+            }
+            // Chrome 159: reset() keeps the indeterminate flag.
             e.checked = e.default_checked;
             e.dirty_checked = false;
             e.sanitize_range_value();
@@ -684,8 +700,8 @@ pub(crate) fn labels(doc: &Document, id: NodeId) -> Vec<NodeId> {
         return vec![];
     }
     let root = doc.tree_root(id);
-    doc.descendants(root)
-        .into_iter()
+    std::iter::once(root)
+        .chain(doc.descendants(root))
         .filter(|&n| {
             doc.as_element(n).is_some_and(|e| e.tag_name == "label")
                 && labelled_control(doc, n) == Some(id)
@@ -1850,6 +1866,125 @@ mod tests {
                 })()"#,
             ),
             "éabc/2:3:backward|abcd/2:2:forward|é/1:1:forward"
+        );
+    }
+
+    #[test]
+    fn default_checked_radio_group_exclusivity_matches_chrome_159() {
+        // Chrome 159 probe: .../form-debt-r4/probe.py -> probe4.out.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="f">
+              <input type="radio" name="g" id="a" checked>
+              <input type="radio" name="g" id="b">
+            </form>
+            <form id="f2"><input type="radio" name="g" id="c" checked></form>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  var a = g('a'), b = g('b'), c = g('c'), f = g('f');
+                  var out = [];
+                  function states(){ return [a.checked, b.checked, c.checked].join(':'); }
+                  out.push(states());
+                  out.push(a.defaultChecked + ':' + b.defaultChecked);
+                  b.defaultChecked = true;
+                  out.push(states());
+                  out.push(a.defaultChecked + ':' + b.defaultChecked + ':' + b.hasAttribute('checked'));
+                  var data = new FormData(f).getAll('g');
+                  out.push(data.length + ':' + data.join(','));
+                  b.defaultChecked = false;
+                  out.push(states());
+                  out.push(String(b.hasAttribute('checked')));
+                  a.defaultChecked = false;
+                  a.defaultChecked = true;
+                  out.push([a.checked, b.checked].join(':'));
+                  b.defaultChecked = true;
+                  out.push(states());
+                  return out.join('|');
+                })()"#,
+            ),
+            "true:false:true|true:false|false:true:true|true:true:true|1:on|false:false:true|false|false:false|false:true:true"
+        );
+    }
+
+    #[test]
+    fn reset_selection_follows_value_change_like_chrome_159() {
+        // Chrome 159 probes: .../form-debt-r4/probe2.py -> probe2.out,
+        // probe3.py -> probe3.out. reset() keeps selection only when the
+        // restored default equals the current value; a changed value moves
+        // the caret to the end and resets the direction to forward.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="f1"><input id="i1" value="éabc"></form>
+            <form id="f2"><input id="i2" value="éabc"></form>
+            <form id="f3"><input id="i3" value="é"></form>
+            <form id="f4"><textarea id="t1">éabc</textarea></form>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection; }
+                  var out = [];
+                  var i1 = g('i1');
+                  i1.setSelectionRange(2, 3, 'backward');
+                  g('f1').reset();
+                  out.push('clean=' + i1.value + '/' + sel(i1));
+                  var i2 = g('i2');
+                  i2.value = 'abcd';
+                  i2.setSelectionRange(2, 3, 'backward');
+                  g('f2').reset();
+                  out.push('dirty=' + i2.value + '/' + sel(i2));
+                  var i3 = g('i3');
+                  i3.value = 'abcd';
+                  i3.setSelectionRange(3, 4);
+                  g('f3').reset();
+                  out.push('clamp=' + i3.value + '/' + sel(i3));
+                  var t1 = g('t1');
+                  t1.value = 'abcd';
+                  t1.setSelectionRange(2, 3, 'backward');
+                  g('f4').reset();
+                  out.push('ta=' + t1.value + '/' + sel(t1));
+                  return out.join('|');
+                })()"#,
+            ),
+            "clean=éabc/2:3:backward|dirty=éabc/4:4:forward|clamp=é/1:1:forward|ta=éabc/4:4:forward"
+        );
+    }
+
+    #[test]
+    fn detached_label_tree_root_is_included_in_labels() {
+        let mut rt = runtime("<!doctype html><body></body>");
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  var label = document.createElement('label');
+                  label.innerHTML = '<input>';
+                  var input = label.firstChild;
+                  out.push(label.control === input);
+                  out.push(input.labels.length);
+                  out.push(Array.from(input.labels)[0] === label);
+                  var l2 = document.createElement('label');
+                  l2.innerHTML = '<input>';
+                  document.body.appendChild(l2);
+                  var i2 = l2.firstChild;
+                  var list = i2.labels;
+                  out.push(list.length);
+                  l2.remove();
+                  out.push(list.length);
+                  out.push(Array.from(list)[0] === l2);
+                  return out.join(':');
+                })()"#,
+            ),
+            "true:1:true:1:1:true"
         );
     }
 }

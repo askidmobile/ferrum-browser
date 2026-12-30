@@ -5162,6 +5162,47 @@ pub(crate) fn throw_dom_exception(rt: &mut JsRuntime, code: u16, name: &str) -> 
     crate::errors::dom(rt, name, name, Some(code))
 }
 
+/// Clears checkedness of the other radios in the same group/form owner and
+/// marks them dirty, mirroring the group update performed when a radio becomes
+/// checked by user activation. The caller handles the target control itself.
+fn clear_radio_group_peers(rt: &mut JsRuntime, nid: NodeId, radio_name: &str) {
+    if radio_name.is_empty() {
+        return;
+    }
+    // Scope radio group to its form owner within the same tree (document/shadow/detached subtree).
+    let form_owner = crate::forms::owner(&rt.doc, nid);
+    let root_scope = rt.doc.tree_root(nid);
+    let peers: Vec<NodeId> = rt
+        .doc
+        .descendants(root_scope)
+        .into_iter()
+        .filter(|&other| {
+            if other == nid {
+                return false;
+            }
+            let Some(oel) = rt.doc.as_element(other) else {
+                return false;
+            };
+            if oel.tag_name != "input"
+                || !oel
+                    .get_attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                || oel.get_attr("name") != Some(radio_name)
+            {
+                return false;
+            }
+            crate::forms::owner(&rt.doc, other) == form_owner
+        })
+        .collect();
+    for peer in peers {
+        if let Some(pel) = rt.doc.as_element_mut(peer) {
+            pel.checked = false;
+            pel.dirty_checked = true;
+        }
+        rt.doc.mark_tree_mutated(peer);
+    }
+}
+
 pub(crate) fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: bool) {
     let (is_radio, radio_name) = match rt.doc.as_element(nid) {
         Some(el) => (
@@ -5178,39 +5219,8 @@ pub(crate) fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: 
         el.dirty_checked = true;
     }
     rt.doc.mark_tree_mutated(nid);
-    if is_radio && checked && !radio_name.is_empty() {
-        // Scope radio group to its form owner within the same tree (document/shadow/detached subtree).
-        let form_owner = crate::forms::owner(&rt.doc, nid);
-        let root_scope = rt.doc.tree_root(nid);
-        let peers: Vec<NodeId> = rt
-            .doc
-            .descendants(root_scope)
-            .into_iter()
-            .filter(|&other| {
-                if other == nid {
-                    return false;
-                }
-                let Some(oel) = rt.doc.as_element(other) else {
-                    return false;
-                };
-                if oel.tag_name != "input"
-                    || !oel
-                        .get_attr("type")
-                        .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                    || oel.get_attr("name") != Some(radio_name.as_str())
-                {
-                    return false;
-                }
-                crate::forms::owner(&rt.doc, other) == form_owner
-            })
-            .collect();
-        for peer in peers {
-            if let Some(pel) = rt.doc.as_element_mut(peer) {
-                pel.checked = false;
-                pel.dirty_checked = true;
-            }
-            rt.doc.mark_tree_mutated(peer);
-        }
+    if is_radio && checked {
+        clear_radio_group_peers(rt, nid, &radio_name);
     }
 }
 
@@ -8505,6 +8515,7 @@ pub fn set_dom_node_prop(
                 } else {
                     rt.doc.remove_attribute(nid, "checked");
                 }
+                let mut radio_name = None;
                 if let Some(el) = rt.doc.as_element_mut(nid) {
                     el.default_checked = b;
                     // Chrome 159: changing defaultChecked updates checkedness
@@ -8512,9 +8523,26 @@ pub fn set_dom_node_prop(
                     // restores checkedness from the (new) default.
                     if !el.dirty_checked {
                         el.checked = b;
+                        // A clean radio made checked by defaultChecked must
+                        // still clear the other radios of its group, while
+                        // its own dirty_checked flag stays unset.
+                        if b
+                            && el.tag_name == "input"
+                            && el
+                                .get_attr("type")
+                                .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                        {
+                            let name = el.get_attr("name").unwrap_or("");
+                            if !name.is_empty() {
+                                radio_name = Some(name.to_owned());
+                            }
+                        }
                     }
                 }
                 rt.doc.mark_tree_mutated(nid);
+                if let Some(name) = radio_name {
+                    clear_radio_group_peers(rt, nid, &name);
+                }
                 rt.dom_mutated = true;
                 Ok(true)
             } else {

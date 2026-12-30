@@ -174,6 +174,8 @@ impl Mirror {
                             if a.attribute_generation != b.attribute_generation
                                 || a.input_value != b.input_value
                                 || a.checked != b.checked
+                                || a.default_checked != b.default_checked
+                                || a.indeterminate != b.indeterminate
                                 || a.selected != b.selected
                                 || a.selection != b.selection =>
                         {
@@ -620,7 +622,9 @@ pub(crate) fn read(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<Result
         key,
         "value"
             | "defaultValue"
+            | "defaultChecked"
             | "checked"
+            | "indeterminate"
             | "selected"
             | "selectedIndex"
             | "disabled"
@@ -694,7 +698,9 @@ pub(crate) fn write(
             key,
             "value"
                 | "defaultValue"
+                | "defaultChecked"
                 | "checked"
+                | "indeterminate"
                 | "selected"
                 | "selectedIndex"
                 | "disabled"
@@ -2218,5 +2224,129 @@ mod tests {
         // `null` document passed to set_document clears the mirror cleanly.
         crate::frames::set_document_with_base(&mut rt, frame, None);
         assert!(rt.iframe_docs.get(&frame).is_none());
+    }
+
+    #[test]
+    fn live_mirror_forwards_indeterminate_and_default_checked() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let url = Url::parse("https://example.test/app/").unwrap();
+        let mut parent = JsRuntime::new(
+            parse_html("<!doctype html><html><body><iframe id='f'></iframe></body></html>"),
+            url.clone(),
+            HttpClient::new(),
+        );
+        let frame = parent.doc.get_element_by_id("f").unwrap();
+        let child = JsRuntime::new(
+            parse_html(
+                "<!doctype html><html><body>\
+                 <input id='cb' type='checkbox'>\
+                 <input id='ra' type='radio' name='r' checked>\
+                 <input id='rb' type='radio' name='r'></body></html>",
+            ),
+            url.clone(),
+            HttpClient::new(),
+        );
+        let cell = Rc::new(RefCell::new(child));
+        {
+            let child_ref = cell.borrow();
+            crate::frames::set_document_with_base(
+                &mut parent,
+                frame,
+                Some((&child_ref.doc, &url, &url)),
+            );
+        }
+        let handle = Rc::downgrade(&cell);
+        assert!(crate::frames::link_child(&mut parent, frame, &handle));
+
+        let out = parent
+            .eval_script(
+                r#"(function(){
+                    var cd = document.getElementById('f').contentDocument;
+                    var cb = cd.getElementById('cb');
+                    var ra = cd.getElementById('ra');
+                    var rb = cd.getElementById('rb');
+                    var out = [];
+                    out.push([cb.indeterminate, rb.defaultChecked, rb.checked, ra.checked].join(':'));
+                    cb.indeterminate = true;
+                    rb.defaultChecked = true;
+                    out.push([cb.indeterminate, rb.defaultChecked, rb.checked, ra.checked].join(':'));
+                    return out.join('|');
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            parent.val_to_string(&out),
+            "false:false:false:true|true:true:true:false"
+        );
+
+        let child_state = {
+            let mut child = cell.borrow_mut();
+            let out = child
+                .eval_script(
+                    "[document.getElementById('cb').indeterminate, \
+                      document.getElementById('rb').defaultChecked, \
+                      document.getElementById('rb').checked, \
+                      document.getElementById('ra').checked].join(':')",
+                )
+                .unwrap();
+            child.val_to_string(&out)
+        };
+        assert_eq!(
+            child_state, "true:true:true:false",
+            "parent writes must change the actual child controls"
+        );
+
+        // Mirror synchronization must copy property-only `indeterminate` and
+        // `defaultChecked` changes into the parent-side mirrored element.
+        {
+            let child = cell.borrow();
+            crate::frames::refresh_child(&mut parent, frame, &child);
+        }
+        {
+            let sub = *parent.iframe_docs.get(&frame).expect("mirror document");
+            let nodes = parent.doc.descendants(sub);
+            let find = |id: &str| {
+                nodes
+                    .iter()
+                    .copied()
+                    .find(|&n| {
+                        parent
+                            .doc
+                            .as_element(n)
+                            .is_some_and(|e| e.id.as_deref() == Some(id))
+                    })
+                    .unwrap_or_else(|| panic!("missing mirrored {id}"))
+            };
+            let cb = find("cb");
+            let rb = find("rb");
+            let ra = find("ra");
+            assert!(parent.doc.as_element(cb).unwrap().indeterminate);
+            let rb_el = parent.doc.as_element(rb).unwrap();
+            assert!(rb_el.default_checked && rb_el.checked);
+            assert!(!parent.doc.as_element(ra).unwrap().checked);
+        }
+
+        // Child-side changes flow back through parent property reads.
+        {
+            let mut child = cell.borrow_mut();
+            child
+                .eval_script(
+                    "document.getElementById('cb').indeterminate = false; \
+                     document.getElementById('rb').defaultChecked = false;",
+                )
+                .unwrap();
+        }
+        let out = parent
+            .eval_script(
+                r#"(() => {
+                    var cd = document.getElementById('f').contentDocument;
+                    return [cd.getElementById('cb').indeterminate,
+                            cd.getElementById('rb').defaultChecked].join(':');
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(parent.val_to_string(&out), "false:false");
     }
 }
