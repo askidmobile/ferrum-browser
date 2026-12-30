@@ -184,7 +184,7 @@
 | MED-05 | GLSL ES 1.00 / 3.00 | 🟡 частично | `glsl.rs`; uniform blocks и часть GLSL ES 3.00 не поддержаны |
 | MED-06 | WebGPU | ❌ нет | `navigator.gpu` отсутствует |
 | MED-07 | SVG DOM / SMIL | 🟡 частично | `SVGElement/SVGSVGElement/SVGRect/SVGLength`; нет `SVGPathElement`, `getTotalLength`, `SVGMatrix`, SMIL |
-| MED-08 | HTMLMediaElement `<video>/<audio>`, события, `requestVideoFrameCallback` | ✅ есть | `media.rs`, `tests/media_playback.rs`, вывод звука через WASAPI |
+| MED-08 | HTMLMediaElement `<video>/<audio>`, события, `requestVideoFrameCallback` | ✅ есть | `media.rs`, `tests/media_playback.rs`, вывод звука через WASAPI; сверено с Chrome 159 на W3C `mediaevents.html` (загрузка `<source>`, `load()`, `currentSrc`/`networkState`, `abort`/`emptied`/`suspend`, `volume` double, `width`/`height`, `textTracks` как пустой `TextTrackList`); нет `<track>`/`addTextTrack`/cues |
 | MED-09 | Media Source Extensions (MSE) | ✅ есть | `media/mse.rs`, `tests/media_playback.rs`; ограничения Ogg MSE, многоканальный Vorbis |
 | MED-10 | Кодеки: MP4/fMP4, WebM, Ogg, WAV/MP3/AAC-ADTS, FLAC/Vorbis | 🟡 частично | `ferrum_media`; H.264/HEVC/AV1/VP8/VP9/AAC/AC-3/MP3/Opus через Windows Media Foundation; на не-Windows платформенных декодеров нет |
 | MED-11 | WebCodecs (`EncodedVideoChunk`, `VideoDecoder`, `VideoFrame`) | 🟡 частично | `web_apis/codecs.rs`; нет encoder, audio, обрезки/конвертации/передачи кадров |
@@ -404,7 +404,7 @@
 - [ ] **P1-27 Медиа-покрытие: WebCodecs encoder/audio, Web Audio live/AudioWorklet, кодеки на не-Windows** (MED-10, MED-11, MED-12).
 - [ ] **P1-28 Остаточные Test262/WPT-пробелы** (JS-20, JS-21; DOM-27 — режимы вставки HTML закрыты, остаётся поведение `colgroup` из регрессионных тестов).
 - [ ] **P1-29 Touch/pinch/swipe, spellcheck, расширенное управление вкладками, кроссплатформенность** (APP-19, APP-26, APP-27, APP-29).
-- [ ] **P1-30 Медиа-страница W3C `mediaevents.html` — приёмочная сверка с Chrome 159** (MED-08).
+- [x] **P1-30 Медиа-страница W3C `mediaevents.html` — приёмочная сверка с Chrome 159** (MED-08): сверено 2026-12-30 на шести этапах (`initial`, `load()`, `play()`, `pause()`, seek/rate/volume, `switchVideo`); остаётся `<track>`/`addTextTrack`.
 
 ### P2 — поддержание матрицы
 
