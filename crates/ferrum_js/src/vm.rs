@@ -5509,12 +5509,17 @@ impl JsRuntime {
                     *jobs_left -= 1;
                     *ran_any = true;
                     self.granted_catch_grace = false;
+                    let slot_snapshot = self.doc.has_shadow_trees().then(|| {
+                        crate::components::shadow::snapshot_assignments(self)
+                    });
                     crate::mutations::notify(self);
-                    // Chrome 159 (probe 11): slotchange is delivered right
-                    // after the MutationObserver callbacks and before promise
-                    // jobs those callbacks queued.
-                    if self.doc.has_shadow_trees()
-                        && crate::components::shadow::notify(self)
+                    // Chrome 159 (probe 11): slotchange for slots signaled
+                    // before observer callbacks is delivered right after the
+                    // MutationObserver callbacks and before promises those
+                    // callbacks queued. Changes made inside a callback wait
+                    // for the next notification instead.
+                    if let Some(snapshot) = slot_snapshot
+                        && crate::components::shadow::notify_snapshot(self, snapshot)
                     {
                         *jobs_left = jobs_left.saturating_sub(1);
                     }

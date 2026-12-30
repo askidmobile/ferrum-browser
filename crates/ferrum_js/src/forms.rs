@@ -387,10 +387,14 @@ pub fn request_close_topmost_dialog(rt: &mut JsRuntime) -> bool {
             return;
         }
         dialog_before_close(rt, id);
+        rt.queue_toggle_event(id, "toggle", "open", "closed");
+        if rt.doc.get_attribute(id, "open").is_none() {
+            end_dialog_close(rt, id);
+            return;
+        }
         rt.doc.remove_attribute(id, "open");
         rt.doc.close_modal_dialog(id);
         rt.dom_mutated = true;
-        rt.queue_toggle_event(id, "toggle", "open", "closed");
         rt.queue_toggle_event(id, "close", "open", "closed");
         end_dialog_close(rt, id);
     });

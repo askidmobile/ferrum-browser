@@ -860,3 +860,162 @@ fn pending_select_is_delivered_before_due_zero_timer_like_chrome_159() {
     p.settle();
     assert_eq!(p.eval("log.join('|')"), "select|timer");
 }
+
+#[test]
+fn coalesced_toggles_requeue_at_end_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <details id="a"><summary>A</summary></details>
+        <details id="b"><summary>B</summary></details>
+        <dialog id="da"></dialog><dialog id="db"></dialog>
+        <script>
+          window.log = [];
+          for (const id of ['a', 'b', 'da', 'db'])
+            document.getElementById(id).addEventListener('toggle', e => log.push(id + ':' + e.oldState + '>' + e.newState));
+        </script></body>"#,
+    );
+    p.eval("a.open = true; b.open = true; a.open = false; 'ok'");
+    p.settle();
+    assert_eq!(p.eval("log.join('|')"), "b:closed>open|a:closed>closed");
+    p.eval("log.length = 0; da.show(); db.show(); da.close(); 'ok'");
+    p.settle();
+    assert_eq!(p.eval("log.join('|')"), "db:closed>open|da:closed>closed");
+}
+
+#[test]
+fn closing_beforetoggle_removing_open_skips_close_completion_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><dialog id="d"><input id="i" value="x"></dialog>
+        <script>
+          window.log = [];
+          const d = document.getElementById('d');
+          for (const ty of ['beforetoggle', 'toggle', 'close', 'cancel'])
+            d.addEventListener(ty, e => log.push(ty + ':' + e.oldState + '>' + e.newState));
+          d.addEventListener('beforetoggle', e => {
+            if (e.newState === 'closed') {
+              log.push('bt-close');
+              d.removeAttribute('open');
+              log.push('after-remove:' + d.open + ':' + d.returnValue);
+            }
+          });
+        </script></body>"#,
+    );
+    p.eval("d.show(); d.returnValue = 'old'; 'ok'");
+    p.settle();
+    p.eval("log.length = 0; d.close('new'); log.push('sync'); 'ok'");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "beforetoggle:open>closed | bt-close | after-remove:false:old | sync ",
+            "| toggle:open>closed"
+        )
+    );
+    assert_eq!(p.eval("d.open + ':' + d.returnValue"), "false:old");
+
+    p.eval("d.show(); d.returnValue = 'old'; 'ok'");
+    p.settle();
+    p.eval("log.length = 0; d.requestClose('new'); log.push('sync'); 'ok'");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "cancel:undefined>undefined | beforetoggle:open>closed | bt-close ",
+            "| after-remove:false:old | sync | toggle:open>closed"
+        )
+    );
+    assert_eq!(p.eval("d.open + ':' + d.returnValue"), "false:old");
+
+    p.eval("d.showModal(); d.returnValue = 'old'; document.getElementById('i').focus(); 'ok'");
+    p.settle();
+    p.eval("log.length = 0; 'ok'");
+    p.press_escape();
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        concat!(
+            "cancel:undefined>undefined | beforetoggle:open>closed | bt-close ",
+            "| after-remove:false:old | toggle:open>closed"
+        )
+    );
+    assert_eq!(p.eval("d.open + ':' + d.returnValue"), "false:old");
+}
+
+#[test]
+fn slotchange_from_observer_callback_waits_for_queued_promises_like_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><div id="host"></div>
+        <script>
+          window.log = [];
+          const host = document.getElementById('host');
+          const sr = host.attachShadow({mode: 'open'});
+          sr.innerHTML = '<slot></slot>';
+          const slot = sr.querySelector('slot');
+          slot.addEventListener('slotchange', () => {
+            log.push('slotchange');
+            Promise.resolve().then(() => log.push('sc-promise'));
+          });
+          let first = true;
+          const mo = new MutationObserver(() => {
+            log.push('mo');
+            Promise.resolve().then(() => log.push('mo-promise'));
+            if (first) {
+              first = false;
+              log.push('mo-append');
+              host.appendChild(document.createElement('b'));
+            }
+          });
+          mo.observe(host, {attributes: true});
+          window.run = () => {
+            host.setAttribute('data-x', '1');
+            Promise.resolve().then(() => log.push('script-promise'));
+          };
+        </script></body>"#,
+    );
+    p.eval("run(); 'ok'");
+    p.settle();
+    assert_eq!(
+        p.eval("log.join(' | ')"),
+        "mo | mo-append | script-promise | mo-promise | slotchange | sc-promise"
+    );
+}
+
+#[test]
+fn select_event_in_child_iframe_uses_child_realm_like_chrome_159() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body><iframe id="f"></iframe>
+        <script>
+          const f = document.getElementById('f');
+          f.srcdoc = `<!doctype html><body><input id="i" value="abcdef"><script>
+            window.slog = [];
+            const i = document.getElementById('i');
+            i.addEventListener('select', e =>
+              slog.push((e instanceof Event) + ':' + (e instanceof parent.Event) + ':' + (e.target === i)));
+          <\/script>`;
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    root_srv.join().unwrap();
+    p.settle();
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+                const frame = document.getElementById('f');
+                const input = frame.contentDocument.getElementById('i');
+                input.focus();
+                input.setSelectionRange(1, 2);
+                return typeof frame.contentWindow.slog;
+            })()"#
+        ),
+        "object"
+    );
+    p.settle();
+    assert_eq!(
+        p.eval("document.getElementById('f').contentWindow.slog.join('|')"),
+        "true:false:true"
+    );
+}

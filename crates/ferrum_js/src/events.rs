@@ -701,7 +701,11 @@ impl JsRuntime {
         if !self.scripting_enabled {
             return;
         }
-        self.events.pending_select.push((self.realms.current, node));
+        // The event fires in the target control's realm even when the caller
+        // is currently in a parent realm (e.g. mirrored pointer selection).
+        let realm = crate::realms::active_realm_for_node(self, node)
+            .unwrap_or(self.realms.current);
+        self.events.pending_select.push((realm, node));
     }
 
     pub fn has_pending_select_events(&self) -> bool {
@@ -766,13 +770,18 @@ impl JsRuntime {
             return;
         }
         if kind == "toggle"
-            && let Some(entry) = self
+            && let Some(position) = self
                 .events
                 .pending_toggle
-                .iter_mut()
-                .find(|(_, target, k, ..)| *target == node && *k == kind)
+                .iter()
+                .position(|(_, target, k, ..)| *target == node && *k == kind)
         {
-            entry.4 = new_state;
+            // The spec removes the existing toggle task and queues a
+            // replacement at the end of the queue, preserving oldState.
+            let (realm, _, _, old_state, _) = self.events.pending_toggle.remove(position);
+            self.events
+                .pending_toggle
+                .push((realm, node, kind, old_state, new_state));
             return;
         }
         self.events
@@ -797,30 +806,40 @@ impl JsRuntime {
         // Keep undispatched tasks in the queue while earlier listeners run:
         // queue_toggle_event() must still see a pending toggle for another
         // element so a listener changing that element coalesces its task
-        // instead of leaving a stale event behind (Chrome 159).
-        let initial: Vec<(u16, ferrum_html::NodeId, &'static str)> = self
+        // instead of leaving a stale event behind (Chrome 159). Requeued
+        // tasks move to the back, so drain in the live queue order while
+        // limiting delivery to the tasks present when this flush started.
+        let mut queued_keys: Vec<(u16, ferrum_html::NodeId, &'static str)> = self
             .events
             .pending_toggle
             .iter()
             .map(|entry| (entry.0, entry.1, entry.2))
             .collect();
         let mut ran = false;
-        for (realm, target, kind) in initial {
+        while !queued_keys.is_empty() {
             if self.agent_checkpoint_pending()
                 || crate::interrupt::requested()
                 || (ran && crate::interrupt::yield_requested())
             {
                 break;
             }
-            let Some(position) = self
+            let Some((position, key)) = self
                 .events
                 .pending_toggle
                 .iter()
-                .position(|entry| (entry.0, entry.1, entry.2) == (realm, target, kind))
+                .enumerate()
+                .find(|(_, entry)| {
+                    queued_keys.contains(&(entry.0, entry.1, entry.2))
+                })
+                .map(|(i, entry)| (i, (entry.0, entry.1, entry.2)))
             else {
-                continue;
+                break;
             };
-            let (_, _, _, old_state, new_state) = self.events.pending_toggle.remove(position);
+            let (realm, target, kind, old_state, new_state) =
+                self.events.pending_toggle.remove(position);
+            if let Some(key_pos) = queued_keys.iter().position(|queued| *queued == key) {
+                queued_keys.remove(key_pos);
+            }
             if !self.is_live_context_realm(realm) {
                 continue;
             }
@@ -3517,5 +3536,55 @@ mod onerror_tests {
             new.map(|value| rt.val_to_string(value)).as_deref(),
             Some("open")
         );
+    }
+
+    #[test]
+    fn coalesced_toggle_requeues_at_end_with_original_old_state() {
+        let mut rt = runtime(
+            r#"<!doctype html><html><body>
+            <details id="a"><summary>A</summary></details>
+            <details id="b"><summary>B</summary></details>
+            </body></html>"#,
+        );
+        rt.eval_script(
+            r#"
+            const a = document.getElementById('a');
+            const b = document.getElementById('b');
+            a.open = true;
+            b.open = true;
+            a.open = false;
+            "#,
+        )
+        .unwrap();
+        let a = rt.doc.get_element_by_id("a").unwrap();
+        let b = rt.doc.get_element_by_id("b").unwrap();
+        assert_eq!(rt.events.pending_toggle.len(), 2);
+        let first = rt.events.pending_toggle[0];
+        let second = rt.events.pending_toggle[1];
+        assert_eq!((first.1, first.3, first.4), (b, "closed", "open"));
+        assert_eq!((second.1, second.3, second.4), (a, "closed", "closed"));
+    }
+
+    #[test]
+    fn select_event_queued_from_parent_uses_control_realm() {
+        let mut rt = runtime("<!doctype html><html><body></body></html>");
+        let value = rt
+            .eval_script(
+                r#"
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const d = f.contentDocument;
+                d.body.innerHTML = '<input id="i" value="abcdef">';
+                d.getElementById('i');
+                "#,
+            )
+            .unwrap();
+        let node = crate::web_apis::unwrap_dom_node(&rt, &value).expect("child input");
+        assert_eq!(rt.realms.current, 0);
+        rt.queue_select_event(node);
+        let (realm, target) = rt.events.pending_select[0];
+        assert_eq!(target, node);
+        assert_ne!(realm, 0, "child control must queue in its own realm");
+        assert!(rt.is_live_context_realm(realm));
     }
 }

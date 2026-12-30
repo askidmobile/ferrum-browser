@@ -458,6 +458,14 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             return Ok(JsVal::Undefined);
         }
         crate::forms::dialog_before_close(rt, id);
+        // The toggle task is queued after the closing beforetoggle even if its
+        // listener removed `open`; the remaining completion effects are skipped
+        // when the dialog is no longer open (Chrome 159).
+        rt.queue_toggle_event(id, "toggle", "open", "closed");
+        if rt.doc.get_attribute(id, "open").is_none() {
+            crate::forms::end_dialog_close(rt, id);
+            return Ok(JsVal::Undefined);
+        }
         rt.doc.remove_attribute(id, "open");
         rt.doc.close_modal_dialog(id);
         if let Some(rv) = args.first()
@@ -468,7 +476,6 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             rt.set_prop_raw(oid, "__dialog_return_value", JsVal::str(text));
         }
         rt.dom_mutated = true;
-        rt.queue_toggle_event(id, "toggle", "open", "closed");
         rt.queue_toggle_event(id, "close", "open", "closed");
         crate::forms::end_dialog_close(rt, id);
         Ok(JsVal::Undefined)
@@ -487,6 +494,11 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             return Ok(JsVal::Undefined);
         }
         crate::forms::dialog_before_close(rt, id);
+        rt.queue_toggle_event(id, "toggle", "open", "closed");
+        if rt.doc.get_attribute(id, "open").is_none() {
+            crate::forms::end_dialog_close(rt, id);
+            return Ok(JsVal::Undefined);
+        }
         rt.doc.remove_attribute(id, "open");
         rt.doc.close_modal_dialog(id);
         if let Some(rv) = args.first()
@@ -497,7 +509,6 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             rt.set_prop_raw(oid, "__dialog_return_value", JsVal::str(text));
         }
         rt.dom_mutated = true;
-        rt.queue_toggle_event(id, "toggle", "open", "closed");
         rt.queue_toggle_event(id, "close", "open", "closed");
         crate::forms::end_dialog_close(rt, id);
         Ok(JsVal::Undefined)
