@@ -248,7 +248,7 @@ TypeError:Failed to set the 'min' property on 'HTMLMeterElement': The provided d
 
 #[test]
 fn progress_and_meter_paint_light_dark_rtl_and_meter_regions() {
-    let mut p = Page::new(
+    let p = Page::new(
         r#"<!doctype html><html><head><style>
         #ppseudo::-webkit-progress-bar { background: rgb(11, 12, 13); }
         #ppseudo::-webkit-progress-value { background: rgb(14, 15, 16); }
@@ -379,7 +379,7 @@ fn codex_p2_hidden_pseudos_meter_defaults_and_width_intrinsics_match_chrome_159(
     // ::-webkit-progress-*/meter-* pseudos suppress the default part, a
     // missing/invalid meter value defaults to 0 before clamping, and a
     // width-only override keeps the 1em height.
-    let mut p = Page::new(
+    let p = Page::new(
         r#"<!doctype html><html><head><style>
         html,body{margin:0;padding:0;background:#fff;}
         #pvalop::-webkit-progress-value{opacity:0}
@@ -478,13 +478,13 @@ fn codex_p2_idl_labels_clone_and_coercion_match_chrome_159() {
         <label id="l1"><input id="i1"><output id="o1">x</output></label>
         <label id="l2"><input id="i2"><output id="o2">x</output><input id="i3"></label>
         <label id="l3"><output id="o3">x</output><input id="i4"></label>
-        <label id="l4" for="dup">d</label><input id="dup" class="dup1"><input id="dup" class="dup2">
-        <label id="l5" for="notlab">n</label><div id="notlab"></div><input id="notlab" class="nl2">
+        <label id="l4" for="dup">d</label><output id="dup" class="dup1"></output><output id="dup" class="dup2"></output>
+        <label id="l5" for="notlab">n</label><div id="notlab"></div><output id="notlab" class="nl2"></output>
         <label id="l6" for="o1">explicit</label>
-        <label id="l7"><span><input id="i5"></span></label>
+        <label id="l7"><span><output id="o7"></output></span></label>
         <label id="l8"><span><meter id="m8"></meter></span><progress id="p8"></progress></label>
         <label id="l9" FOR="o1">upper</label>
-        <label id="l10" for=""><input id="i10"></label>
+        <label id="l10" for=""><output id="o10"></output></label>
         <label id="l11"><input id="i11" type="hidden"><output id="o11">y</output></label>
         </body>"#,
     );
@@ -494,11 +494,11 @@ fn codex_p2_idl_labels_clone_and_coercion_match_chrome_159() {
               var r=[];
               function ids(e){return Array.from(e.labels).map(function(l){return l.id}).join('+');}
               var q=function(s){return document.querySelectorAll(s)[0];};
-              r.push([ids(document.getElementById('i1')),ids(document.getElementById('o1')),
-                ids(document.getElementById('i2')),ids(document.getElementById('o2')),
-                ids(document.getElementById('o3')),ids(document.getElementById('i4')),
-                ids(q('.dup1')),ids(q('.dup2')),ids(q('.nl2')),
-                ids(document.getElementById('o11'))].join(','));
+              r.push([ids(document.getElementById('o1')),ids(document.getElementById('o2')),
+                ids(document.getElementById('o3')),ids(q('.dup1')),ids(q('.dup2')),
+                ids(q('.nl2')),ids(document.getElementById('o7')),
+                ids(document.getElementById('o11')),ids(document.getElementById('o10')),
+                ids(document.getElementById('p8')),ids(document.getElementById('m8'))].join(','));
               function mkOut(){var d=document.createElement('output');document.body.appendChild(d);return d;}
               function st(e){return [e.value,e.defaultValue,e.textContent].join('/');}
               var a=mkOut(); a.textContent='A'; a.value='B';
@@ -522,7 +522,7 @@ fn codex_p2_idl_labels_clone_and_coercion_match_chrome_159() {
               return r.join('|');
             })()"#
         ),
-        "l1,l6+l9,l2,,l3,,l4,,,l11|B/A/B;B/B/B;//|B/D/B;B/B/B;//|\
+        "l6+l9,,l3,l4,,,l7,l11,,,l8|B/A/B;B/B/B;//|B/D/B;B/B/B;//|\
 ok:0.5,ok:0.25,ok:0.3,RangeError:boom,ok:0.5,ok:0.2|\
 0,-1,1,-1,1,0;0,-1,1,-1,1,0;0.5,0.5,2,0.5,2,1.25"
     );
