@@ -3638,6 +3638,8 @@ impl JsRuntime {
         live.extend(self.events.pointer_capture.capture.values().copied());
         live.extend(self.events.pointer_capture.pending.values().copied());
         live.extend(self.events.pending_scroll.iter().filter_map(|(_, node)| *node));
+        live.extend(self.events.pending_select.iter().map(|(_, node)| *node));
+        live.extend(self.events.pending_toggle.iter().map(|(_, node, ..)| *node));
         live.extend(self.events.listened_nodes.iter().copied());
         live.extend(self.events.attr_handlers.keys().map(|key| key.node));
         if let Some(node) = self.focused_node {
@@ -3722,6 +3724,12 @@ impl JsRuntime {
         self.events
             .pending_scroll
             .retain(|(_, node)| node.is_none_or(|node| !set.contains(&node)));
+        self.events
+            .pending_select
+            .retain(|(_, node)| !set.contains(node));
+        self.events
+            .pending_toggle
+            .retain(|(_, node, ..)| !set.contains(node));
         self.pending_selectionchange
             .retain(|doc_root| !set.contains(doc_root));
         self.events.listened_nodes.retain(|node| !set.contains(node));
@@ -4719,7 +4727,9 @@ impl JsRuntime {
             if !presentation_only {
                 dispatch!(crate::observers::deliver_after_frame(self));
             }
-            // 1. Coalesced `scroll` events and active video/audio presentation first.
+            // 1. Coalesced `select`/`scroll` events and active video/audio presentation first.
+            dispatch!(self.flush_select_events());
+            dispatch!(self.flush_toggle_events());
             dispatch!(self.flush_scroll_events());
             if !crate::interrupt::yield_requested() {
                 dispatch!(crate::web_apis::codecs::tick(self));
@@ -5020,10 +5030,14 @@ impl JsRuntime {
         if crate::interrupt::yield_requested() {
             return ran_any;
         }
+        // A select task queued before a timer is due is delivered first.
+        dispatch!(self.flush_select_events());
         dispatch!(self.run_timers(now, frame_deadline));
         if crate::interrupt::yield_requested() {
             return ran_any;
         }
+        dispatch!(self.flush_select_events());
+        dispatch!(self.flush_toggle_events());
         dispatch!(self.flush_scroll_events());
         if self.page_visible {
             dispatch!(crate::animations::tick(self, self.now_ms()));
@@ -5125,6 +5139,8 @@ impl JsRuntime {
     fn has_non_timer_active_work(&self) -> bool {
         !self.reads.is_empty()
             || !self.pending_selectionchange.is_empty()
+            || self.has_pending_select_events()
+            || self.has_pending_toggle_events()
             || self.gc_reclaim.busy()
             || !self.cleanups.is_empty()
             || self.scheduling.busy()
@@ -5494,7 +5510,20 @@ impl JsRuntime {
                     *jobs_left -= 1;
                     *ran_any = true;
                     self.granted_catch_grace = false;
+                    let slot_snapshot = self.doc.has_shadow_trees().then(|| {
+                        crate::components::shadow::snapshot_assignments(self)
+                    });
                     crate::mutations::notify(self);
+                    // Chrome 159 (probe 11): slotchange for slots signaled
+                    // before observer callbacks is delivered right after the
+                    // MutationObserver callbacks and before promises those
+                    // callbacks queued. Changes made inside a callback wait
+                    // for the next notification instead.
+                    if let Some(snapshot) = slot_snapshot
+                        && crate::components::shadow::notify_snapshot(self, snapshot)
+                    {
+                        *jobs_left = jobs_left.saturating_sub(1);
+                    }
                 }
                 None => {
                     // A slotchange listener can enqueue promises or cause
