@@ -13,7 +13,7 @@
 mod common;
 use ferrum_browser::app::BrowserApp;
 use ferrum_platform::{
-    CursorIcon, Key, Modifiers, MouseButton, PlatformWindow, WindowConfig, WindowEvent,
+    CursorIcon, Modifiers, MouseButton, PlatformWindow, WindowConfig, WindowEvent,
 };
 use std::time::{Duration, Instant};
 
@@ -61,36 +61,6 @@ impl Page {
         let result = js.val_to_string(&value);
         self.app.tick(&mut self.window);
         result
-    }
-    fn key(&mut self, key: Key, key_code: u32, modifiers: Modifiers, ch: Option<char>) {
-        let code = match key {
-            Key::Char(c) => format!("Key{}", c.to_ascii_uppercase()),
-            _ => format!("{key:?}"),
-        };
-        self.app.handle_event(
-            WindowEvent::KeyDown {
-                key,
-                code: code.clone(),
-                key_code,
-                modifiers,
-                repeat: false,
-            },
-            &mut self.window,
-        );
-        if let Some(c) = ch {
-            self.app
-                .handle_event(WindowEvent::CharInput(c), &mut self.window);
-        }
-        self.app.handle_event(
-            WindowEvent::KeyUp {
-                key,
-                code,
-                key_code,
-                modifiers,
-            },
-            &mut self.window,
-        );
-        self.app.tick(&mut self.window);
     }
     fn node_center(&self, id: &str) -> (f32, f32) {
         let tab = self.app.cur_tab();

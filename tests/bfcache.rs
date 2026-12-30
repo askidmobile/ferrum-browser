@@ -814,7 +814,6 @@ fn back_and_forward_restore_document_state_without_network() {
 fn trusted_link_click_parks_document_and_back_restores_it() {
     let fixture = Fixture::start();
     let url_a = format!("{}/a", fixture.base);
-    let url_b = format!("{}/b", fixture.base);
     let mut h = Harness::open(&url_a);
     h.wait_title("page-a");
     h.settle();
