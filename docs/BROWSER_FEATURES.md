@@ -76,7 +76,7 @@
 | DOM-24 | ElementInternals / form-associated custom elements | ❌ нет | см. раздел форм |
 | DOM-25 | Selectionchange / CharacterData (`normalize`, `splitText`) | ✅ есть | `selection.rs`, `character_data.rs`, `tests/js_selection_and_character_data.rs` |
 | DOM-26 | Contenteditable / editing host / designMode / execCommand | ✅ есть | `content_editable.rs`, `editing.rs`, `tests/content_editable.rs` |
-| DOM-27 | HTML-токенизатор/построитель (EOF, foreign content, tables, frameset, CDATA, PI, XMLSerializer, CR-нормализация) | 🟡 частично | `crates/ferrum_html`, 25 кругов #187; 95 отложенных случаев foster parenting/reconstruction/adoption agency/табличных режимов; CR-нормализация в отдельной ветке |
+| DOM-27 | HTML-токенизатор/построитель (EOF, foreign content, tables, frameset, CDATA, PI, XMLSerializer, CR-нормализация) | 🟡 частично | `crates/ferrum_html`, 25 кругов #187; 95 отложенных случаев foster parenting/reconstruction/adoption agency/табличных режимов; CR-нормализация реализована (`cr_newline_normalization_follows_chrome_159`) |
 
 ---
 
