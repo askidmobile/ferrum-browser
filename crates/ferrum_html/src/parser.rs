@@ -655,6 +655,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                 if rule == StartTagRule::Html
                     && !plan_handled
                     && reconstructs_before_start(&name)
+                    && !(name == "input"
+                        && is_hidden_input(&attrs)
+                        && is_table_target(doc, &open_stack))
                 {
                     let foster = is_table_target(doc, &open_stack) && !started_in_colgroup;
                     reconstruct_active_formatting(
@@ -873,6 +876,9 @@ fn build_inert_html(doc: &mut Document, root: NodeId, source: &str, scripting: b
                     continue;
                 }
                 if is_formatting_tag(&name) && !fresh {
+                    if close_foreign_end_tag(doc, &mut open_stack, &name) {
+                        continue;
+                    }
                     if let AdoptionResult::Handled = adoption_agency(
                         doc,
                         &mut sink,
@@ -1303,6 +1309,9 @@ pub(crate) fn fragment_roots(
                 if rule == StartTagRule::Html
                     && !plan_handled
                     && reconstructs_before_start(&name)
+                    && !(name == "input"
+                        && is_hidden_input(&attrs)
+                        && is_table_target(doc, &open_stack))
                 {
                     let foster = is_table_target(doc, &open_stack) && !started_in_colgroup;
                     reconstruct_active_formatting(
@@ -1407,6 +1416,9 @@ pub(crate) fn fragment_roots(
                     continue;
                 }
                 if is_formatting_tag(&name) && !fresh {
+                    if close_foreign_end_tag(doc, &mut open_stack, &name) {
+                        continue;
+                    }
                     if let AdoptionResult::Handled = adoption_agency(
                         doc,
                         &mut sink,

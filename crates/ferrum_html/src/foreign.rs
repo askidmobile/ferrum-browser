@@ -201,12 +201,16 @@ fn is_foreign_scope(namespace: Namespace, name: &str) -> bool {
 
 /// "Special category" of WHATWG §13.2.6.2: HTML special elements and the
 /// scope elements of MathML and SVG (the adoption agency stops at them).
-pub(crate) fn is_special_element(el: &ElementData) -> bool {
-    match el.namespace {
-        Namespace::Html => SPECIAL_HTML.contains(&el.tag_name.as_str()),
-        Namespace::MathMl => SCOPE_MATHML.contains(&el.tag_name.as_str()),
-        Namespace::Svg => SCOPE_SVG.contains(&el.tag_name.as_str()),
+pub(crate) fn is_special_name(namespace: Namespace, name: &str) -> bool {
+    match namespace {
+        Namespace::Html => SPECIAL_HTML.contains(&name),
+        Namespace::MathMl => SCOPE_MATHML.contains(&name),
+        Namespace::Svg => SCOPE_SVG.contains(&name),
     }
+}
+
+pub(crate) fn is_special_element(el: &ElementData) -> bool {
+    is_special_name(el.namespace, &el.tag_name)
 }
 
 /// End tags that look for their target through other special elements ("has
@@ -925,7 +929,18 @@ pub(crate) fn template_table_end<'a>(
                         plan(len, mode)
                     };
                 }
-                "table" | "tbody" | "tfoot" | "thead" | "tr" => {
+                "tbody" | "tfoot" | "thead" => {
+                    // An unmatched section end tag leaves the cell open.
+                    if nearest_html_tag_above(entry, boundary, len, &[name]).is_none() {
+                        return plan(len, mode);
+                    }
+                    let Some(index) = nearest_html_tag_above(entry, boundary, len, &["td", "th"])
+                    else {
+                        return plan(len, mode);
+                    };
+                    return template_table_end(name, boundary, index, TemplateMode::InRow, entry);
+                }
+                "table" | "tr" => {
                     let Some(index) = nearest_html_tag_above(entry, boundary, len, &["td", "th"])
                     else {
                         return plan(len, mode);
@@ -966,9 +981,7 @@ pub(crate) fn template_table_end<'a>(
                     );
                 }
                 "tbody" | "tfoot" | "thead" => {
-                    if nearest_html_tag_above(entry, boundary, len, &["tbody", "tfoot", "thead"])
-                        .is_none()
-                    {
+                    if nearest_html_tag_above(entry, boundary, len, &[name]).is_none() {
                         return plan(len, mode);
                     }
                     let Some(index) = nearest_html_tag_above(entry, boundary, len, &["tr"])

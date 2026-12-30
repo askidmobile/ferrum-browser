@@ -471,6 +471,66 @@ fn generate_implied_end_tags(stack: &mut Vec<OpenElement>, except: Option<&str>)
     }
 }
 
+/// The stack side of the adoption agency: an HTML formatting end tag removes
+/// its formatting element, drops the elements between it and the furthest
+/// special block, re-inserts a clone after that block and runs again, so the
+/// tokenizer sees the same open elements as the tree builders (Chrome 159).
+fn close_formatting_end_tag(stack: &mut Vec<OpenElement<'_>>, name: &str) -> bool {
+    let mut handled = false;
+    for _ in 0..8 {
+        let Some(pos) = crate::foreign::matching_end_tag(open_entries(stack), name) else {
+            return handled;
+        };
+        handled = true;
+        if stack[pos].ns != Namespace::Html || stack[pos].name.as_deref() != Some(name) {
+            stack.truncate(pos);
+            return true;
+        }
+        let Some(furthest) = (pos + 1..stack.len()).find(|&index| {
+            let entry = &stack[index];
+            crate::foreign::is_special_name(
+                entry.ns,
+                entry.name.as_deref().unwrap_or(""),
+            )
+        }) else {
+            stack.truncate(pos);
+            return true;
+        };
+        let mut rebuilt = Vec::with_capacity(stack.len() + 1);
+        let mut furthest_new = 0usize;
+        for (index, entry) in std::mem::take(stack).into_iter().enumerate() {
+            if index == pos {
+                continue;
+            }
+            if index > pos && index < furthest {
+                let formatting = entry.ns == Namespace::Html
+                    && entry
+                        .name
+                        .as_deref()
+                        .is_some_and(|tag| crate::foreign::FORMATTING_TAGS.contains(&tag));
+                if !formatting {
+                    continue;
+                }
+            }
+            rebuilt.push(entry);
+            if index == furthest {
+                furthest_new = rebuilt.len() - 1;
+            }
+        }
+        rebuilt.insert(
+            furthest_new + 1,
+            OpenElement {
+                name: Some(Cow::Owned(name.to_owned())),
+                ns: Namespace::Html,
+                integration: IntegrationPoint::None,
+                form_id: 0,
+            },
+        );
+        *stack = rebuilt;
+    }
+    handled
+}
+
 fn close_end_tag(
     stack: &mut Vec<OpenElement>,
     name: &str,
@@ -570,6 +630,11 @@ fn close_end_tag(
             }
             return;
         }
+    }
+    if crate::foreign::FORMATTING_TAGS.contains(&name)
+        && close_formatting_end_tag(stack, name)
+    {
+        return;
     }
     if !template_modes.is_empty() {
         let plan = {

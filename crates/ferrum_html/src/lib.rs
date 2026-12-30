@@ -9403,4 +9403,66 @@ mod tests {
         let script = doc.get_elements_by_tag_name(doc.root(), "script")[0];
         assert_eq!(doc.script_positions.get(&script), Some(&(2, 9)));
     }
+
+    #[test]
+    fn codex195_foreign_formatting_and_table_end_tags_follow_chrome_159() {
+        // Chrome 159 (ins195_findings_159.py): foreign end tags close foreign
+        // elements before the adoption agency; the tokenizer stack follows the
+        // adoption-agency stack after `</b>`; an unmatched template section end
+        // tag leaves the cell open; a hidden input in a table skips formatting
+        // reconstruction.
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                if actual[0] != $expected || actual[1] != $expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], actual[1], $expected
+                    ));
+                }
+            };
+        }
+        check!(
+            "<a href=x><svg><a></a><circle/></svg>tail</a>",
+            "<a href=\"x\"><svg><a></a><circle></circle></svg>tail</a>"
+        );
+        check!(
+            "<b><div></b><svg></div><script>a<b; c</script>",
+            "<b></b><div><b></b><svg></svg></div><script>a<b; c</script>"
+        );
+        check!(
+            "<textarea>a<b>c</textarea>",
+            "<textarea>a&lt;b&gt;c</textarea>"
+        );
+        check!(
+            "<template><tbody><tr><td>one</thead>two</template>",
+            "<template><tbody><tr><td>onetwo</td></tr></tbody></template>"
+        );
+        check!(
+            "<p><b>x</p><table><input type=hidden name=n><tr><td>cell</table>",
+            "<p><b>x</b></p><table><input type=\"hidden\" name=\"n\"><tbody><tr><td>cell</td></tr></tbody></table>"
+        );
+        let doc = parse_html(
+            "<!doctype html><body><b><div></b><svg></div><script>a<b; c</script>",
+        );
+        let scripts = doc.get_elements_by_tag_name(doc.root(), "script");
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(doc.text_content(scripts[0]), "a<b; c");
+        let doc = parse_html(
+            "<!doctype html><body><p><b>x</p><table><input type=hidden name=n><tr><td>cell</table>",
+        );
+        let input = doc.get_elements_by_tag_name(doc.root(), "input")[0];
+        let parent = doc.get(input).and_then(|node| node.parent).unwrap();
+        assert_eq!(
+            doc.as_element(parent).map(|el| el.tag_name.as_str()),
+            Some("table")
+        );
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
 }
