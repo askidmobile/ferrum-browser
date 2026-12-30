@@ -778,8 +778,6 @@ mod tests {
     #[test]
     fn template_and_void_end_tags_follow_chrome_159() {
         // Chrome 159 (template_close_159.py: "in template" ignores every end tag but `</template>`, which pops up to the nearest template; void end tags are dropped and `</br>` is a `<br>`).
-        // Left out: 1 case that need foster parenting (not modeled yet).
-        // Left out: 1 case that need table insertion modes: `</table>` without a table closes the open row and section (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr, $frag:expr) => {
@@ -865,14 +863,14 @@ mod tests {
         in_template!("</br></br>", "");
         check!("<ul><li>a</li></ul></li>x", "<ul><li>a</li></ul>x", "<ul><li>a</li></ul>x");
         check!("<b>a</br></b>", "<b>a<br></b>", "<b>a<br></b>");
+        check!("<template><tr></table>x", "<template><tr></tr>x</template>", "<template><tr></tr>x</template>");
+        check!("<table><colgroup></colgroup></br>", "<br><table><colgroup></colgroup></table>", "<br><table><colgroup></colgroup></table>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
     fn end_tag_classes_follow_chrome_159() {
         // Chrome 159 (endtag_class_159.py: `</p>` and `</br>` pop a foreign current node, `</form>` needs the current node, foreign scope elements stop the walks but the table one).
-        // Left out: 4 cases that need foster parenting (not modeled yet).
-        // Left out: 2 cases that need reconstruction of the active formatting elements (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr, $frag:expr) => {
@@ -942,14 +940,18 @@ mod tests {
         check!("<div><svg></font>", "<div><svg></svg></div>", "<div><svg></svg></div>");
         check!("<div><svg></label>", "<div><svg></svg></div>", "<div><svg></svg></div>");
         check!("<div><svg></em>", "<div><svg></svg></div>", "<div><svg></svg></div>");
+        check!("<select><option><b>x</option>y", "<select><option><b>x</b></option><b>y</b></select>", "<select><option><b>x</b></option><b>y</b></select>");
+        check!("<select><optgroup><option><b>x</optgroup>y", "<select><optgroup><option><b>x</b></option></optgroup><b>y</b></select>", "<select><optgroup><option><b>x</b></option></optgroup><b>y</b></select>");
+        check!("<table><caption><svg></caption><textarea>a<b>c</textarea>", "<textarea>a&lt;b&gt;c</textarea><table><caption><svg></svg></caption></table>", "<textarea>a&lt;b&gt;c</textarea><table><caption><svg></svg></caption></table>");
+        check!("<p><table></p><textarea>a<b>c</textarea>", "<p></p><p></p><textarea>a&lt;b&gt;c</textarea><table></table>", "<p></p><p></p><textarea>a&lt;b&gt;c</textarea><table></table>");
+        check!("<div><table><svg></div><textarea>a<b>c</textarea>", "<div><svg><textarea>a</textarea></svg><b>c</b><table></table></div>", "<div><svg><textarea>a</textarea></svg><b>c</b><table></table></div>");
+        check!("<table><svg></table><textarea>a<b>c</textarea>", "<svg></svg><table></table><textarea>a&lt;b&gt;c</textarea>", "<svg></svg><table></table><textarea>a&lt;b&gt;c</textarea>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
     fn option_end_tags_follow_chrome_159() {
         // Chrome 159 (endtag_opt_159.py: `</option>` and `</optgroup>` walk through non-special elements, `</p>` without a `p` in button scope inserts `<p></p>`).
-        // Left out: 1 case that need foster parenting (not modeled yet).
-        // Left out: 4 cases that need reconstruction of the active formatting elements (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr, $frag:expr) => {
@@ -1007,6 +1009,11 @@ mod tests {
         check!("<div><svg></br></br>a", "<div><svg></svg><br><br>a</div>", "<div><svg></svg><br><br>a</div>");
         check!("<p>a<br></p>b", "<p>a<br></p>b", "<p>a<br></p>b");
         check!("<table><tr><td><svg></p></td></tr></table>x", "<table><tbody><tr><td><svg></svg><p></p></td></tr></tbody></table>x", "<table><tbody><tr><td><svg></svg><p></p></td></tr></tbody></table>x");
+        check!("<select><option><b>x</option>y</select>", "<select><option><b>x</b></option><b>y</b></select>", "<select><option><b>x</b></option><b>y</b></select>");
+        check!("<select><option><b>x</select>y", "<select><option><b>x</b></option></select><b>y</b>", "<select><option><b>x</b></option></select><b>y</b>");
+        check!("<select><option><i>x</option>y", "<select><option><i>x</i></option><i>y</i></select>", "<select><option><i>x</i></option><i>y</i></select>");
+        check!("<select><option><b></option>y", "<select><option><b></b></option><b>y</b></select>", "<select><option><b></b></option><b>y</b></select>");
+        check!("<table><svg></p></table>x", "<svg></svg><p></p><table></table>x", "<svg></svg><p></p><table></table>x");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -1174,7 +1181,6 @@ mod tests {
     #[test]
     fn table_end_tags_follow_chrome_159() {
         // Chrome 159 (endtag_table_159.py: `</tbody>`, `</thead>` and `</tfoot>` use the default scope, the other table end tags the table scope; a template context starts "in template").
-        // Left out: 8 cases that need foster parenting (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr, $frag:expr) => {
@@ -1223,6 +1229,14 @@ mod tests {
         check!("<select><optgroup><option><template></optgroup>x", "<select><optgroup><option><template>x</template></option></optgroup></select>", "<select><optgroup><option><template>x</template></option></optgroup></select>");
         check!("<select><optgroup><option><div><span>x</optgroup>y", "<select><optgroup><option><div><span>xy</span></div></option></optgroup></select>", "<select><optgroup><option><div><span>xy</span></div></option></optgroup></select>");
         check!("<select><optgroup><option><span><div>x</optgroup>y", "<select><optgroup><option><span><div>xy</div></span></option></optgroup></select>", "<select><optgroup><option><span><div>xy</div></span></option></optgroup></select>");
+        check!("<table><tr><td>x</tbody>y</table>", "y<table><tbody><tr><td>x</td></tr></tbody></table>", "y<table><tbody><tr><td>x</td></tr></tbody></table>");
+        check!("<table><tr><td>x</tr>y</table>", "y<table><tbody><tr><td>x</td></tr></tbody></table>", "y<table><tbody><tr><td>x</td></tr></tbody></table>");
+        check!("<table><tr><td><object></tbody>x</table>", "x<table><tbody><tr><td><object></object></td></tr></tbody></table>", "x<table><tbody><tr><td><object></object></td></tr></tbody></table>");
+        check!("<table><tr><td><marquee></tr>x", "x<table><tbody><tr><td><marquee></marquee></td></tr></tbody></table>", "x<table><tbody><tr><td><marquee></marquee></td></tr></tbody></table>");
+        check!("<table><caption><object></caption>x", "x<table><caption><object></object></caption></table>", "x<table><caption><object></object></caption></table>");
+        check!("<table><caption><svg><desc></caption><textarea>a<b>c</textarea>", "<textarea>a&lt;b&gt;c</textarea><table><caption><svg><desc></desc></svg></caption></table>", "<textarea>a&lt;b&gt;c</textarea><table><caption><svg><desc></desc></svg></caption></table>");
+        check!("<table><tr><td><div></tbody>x", "x<table><tbody><tr><td><div></div></td></tr></tbody></table>", "x<table><tbody><tr><td><div></div></td></tr></tbody></table>");
+        check!("<table><tr><td><button></tbody>x", "x<table><tbody><tr><td><button></button></td></tr></tbody></table>", "x<table><tbody><tr><td><button></button></td></tr></tbody></table>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -1234,7 +1248,6 @@ mod tests {
         // template element; "in frameset" takes `frame`, `frameset`, `noframes`,
         // comments and whitespace only, and a `frameset` replaces the body of a
         // document while the frameset-ok flag is set.
-        // Left out: 1 case(s) that need table insertion modes: a table part inside a template closes the open section (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -1525,6 +1538,11 @@ mod tests {
         in_context!("<template><tr>", Namespace::Html, "template", "<template><tr></tr></template>");
         in_context!("<option>x", Namespace::Html, "template", "<option>x</option>");
         in_context!("<li>x", Namespace::Html, "template", "<li>x</li>");
+        check!("<template><tbody><col>", "<template><tbody></tbody><colgroup><col></colgroup></template>");
+        in_context!("<template><tbody><col>", Namespace::Html, "td", "<template><tbody></tbody><colgroup><col></colgroup></template>");
+        in_context!("<template><tbody><col>", Namespace::Html, "template", "<template><tbody></tbody><colgroup><col></colgroup></template>");
+        in_context!("<template><tbody><col>", Namespace::Html, "frameset", "");
+        in_context!("<template><tbody><col>", Namespace::Svg, "svg", "<template><tbody><col></col></tbody></template>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -1532,7 +1550,6 @@ mod tests {
     fn template_inner_html_parses_in_the_template_context_like_chrome_159() {
         // Chrome 159 (codex8_159.py): `template.innerHTML` parses with the template
         // as the context element, so table parts are kept.
-        // Left out: 1 case(s) that need table insertion modes: text in "in row" is inserted after the row closes (not modeled yet).
         for (html, expected) in [
             ("<tr><td>cell</td></tr>", "<tr><td>cell</td></tr>"),
             ("<td>x", "<td>x</td>"),
@@ -1549,6 +1566,7 @@ mod tests {
             ("<p>a<div>b", "<p>a</p><div>b</div>"),
             ("<table><tr><td>x", "<table><tbody><tr><td>x</td></tr></tbody></table>"),
             ("<template><tr>", "<template><tr></tr></template>"),
+            ("<tr>x</tr>", "<tr></tr>x"),
             ("<option>x", "<option>x</option>"),
             ("<li>x", "<li>x</li>"),
         ] {
@@ -1568,7 +1586,6 @@ mod tests {
         // tokenizer as in the tree builders, a comment between the `html` and
         // `head` start tags stays in `html`, and after the frameset of a
         // document the tokenizer takes no start tag but `noframes`.
-        // Left out: 1 case(s) that need foster parenting (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -1657,6 +1674,7 @@ mod tests {
         in_context!("<frameset><frameset></frameset></frameset><svg><noframes>a<b>c</noframes>", "<frameset><frameset></frameset></frameset><noframes>a<b>c</noframes>");
         in_context!("<frameset></frameset><html><noframes>a<b>c</noframes>", "<frameset></frameset><noframes>a<b>c</noframes>");
         in_context!("<frameset></frameset><!--c--><noframes>a<b>c</noframes>", "<frameset></frameset><!--c--><noframes>a<b>c</noframes>");
+        check!("<table><svg><mi></table><textarea>a<b>c</textarea>", "<svg><mi></mi></svg><table></table><textarea>a&lt;b&gt;c</textarea>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -1668,7 +1686,8 @@ mod tests {
         // its name even where HTML calls the element void; text other than HTML
         // whitespace starts the body of a document, so a `frameset` after it is
         // ignored, and only HTML whitespace is dropped before the first content.
-        // Left out: 12 case(s) that need the adoption agency algorithm (active formatting elements) (not modeled yet).
+        // The adoption agency closes mis-nested formatting elements through
+        // blocks and reconstructs the active formatting elements.
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -1777,6 +1796,30 @@ mod tests {
         in_context!("<a><table><tr><td>t</a>plain", Namespace::Html, "div", "<a><table><tbody><tr><td>tplain</td></tr></tbody></table></a>");
         in_context!("<a><p>1</p>2</a>3", Namespace::Html, "div", "<a><p>1</p>2</a>3");
         in_context!("<a href=x><p>link</p></a>plain", Namespace::Html, "div", "<a href=\"x\"><p>link</p></a>plain");
+        check!("<a href=x><p>link</a>plain", "<a href=\"x\"></a><p><a href=\"x\">link</a>plain</p>");
+        in_context!("<a href=x><p>link</a>plain", Namespace::Html, "div", "<a href=\"x\"></a><p><a href=\"x\">link</a>plain</p>");
+        check!("<strong><p>bold</strong>plain", "<strong></strong><p><strong>bold</strong>plain</p>");
+        in_context!("<strong><p>bold</strong>plain", Namespace::Html, "div", "<strong></strong><p><strong>bold</strong>plain</p>");
+        check!("<b><p>b</b>plain", "<b></b><p><b>b</b>plain</p>");
+        in_context!("<b><p>b</b>plain", Namespace::Html, "div", "<b></b><p><b>b</b>plain</p>");
+        check!("<em><div>e</em>plain", "<em></em><div><em>e</em>plain</div>");
+        in_context!("<em><div>e</em>plain", Namespace::Html, "div", "<em></em><div><em>e</em>plain</div>");
+        check!("<a href=x><div>link</a>plain", "<a href=\"x\"></a><div><a href=\"x\">link</a>plain</div>");
+        in_context!("<a href=x><div>link</a>plain", Namespace::Html, "div", "<a href=\"x\"></a><div><a href=\"x\">link</a>plain</div>");
+        check!("<a href=x><ul><li>link</a>plain", "<a href=\"x\"></a><ul><a href=\"x\"></a><li><a href=\"x\">link</a>plain</li></ul>");
+        in_context!("<a href=x><ul><li>link</a>plain", Namespace::Html, "div", "<a href=\"x\"></a><ul><a href=\"x\"></a><li><a href=\"x\">link</a>plain</li></ul>");
+        check!("<a href=x><p>link</a><p>x", "<a href=\"x\"></a><p><a href=\"x\">link</a></p><p>x</p>");
+        in_context!("<a href=x><p>link</a><p>x", Namespace::Html, "div", "<a href=\"x\"></a><p><a href=\"x\">link</a></p><p>x</p>");
+        check!("<font><p>f</font>plain", "<font></font><p><font>f</font>plain</p>");
+        in_context!("<font><p>f</font>plain", Namespace::Html, "div", "<font></font><p><font>f</font>plain</p>");
+        check!("<a><p>a<div>b</a>c", "<a><p>a</p></a><div><a>b</a>c</div>");
+        in_context!("<a><p>a<div>b</a>c", Namespace::Html, "div", "<a><p>a</p></a><div><a>b</a>c</div>");
+        check!("<b><p>b<h1>c</b>d", "<b><p>b</p></b><h1><b>c</b>d</h1>");
+        in_context!("<b><p>b<h1>c</b>d", Namespace::Html, "div", "<b><p>b</p></b><h1><b>c</b>d</h1>");
+        check!("<b><button>b</b>d", "<b></b><button><b>b</b>d</button>");
+        in_context!("<b><button>b</b>d", Namespace::Html, "div", "<b></b><button><b>b</b>d</button>");
+        check!("<a><p>l</p><div>d</a>t", "<a><p>l</p></a><div><a>d</a>t</div>");
+        in_context!("<a><p>l</p><div>d</a>t", Namespace::Html, "div", "<a><p>l</p></a><div><a>d</a>t</div>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -1814,7 +1857,6 @@ mod tests {
         // section of their own; after an explicit `</head>` the tags that "in
         // head" takes go back into the head and keep the frameset-ok flag,
         // while `noscript` is dropped.
-        // Left out: 6 case(s) that need foster parenting (not modeled yet): 2 documents and 4 fragments.
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -1940,6 +1982,12 @@ mod tests {
         in_context!("<table><tr><td>x</thead><tr><td>y", "template", "<table><tbody><tr><td>x</td></tr><tr><td>y</td></tr></tbody></table>");
         in_context!("<table><thead><tr><td>x</tbody><tr><td>y", "div", "<table><thead><tr><td>x</td></tr><tr><td>y</td></tr></thead></table>");
         in_context!("<table><thead><tr><td>x</tbody><tr><td>y", "template", "<table><thead><tr><td>x</td></tr><tr><td>y</td></tr></thead></table>");
+        check!("<table><tbody><th>x</tbody>y", "y<table><tbody><tr><th>x</th></tr></tbody></table>");
+        check!("<table><tbody><tr><td>x</td></tr>y</tbody><tr><td>y", "y<table><tbody><tr><td>x</td></tr></tbody><tbody><tr><td>y</td></tr></tbody></table>");
+        in_context!("<table><tbody><th>x</tbody>y", "div", "y<table><tbody><tr><th>x</th></tr></tbody></table>");
+        in_context!("<table><tbody><th>x</tbody>y", "template", "y<table><tbody><tr><th>x</th></tr></tbody></table>");
+        in_context!("<table><tbody><tr><td>x</td></tr>y</tbody><tr><td>y", "div", "y<table><tbody><tr><td>x</td></tr></tbody><tbody><tr><td>y</td></tr></tbody></table>");
+        in_context!("<table><tbody><tr><td>x</td></tr>y</tbody><tr><td>y", "template", "y<table><tbody><tr><td>x</td></tr></tbody><tbody><tr><td>y</td></tr></tbody></table>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -1951,7 +1999,6 @@ mod tests {
         // start tag ignores its self-closing flag, so `script`, `style`,
         // `title`, `noframes` and `template` stay open until their end tag;
         // a template there runs the "in template" mode like any other.
-        // Left out: 4 case(s) that need foster parenting (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! document {
             ($markup:expr, $expected:expr) => {
@@ -2065,6 +2112,10 @@ mod tests {
         inner_html_of!("template", "<template><div></p>x</template>y", "<template><div><p></p>x</div></template>y");
         in_context!("<template><table><tr><td>x</template>y", "div", "<template><table><tbody><tr><td>x</td></tr></tbody></table></template>y");
         inner_html_of!("template", "<template><table><tr><td>x</template>y", "<template><table><tbody><tr><td>x</td></tr></tbody></table></template>y");
+        document!("<head></head><template><col>x</template>y", "<html><head><template><col></template></head><body>y</body></html>");
+        document!("<body><template><col>x</template>y", "<html><head></head><body><template><col></template>y</body></html>");
+        in_context!("<template><col>x</template>y", "div", "<template><col></template>y");
+        inner_html_of!("template", "<template><col>x</template>y", "<template><col></template>y");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -2073,8 +2124,6 @@ mod tests {
         // Chrome 159 (codex12_159.py): `</select>` and `</search>` look for
         // their element through other special ones; `select` itself is a
         // scope element, and its content follows the "in body" rules.
-        // Left out: 4 case(s) that need foster parenting (not modeled yet).
-        // Left out: 4 case(s) that need reconstruction of formatting elements (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -2280,6 +2329,14 @@ mod tests {
         in_context!("<select><div><option>A</select></select><p>after", "div", "<select><div><option>A</option></div></select><p>after</p>");
         inner_html_of!("template", "<select><div><option>A</select></select><p>after", "<select><div><option>A</option></div></select><p>after</p>");
         in_context!("<select><div><option>A</select></select><p>after", "select", "<div><option>A<p>after</p></option></div>");
+        check!("<select><table></select><p>after", "<select><p>after</p><table></table></select>");
+        check!("<search><div><a>x</search><p>after", "<search><div><a>x</a></div></search><p><a>after</a></p>");
+        in_context!("<select><table></select><p>after", "div", "<select><p>after</p><table></table></select>");
+        inner_html_of!("template", "<select><table></select><p>after", "<select><p>after</p><table></table></select>");
+        in_context!("<select><table></select><p>after", "select", "<p>after</p><table></table>");
+        in_context!("<search><div><a>x</search><p>after", "div", "<search><div><a>x</a></div></search><p><a>after</a></p>");
+        inner_html_of!("template", "<search><div><a>x</search><p>after", "<search><div><a>x</a></div></search><p><a>after</a></p>");
+        in_context!("<search><div><a>x</search><p>after", "select", "<search><div><a>x</a></div></search><p><a>after</a></p>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -2290,8 +2347,6 @@ mod tests {
         // start tag closes the open select, `hr`, `optgroup` and `option`
         // close the implied end tags above it, and a fragment whose context
         // is a `select` drops a `select` start tag.
-        // Left out: 5 case(s) that need foster parenting (not modeled yet).
-        // Left out: 8 case(s) that need reconstruction of formatting elements (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -3170,6 +3225,19 @@ mod tests {
         in_context!("<select><aside><option>A</aside></select>", "div", "<select><aside><option>A</option></aside></select>");
         inner_html_of!("template", "<select><aside><option>A</aside></select>", "<select><aside><option>A</option></aside></select>");
         in_context!("<select><aside><option>A</aside></select>", "select", "<aside><option>A</option></aside>");
+        check!("<select><div><font><option>A</select><p>B", "<select><div><font><option>A</option></font></div></select><p><font>B</font></p>");
+        check!("<select><div><a><option>A</select><p>B", "<select><div><a><option>A</option></a></div></select><p><a>B</a></p>");
+        in_context!("<select><div><font><option>A</select><p>B", "div", "<select><div><font><option>A</option></font></div></select><p><font>B</font></p>");
+        inner_html_of!("template", "<select><div><font><option>A</select><p>B", "<select><div><font><option>A</option></font></div></select><p><font>B</font></p>");
+        in_context!("<select><div><font><option>A</select><p>B", "select", "<div><font><option>A<p>B</p></option></font></div>");
+        in_context!("<select><div><a><option>A</select><p>B", "div", "<select><div><a><option>A</option></a></div></select><p><a>B</a></p>");
+        inner_html_of!("template", "<select><div><a><option>A</select><p>B", "<select><div><a><option>A</option></a></div></select><p><a>B</a></p>");
+        in_context!("<select><div><a><option>A</select><p>B", "select", "<div><a><option>A<p>B</p></option></a></div>");
+        in_context!("<table><option>A</table>", "select", "<option>A</option><table></table>");
+        check!("<select><option>A<table>B</select>", "<select><option>AB<table></table></option></select>");
+        in_context!("<select><option>A<table>B</select>", "div", "<select><option>AB<table></table></option></select>");
+        inner_html_of!("template", "<select><option>A<table>B</select>", "<select><option>AB<table></table></option></select>");
+        in_context!("<select><option>A<table>B</select>", "select", "<option>AB<table></table></option>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -3180,8 +3248,6 @@ mod tests {
         // character, and serializes it as it is; `noscript` is raw text while
         // scripting is on, except in a fragment whose context is a template,
         // where its markup is parsed and its text serialized escaped.
-        // Left out: 5 case(s) that need foster parenting (not modeled yet).
-        // Left out: 1 case(s) that need reconstruction of formatting elements (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -3567,6 +3633,12 @@ mod tests {
         inner_html_of!("iframe", "<p>x&amp;", "<p>x&amp;");
         inner_html_of!("iframe", "a</iframe>b", "a</iframe>b");
         inner_html_of!("iframe", "<p>x</p>", "<p>x</p>");
+        check!("<table><plaintext>a", "<plaintext>a</plaintext><table></table>");
+        document!("<table><plaintext>a", "<html><head></head><body><plaintext>a</plaintext><table></table></body></html>");
+        in_context!("<table><plaintext>a", "div", "<plaintext>a</plaintext><table></table>");
+        inner_html_of!("template", "<table><plaintext>a", "<plaintext>a</plaintext><table></table>");
+        in_context!("<table><plaintext>a", "select", "<plaintext>a</plaintext><table></table>");
+        inner_html_of!("template", "<noscript>a<b>c</noscript>d", "<noscript>a<b>c</b></noscript><b>d</b>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -3578,8 +3650,6 @@ mod tests {
         // tag cut off at EOF stays in the text; a NUL is dropped in HTML
         // text, and is the replacement character in raw text, RCDATA and
         // attribute values.
-        // Left out: 2 case(s) that need foster parenting (not modeled yet).
-        // Left out: 4 case(s) that need reconstruction of formatting elements (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -4177,6 +4247,12 @@ mod tests {
         in_context!("<textarea>\0</textarea>", "div", "<textarea>�</textarea>");
         inner_html_of!("template", "<textarea>\0</textarea>", "<textarea>�</textarea>");
         in_context!("<textarea>\0</textarea>", "select", "<textarea>�</textarea>");
+        check!("<p>a<table>b", "<p>a</p>b<table></table>");
+        check!("<p>a</p><p>b<table>c", "<p>a</p><p>b</p>c<table></table>");
+        check!("<select><b>a<select>b</select>", "<select><b>a</b></select><b>b</b>");
+        in_context!("<select><b>a<select>b</select>", "div", "<select><b>a</b></select><b>b</b>");
+        inner_html_of!("template", "<select><b>a<select>b</select>", "<select><b>a</b></select><b>b</b>");
+        in_context!("<select><b>a<select>b</select>", "select", "<b>ab</b>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -4187,9 +4263,9 @@ mod tests {
         // Chrome 159 (codex13_159.py): a template inside the contents of a
         // template runs the "in template" mode again, so it takes table parts
         // (`td`, `tr`, `col`, `caption`, `tbody`) and a `td` in it keeps the
-        // "in cell" rules above an HTML integration point.
-        // Left out: 3 case(s) that need foster parenting (not modeled yet).
-        // Left out: 3 case(s) that need the table insertion modes (not modeled yet).
+        // "in cell" rules above an HTML integration point. The template table
+        // modes close sections and cells and imply `colgroup`/`tbody`/`tr`;
+        // non-space text in a column group without a `colgroup` is dropped.
         let mut failures = Vec::new();
         macro_rules! inner_html_of {
             ($ctx:expr, $markup:expr, $expected:expr) => {
@@ -4269,6 +4345,12 @@ mod tests {
         check!("<div></div><template><td><template><td><svg></td><textarea>a<b>c</textarea>", "<div></div><template><td><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template></td></template>");
         check!("<table><tr><td><template><div></div><template><td><svg></td><textarea>a<b>c</textarea>", "<table><tbody><tr><td><template><div></div><template><td><svg></svg></td><textarea>a&lt;b&gt;c</textarea></template></template></td></tr></tbody></table>");
         check!("<div></div><template><td><svg></div><textarea>a<b>c</textarea>", "<div></div><template><td><svg><textarea>a</textarea></svg><b>c</b></td></template>");
+        check!("<div></div><template><col>x</template>y", "<div></div><template><col></template>y");
+        in_context!("<div></div><template><col>x</template>y", "div", "<div></div><template><col></template>y");
+        inner_html_of!("template", "<div></div><template><col>x</template>y", "<div></div><template><col></template>y");
+        check!("<div></div><template><td><svg><desc><td></td><textarea>a<b>c</textarea>", "<div></div><template><td><svg><desc></desc></svg></td><td></td><textarea>a&lt;b&gt;c</textarea></template>");
+        in_context!("<div></div><template><td><svg><desc><td></td><textarea>a<b>c</textarea>", "div", "<div></div><template><td><svg><desc></desc></svg></td><td></td><textarea>a&lt;b&gt;c</textarea></template>");
+        inner_html_of!("template", "<div></div><template><td><svg><desc><td></td><textarea>a<b>c</textarea>", "<div></div><template><td><svg><desc></desc></svg></td><td></td><textarea>a&lt;b&gt;c</textarea></template>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -4650,7 +4732,6 @@ mod tests {
         // HTML rules is an `img` with the same attributes, and stays an
         // `image` in SVG and MathML; `</br>` acts as a `<br>` start tag, and
         // before the body it leaves the head and creates the body first.
-        // Left out: 9 case(s) that need foster parenting (not modeled yet).
         let mut failures = Vec::new();
         macro_rules! check {
             ($markup:expr, $doc:expr) => {
@@ -4809,6 +4890,15 @@ mod tests {
         in_context!("<svg></br>x", "div", "<svg></svg><br>x");
         inner_html_of!("template", "<svg></br>x", "<svg></svg><br>x");
         in_context!("<svg></br>x", "select", "<svg></svg><br>x");
+        check!("<table><image src=a></table>", "<img src=\"a\"><table></table>");
+        check!("<table></br>", "<br><table></table>");
+        check!("<table><tr></br>", "<br><table><tbody><tr></tr></tbody></table>");
+        in_context!("<table></br>", "div", "<br><table></table>");
+        inner_html_of!("template", "<table></br>", "<br><table></table>");
+        in_context!("<table></br>", "select", "<br><table></table>");
+        in_context!("<table><tr></br>", "div", "<br><table><tbody><tr></tr></tbody></table>");
+        inner_html_of!("template", "<table><tr></br>", "<br><table><tbody><tr></tr></tbody></table>");
+        in_context!("<table><tr></br>", "select", "<br><table><tbody><tr></tr></tbody></table>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -4916,7 +5006,6 @@ mod tests {
         // and by a `template` in the body; whitespace, comments, the other
         // tags (`div`, `p`, `svg`, the head tags, `noscript`) and everything
         // inside template contents keep it.
-        // Left out: 1 case(s) that need foster parenting (not modeled yet).
         // Not included: 2 case(s) with an executing `document.write` in a script are left out:
         // the written nodes open the body.
         let mut failures = Vec::new();
@@ -5402,6 +5491,7 @@ mod tests {
         document!("<head></head><style> </style><frameset><frame src=a>", "<html><head><style> </style></head><frameset><frame src=\"a\"></frameset></html>");
         document!("<head></head><title> </title><frameset><frame src=a>", "<html><head><title> </title></head><frameset><frame src=\"a\"></frameset></html>");
         document!("<head></head><textarea></textarea>x<frameset><frame src=a>", "<html><head></head><body><textarea></textarea>x</body></html>");
+        document!("<head></head><table><div></div></table><frameset><frame src=a>", "<html><head></head><body><div></div><table></table></body></html>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -8260,8 +8350,8 @@ mod tests {
         // template mode, while in body it inserts `<p></p>` in the current
         // element; HTML-parsed `<foreignObject>`, `<desc>`, `<title>` and
         // MathML `<mi>`, `<mtext>`, `<annotation-xml encoding>` stay HTML
-        // integration points. Not included: 3 unmatched `</p>` cases under
-        // an open table/tbody/tr need foster parenting (not modeled yet).
+        // integration points. An unmatched `</p>` under an open table,
+        // tbody or tr inserts a fostered `<p></p>` before the table.
         let mut failures = Vec::new();
         macro_rules! document {
             ($markup:expr, $expected:expr) => {
@@ -8299,6 +8389,9 @@ mod tests {
         document!("<frameset></frameset></p><noframes>a<b>c</noframes>", "<html><head></head><frameset></frameset><noframes>a<b>c</noframes></html>");
         document!("<svg><foreignObject><a>x</a></foreignObject><desc><b>y</b></desc><title><i>z</i></title></svg>", "<html><head></head><body><svg><foreignObject><a>x</a></foreignObject><desc><b>y</b></desc><title><i>z</i></title></svg></body></html>");
         document!("<math><mi><a>x</a></mi><mtext><b>y</b></mtext><annotation-xml encoding=\"TEXT/HTML\"><i>z</i></annotation-xml></math>", "<html><head></head><body><math><mi><a>x</a></mi><mtext><b>y</b></mtext><annotation-xml encoding=\"TEXT/HTML\"><i>z</i></annotation-xml></math></body></html>");
+        document!("<table></p><tr><td>c", "<html><head></head><body><p></p><table><tbody><tr><td>c</td></tr></tbody></table></body></html>");
+        document!("<table><tbody></tbody></p>", "<html><head></head><body><p></p><table><tbody></tbody></table></body></html>");
+        document!("<table><tr></p></tr>", "<html><head></head><body><p></p><table><tbody><tr></tr></tbody></table></body></html>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -8312,8 +8405,9 @@ mod tests {
         // `frameset` is rejected), and inside template contents it adds only
         // `br`. A template stays a boundary while `auto_close_html` closes
         // implied elements, even after its table-context name changed, so a
-        // following `textarea` remains HTML raw text. Not included: 1 case
-        // under an open `table` needs foster parenting (not modeled yet).
+        // following `textarea` remains HTML raw text. A `</br>` and a
+        // following `textarea` under an open `table` are foster parented
+        // before it.
         let mut failures = Vec::new();
         macro_rules! document {
             ($markup:expr, $expected:expr) => {
@@ -8403,6 +8497,7 @@ mod tests {
         inner_html_of!("<p><template><div></div></p><textarea>a<b>c</textarea>", "<p><template><div></div><p></p><textarea>a&lt;b&gt;c</textarea></template></p>");
         in_context!("<template><div></div><svg></template><textarea>a<b>c</textarea>", "div", "<template><div></div><svg></svg></template><textarea>a&lt;b&gt;c</textarea>");
         inner_html_of!("<template><div></div><svg></template><textarea>a<b>c</textarea>", "<template><div></div><svg></svg></template><textarea>a&lt;b&gt;c</textarea>");
+        document!("<table></br><textarea>a<b>c</textarea>", "<html><head></head><body><br><textarea>a&lt;b&gt;c</textarea><table></table></body></html>");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -8418,8 +8513,8 @@ mod tests {
         // scope (object, table, cells, select, applet, marquee, template and
         // MathML/SVG integration points); a comment or PI inside foreign
         // content still goes to the current node after an accepted `</html>`.
-        // Not included: 3 foster-parenting cases (foreign `table` and text
-        // after a table with `</html>`).
+        // A foreign `table` breaks out of its foreign parent, a `noframes`
+        // and text after an open table are foster parented before it.
         let mut failures = Vec::new();
         macro_rules! document_nodes {
             ($markup:expr, $expected:expr) => {{
@@ -8533,6 +8628,9 @@ mod tests {
         document_nodes!("<frameset></frameset></html><!--marker-->", "<html><head></head><frameset></frameset></html> || html HTML <!--marker-->");
         document_nodes!("<frameset></frameset></html><?pi x>", "<html><head></head><frameset></frameset></html> || html HTML <?pi|x>");
         document_nodes!("<body><object></html><!--marker--></object></html><!--second-->", "<html><head></head><body><object><!--marker--></object></body></html> || html HTML <!--second-->");
+        document_nodes!("<svg><table/></svg><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><svg></svg><noframes>fallback</noframes><table><style>x</style></table></body></html> || html HTML");
+        document_nodes!("<math><table/></math><frameset><style>x</style></frameset><noframes>fallback</noframes>", "<html><head></head><body><math></math><noframes>fallback</noframes><table><style>x</style></table></body></html> || html HTML");
+        document_nodes!("<table></html><?pi x>z", "<html><head></head><body>z<table><?pi x?></table></body></html> || html HTML");
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
@@ -9304,5 +9402,67 @@ mod tests {
         let doc = parse_html("<svg>\r<script>1</script>");
         let script = doc.get_elements_by_tag_name(doc.root(), "script")[0];
         assert_eq!(doc.script_positions.get(&script), Some(&(2, 9)));
+    }
+
+    #[test]
+    fn codex195_foreign_formatting_and_table_end_tags_follow_chrome_159() {
+        // Chrome 159 (ins195_findings_159.py): foreign end tags close foreign
+        // elements before the adoption agency; the tokenizer stack follows the
+        // adoption-agency stack after `</b>`; an unmatched template section end
+        // tag leaves the cell open; a hidden input in a table skips formatting
+        // reconstruction.
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($markup:expr, $expected:expr) => {
+                let doc = parse_html(&format!("<!doctype html><body>{}", $markup));
+                let fragment = parse_fragment($markup, Namespace::Html);
+                let actual = [
+                    doc.inner_html(doc.body().unwrap()),
+                    fragment.inner_html(fragment.root()),
+                ];
+                if actual[0] != $expected || actual[1] != $expected {
+                    failures.push(format!(
+                        "{}\n  doc: {}\n frag: {}\n   vs: {}",
+                        $markup, actual[0], actual[1], $expected
+                    ));
+                }
+            };
+        }
+        check!(
+            "<a href=x><svg><a></a><circle/></svg>tail</a>",
+            "<a href=\"x\"><svg><a></a><circle></circle></svg>tail</a>"
+        );
+        check!(
+            "<b><div></b><svg></div><script>a<b; c</script>",
+            "<b></b><div><b></b><svg></svg></div><script>a<b; c</script>"
+        );
+        check!(
+            "<textarea>a<b>c</textarea>",
+            "<textarea>a&lt;b&gt;c</textarea>"
+        );
+        check!(
+            "<template><tbody><tr><td>one</thead>two</template>",
+            "<template><tbody><tr><td>onetwo</td></tr></tbody></template>"
+        );
+        check!(
+            "<p><b>x</p><table><input type=hidden name=n><tr><td>cell</table>",
+            "<p><b>x</b></p><table><input type=\"hidden\" name=\"n\"><tbody><tr><td>cell</td></tr></tbody></table>"
+        );
+        let doc = parse_html(
+            "<!doctype html><body><b><div></b><svg></div><script>a<b; c</script>",
+        );
+        let scripts = doc.get_elements_by_tag_name(doc.root(), "script");
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(doc.text_content(scripts[0]), "a<b; c");
+        let doc = parse_html(
+            "<!doctype html><body><p><b>x</p><table><input type=hidden name=n><tr><td>cell</table>",
+        );
+        let input = doc.get_elements_by_tag_name(doc.root(), "input")[0];
+        let parent = doc.get(input).and_then(|node| node.parent).unwrap();
+        assert_eq!(
+            doc.as_element(parent).map(|el| el.tag_name.as_str()),
+            Some("table")
+        );
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

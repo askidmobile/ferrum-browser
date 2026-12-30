@@ -199,6 +199,20 @@ fn is_foreign_scope(namespace: Namespace, name: &str) -> bool {
     }
 }
 
+/// "Special category" of WHATWG §13.2.6.2: HTML special elements and the
+/// scope elements of MathML and SVG (the adoption agency stops at them).
+pub(crate) fn is_special_name(namespace: Namespace, name: &str) -> bool {
+    match namespace {
+        Namespace::Html => SPECIAL_HTML.contains(&name),
+        Namespace::MathMl => SCOPE_MATHML.contains(&name),
+        Namespace::Svg => SCOPE_SVG.contains(&name),
+    }
+}
+
+pub(crate) fn is_special_element(el: &ElementData) -> bool {
+    is_special_name(el.namespace, &el.tag_name)
+}
+
 /// End tags that look for their target through other special elements ("has
 /// an element in scope"); every other end tag stops at a special element.
 /// `search` and `select` are in the same "in body" list as the blocks
@@ -272,22 +286,37 @@ pub(crate) fn auto_close_html<'a>(
     {
         len -= 1;
     }
+    // Nearest HTML `table` above the current table context. Foreign elements
+    // are transparent for the table scope; a `template` is a boundary.
+    let nearest_table = |len: usize| -> Option<usize> {
+        for index in (min_depth..len).rev() {
+            match entry(index) {
+                Some((Namespace::Html, "table")) => return Some(index),
+                Some((Namespace::Html, "template")) => return None,
+                Some(_) => {}
+                None => return None,
+            }
+        }
+        None
+    };
     if new_tag == "col" {
         // "in table": a `col` clears the stack back to the table and implies
         // its `colgroup`; inside a column group it is inserted as it is.
         let in_colgroup = len > min_depth && html(len - 1) == Some("colgroup");
-        if matches!(context, TableContext::Table | TableContext::ContextTable) && !in_colgroup {
-            match innermost(min_depth, len, &html, "table") {
-                Some(index) => {
-                    len = index + 1;
-                    implied.columns = Some(index);
-                }
-                None => {
-                    // The context table of a fragment sits below min_depth.
-                    len = min_depth;
-                    implied.columns = min_depth.checked_sub(1);
-                }
-            }
+        if in_colgroup {
+            return (len, implied);
+        }
+        if matches!(context, TableContext::ContextTable) {
+            // The context table of a fragment sits below min_depth.
+            len = min_depth;
+            implied.columns = min_depth.checked_sub(1);
+            return (len, implied);
+        }
+        if matches!(context, TableContext::Table | TableContext::Inside)
+            && let Some(index) = nearest_table(len)
+        {
+            len = index + 1;
+            implied.columns = Some(index);
         }
         return (len, implied);
     }
@@ -300,7 +329,7 @@ pub(crate) fn auto_close_html<'a>(
         // and a table section clear the stack back to the table and go under
         // it (Chrome 159: `<table><tr><td>a<caption>c` closes the whole row).
         if matches!(new_tag, "caption" | "colgroup" | "tbody" | "thead" | "tfoot")
-            && let Some(index) = innermost(min_depth, len, &html, "table")
+            && let Some(index) = nearest_table(len)
         {
             return (index + 1, implied);
         }
@@ -359,44 +388,47 @@ pub(crate) fn auto_close_html<'a>(
         }
         "tr" => {
             for index in (min_depth..len).rev() {
-                match html(index) {
-                    None => break,
-                    Some("tr" | "td" | "th") => len = index,
-                    Some("tbody" | "thead" | "tfoot") => break,
-                    Some("table") => {
+                match entry(index) {
+                    Some((Namespace::Html, "tr" | "td" | "th")) => len = index,
+                    Some((Namespace::Html, "tbody" | "thead" | "tfoot")) => break,
+                    Some((Namespace::Html, "table")) => {
                         implied.section = Some(index);
                         break;
                     }
+                    Some((Namespace::Html, "template")) => break,
                     Some(_) => {}
+                    None => break,
                 }
             }
         }
         "td" | "th" => {
             for index in (min_depth..len).rev() {
-                match html(index) {
-                    None => break,
-                    Some("td" | "th") => len = index,
-                    Some("tr") => break,
-                    Some("table") => {
+                match entry(index) {
+                    Some((Namespace::Html, "td" | "th")) => len = index,
+                    Some((Namespace::Html, "tr")) => break,
+                    Some((Namespace::Html, "table")) => {
                         implied.section = Some(index);
                         implied.row = true;
                         break;
                     }
-                    Some("tbody" | "thead" | "tfoot") => {
+                    Some((Namespace::Html, "tbody" | "thead" | "tfoot")) => {
                         implied.row = true;
                         break;
                     }
+                    Some((Namespace::Html, "template")) => break,
                     Some(_) => {}
+                    None => break,
                 }
             }
         }
         "thead" | "tbody" | "tfoot" => {
             for index in (min_depth..len).rev() {
-                match html(index) {
-                    None => break,
-                    Some("tr" | "td" | "th" | "thead" | "tbody" | "tfoot") => len = index,
-                    Some("table") => break,
+                match entry(index) {
+                    Some((Namespace::Html, "tr" | "td" | "th" | "thead" | "tbody" | "tfoot")) => len = index,
+                    Some((Namespace::Html, "table")) => break,
+                    Some((Namespace::Html, "template")) => break,
                     Some(_) => {}
+                    None => break,
                 }
             }
         }
@@ -462,7 +494,8 @@ impl TableContext {
 /// Resolve the table context for a table part. `context` is the tag name of
 /// an HTML fragment context, consulted when the stack holds nothing that
 /// decides. `caption`, `colgroup` and other HTML elements are transparent;
-/// a foreign element or an open `select` refuses every part.
+/// foreign elements are transparent for table scope, and an open `select`
+/// refuses every part.
 pub(crate) fn table_context<'a>(
     min_depth: usize,
     len: usize,
@@ -472,7 +505,10 @@ pub(crate) fn table_context<'a>(
     for index in (min_depth..len).rev() {
         match entry(index) {
             None => break,
-            Some((ns, _)) if ns != Namespace::Html => return TableContext::None,
+            // Foreign elements are transparent for the table context: a table
+            // part parsed at an HTML integration point still closes the cell
+            // around the foreign subtree (Chrome 159).
+            Some((ns, _)) if ns != Namespace::Html => {}
             Some((_, "select")) => return TableContext::None,
             Some((_, "template")) => return TableContext::Template,
             Some((_, TEMPLATE_IN_BODY)) => return TableContext::None,
@@ -490,6 +526,547 @@ pub(crate) fn table_context<'a>(
         Some("template") => TableContext::Template,
         Some("colgroup") => TableContext::ContextColgroup,
         _ => TableContext::None,
+    }
+}
+
+/// Insertion mode of the contents of a `template` (and of a fragment whose
+/// context element is a template). The tree builders keep one slot per open
+/// template, like the stack of template insertion modes of HTML.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TemplateMode {
+    InTemplate,
+    InBody,
+    InTable,
+    InTableBody,
+    InRow,
+    InCell,
+    InCaption,
+    InColumnGroup,
+}
+
+impl TemplateMode {
+    /// Whether a table part is still accepted below this template. Only
+    /// "in body" ignores them (Chrome 159, `template_context_inbody_table_parts`).
+    pub(crate) fn takes_table_parts(self) -> bool {
+        self != Self::InBody
+    }
+
+    pub(crate) fn is_table_mode(self) -> bool {
+        !matches!(self, Self::InTemplate | Self::InBody)
+    }
+
+    /// The state of the first start tag that "in head" does not handle: the
+    /// spec switches "in template" to the mode its table part needs, and to
+    /// "in body" for every other tag (Chrome 159). `in_head` is true for the
+    /// tags that "in head" handles and that keep the initial mode.
+    pub(crate) fn after_in_template_start(self, name: &str, in_head: bool) -> Self {
+        if self != Self::InTemplate || in_head {
+            return self;
+        }
+        match name {
+            "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => Self::InTable,
+            "col" => Self::InColumnGroup,
+            "tr" => Self::InTableBody,
+            "td" | "th" => Self::InRow,
+            _ => Self::InBody,
+        }
+    }
+}
+
+/// What a table part start tag does inside the contents of a template.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TemplateStartPlan {
+    pub(crate) handled: bool,
+    pub(crate) ignore: bool,
+    pub(crate) len: usize,
+    pub(crate) implied: ImpliedTable,
+    pub(crate) mode: TemplateMode,
+}
+
+/// What a table end tag does inside the contents of a template.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TemplateEndPlan {
+    pub(crate) handled: bool,
+    pub(crate) len: usize,
+    pub(crate) mode: TemplateMode,
+}
+
+fn nearest_html_tag_above<'a>(
+    entry: &dyn Fn(usize) -> Option<(Namespace, &'a str)>,
+    boundary: usize,
+    len: usize,
+    tags: &[&str],
+) -> Option<usize> {
+    if len <= boundary + 1 {
+        return None;
+    }
+    for index in (boundary + 1..len).rev() {
+        match entry(index) {
+            Some((Namespace::Html, tag)) => {
+                if tags.contains(&tag) {
+                    return Some(index);
+                }
+                if tag == "template" {
+                    return None;
+                }
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    None
+}
+
+/// The innermost template mode that applies to the next token, together with
+/// the stack index of its template (0 for the sentinel of a template
+/// fragment). None outside a template, in "in body", or while an HTML table
+/// inside the template handles its own table modes.
+pub(crate) fn active_template_table_scope<'a>(
+    len: usize,
+    entry: &dyn Fn(usize) -> Option<(Namespace, &'a str)>,
+    modes: &[TemplateMode],
+    context_template: bool,
+) -> Option<(usize, TemplateMode)> {
+    let mode = *modes.last()?;
+    if !mode.is_table_mode() {
+        return None;
+    }
+    let mut boundary = None;
+    for index in (0..len).rev() {
+        if matches!(entry(index), Some((Namespace::Html, "template"))) {
+            boundary = Some(index);
+            break;
+        }
+    }
+    let boundary = boundary.or_else(|| context_template.then_some(0))?;
+    if nearest_html_tag_above(entry, boundary, len, &["table"]).is_some() {
+        return None;
+    }
+    Some((boundary, mode))
+}
+
+/// The stack changes of a start tag in a table mode inside a template.
+/// Handles the closures and implied parts of the "in table", "in table body",
+/// "in row", "in cell", "in caption" and "in column group" modes (WHATWG
+/// §13.2.6.4.9–.18). `handled` means the caller inserts the token element
+/// itself at the resulting top of the stack without the generic auto-close;
+/// `ignore` means the token is dropped after applying the returned stack
+/// length and mode (Chrome 159, `codex8`, `codex13`).
+pub(crate) fn template_table_start<'a>(
+    new_tag: &str,
+    boundary: usize,
+    len: usize,
+    mode: TemplateMode,
+    entry: &dyn Fn(usize) -> Option<(Namespace, &'a str)>,
+) -> TemplateStartPlan {
+    let plain = |len: usize, mode: TemplateMode, handled: bool| TemplateStartPlan {
+        handled,
+        ignore: false,
+        len,
+        implied: ImpliedTable::default(),
+        mode,
+    };
+    if !mode.is_table_mode()
+        || nearest_html_tag_above(entry, boundary, len, &["table"]).is_some()
+    {
+        return plain(len, mode, false);
+    }
+    match mode {
+        TemplateMode::InColumnGroup => {
+            if new_tag == "col" {
+                return plain(len, mode, true);
+            }
+            if new_tag == "template" {
+                return plain(len, mode, false);
+            }
+            let top_colgroup =
+                len > 0 && matches!(entry(len - 1), Some((Namespace::Html, "colgroup")));
+            if !top_colgroup {
+                let mut plan = plain(len, mode, true);
+                plan.ignore = true;
+                return plan;
+            }
+            let new_len = len - 1;
+            // Close the column group, switch to "in table" and reprocess the
+            // tag; the caller's normal insertion handles the tags that
+            // remain unhandled there.
+            template_table_start(new_tag, boundary, new_len, TemplateMode::InTable, entry)
+        }
+        TemplateMode::InTable => {
+            if new_tag == "table" {
+                let mut plan = plain(len, mode, true);
+                plan.ignore = true;
+                return plan;
+            }
+            if matches!(new_tag, "caption" | "colgroup" | "tbody" | "tfoot" | "thead") {
+                let mode = match new_tag {
+                    "caption" => TemplateMode::InCaption,
+                    "colgroup" => TemplateMode::InColumnGroup,
+                    _ => TemplateMode::InTableBody,
+                };
+                return plain(boundary + 1, mode, true);
+            }
+            if new_tag == "col" {
+                let mut plan = plain(boundary + 1, TemplateMode::InColumnGroup, true);
+                plan.implied.columns = Some(boundary);
+                return plan;
+            }
+            if new_tag == "tr" {
+                let mut plan = plain(boundary + 1, TemplateMode::InRow, true);
+                plan.implied.section = Some(boundary);
+                return plan;
+            }
+            if matches!(new_tag, "td" | "th") {
+                let mut plan = plain(boundary + 1, TemplateMode::InCell, true);
+                plan.implied.section = Some(boundary);
+                plan.implied.row = true;
+                return plan;
+            }
+            plain(len, mode, false)
+        }
+        TemplateMode::InTableBody => {
+            if new_tag == "table" {
+                let mut plan = plain(len, mode, true);
+                plan.ignore = true;
+                return plan;
+            }
+            if matches!(
+                new_tag,
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead"
+            ) {
+                if let Some(index) =
+                    nearest_html_tag_above(entry, boundary, len, &["tbody", "thead", "tfoot"])
+                {
+                    return template_table_start(
+                        new_tag,
+                        boundary,
+                        index,
+                        TemplateMode::InTable,
+                        entry,
+                    );
+                }
+                let mut plan = plain(len, mode, true);
+                plan.ignore = true;
+                return plan;
+            }
+            if new_tag == "tr" {
+                let new_len =
+                    nearest_html_tag_above(entry, boundary, len, &["tbody", "thead", "tfoot"])
+                        .map_or(boundary + 1, |index| index + 1);
+                return plain(new_len, TemplateMode::InRow, true);
+            }
+            if matches!(new_tag, "td" | "th") {
+                let new_len =
+                    nearest_html_tag_above(entry, boundary, len, &["tbody", "thead", "tfoot"])
+                        .map_or(boundary + 1, |index| index + 1);
+                let mut plan = plain(new_len, TemplateMode::InCell, true);
+                plan.implied.row = true;
+                return plan;
+            }
+            plain(len, mode, false)
+        }
+        TemplateMode::InRow => {
+            if new_tag == "table" {
+                let mut plan = plain(len, mode, true);
+                plan.ignore = true;
+                return plan;
+            }
+            if matches!(
+                new_tag,
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr"
+            ) {
+                if let Some(index) = nearest_html_tag_above(entry, boundary, len, &["tr"]) {
+                    return template_table_start(
+                        new_tag,
+                        boundary,
+                        index,
+                        TemplateMode::InTableBody,
+                        entry,
+                    );
+                }
+                let mut plan = plain(len, mode, true);
+                plan.ignore = true;
+                return plan;
+            }
+            if matches!(new_tag, "td" | "th") {
+                let new_len = nearest_html_tag_above(entry, boundary, len, &["tr"])
+                    .map_or(boundary + 1, |index| index + 1);
+                return plain(new_len, TemplateMode::InCell, true);
+            }
+            plain(len, mode, false)
+        }
+        TemplateMode::InCell => {
+            if TABLE_PARTS.contains(&new_tag) {
+                if let Some(index) = nearest_html_tag_above(entry, boundary, len, &["td", "th"]) {
+                    return template_table_start(
+                        new_tag,
+                        boundary,
+                        index,
+                        TemplateMode::InRow,
+                        entry,
+                    );
+                }
+                let mut plan = plain(len, mode, true);
+                plan.ignore = true;
+                return plan;
+            }
+            plain(len, mode, false)
+        }
+        TemplateMode::InCaption => {
+            if matches!(
+                new_tag,
+                "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr"
+            ) {
+                if let Some(index) = nearest_html_tag_above(entry, boundary, len, &["caption"]) {
+                    return template_table_start(
+                        new_tag,
+                        boundary,
+                        index,
+                        TemplateMode::InTable,
+                        entry,
+                    );
+                }
+                let mut plan = plain(len, mode, true);
+                plan.ignore = true;
+                return plan;
+            }
+            plain(len, mode, false)
+        }
+        _ => plain(len, mode, false),
+    }
+}
+
+/// The stack changes and mode of an end tag in a table mode inside a
+/// template. `handled` means the token is consumed; `len` is the new stack
+/// length to truncate to. Table end tags close open cells, rows, sections
+/// and captions even when no `table` element is open inside the template
+/// (Chrome 159, `<template><tr></table>x`).
+pub(crate) fn template_table_end<'a>(
+    name: &str,
+    boundary: usize,
+    len: usize,
+    mode: TemplateMode,
+    entry: &dyn Fn(usize) -> Option<(Namespace, &'a str)>,
+) -> TemplateEndPlan {
+    let plan = |len: usize, mode: TemplateMode| TemplateEndPlan {
+        handled: true,
+        len,
+        mode,
+    };
+    if !mode.is_table_mode()
+        || nearest_html_tag_above(entry, boundary, len, &["table"]).is_some()
+    {
+        return TemplateEndPlan {
+            handled: false,
+            len,
+            mode,
+        };
+    }
+    match mode {
+        TemplateMode::InColumnGroup => {
+            if name == "template" {
+                return TemplateEndPlan {
+                    handled: false,
+                    len,
+                    mode,
+                };
+            }
+            let top_colgroup =
+                len > 0 && matches!(entry(len - 1), Some((Namespace::Html, "colgroup")));
+            if name == "colgroup" {
+                return if top_colgroup {
+                    plan(len - 1, TemplateMode::InTable)
+                } else {
+                    plan(len, mode)
+                };
+            }
+            // An unrelated end tag leaves an open column group (Chrome 159).
+            if top_colgroup {
+                plan(len - 1, TemplateMode::InTable)
+            } else {
+                plan(len, mode)
+            }
+        }
+        TemplateMode::InCaption => {
+            if name == "caption" || name == "table" {
+                return if let Some(index) =
+                    nearest_html_tag_above(entry, boundary, len, &["caption"])
+                {
+                    plan(index, TemplateMode::InTable)
+                } else {
+                    plan(len, mode)
+                };
+            }
+            if matches!(
+                name,
+                "body"
+                    | "col"
+                    | "colgroup"
+                    | "html"
+                    | "tbody"
+                    | "td"
+                    | "tfoot"
+                    | "th"
+                    | "thead"
+                    | "tr"
+            ) {
+                return plan(len, mode);
+            }
+            TemplateEndPlan {
+                handled: false,
+                len,
+                mode,
+            }
+        }
+        TemplateMode::InCell => {
+            match name {
+                "td" | "th" => {
+                    return if let Some(index) =
+                        nearest_html_tag_above(entry, boundary, len, &[name])
+                    {
+                        plan(index, TemplateMode::InRow)
+                    } else {
+                        plan(len, mode)
+                    };
+                }
+                "tbody" | "tfoot" | "thead" => {
+                    // An unmatched section end tag leaves the cell open.
+                    if nearest_html_tag_above(entry, boundary, len, &[name]).is_none() {
+                        return plan(len, mode);
+                    }
+                    let Some(index) = nearest_html_tag_above(entry, boundary, len, &["td", "th"])
+                    else {
+                        return plan(len, mode);
+                    };
+                    return template_table_end(name, boundary, index, TemplateMode::InRow, entry);
+                }
+                "table" | "tr" => {
+                    let Some(index) = nearest_html_tag_above(entry, boundary, len, &["td", "th"])
+                    else {
+                        return plan(len, mode);
+                    };
+                    return template_table_end(name, boundary, index, TemplateMode::InRow, entry);
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" => return plan(len, mode),
+                _ => {}
+            }
+            TemplateEndPlan {
+                handled: false,
+                len,
+                mode,
+            }
+        }
+        TemplateMode::InRow => {
+            match name {
+                "tr" => {
+                    return if let Some(index) =
+                        nearest_html_tag_above(entry, boundary, len, &["tr"])
+                    {
+                        plan(index, TemplateMode::InTableBody)
+                    } else {
+                        plan(len, mode)
+                    };
+                }
+                "table" => {
+                    let Some(index) = nearest_html_tag_above(entry, boundary, len, &["tr"])
+                    else {
+                        return plan(len, mode);
+                    };
+                    return template_table_end(
+                        name,
+                        boundary,
+                        index,
+                        TemplateMode::InTableBody,
+                        entry,
+                    );
+                }
+                "tbody" | "tfoot" | "thead" => {
+                    if nearest_html_tag_above(entry, boundary, len, &[name]).is_none() {
+                        return plan(len, mode);
+                    }
+                    let Some(index) = nearest_html_tag_above(entry, boundary, len, &["tr"])
+                    else {
+                        return plan(len, mode);
+                    };
+                    return template_table_end(
+                        name,
+                        boundary,
+                        index,
+                        TemplateMode::InTableBody,
+                        entry,
+                    );
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" => {
+                    return plan(len, mode);
+                }
+                "template" => {}
+                _ => {}
+            }
+            TemplateEndPlan {
+                handled: false,
+                len,
+                mode,
+            }
+        }
+        TemplateMode::InTableBody => {
+            match name {
+                "tbody" | "tfoot" | "thead" => {
+                    return if let Some(index) =
+                        nearest_html_tag_above(entry, boundary, len, &[name])
+                    {
+                        plan(index, TemplateMode::InTable)
+                    } else {
+                        plan(len, mode)
+                    };
+                }
+                "table" => {
+                    return if let Some(index) =
+                        nearest_html_tag_above(entry, boundary, len, &["tbody", "tfoot", "thead"])
+                    {
+                        plan(index, TemplateMode::InTable)
+                    } else {
+                        plan(len, mode)
+                    };
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr" => {
+                    return plan(len, mode);
+                }
+                "template" => {}
+                _ => {}
+            }
+            TemplateEndPlan {
+                handled: false,
+                len,
+                mode,
+            }
+        }
+        TemplateMode::InTable => {
+            match name {
+                "table"
+                | "body"
+                | "caption"
+                | "col"
+                | "colgroup"
+                | "html"
+                | "tbody"
+                | "td"
+                | "tfoot"
+                | "th"
+                | "thead"
+                | "tr" => return plan(len, mode),
+                _ => {}
+            }
+            TemplateEndPlan {
+                handled: false,
+                len,
+                mode,
+            }
+        }
+        _ => TemplateEndPlan {
+            handled: false,
+            len,
+            mode,
+        },
     }
 }
 
@@ -517,7 +1094,7 @@ pub(crate) fn table_context<'a>(
 /// Formatting elements. Chrome 159 runs the adoption agency for their end
 /// tags, which closes the element through open blocks but is stopped by a
 /// table; an ordinary tag is ignored at a special element instead.
-const FORMATTING_TAGS: &[&str] = &[
+pub(crate) const FORMATTING_TAGS: &[&str] = &[
     "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
 ];
 
