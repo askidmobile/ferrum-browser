@@ -7993,7 +7993,7 @@ mod tests {
 
     #[test]
     fn form_state_is_gated_and_reindexed_with_validation_selectors() {
-        let doc = parse_html(
+        let mut doc = parse_html(
             r#"<!doctype html><html><body>
             <form id='f1'><input id='req' required><input type='radio' name='g' id='r1'><input type='radio' name='g' id='r2'></form>
             <form id='f2'><input id='f2i' required></form>
