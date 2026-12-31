@@ -3433,15 +3433,26 @@ fn compute_node<'a, 'b>(
     }
 
     // WebKit form-control pseudo-elements (`::-webkit-progress-*`, `::-webkit-meter-*`)
-    // have their own cascade inherited from the host control. They affect only
-    // the native/pseudo painter, not the host box geometry.
+    // have their own cascade; value pseudo-elements inherit from the computed
+    // bar pseudo-element (falling back to the host when the bar has no authored rules).
+    // They affect only the native/pseudo painter, not the host box geometry.
     let progress_bar = if el.tag_name == "progress" {
         build_webkit_pseudo_style(&style, &progress_bar_decls, unit_ctx, viewport.dark_mode)
     } else {
         None
     };
+    let progress_value_base = progress_bar.as_ref().unwrap_or(&style);
+    let progress_value_ctx = UnitContext {
+        font_size: progress_value_base.font_size,
+        ..unit_ctx
+    };
     let progress_value = if el.tag_name == "progress" {
-        build_webkit_pseudo_style(&style, &progress_value_decls, unit_ctx, viewport.dark_mode)
+        build_webkit_pseudo_style(
+            progress_value_base,
+            &progress_value_decls,
+            progress_value_ctx,
+            viewport.dark_mode,
+        )
     } else {
         None
     };
@@ -3450,21 +3461,36 @@ fn compute_node<'a, 'b>(
     } else {
         None
     };
+    let meter_value_base = meter_bar.as_ref().unwrap_or(&style);
+    let meter_value_ctx = UnitContext {
+        font_size: meter_value_base.font_size,
+        ..unit_ctx
+    };
     let meter_optimum = if el.tag_name == "meter" {
-        build_webkit_pseudo_style(&style, &meter_optimum_decls, unit_ctx, viewport.dark_mode)
+        build_webkit_pseudo_style(
+            meter_value_base,
+            &meter_optimum_decls,
+            meter_value_ctx,
+            viewport.dark_mode,
+        )
     } else {
         None
     };
     let meter_suboptimum = if el.tag_name == "meter" {
-        build_webkit_pseudo_style(&style, &meter_suboptimum_decls, unit_ctx, viewport.dark_mode)
+        build_webkit_pseudo_style(
+            meter_value_base,
+            &meter_suboptimum_decls,
+            meter_value_ctx,
+            viewport.dark_mode,
+        )
     } else {
         None
     };
     let meter_even_less_good = if el.tag_name == "meter" {
         build_webkit_pseudo_style(
-            &style,
+            meter_value_base,
             &meter_even_less_good_decls,
-            unit_ctx,
+            meter_value_ctx,
             viewport.dark_mode,
         )
     } else {

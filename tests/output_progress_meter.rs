@@ -740,3 +740,85 @@ fn codex_r5_pseudo_background_clip_and_origin_preserve_box_edges_match_chrome_15
     assert_eq!(at("pc", 20.0, 7.0), (255, 255, 255));
     assert_eq!(at("pc", 20.0, 15.0), (0, 180, 0));
 }
+
+#[test]
+fn codex_r6_pseudo_bar_inheritance_and_output_live_ranges_match_chrome_159() {
+    let paint_html = r#"<!doctype html><html><head><style>
+      progress, meter { position:absolute; left:10px; width:100px; height:20px; }
+      #p1 { top:10px; appearance:none; }
+      #p1::-webkit-progress-bar { --fill: rgb(255, 0, 0); }
+      #p1::-webkit-progress-value { background: var(--fill, blue); }
+      #p2 { top:40px; appearance:none; }
+      #p2::-webkit-progress-bar { color: rgb(0, 200, 0); }
+      #p2::-webkit-progress-value { background: currentColor; }
+      #m1 { top:70px; appearance:none; }
+      #m1::-webkit-meter-bar { --fill: rgb(200, 100, 0); }
+      #m1::-webkit-meter-optimum-value { background: var(--fill, blue); }
+      #m2 { top:100px; appearance:auto; }
+      #m2::-webkit-meter-bar { --fill: rgb(200, 100, 0); }
+      #m2::-webkit-meter-optimum-value { background: var(--fill, blue); }
+    </style></head><body style="margin:0;background:#ffffff">
+    <progress id="p1" value="0.5"></progress>
+    <progress id="p2" value="0.5"></progress>
+    <meter id="m1" value="0.5"></meter>
+    <meter id="m2" value="0.5"></meter>
+    </body></html>"#;
+    let p = Page::new(paint_html);
+    let at = |id: &str, dx: f32, dy: f32| -> (u8, u8, u8) {
+        let vp = p.vp();
+        let r = p.elem_rect(id);
+        p.pixel_rgb(vp.x + r.x + dx, vp.y + r.y + dy)
+    };
+    assert_eq!(at("p1", 25.0, 10.0), (255, 0, 0));
+    assert_eq!(at("p2", 25.0, 10.0), (0, 200, 0));
+    assert_eq!(at("m1", 25.0, 10.0), (200, 100, 0));
+    assert_eq!(at("m2", 25.0, 10.0), (200, 100, 0));
+
+    let dom_html = r#"<!doctype html><html><body>
+    <form id="f"><output id="o">hello</output></form>
+    <output id="o2"><span>ab</span><span>cd</span></output>
+    </body></html>"#;
+    let mut dp = Page::new(dom_html);
+    assert_eq!(
+        dp.eval(
+            r#"(function(){
+              var f=document.getElementById('f');
+              var o=document.getElementById('o');
+              var o2=document.getElementById('o2');
+              var mo=new MutationObserver(function(){});
+              mo.observe(o,{childList:true});
+              var mo2=new MutationObserver(function(){});
+              mo2.observe(o2,{childList:true});
+              function rec(m){
+                return m.takeRecords().map(function(x){
+                  return x.type+':'+x.removedNodes.length+':'+x.addedNodes.length;
+                }).join(',');
+              }
+              var r1=document.createRange();
+              r1.setStart(o.firstChild,1);
+              r1.setEnd(o.firstChild,4);
+              var before1=r1.toString();
+              o.value='world';
+              var s1=[before1,r1.startContainer===o,r1.startOffset,r1.endContainer===o,r1.endOffset,r1.collapsed,r1.toString(),o.childNodes.length,rec(mo)].join(',');
+              var r2=document.createRange();
+              r2.setStart(o.firstChild,0);
+              r2.setEnd(o.firstChild,3);
+              var before2=r2.toString();
+              f.reset();
+              var s2=[before2,r2.startContainer===o,r2.startOffset,r2.endContainer===o,r2.endOffset,r2.collapsed,r2.toString(),o.value,rec(mo)].join(',');
+              var r3=document.createRange();
+              r3.setStart(o2.lastChild.firstChild,0);
+              r3.setEnd(o2.lastChild.firstChild,2);
+              var r4=document.createRange();
+              r4.setStart(o2,2);
+              r4.setEnd(o2,2);
+              o2.defaultValue='';
+              var s3=[r3.startContainer===o2,r3.startOffset,r3.endContainer===o2,r3.endOffset,r3.collapsed,r4.startContainer===o2,r4.startOffset,r4.endContainer===o2,r4.endOffset,r4.collapsed,o2.childNodes.length,rec(mo2)].join(',');
+              return s1+'|'+s2+'|'+s3;
+            })()"#
+        ),
+        "ell,true,0,true,0,true,,1,childList:1:1|\
+wor,true,0,true,0,true,,hello,childList:1:1|\
+true,0,true,0,true,true,0,true,0,true,0,childList:2:0"
+    );
+}

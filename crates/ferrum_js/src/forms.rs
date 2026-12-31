@@ -222,10 +222,27 @@ pub(crate) fn output_default_value(rt: &JsRuntime, id: NodeId) -> String {
 }
 
 pub(crate) fn set_output_text(rt: &mut JsRuntime, id: NodeId, text: &str) {
-    for c in rt.doc.children(id) {
-        crate::realms::detach_subtree(rt, c);
+    rt.doc.mutations.begin_children(id);
+    while let Some(child) = rt.doc.nodes.get(id.0).and_then(|n| n.first_child) {
+        if !rt.doc.contains(child) {
+            rt.doc.clear_children(id);
+            break;
+        }
+        crate::frames::live::detach_in_mirror(rt, child);
+        crate::dom_traversal_range::notify_dom_pre_remove(rt, child);
+        let before = rt.doc.nodes.get(id.0).and_then(|n| n.first_child);
+        rt.doc.detach(child);
+        if rt.doc.nodes.get(id.0).and_then(|n| n.first_child) == before {
+            break;
+        }
     }
-    rt.doc.set_text_content(id, text);
+    if !text.is_empty() {
+        let tid = rt.doc.create_text(text);
+        rt.doc.append_child(id, tid);
+        crate::dom_traversal_range::notify_dom_post_insert(rt, id, 0);
+    }
+    rt.doc.end_children(id);
+    rt.doc.mark_tree_mutated(id);
     rt.dom_mutated = true;
 }
 
