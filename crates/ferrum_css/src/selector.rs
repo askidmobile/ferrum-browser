@@ -1829,6 +1829,16 @@ fn weeks_in_iso_year(year: i64) -> i64 {
     }
 }
 
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 fn parse_date_value(s: &str) -> Option<i64> {
     let mut it = s.split('-');
     let year = parse_year_digits(it.next()?)?;
@@ -1842,7 +1852,7 @@ fn parse_date_value(s: &str) -> Option<i64> {
     {
         return None;
     }
-    year.checked_mul(512)?.checked_add(month * 32)?.checked_add(day)
+    Some(days_from_civil(year, month, day))
 }
 
 fn parse_month_value(s: &str) -> Option<i64> {
@@ -1852,7 +1862,7 @@ fn parse_month_value(s: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || (year == 275_760 && month > 9) {
         return None;
     }
-    year.checked_mul(16)?.checked_add(month)
+    (year - 1970).checked_mul(12)?.checked_add(month - 1)
 }
 
 fn parse_week_value(s: &str) -> Option<i64> {
@@ -1862,14 +1872,17 @@ fn parse_week_value(s: &str) -> Option<i64> {
     if !(1..=weeks_in_iso_year(year)).contains(&week) || (year == 275_760 && week > 37) {
         return None;
     }
-    year.checked_mul(64)?.checked_add(week)
+    let jan4 = days_from_civil(year, 1, 4);
+    let mon_w1 = jan4 - (jan4 + 3).rem_euclid(7);
+    let mon = mon_w1 + (week - 1) * 7;
+    Some((mon + 3).div_euclid(7))
 }
 
-fn parse_time_value(s: &str) -> Option<f64> {
+fn parse_time_value(s: &str) -> Option<i64> {
     let mut it = s.split(':');
     let h = parse_two_digits(it.next()?)?;
     let m = parse_two_digits(it.next()?)?;
-    let sec: f64 = match it.next() {
+    let (s_int, ms): (i64, i64) = match it.next() {
         Some(v) => match v.split_once('.') {
             Some((ss, frac)) => {
                 let s_int = parse_two_digits(ss)?;
@@ -1884,40 +1897,111 @@ fn parse_time_value(s: &str) -> Option<f64> {
                 for _ in frac.len()..3 {
                     ms *= 10;
                 }
-                s_int as f64 + ms as f64 / 1000.0
+                (s_int, ms)
             }
             None => {
                 let s_int = parse_two_digits(v)?;
                 if !(0..60).contains(&s_int) {
                     return None;
                 }
-                s_int as f64
+                (s_int, 0)
             }
         },
-        None => 0.0,
+        None => (0, 0),
     };
     if it.next().is_some() || !(0..24).contains(&h) || !(0..60).contains(&m) {
         return None;
     }
-    Some(h as f64 * 3600.0 + m as f64 * 60.0 + sec)
+    Some(h * 3_600_000 + m * 60_000 + s_int * 1_000 + ms)
 }
 
-fn parse_datetime_value(s: &str) -> Option<f64> {
+fn parse_datetime_value(s: &str) -> Option<i64> {
     let (d, t) = s.split_once('T').or_else(|| s.split_once(' '))?;
     let day = parse_date_value(d)?;
-    let time = parse_time_value(t)?;
-    Some(day as f64 * 86400.0 + time)
+    let time_ms = parse_time_value(t)?;
+    day.checked_mul(86_400_000)?.checked_add(time_ms)
 }
 
-fn parse_range_value(kind: &str, s: &str) -> Option<f64> {
+fn parse_range_value(kind: &str, s: &str) -> Option<i64> {
     match kind {
-        "date" => parse_date_value(s).map(|v| v as f64),
-        "month" => parse_month_value(s).map(|v| v as f64),
-        "week" => parse_week_value(s).map(|v| v as f64),
+        "date" => parse_date_value(s),
+        "month" => parse_month_value(s),
+        "week" => parse_week_value(s),
         "time" => parse_time_value(s),
         "datetime-local" => parse_datetime_value(s),
         _ => None,
     }
+}
+
+fn parse_positive_step(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let mut int_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        int_digits += 1;
+    }
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            frac_digits += 1;
+        }
+        if frac_digits == 0 {
+            return None;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut exp_digits = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            exp_digits += 1;
+        }
+        if exp_digits == 0 {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0)
+}
+
+fn temporal_step_mismatch(kind: &str, el: &ElementData, v: i64, min: Option<i64>) -> bool {
+    if el
+        .get_attr("step")
+        .is_some_and(|s| s.eq_ignore_ascii_case("any"))
+    {
+        return false;
+    }
+    let base = min
+        .or_else(|| el.get_attr("value").and_then(|s| parse_range_value(kind, s)))
+        .unwrap_or(0);
+    let (default_step, scale) = match kind {
+        "date" | "month" | "week" => (1.0, 1.0),
+        _ => (60.0, 1000.0),
+    };
+    let raw = el
+        .get_attr("step")
+        .and_then(parse_positive_step)
+        .unwrap_or(default_step);
+    let scaled = (raw * scale).round();
+    if !scaled.is_finite() || scaled > i64::MAX as f64 {
+        return v != base;
+    }
+    let step = (scaled as i64).max(1);
+    (i128::from(v) - i128::from(base)).rem_euclid(i128::from(step)) != 0
 }
 
 // HTML `pattern` validation is delegated to the workspace ECMAScript regexp
@@ -2106,6 +2190,7 @@ fn constraint_state_with(
                         flags.range_underflow = min.is_some_and(|m| v < m);
                         flags.range_overflow = max.is_some_and(|m| v > m);
                     }
+                    flags.step_mismatch = temporal_step_mismatch(kind.as_str(), el, v, min);
                 }
             }
             _ => {}
@@ -2935,6 +3020,147 @@ mod active_tests {
                 element_matches_selector(&doc, t, ":invalid").unwrap(),
                 expect_accepted,
                 "{ty} value={val} min={min} :invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn temporal_step_mismatch_matches_chrome_159() {
+        // Codex example: <form><input type="date" min="2024-01-01" step="2" value="2024-01-02"></form>
+        let doc = parse_html(
+            r#"<!doctype html><body><form id="f"><input id="d" type="date" min="2024-01-01" step="2" value="2024-01-02"></form></body>"#,
+        );
+        let f = doc.get_element_by_id("f").unwrap();
+        let d = doc.get_element_by_id("d").unwrap();
+        assert!(element_matches_selector(&doc, d, ":invalid").unwrap());
+        assert!(element_matches_selector(&doc, d, ":in-range").unwrap());
+        assert!(element_matches_selector(&doc, f, ":invalid").unwrap());
+
+        let cases: &[(&str, &str, Option<&str>, Option<&str>, Option<&str>, Option<&str>, bool)] = &[
+            // (type, value, attr_value_override_or_none, min, max, step, expect_invalid)
+            // date
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("2"), true),
+            ("date", "2024-01-03", None, Some("2024-01-01"), None, Some("2"), false),
+            ("date", "2024-02-29", None, Some("2024-02-27"), None, Some("2"), false),
+            ("date", "2024-03-01", None, Some("2024-02-27"), None, Some("2"), true),
+            ("date", "2023-03-01", None, Some("2023-02-27"), None, Some("2"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("any"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("ANY"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some(" any "), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("0.5"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("1.49"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("1.5"), true),
+            ("date", "2024-01-03", None, Some("2024-01-01"), None, Some("2.4"), false),
+            ("date", "2024-01-03", None, Some("2024-01-01"), None, Some("2.5"), true),
+            ("date", "2024-01-04", None, Some("2024-01-01"), None, Some("2.5"), false),
+            ("date", "2024-01-03", None, Some("2024-01-01"), None, Some("2.6"), true),
+            ("date", "2024-01-04", None, Some("2024-01-01"), None, Some("2.6"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("2."), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("+2"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some(" 2 "), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("2px"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("1e1"), true),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("1e20"), true),
+            ("date", "2024-01-01", None, Some("2024-01-01"), None, Some("1e20"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("-2"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("0"), false),
+            // fallback base to content value attr when min missing or malformed
+            ("date", "2024-01-02", Some("2024-01-01"), None, None, Some("2"), true),
+            ("date", "2024-01-03", Some("2024-01-01"), None, None, Some("2"), false),
+            ("date", "2024-01-02", Some("2024-01-01"), Some("2024-2-01"), None, Some("2"), true),
+            ("date", "2024-01-03", Some("2024-01-01"), Some("2024-2-01"), None, Some("2"), false),
+            // default base 1970-01-01 when min and value attr absent
+            ("date", "1970-01-01", Some(""), None, None, Some("2"), false),
+            ("date", "1970-01-02", Some(""), None, None, Some("2"), true),
+            ("date", "1970-01-03", Some(""), None, None, Some("2"), false),
+            ("date", "1969-12-31", Some(""), None, None, Some("2"), true),
+            ("date", "1969-12-30", Some(""), None, None, Some("2"), false),
+            // month
+            ("month", "2024-02", None, Some("2024-01"), None, Some("3"), true),
+            ("month", "2024-04", None, Some("2024-01"), None, Some("3"), false),
+            ("month", "2025-02", None, Some("2024-11"), None, Some("3"), false),
+            ("month", "1970-01", Some(""), None, None, Some("2"), false),
+            ("month", "1970-02", Some(""), None, None, Some("2"), true),
+            ("month", "1970-03", Some(""), None, None, Some("2"), false),
+            ("month", "1969-12", Some(""), None, None, Some("2"), true),
+            ("month", "1969-11", Some(""), None, None, Some("2"), false),
+            // week
+            ("week", "2024-W02", None, Some("2024-W01"), None, Some("2"), true),
+            ("week", "2024-W03", None, Some("2024-W01"), None, Some("2"), false),
+            ("week", "2020-W53", None, Some("2020-W52"), None, Some("2"), true),
+            ("week", "2021-W01", None, Some("2020-W52"), None, Some("2"), false),
+            ("week", "1970-W01", Some(""), None, None, Some("2"), false),
+            ("week", "1970-W02", Some(""), None, None, Some("2"), true),
+            ("week", "1970-W03", Some(""), None, None, Some("2"), false),
+            ("week", "1969-W52", Some(""), None, None, Some("2"), true),
+            ("week", "1969-W51", Some(""), None, None, Some("2"), false),
+            // time (default step 60s, fractional steps, overnight linear check)
+            ("time", "09:30:05", Some(""), None, None, None, true),
+            ("time", "09:30:00", Some(""), None, None, None, false),
+            ("time", "09:30:00.5", Some(""), None, None, Some(".5"), false),
+            ("time", "09:30:05.123", Some(""), None, None, Some("0.001"), false),
+            ("time", "09:30:00.002", Some(""), None, None, Some("0.0015"), false),
+            ("time", "09:30:00.003", Some(""), None, None, Some("0.0015"), true),
+            ("time", "09:30:00.002", Some(""), None, None, Some("0.0025"), true),
+            ("time", "09:30:00.003", Some(""), None, None, Some("0.0025"), false),
+            ("time", "09:30:05.123", Some(""), None, None, Some("0.0004"), false),
+            ("time", "09:30:00.001", Some(""), None, None, Some("2e-3"), true),
+            ("time", "09:30:00.002", Some(""), None, None, Some("2e-3"), false),
+            ("time", "09:30:05.123", Some(""), None, None, Some("any"), false),
+            ("time", "09:30:05", Some(""), None, None, Some(" any "), true),
+            ("time", "01:00", None, Some("22:00"), Some("02:00"), Some("3600"), false),
+            ("time", "01:30", None, Some("22:00"), Some("02:00"), Some("3600"), true),
+            ("time", "00:30", None, Some("22:00"), Some("02:00"), Some("5400"), true),
+            ("time", "01:00", None, Some("22:00"), Some("02:00"), Some("5400"), false),
+            ("time", "23:30", None, Some("22:00"), Some("02:00"), Some("5400"), false),
+            ("time", "23:56:40", Some(""), Some("22:00"), Some("02:00"), Some("7000"), false),
+            ("time", "00:36:40", Some(""), Some("22:00"), Some("02:00"), Some("7000"), false),
+            ("time", "01:53:20", Some(""), Some("22:00"), Some("02:00"), Some("7000"), true),
+            ("time", "00:46:40", Some(""), Some("22:00"), Some("02:00"), Some("10000"), true),
+            // datetime-local
+            ("datetime-local", "2024-01-01T09:30:05", Some(""), None, None, None, true),
+            ("datetime-local", "2024-01-01T09:30", Some(""), None, None, None, false),
+            ("datetime-local", "2024-01-01T09:30:05", Some(""), None, None, Some("1"), false),
+            ("datetime-local", "2024-01-01T09:30:05.5", Some(""), None, None, Some("0.5"), false),
+            ("datetime-local", "2024-01-01T09:30:05.2", Some(""), None, None, Some("0.5"), true),
+            ("datetime-local", "2024-03-01T12:00", None, Some("2024-02-28T12:00"), None, Some("172800"), false),
+            ("datetime-local", "2024-02-29T12:00", None, Some("2024-02-28T12:00"), None, Some("172800"), true),
+            ("datetime-local", "2024-01-01T09:30:05.123", Some(""), None, None, Some("any"), false),
+        ];
+        for &(ty, live_val, attr_val, min, max, step, expect_invalid) in cases {
+            let mut attrs = format!(r#"id="t" type="{ty}""#);
+            if let Some(v) = attr_val {
+                if !v.is_empty() {
+                    attrs.push_str(&format!(r#" value="{v}""#));
+                }
+            } else {
+                attrs.push_str(&format!(r#" value="{live_val}""#));
+            }
+            if let Some(m) = min {
+                attrs.push_str(&format!(r#" min="{m}""#));
+            }
+            if let Some(m) = max {
+                attrs.push_str(&format!(r#" max="{m}""#));
+            }
+            if let Some(s) = step {
+                attrs.push_str(&format!(r#" step="{s}""#));
+            }
+            let mut doc = parse_html(&format!(r#"<!doctype html><body><input {attrs}></body>"#));
+            let t = doc.get_element_by_id("t").unwrap();
+            if attr_val.is_some() {
+                let el = doc.as_element_mut(t).unwrap();
+                el.input_value = live_val.to_string();
+                el.dirty_value = true;
+            }
+            assert_eq!(
+                element_matches_selector(&doc, t, ":invalid").unwrap(),
+                expect_invalid,
+                "{ty} val={live_val} attr={attr_val:?} min={min:?} max={max:?} step={step:?} :invalid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":valid").unwrap(),
+                !expect_invalid,
+                "{ty} val={live_val} attr={attr_val:?} min={min:?} max={max:?} step={step:?} :valid"
             );
         }
     }

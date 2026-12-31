@@ -6709,6 +6709,9 @@ pub(crate) fn selection_set_range(
             false,
         ));
     }
+    if let Some(result) = crate::frames::live::method(rt, nid, "setSelectionRange", args) {
+        return result;
+    }
     let start_num = rt.number_checked(&args[0])?;
     let end_num = rt.number_checked(&args[1])?;
     let start = JsVal::Number(start_num).to_u32() as usize;
@@ -6717,6 +6720,14 @@ pub(crate) fn selection_set_range(
         None | Some(JsVal::Undefined) => false,
         Some(v) => rt.val_to_string(v) == "backward",
     };
+    let coerced = [
+        JsVal::Number(start as f64),
+        JsVal::Number(end as f64),
+        JsVal::str(if backward { "backward" } else { "forward" }),
+    ];
+    if let Some(result) = crate::frames::live::method(rt, nid, "setSelectionRange", &coerced) {
+        return result;
+    }
     let len = rt
         .doc
         .as_element(nid)
@@ -6753,6 +6764,9 @@ pub(crate) fn selection_select(
         return Err(rt.throw_str("TypeError: Illegal invocation"));
     };
     if supported {
+        if let Some(result) = crate::frames::live::method(rt, nid, "select", &[]) {
+            return result;
+        }
         let len = rt
             .doc
             .as_element(nid)
@@ -6795,6 +6809,9 @@ pub(crate) fn selection_set_range_text(
             "TypeError: Failed to execute 'setRangeText' on '{iface}': Overload resolution failed."
         )));
     }
+    if let Some(result) = crate::frames::live::method(rt, nid, "setRangeText", args) {
+        return result;
+    }
     let repl = rt.val_to_string(&args[0]);
     let mode = if args.len() >= 4 {
         let raw = match &args[3] {
@@ -6825,6 +6842,18 @@ pub(crate) fn selection_set_range_text(
             "setRangeText",
             false,
         ));
+    }
+    let coerced: Vec<JsVal> = match explicit {
+        Some((s, e)) => vec![
+            JsVal::str(repl.clone()),
+            JsVal::Number(s as f64),
+            JsVal::Number(e as f64),
+            JsVal::str(mode.clone()),
+        ],
+        None => vec![JsVal::str(repl.clone())],
+    };
+    if let Some(result) = crate::frames::live::method(rt, nid, "setRangeText", &coerced) {
+        return result;
     }
     let focused_here = rt.focused_node == Some(nid);
     let (len, old_start, old_end, fresh_text) = {

@@ -177,7 +177,9 @@ impl Mirror {
                                 || a.default_checked != b.default_checked
                                 || a.indeterminate != b.indeterminate
                                 || a.selected != b.selected
-                                || a.selection != b.selection =>
+                                || a.selection != b.selection
+                                || a.selection_backward != b.selection_backward
+                                || a.selection_initialized != b.selection_initialized =>
                         {
                             a.clone_from(b);
                         }
@@ -636,6 +638,7 @@ pub(crate) fn read(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<Result
             | "disabled"
             | "selectionStart"
             | "selectionEnd"
+            | "selectionDirection"
             | "offsetWidth"
             | "offsetHeight"
             | "offsetLeft"
@@ -725,6 +728,7 @@ pub(crate) fn write(
                 | "outerHTML"
                 | "selectionStart"
                 | "selectionEnd"
+                | "selectionDirection"
                 | "scrollTop"
                 | "scrollLeft"
                 | "title"
@@ -2359,5 +2363,132 @@ mod tests {
             )
             .unwrap();
         assert_eq!(parent.val_to_string(&out), "false:false");
+    }
+
+    #[test]
+    fn collapsed_selection_direction_syncs_and_forwards_across_iframe_mirror() {
+        let url = Url::parse("https://example.com/").unwrap();
+        let mut parent = JsRuntime::new(
+            parse_html("<!doctype html><html><body><iframe id='f'></iframe></body></html>"),
+            url.clone(),
+            HttpClient::new(),
+        );
+        let frame = parent.doc.get_element_by_id("f").unwrap();
+        let child = JsRuntime::new(
+            parse_html(
+                "<!doctype html><html><body>\
+                 <input id='inp' value='hello'>\
+                 <textarea id='ta'>hello</textarea></body></html>",
+            ),
+            url.clone(),
+            HttpClient::new(),
+        );
+        let cell = Rc::new(RefCell::new(child));
+        {
+            let child_ref = cell.borrow();
+            crate::frames::set_document_with_base(
+                &mut parent,
+                frame,
+                Some((&child_ref.doc, &url, &url)),
+            );
+        }
+        let handle = Rc::downgrade(&cell);
+        assert!(crate::frames::link_child(&mut parent, frame, &handle));
+
+        let find_mirrored = |rt: &JsRuntime, id: &str| {
+            let sub = *rt.iframe_docs.get(&frame).expect("mirror document");
+            rt.doc
+                .descendants(sub)
+                .into_iter()
+                .find(|&n| {
+                    rt.doc
+                        .as_element(n)
+                        .is_some_and(|e| e.id.as_deref() == Some(id))
+                })
+                .unwrap_or_else(|| panic!("missing mirrored {id}"))
+        };
+
+        // Child sets collapsed forward selection -> refresh mirror.
+        {
+            let mut child = cell.borrow_mut();
+            child
+                .eval_script(
+                    "document.getElementById('inp').setSelectionRange(1, 1, 'forward'); \
+                     document.getElementById('ta').setSelectionRange(1, 1, 'forward');",
+                )
+                .unwrap();
+            crate::frames::refresh_child(&mut parent, frame, &child);
+        }
+        let inp_m = find_mirrored(&parent, "inp");
+        let ta_m = find_mirrored(&parent, "ta");
+        assert!(!parent.doc.as_element(inp_m).unwrap().selection_backward);
+        assert!(!parent.doc.as_element(ta_m).unwrap().selection_backward);
+        let out = parent
+            .eval_script(
+                "var cd = document.getElementById('f').contentDocument; \
+                 [cd.getElementById('inp').selectionDirection, \
+                  cd.getElementById('ta').selectionDirection].join(':')",
+            )
+            .unwrap();
+        assert_eq!(parent.val_to_string(&out), "forward:forward");
+
+        // Child flips ONLY the collapsed direction -> parent reads immediately
+        // AND mirror sync copies `selection_backward`.
+        {
+            let mut child = cell.borrow_mut();
+            child
+                .eval_script(
+                    "document.getElementById('inp').setSelectionRange(1, 1, 'backward'); \
+                     document.getElementById('ta').setSelectionRange(1, 1, 'backward');",
+                )
+                .unwrap();
+        }
+        let out = parent
+            .eval_script(
+                "var cd = document.getElementById('f').contentDocument; \
+                 [cd.getElementById('inp').selectionDirection, \
+                  cd.getElementById('ta').selectionDirection].join(':')",
+            )
+            .unwrap();
+        assert_eq!(parent.val_to_string(&out), "backward:backward");
+        {
+            let child = cell.borrow();
+            crate::frames::refresh_child(&mut parent, frame, &child);
+        }
+        assert!(parent.doc.as_element(find_mirrored(&parent, "inp")).unwrap().selection_backward);
+        assert!(parent.doc.as_element(find_mirrored(&parent, "ta")).unwrap().selection_backward);
+
+        // Parent writes `selectionDirection` and calls `setSelectionRange`.
+        parent
+            .eval_script(
+                "var cd = document.getElementById('f').contentDocument; \
+                 cd.getElementById('inp').selectionDirection = 'forward';",
+            )
+            .unwrap();
+        {
+            let mut child = cell.borrow_mut();
+            let dir = child
+                .eval_script("document.getElementById('inp').selectionDirection")
+                .unwrap();
+            assert_eq!(child.val_to_string(&dir), "forward");
+            crate::frames::refresh_child(&mut parent, frame, &child);
+        }
+        assert!(!parent.doc.as_element(find_mirrored(&parent, "inp")).unwrap().selection_backward);
+
+        parent
+            .eval_script(
+                "var cd = document.getElementById('f').contentDocument; \
+                 cd.getElementById('inp').setSelectionRange(1, 1, 'backward');",
+            )
+            .unwrap();
+        {
+            let mut child = cell.borrow_mut();
+            let dir = child
+                .eval_script("document.getElementById('inp').selectionDirection")
+                .unwrap();
+            assert_eq!(child.val_to_string(&dir), "backward");
+            crate::frames::refresh_child(&mut parent, frame, &child);
+        }
+        assert!(parent.doc.as_element(find_mirrored(&parent, "inp")).unwrap().selection_backward);
     }
 }
