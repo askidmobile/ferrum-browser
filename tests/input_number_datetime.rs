@@ -1836,3 +1836,122 @@ fn in_heap_iframe_keyboard_matches_main_document_model() {
         "deleteContentForward"
     );
 }
+
+#[test]
+fn temporal_partial_second_digit_repaints_and_pointer_click_selects_segment() {
+    let mut p = Page::new(
+        r#"<!doctype html><style>
+        html,body{margin:0;background:#fff}
+        input{display:block;box-sizing:border-box;width:280px;height:32px;border:0;
+          outline:0;padding:4px;background:#fff;color:#000;font:16px/24px monospace}
+        </style><body>
+        <input id="e" type="date">
+        <input id="d" type="date" value="2024-01-15">
+        </body>"#,
+    );
+    p.settle();
+
+    let rect_e = {
+        let tab = p.app.cur_tab();
+        let doc = tab.doc().unwrap();
+        let id = doc.get_element_by_id("e").unwrap();
+        tab.layout.as_ref().unwrap().node_bounds[&id]
+    };
+    let rect_d = {
+        let tab = p.app.cur_tab();
+        let doc = tab.doc().unwrap();
+        let id = doc.get_element_by_id("d").unwrap();
+        tab.layout.as_ref().unwrap().node_bounds[&id]
+    };
+    let snapshot = |p: &Page, rect: ferrum_layout::Rect| -> Vec<u32> {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let width = p.app.painter.width as usize;
+        let mut out = Vec::with_capacity(rect.width as usize * rect.height as usize);
+        for y in 0..rect.height as usize {
+            let row = ((rect.y + vp.y) as usize + y) * width;
+            for x in 0..rect.width as usize {
+                let col = (rect.x + vp.x) as usize + x;
+                out.push(p.app.painter.pixels[row + col] & 0x00ff_ffff);
+            }
+        }
+        out
+    };
+
+    // Typing '1' then '2' into empty date input must visibly repaint the second digit.
+    p.eval("document.getElementById('e').focus()");
+    p.type_char('1');
+    p.settle();
+    let after_first = snapshot(&p, rect_e);
+    p.type_char('2');
+    p.settle();
+    let after_second = snapshot(&p, rect_e);
+    assert_ne!(after_first, after_second, "second digit must repaint date display");
+    assert_eq!(p.eval("document.getElementById('e').value"), "");
+    assert_eq!(p.eval("document.getElementById('e').validity.badInput"), "true");
+
+    // Clicking the year part ("2024") of "2024-01-15" and pressing Up increments the year.
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let x = vp.x + rect_d.x + 12.0;
+    let y = vp.y + rect_d.y + rect_d.height * 0.5;
+    let modifiers = Modifiers::default();
+    let button = ferrum_platform::MouseButton::Left;
+    for ev in [
+        WindowEvent::MouseMove { x, y, modifiers },
+        WindowEvent::MouseDown { x, y, button, modifiers },
+        WindowEvent::MouseUp { x, y, button, modifiers },
+    ] {
+        p.app.handle_event(ev, &mut p.window);
+    }
+    p.app.tick(&mut p.window);
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("document.getElementById('d').value"), "2025-01-15");
+}
+
+#[test]
+fn number_step_mismatch_above_2p24_and_temporal_milliseconds_match_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><body>
+        <form id="f"><input id="n" type="number" min="0" value="16777216.5"></form>
+        <input id="n_ok" type="number" min="0" value="16777216">
+        <input id="n_52" type="number" min="0" value="4503599627370496.5">
+        <input id="t1" type="time" step="0.001" value="12:34:56.123">
+        <input id="t2" type="time" step="0.1" value="12:34:56.123">
+        <input id="dt" type="datetime-local" step="0.001" value="2024-01-15T12:34:56.123">
+        </body>"#,
+    );
+    assert_eq!(
+        p.eval("JSON.stringify([n.validity.stepMismatch, n.matches(':invalid'), f.matches(':invalid'), n.checkValidity(), n_ok.validity.stepMismatch, n_52.validity.stepMismatch])"),
+        "[true,true,true,false,false,true]"
+    );
+
+    p.eval("t1.focus()");
+    for _ in 0..3 {
+        p.press(Key::Right, 39);
+    }
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("JSON.stringify([t1.value, t1.validity.badInput])"), r#"["12:34:56.124",false]"#);
+    p.press(Key::Backspace, 8);
+    assert_eq!(p.eval("JSON.stringify([t1.value, t1.validity.badInput])"), r#"["12:34:56",false]"#);
+    p.type_text("456");
+    assert_eq!(p.eval("JSON.stringify([t1.value, t1.validity.badInput])"), r#"["12:34:56.456",false]"#);
+
+    p.eval("t2.focus()");
+    for _ in 0..3 {
+        p.press(Key::Right, 39);
+    }
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("t2.value"), "12:34:56.223");
+    p.press(Key::Down, 40);
+    assert_eq!(p.eval("t2.value"), "12:34:56.123");
+
+    p.eval("dt.focus()");
+    for _ in 0..6 {
+        p.press(Key::Right, 39);
+    }
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("dt.value"), "2024-01-15T12:34:56.124");
+    p.press(Key::Backspace, 8);
+    assert_eq!(p.eval("dt.value"), "2024-01-15T12:34:56");
+    p.type_text("007");
+    assert_eq!(p.eval("dt.value"), "2024-01-15T12:34:56.007");
+}

@@ -1224,7 +1224,7 @@ struct NumberDecimalSpec {
 impl NumberDecimalSpec {
     fn step_mismatch(self, value: Decimal) -> bool {
         let diff = value.sub(self.step_base).abs();
-        let mantissa_bits = Decimal::from_u64(1u64 << 52);
+        let mantissa_bits = Decimal::from_u64(1u64 << 53);
         if diff.div(mantissa_bits) > self.step {
             return false;
         }
@@ -1399,7 +1399,7 @@ fn number_step_mismatch_raw(value: f64, base: f64, step: f64) -> bool {
         return false;
     }
     let diff = (value - base).abs();
-    if !diff.is_finite() || diff / 16_777_216.0 > step {
+    if !diff.is_finite() || diff / ((1u64 << 53) as f64) > step {
         return false;
     }
     let ratio = (value - base) / step;
@@ -1712,15 +1712,36 @@ fn temporal_serialize(kind: TemporalKind, value: i128, step: Option<i128>) -> St
     }
 }
 
-fn segment_field(kind: TemporalKind, index: usize, has_seconds: bool) -> Option<usize> {
+fn segment_field(
+    kind: TemporalKind,
+    index: usize,
+    has_seconds: bool,
+    has_ms: bool,
+) -> Option<usize> {
     match kind {
         TemporalKind::Date => [F_DAY, F_MONTH, F_YEAR].get(index).copied(),
-        TemporalKind::Time => [F_HOUR, F_MINUTE, F_SECOND]
-            .get(index.min(if has_seconds { 2 } else { 1 }))
-            .copied(),
+        TemporalKind::Time => {
+            let max_idx = if has_ms {
+                3
+            } else if has_seconds {
+                2
+            } else {
+                1
+            };
+            [F_HOUR, F_MINUTE, F_SECOND, F_MS]
+                .get(index.min(max_idx))
+                .copied()
+        }
         TemporalKind::DateTimeLocal => {
-            let base = [F_DAY, F_MONTH, F_YEAR, F_HOUR, F_MINUTE, F_SECOND];
-            base.get(index.min(if has_seconds { 5 } else { 4 })).copied()
+            let base = [F_DAY, F_MONTH, F_YEAR, F_HOUR, F_MINUTE, F_SECOND, F_MS];
+            let max_idx = if has_ms {
+                6
+            } else if has_seconds {
+                5
+            } else {
+                4
+            };
+            base.get(index.min(max_idx)).copied()
         }
         TemporalKind::Month => [F_MONTH, F_YEAR].get(index).copied(),
         TemporalKind::Week => [F_WEEK, F_YEAR].get(index).copied(),
@@ -2270,6 +2291,26 @@ impl ElementData {
         }
     }
 
+    /// Exact step-mismatch check backed by Blink-style 18-digit `Decimal`
+    /// arithmetic for `<input type=number>` so values such as
+    /// `4503599627370496.5` (which round to an integer in `f64`) still match
+    /// Chrome 159.
+    pub fn numeric_step_mismatch_str(&self, text: &str) -> bool {
+        if matches!(self.input_kind(), InputKind::Number) {
+            if self
+                .get_attr("step")
+                .is_some_and(|s| s.eq_ignore_ascii_case("any"))
+            {
+                return false;
+            }
+            if let Some(d) = Decimal::parse(text) {
+                return self.number_decimal_spec().step_mismatch(d);
+            }
+        }
+        self.parse_numeric_value(text)
+            .is_some_and(|v| self.numeric_step_mismatch(v))
+    }
+
     pub fn set_value_as_number(&mut self, n: f64) -> bool {
         let kind = self.input_kind();
         let text = match kind {
@@ -2660,13 +2701,21 @@ impl ElementData {
             return None;
         }
         let mut builder = TemporalDisplayBuilder::new();
+        self.append_temporal_display(kind, &mut builder);
+        let active = self
+            .active_temporal_field(kind)
+            .and_then(|field| builder.ranges[field].clone());
+        Some((builder.text, active))
+    }
+
+    fn append_temporal_display(&self, kind: TemporalKind, builder: &mut TemporalDisplayBuilder) {
         match kind {
-            TemporalKind::Date => self.append_date_display(&mut builder),
-            TemporalKind::Time => self.append_time_display(kind, &mut builder),
+            TemporalKind::Date => self.append_date_display(builder),
+            TemporalKind::Time => self.append_time_display(kind, builder),
             TemporalKind::DateTimeLocal => {
-                self.append_date_display(&mut builder);
+                self.append_date_display(builder);
                 builder.literal("T");
-                self.append_time_display(kind, &mut builder);
+                self.append_time_display(kind, builder);
             }
             TemporalKind::Month => {
                 builder.field(F_YEAR, self.segment_fields[F_YEAR], "yyyy");
@@ -2679,10 +2728,61 @@ impl ElementData {
                 builder.field(F_WEEK, self.segment_fields[F_WEEK], "ww");
             }
         }
-        let active = self
-            .active_temporal_field(kind)
-            .and_then(|field| builder.ranges[field].clone());
-        Some((builder.text, active))
+    }
+
+    /// Maps a byte offset inside the rendered temporal display string to the
+    /// closest editable segment and resets the partial digit buffer.
+    pub fn select_temporal_segment_at_display_offset(
+        &mut self,
+        offset: usize,
+        focused: bool,
+    ) -> bool {
+        let Some(kind) = self.temporal_type() else {
+            return false;
+        };
+        let has_segments = self
+            .segment_fields
+            .iter()
+            .any(|&value| value != SEGMENT_NONE);
+        let ranges = if !self.input_value.is_empty() {
+            self.temporal_value_ranges(kind)
+        } else if has_segments || focused {
+            let mut builder = TemporalDisplayBuilder::new();
+            self.append_temporal_display(kind, &mut builder);
+            Some(builder.ranges)
+        } else {
+            None
+        };
+        let Some(ranges) = ranges else {
+            self.input_segment = 0;
+            self.input_buffer.clear();
+            return true;
+        };
+        let count = self.temporal_segment_count();
+        let mut best_seg = 0usize;
+        let mut best_dist = usize::MAX;
+        for seg in 0..count {
+            let Some(field) = self.temporal_field_at(kind, seg) else {
+                continue;
+            };
+            let Some(r) = &ranges[field] else {
+                continue;
+            };
+            let dist = if offset < r.start {
+                r.start - offset
+            } else if offset > r.end {
+                offset - r.end
+            } else {
+                0
+            };
+            if dist < best_dist {
+                best_dist = dist;
+                best_seg = seg;
+            }
+        }
+        self.input_segment = best_seg as u8;
+        self.input_buffer.clear();
+        true
     }
 
     fn active_temporal_field(&self, kind: TemporalKind) -> Option<usize> {
@@ -2700,8 +2800,15 @@ impl ElementData {
     }
 
     fn temporal_has_milliseconds(&self, kind: TemporalKind) -> bool {
+        let parsed_has_ms = match kind {
+            TemporalKind::Time => parse_time_parts(&self.input_value).is_some_and(|t| t.has_ms),
+            TemporalKind::DateTimeLocal => parse_datetime_local_parts(&self.input_value)
+                .is_some_and(|(_, _, _, t)| t.has_ms),
+            _ => false,
+        };
         matches!(kind, TemporalKind::Time | TemporalKind::DateTimeLocal)
-            && (self.segment_fields[F_MS] != SEGMENT_NONE
+            && (parsed_has_ms
+                || self.segment_fields[F_MS] != SEGMENT_NONE
                 || matches!(self.temporal_step_spec(kind).step, Some(ms) if ms % 1_000 != 0))
     }
 
@@ -2778,7 +2885,10 @@ impl ElementData {
                     _ => parse_datetime_local_parts(&self.input_value)
                         .is_some_and(|(_, _, _, t)| t.has_second),
                 };
-                if parsed_has || self.segment_fields[F_SECOND] != SEGMENT_NONE {
+                if parsed_has
+                    || self.segment_fields[F_SECOND] != SEGMENT_NONE
+                    || self.temporal_has_milliseconds(kind)
+                {
                     return true;
                 }
                 let step = self.temporal_step_spec(kind).step.unwrap_or(60_000);
@@ -2792,14 +2902,18 @@ impl ElementData {
         match self.temporal_type() {
             Some(TemporalKind::Date) => 3,
             Some(TemporalKind::Time) => {
-                if self.temporal_has_seconds(TemporalKind::Time) {
+                if self.temporal_has_milliseconds(TemporalKind::Time) {
+                    4
+                } else if self.temporal_has_seconds(TemporalKind::Time) {
                     3
                 } else {
                     2
                 }
             }
             Some(TemporalKind::DateTimeLocal) => {
-                if self.temporal_has_seconds(TemporalKind::DateTimeLocal) {
+                if self.temporal_has_milliseconds(TemporalKind::DateTimeLocal) {
+                    7
+                } else if self.temporal_has_seconds(TemporalKind::DateTimeLocal) {
                     6
                 } else {
                     5
@@ -2812,7 +2926,12 @@ impl ElementData {
     }
 
     fn temporal_field_at(&self, kind: TemporalKind, index: usize) -> Option<usize> {
-        segment_field(kind, index, self.temporal_has_seconds(kind))
+        segment_field(
+            kind,
+            index,
+            self.temporal_has_seconds(kind),
+            self.temporal_has_milliseconds(kind),
+        )
     }
 
     fn temporal_fields_from_value(&self, kind: TemporalKind) -> Option<[u32; 8]> {
@@ -2971,8 +3090,14 @@ impl ElementData {
         }
     }
 
-    fn temporal_commit(&mut self, kind: TemporalKind, old_value: &str) -> SegmentOutcome {
-        let old_bad = self.bad_input;
+    fn temporal_commit(
+        &mut self,
+        kind: TemporalKind,
+        old_value: &str,
+        old_bad: bool,
+        old_fields: [u32; 8],
+        old_segment: u8,
+    ) -> SegmentOutcome {
         let all_empty = self
             .segment_fields
             .iter()
@@ -2997,7 +3122,10 @@ impl ElementData {
         if self.input_value != old_value {
             self.selection = None;
             SegmentOutcome::ValueChanged
-        } else if self.bad_input != old_bad {
+        } else if self.bad_input != old_bad
+            || self.segment_fields != old_fields
+            || self.input_segment != old_segment
+        {
             SegmentOutcome::StateOnly
         } else {
             SegmentOutcome::Unchanged
@@ -3035,6 +3163,9 @@ impl ElementData {
             return SegmentOutcome::Unchanged;
         };
         let old_value = self.input_value.clone();
+        let old_bad = self.bad_input;
+        let old_fields = self.segment_fields;
+        let old_segment = self.input_segment;
         let any = self.temporal_ensure_fields(kind);
         if !any {
             self.bad_input = true;
@@ -3113,6 +3244,19 @@ impl ElementData {
                         v - 1
                     }
                 }
+                F_MS => {
+                    let delta = match self.temporal_step_spec(kind).step {
+                        Some(ms) if ms > 0 && ms < 1_000 => ms as u32,
+                        _ => 1,
+                    };
+                    if up {
+                        if v + delta <= 999 { v + delta } else { 0 }
+                    } else if v >= delta {
+                        v - delta
+                    } else {
+                        999
+                    }
+                }
                 _ => v,
             }
         };
@@ -3123,7 +3267,7 @@ impl ElementData {
         }
         self.segment_fields[field] = next_value;
         self.input_buffer.clear();
-        let outcome = self.temporal_commit(kind, &old_value);
+        let outcome = self.temporal_commit(kind, &old_value, old_bad, old_fields, old_segment);
         if outcome == SegmentOutcome::ValueChanged {
             self.dirty_value = true;
             self.user_edited = true;
@@ -3153,6 +3297,8 @@ impl ElementData {
         };
         let old_value = self.input_value.clone();
         let old_bad = self.bad_input;
+        let old_fields = self.segment_fields;
+        let old_segment = self.input_segment;
         let any = self.temporal_ensure_fields(kind);
         if !any {
             // Chrome 159: clearing an empty editor leaves an optional control
@@ -3172,7 +3318,7 @@ impl ElementData {
         };
         self.segment_fields[field] = SEGMENT_NONE;
         self.input_buffer.clear();
-        let outcome = self.temporal_commit(kind, &old_value);
+        let outcome = self.temporal_commit(kind, &old_value, old_bad, old_fields, old_segment);
         if outcome == SegmentOutcome::ValueChanged {
             self.dirty_value = true;
             self.user_edited = true;
@@ -3188,6 +3334,9 @@ impl ElementData {
             return SegmentOutcome::Unchanged;
         };
         let old_value = self.input_value.clone();
+        let old_bad = self.bad_input;
+        let old_fields = self.segment_fields;
+        let old_segment = self.input_segment;
         let _ = self.temporal_ensure_fields(kind);
         let count = self.temporal_segment_count().max(1);
         let seg = (self.input_segment as usize).min(count - 1);
@@ -3196,7 +3345,11 @@ impl ElementData {
             return SegmentOutcome::Unchanged;
         };
         let max = u64::from(segment_max_value(field));
-        let max_digits = if field == F_YEAR { 6 } else { 2 };
+        let max_digits = match field {
+            F_YEAR => 6,
+            F_MS => 3,
+            _ => 2,
+        };
         let mut buf = std::mem::take(&mut self.input_buffer);
         let candidate = if buf.is_empty() {
             u64::from(d)
@@ -3209,7 +3362,7 @@ impl ElementData {
             let auto = if field == F_YEAR {
                 buf.len() >= max_digits
             } else {
-                buf.len() >= 2 || candidate * 10 > max
+                buf.len() >= max_digits || candidate * 10 > max
             };
             if auto {
                 buf.clear();
@@ -3222,12 +3375,21 @@ impl ElementData {
             let next = if seg + 1 < count { seg + 1 } else { seg };
             self.input_segment = next as u8;
             self.input_buffer = String::new();
-            return self.temporal_segment_input(digit);
+            let outcome = self.temporal_segment_input(digit);
+            return if outcome == SegmentOutcome::Unchanged
+                && (self.input_segment != old_segment
+                    || self.segment_fields != old_fields
+                    || self.bad_input != old_bad)
+            {
+                SegmentOutcome::StateOnly
+            } else {
+                outcome
+            };
         } else {
             self.input_buffer = buf;
             return SegmentOutcome::Unchanged;
         }
-        let outcome = self.temporal_commit(kind, &old_value);
+        let outcome = self.temporal_commit(kind, &old_value, old_bad, old_fields, old_segment);
         if outcome == SegmentOutcome::ValueChanged {
             self.dirty_value = true;
             self.user_edited = true;
@@ -3355,8 +3517,8 @@ impl ElementData {
 #[cfg(test)]
 mod tests {
     use super::{
-        SegmentOutcome, format_decimal_number, format_js_number, number_typing_char,
-        parse_valid_number, sanitize_number_value,
+        F_DAY, F_MONTH, F_MS, F_YEAR, SegmentOutcome, TemporalKind, format_decimal_number,
+        format_js_number, number_typing_char, parse_valid_number, sanitize_number_value,
     };
     use crate::parse_html;
 
@@ -3977,7 +4139,7 @@ mod tests {
             assert_eq!(el.input_value, "");
             assert!(el.bad_input);
             assert!(el.temporal_segment_move(true));
-            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::Unchanged);
+            assert_eq!(el.temporal_segment_clear(), SegmentOutcome::StateOnly);
             assert!(el.bad_input);
             assert!(el.temporal_segment_move(true));
             assert_eq!(el.temporal_segment_clear(), SegmentOutcome::StateOnly);
@@ -4468,5 +4630,117 @@ mod tests {
                 "meter value for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn partial_temporal_digit_edit_reports_state_only() {
+        let mut doc = parse_html(r#"<input id="d" type="date">"#);
+        let id = doc.get_element_by_id("d").unwrap();
+        let el = doc.as_element_mut(id).unwrap();
+        assert_eq!(el.temporal_segment_input('1'), SegmentOutcome::StateOnly);
+        assert_eq!(el.segment_fields[F_DAY], 1);
+        assert_eq!(el.input_segment, 0);
+        assert_eq!(el.temporal_segment_input('2'), SegmentOutcome::StateOnly);
+        assert_eq!(el.segment_fields[F_DAY], 12);
+        assert_eq!(el.input_segment, 1);
+        assert!(el.input_value.is_empty());
+        assert!(el.bad_input);
+    }
+
+    #[test]
+    fn select_temporal_segment_at_display_offset_maps_date_and_time_fields() {
+        let mut doc = parse_html(
+            r#"<input id="d" type="date" value="2024-01-15"><input id="t" type="time" step="0.001" value="12:34:56.123">"#,
+        );
+        let d = doc.get_element_by_id("d").unwrap();
+        let el = doc.as_element_mut(d).unwrap();
+        assert!(el.select_temporal_segment_at_display_offset(1, true));
+        assert_eq!(el.temporal_field_at(TemporalKind::Date, el.input_segment as usize), Some(F_YEAR));
+        assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
+        assert_eq!(el.input_value, "2025-01-15");
+        assert!(el.select_temporal_segment_at_display_offset(6, true));
+        assert_eq!(el.temporal_field_at(TemporalKind::Date, el.input_segment as usize), Some(F_MONTH));
+        assert!(el.select_temporal_segment_at_display_offset(9, true));
+        assert_eq!(el.temporal_field_at(TemporalKind::Date, el.input_segment as usize), Some(F_DAY));
+
+        let t = doc.get_element_by_id("t").unwrap();
+        let el = doc.as_element_mut(t).unwrap();
+        assert!(el.select_temporal_segment_at_display_offset(10, true));
+        assert_eq!(el.temporal_field_at(TemporalKind::Time, el.input_segment as usize), Some(F_MS));
+    }
+
+    #[test]
+    fn number_step_mismatch_above_2p24_matches_chrome_159() {
+        let cases = [
+            ("0", "1", "16777216.5", true),
+            ("0", "1", "16777216", false),
+            ("0", "1", "4503599627370496.5", true),
+            ("0", "2", "9007199254740991", true),
+            ("0", "3", "10000000000000000", true),
+            ("0", "3", "100000000000000000", false),
+        ];
+        for (min, step, val, expected) in cases {
+            let doc = parse_html(&format!(
+                r#"<input id="n" type="number" min="{min}" step="{step}" value="{val}">"#
+            ));
+            let n = doc.get_element_by_id("n").unwrap();
+            let el = doc.as_element(n).unwrap();
+            assert_eq!(
+                el.numeric_step_mismatch_str(val),
+                expected,
+                "min={min} step={step} val={val}"
+            );
+        }
+    }
+
+    #[test]
+    fn temporal_milliseconds_navigation_step_clear_and_input_match_chrome_159() {
+        // time step=0.001
+        let mut doc = parse_html(
+            r#"<input id="t1" type="time" step="0.001" value="12:34:56.123">
+               <input id="t2" type="time" step="0.1" value="12:34:56.123">
+               <input id="dt" type="datetime-local" step="0.001" value="2024-01-15T12:34:56.123">"#,
+        );
+        let t1 = doc.get_element_by_id("t1").unwrap();
+        let el = doc.as_element_mut(t1).unwrap();
+        assert_eq!(el.temporal_segment_count(), 4);
+        for _ in 0..3 {
+            assert!(el.temporal_segment_move(true));
+        }
+        assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
+        assert_eq!((el.input_value.as_str(), el.bad_input), ("12:34:56.124", false));
+        assert_eq!(el.temporal_segment_clear(), SegmentOutcome::ValueChanged);
+        assert_eq!((el.input_value.as_str(), el.bad_input), ("12:34:56", false));
+        for ch in "456".chars() {
+            assert_eq!(el.temporal_segment_input(ch), SegmentOutcome::ValueChanged);
+        }
+        assert_eq!((el.input_value.as_str(), el.bad_input), ("12:34:56.456", false));
+
+        // time step=0.1
+        let t2 = doc.get_element_by_id("t2").unwrap();
+        let el = doc.as_element_mut(t2).unwrap();
+        for _ in 0..3 {
+            assert!(el.temporal_segment_move(true));
+        }
+        assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
+        assert_eq!(el.input_value, "12:34:56.223");
+        assert_eq!(el.temporal_segment_step(false), SegmentOutcome::ValueChanged);
+        assert_eq!(el.input_value, "12:34:56.123");
+
+        // datetime-local step=0.001
+        let dt = doc.get_element_by_id("dt").unwrap();
+        let el = doc.as_element_mut(dt).unwrap();
+        assert_eq!(el.temporal_segment_count(), 7);
+        for _ in 0..6 {
+            assert!(el.temporal_segment_move(true));
+        }
+        assert_eq!(el.temporal_segment_step(true), SegmentOutcome::ValueChanged);
+        assert_eq!(el.input_value, "2024-01-15T12:34:56.124");
+        assert_eq!(el.temporal_segment_clear(), SegmentOutcome::ValueChanged);
+        assert_eq!((el.input_value.as_str(), el.bad_input), ("2024-01-15T12:34:56", false));
+        assert_eq!(el.temporal_segment_input('0'), SegmentOutcome::StateOnly);
+        assert_eq!(el.temporal_segment_input('0'), SegmentOutcome::Unchanged);
+        assert_eq!(el.temporal_segment_input('7'), SegmentOutcome::ValueChanged);
+        assert_eq!((el.input_value.as_str(), el.bad_input), ("2024-01-15T12:34:56.007", false));
     }
 }

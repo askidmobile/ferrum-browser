@@ -238,7 +238,7 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
                         flags[6] = n > max;
                     }
                 }
-                flags[7] = e.numeric_step_mismatch(n);
+                flags[7] = e.numeric_step_mismatch_str(&text);
             } else {
                 flags[1] = true;
             }

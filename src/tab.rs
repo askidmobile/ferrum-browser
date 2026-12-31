@@ -2464,7 +2464,12 @@ impl Tab {
         h ^= el.attribute_generation.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         h ^= (u64::from(el.checked) << 1)
             | (u64::from(el.selected) << 2)
-            | (u64::from(el.disabled) << 3);
+            | (u64::from(el.disabled) << 3)
+            | (u64::from(el.bad_input) << 4)
+            | (u64::from(el.input_segment) << 8);
+        for &field in &el.segment_fields {
+            h = h.wrapping_mul(0x1000_0000_01B3) ^ u64::from(field);
+        }
         if let Some((a, b)) = el.selection {
             h ^= ((a as u64) << 17) ^ (b as u64);
         }
@@ -12656,10 +12661,15 @@ self.last_paint_animation_time_ms = animation_time_ms;
             && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, h.node, el,
                 (h.offset_x, h.offset_y), self.zoom, true)
         {
-            let before = el.selection;
-            el.selection = Some((el.selection_ends().0, pos));
-            if el.selection != before {
-                js.queue_select_event(h.node);
+            if el.select_temporal_segment_at_display_offset(pos, true) {
+                el.selection = None;
+                js.doc.mark_tree_mutated(h.node);
+            } else {
+                let before = el.selection;
+                el.selection = Some((el.selection_ends().0, pos));
+                if el.selection != before {
+                    js.queue_select_event(h.node);
+                }
             }
             self.needs_repaint = true;
         }
@@ -13057,11 +13067,16 @@ self.last_paint_animation_time_ms = animation_time_ms;
                         && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, id, el,
                             (h.offset_x, h.offset_y), self.zoom, self.interaction.focused == Some(id))
                     {
-                        let start = if mods.shift { el.selection_ends().0 } else { pos };
-                        let before = el.selection;
-                        el.selection = Some((start, pos));
-                        if el.selection != before {
-                            js.queue_select_event(id);
+                        if el.select_temporal_segment_at_display_offset(pos, self.interaction.focused == Some(id)) {
+                            el.selection = None;
+                            js.doc.mark_tree_mutated(id);
+                        } else {
+                            let start = if mods.shift { el.selection_ends().0 } else { pos };
+                            let before = el.selection;
+                            el.selection = Some((start, pos));
+                            if el.selection != before {
+                                js.queue_select_event(id);
+                            }
                         }
                     }
                     if captured.is_none()
