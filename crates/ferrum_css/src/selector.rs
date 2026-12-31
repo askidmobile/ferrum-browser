@@ -1634,6 +1634,8 @@ fn form_value(doc: &Document, id: NodeId) -> String {
         }),
         "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
         "range" => e.range_value_string(),
+        "number" => e.number_idl_value(),
+        "date" | "time" | "datetime-local" | "month" | "week" if e.bad_input => String::new(),
         _ => e.input_value.clone(),
     }
 }
@@ -2120,6 +2122,13 @@ fn constraint_state_with(
         "file" => required && text.is_empty(),
         _ => required && text.is_empty() && !disabled_here && !has("readonly"),
     };
+    if matches!(
+        kind.as_str(),
+        "number" | "date" | "time" | "datetime-local" | "month" | "week"
+    ) && el.bad_input
+    {
+        flags.bad_input = true;
+    }
     if !text.is_empty() {
         let multiple = has("multiple") && kind == "email";
         flags.type_mismatch = match kind.as_str() {
@@ -3162,6 +3171,27 @@ mod active_tests {
                 !expect_invalid,
                 "{ty} val={live_val} attr={attr_val:?} min={min:?} max={max:?} step={step:?} :valid"
             );
+        }
+    }
+
+    #[test]
+    fn typed_input_bad_input_matches_invalid_selector() {
+        for (ty, valid_val) in [("number", "42"), ("date", "2024-01-15")] {
+            let mut doc = parse_html(&format!(
+                r#"<!doctype html><body><form id="f"><input id="i" type="{ty}" value="{valid_val}"></form></body>"#
+            ));
+            let f = doc.get_element_by_id("f").unwrap();
+            let i = doc.get_element_by_id("i").unwrap();
+            assert!(element_matches_selector(&doc, i, ":valid").unwrap());
+            assert!(element_matches_selector(&doc, f, ":valid").unwrap());
+
+            doc.as_element_mut(i).unwrap().bad_input = true;
+            assert!(element_matches_selector(&doc, i, ":invalid").unwrap());
+            assert!(element_matches_selector(&doc, f, ":invalid").unwrap());
+
+            doc.as_element_mut(i).unwrap().bad_input = false;
+            assert!(element_matches_selector(&doc, i, ":valid").unwrap());
+            assert!(element_matches_selector(&doc, f, ":valid").unwrap());
         }
     }
 }

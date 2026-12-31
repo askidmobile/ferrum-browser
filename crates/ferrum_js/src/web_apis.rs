@@ -105,6 +105,11 @@ fn input_step_method(
     let nid = input_idl_receiver(rt, &this)
         .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
     let n = args.first().map(|v| v.to_i32()).unwrap_or(1);
+    if let Some(result) =
+        crate::frames::live::method(rt, nid, method, &[JsVal::Number(f64::from(n))])
+    {
+        return result;
+    }
     let kind = rt
         .doc
         .as_element(nid)
@@ -8941,6 +8946,37 @@ pub fn set_dom_node_prop(
                     "TypeError: Failed to set the 'valueAsDate' property on 'HTMLInputElement': Failed to convert value to 'object'.",
                 ));
             };
+            if rt.doc.nodes[nid.0].owner_doc != rt.doc.root()
+                && let Some(supported) = crate::frames::live::invoke(rt, nid, |inner, id| {
+                    let ok = inner.doc.as_element(id).is_some_and(|el| {
+                        matches!(
+                            el.temporal_type(),
+                            Some(
+                                ferrum_html::TemporalKind::Date
+                                    | ferrum_html::TemporalKind::Time
+                                    | ferrum_html::TemporalKind::Month
+                                    | ferrum_html::TemporalKind::Week
+                            )
+                        )
+                    });
+                    if ok && let Some(el) = inner.doc.as_element_mut(id) {
+                        el.set_value_as_date_ms(date_ms);
+                        inner.doc.mark_tree_mutated(id);
+                        inner.dom_mutated = true;
+                    }
+                    ok
+                })
+            {
+                if !supported {
+                    return Err(crate::errors::dom(
+                        rt,
+                        "InvalidStateError",
+                        "Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.",
+                        Some(11),
+                    ));
+                }
+                return Ok(true);
+            }
             let supported = rt.doc.as_element(nid).is_some_and(|el| {
                 matches!(
                     el.temporal_type(),
