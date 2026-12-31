@@ -2173,6 +2173,50 @@ mod tests {
     }
 
     #[test]
+    fn radio_group_clear_preserves_clean_unchecked_peers_like_chrome_159() {
+        // Live Chrome 159 measurement: clearing a radio group dirties only the
+        // peer that was actually checked; already-unchecked clean peers stay
+        // clean so later `defaultChecked` assignments still take effect.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <form id="f1"><input type="radio" name="g1" id="a1"><input type="radio" name="g1" id="b1"></form>
+            <form id="f2"><input type="radio" name="g2" id="h1"><input type="radio" name="g2" id="h2"></form>
+            <form id="f3"><input type="radio" name="g3" id="r1" checked><input type="radio" name="g3" id="r2"></form>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  var out = [];
+                  var a1 = g('a1'), b1 = g('b1');
+                  a1.defaultChecked = true;
+                  out.push([a1.checked, b1.checked].join(':'));
+                  b1.defaultChecked = true;
+                  out.push([a1.checked, b1.checked].join(':'));
+                  a1.defaultChecked = false;
+                  a1.defaultChecked = true;
+                  out.push([a1.checked, b1.checked].join(':'));
+                  var h1 = g('h1'), h2 = g('h2');
+                  h1.checked = true;
+                  h2.defaultChecked = true;
+                  out.push([h1.checked, h2.checked].join(':'));
+                  var r1 = g('r1'), r2 = g('r2');
+                  r2.checked = true;
+                  r1.defaultChecked = false;
+                  r1.defaultChecked = true;
+                  out.push([r1.checked, r2.checked].join(':'));
+                  g('f3').reset();
+                  out.push([r1.checked, r2.checked].join(':'));
+                  return out.join('|');
+                })()"#,
+            ),
+            "true:false|false:true|false:true|false:true|false:true|true:false"
+        );
+    }
+
+    #[test]
     fn reset_selection_follows_value_change_like_chrome_159() {
         // Chrome 159 probes: .../form-debt-r4/probe2.py -> probe2.out,
         // probe3.py -> probe3.out. reset() keeps selection only when the

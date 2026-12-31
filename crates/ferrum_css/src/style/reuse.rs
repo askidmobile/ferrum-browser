@@ -2484,7 +2484,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
 struct State {
     namespace: Namespace,
     parent: Option<NodeId>,
-    flags: [bool; 14],
+    flags: [bool; 15],
     form_state: u8,
 }
 
@@ -2760,6 +2760,7 @@ impl Elements {
                     has_shadow,
                     doc.is_modal_dialog(node),
                     doc.is_defined_element(node),
+                    el.indeterminate,
                 ],
                 form_state: gated_form_state_bits(doc, node, el, &mut form_cache),
             };
@@ -2883,6 +2884,7 @@ impl Elements {
                     has_shadow,
                     doc.is_modal_dialog(node),
                     doc.is_defined_element(node),
+                    el.indeterminate,
                 ],
                 form_state: gated_form_state_bits(doc, node, el, &mut form_cache),
             };
@@ -3311,6 +3313,7 @@ fn element_state(
             doc.shadow_root(node).is_some(),
             doc.is_modal_dialog(node),
             doc.is_defined_element(node),
+            el.indeterminate,
         ],
         form_state: gated_form_state_bits(doc, node, el, form_cache),
     }
@@ -8155,5 +8158,40 @@ mod tests {
         assert_eq!(summary.fixed_background, 1);
         summary.remove(&meter);
         assert_eq!(summary.fixed_background, 0);
+    }
+
+    #[test]
+    fn checkbox_indeterminate_invalidates_checked_only_stylesheet() {
+        let mut doc = parse_html(
+            r#"<!doctype html><html><body><input id="cb" type="checkbox" checked><span id="sp">hi</span></body></html>"#,
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "input { color: rgb(10, 20, 30); } input:checked { color: rgb(1, 2, 3); } \
+             input + span { color: rgb(10, 20, 30); } input:checked + span { color: rgb(1, 2, 3); }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let cb = doc.get_element_by_id("cb").unwrap();
+        let sp = doc.get_element_by_id("sp").unwrap();
+
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert!(!cache.uses_form_state);
+        assert_eq!(s1[&cb].color, crate::CssColor::rgb(1, 2, 3));
+        assert_eq!(s1[&sp].color, crate::CssColor::rgb(1, 2, 3));
+
+        doc.as_element_mut(cb).unwrap().indeterminate = true;
+        doc.mark_tree_mutated(cb);
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        assert!(!cache.uses_form_state);
+        assert_eq!(s2[&cb].color, crate::CssColor::rgb(10, 20, 30));
+        assert_eq!(s2[&sp].color, crate::CssColor::rgb(10, 20, 30));
+
+        doc.as_element_mut(cb).unwrap().indeterminate = false;
+        doc.mark_tree_mutated(cb);
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(s3[&cb].color, crate::CssColor::rgb(1, 2, 3));
+        assert_eq!(s3[&sp].color, crate::CssColor::rgb(1, 2, 3));
     }
 }

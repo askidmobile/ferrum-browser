@@ -2035,14 +2035,26 @@ fn constraint_state_with(
             }
             "date" | "time" | "month" | "week" | "datetime-local" => {
                 if let Some(v) = parse_range_value(kind.as_str(), text.as_str()) {
-                    flags.range_underflow = el
+                    let min = el
                         .get_attr("min")
-                        .and_then(|s| parse_range_value(kind.as_str(), s))
-                        .is_some_and(|m| v < m);
-                    flags.range_overflow = el
+                        .and_then(|s| parse_range_value(kind.as_str(), s));
+                    let max = el
                         .get_attr("max")
-                        .and_then(|s| parse_range_value(kind.as_str(), s))
-                        .is_some_and(|m| v > m);
+                        .and_then(|s| parse_range_value(kind.as_str(), s));
+                    if kind == "time"
+                        && let (Some(min), Some(max)) = (min, max)
+                        && min > max
+                    {
+                        // HTML §4.10.5.1.10 / Chrome 159: reversed time bounds cross
+                        // midnight (v >= min || v <= max is valid; values strictly
+                        // between max and min suffer both underflow and overflow).
+                        let out = v < min && v > max;
+                        flags.range_underflow = out;
+                        flags.range_overflow = out;
+                    } else {
+                        flags.range_underflow = min.is_some_and(|m| v < m);
+                        flags.range_overflow = max.is_some_and(|m| v > m);
+                    }
                 }
             }
             _ => {}
@@ -2732,5 +2744,64 @@ mod active_tests {
                 "cached bits differ for node {node:?}"
             );
         }
+    }
+
+    #[test]
+    fn overnight_time_range_pseudos_match_chrome_159() {
+        let cases = [
+            ("", true, true),
+            ("21:59", false, false),
+            ("22:00", true, true),
+            ("23:00", true, true),
+            ("00:00", true, true),
+            ("03:00", true, true),
+            ("04:00", true, true),
+            ("04:01", false, false),
+            ("12:00", false, false),
+        ];
+        for (val, expect_valid, expect_in_range) in cases {
+            let doc = parse_html(&format!(
+                r#"<!doctype html><body><form id="f"><input id="t" type="time" min="22:00" max="04:00" value="{val}"></form></body>"#
+            ));
+            let f = doc.get_element_by_id("f").unwrap();
+            let t = doc.get_element_by_id("t").unwrap();
+            assert_eq!(
+                element_matches_selector(&doc, t, ":valid").unwrap(),
+                expect_valid,
+                "time={val:?} :valid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":invalid").unwrap(),
+                !expect_valid,
+                "time={val:?} :invalid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":in-range").unwrap(),
+                expect_in_range,
+                "time={val:?} :in-range"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":out-of-range").unwrap(),
+                !expect_in_range,
+                "time={val:?} :out-of-range"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, f, ":valid").unwrap(),
+                expect_valid,
+                "time={val:?} form :valid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, f, ":invalid").unwrap(),
+                !expect_valid,
+                "time={val:?} form :invalid"
+            );
+        }
+        // Linear date range: reversed min/max stays invalid and out-of-range.
+        let doc = parse_html(
+            r#"<!doctype html><body><input id="d" type="date" min="2025-12-01" max="2025-01-01" value="2025-06-01"></body>"#,
+        );
+        let d = doc.get_element_by_id("d").unwrap();
+        assert!(element_matches_selector(&doc, d, ":invalid").unwrap());
+        assert!(element_matches_selector(&doc, d, ":out-of-range").unwrap());
     }
 }

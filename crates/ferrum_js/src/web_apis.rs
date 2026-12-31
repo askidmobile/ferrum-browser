@@ -5166,9 +5166,10 @@ pub(crate) fn throw_dom_exception(rt: &mut JsRuntime, code: u16, name: &str) -> 
     crate::errors::dom(rt, name, name, Some(code))
 }
 
-/// Clears checkedness of the other radios in the same group/form owner and
-/// marks them dirty, mirroring the group update performed when a radio becomes
-/// checked by user activation. The caller handles the target control itself.
+/// Clears checkedness of the currently checked peer radios in the same
+/// group/form owner and marks only those actually cleared peers dirty, matching
+/// Chrome 159 (Blink `RadioButtonGroup::UpdateCheckedState`): already-unchecked
+/// clean peers stay clean so subsequent `defaultChecked` writes still apply.
 fn clear_radio_group_peers(rt: &mut JsRuntime, nid: NodeId, radio_name: &str) {
     if radio_name.is_empty() {
         return;
@@ -5199,11 +5200,17 @@ fn clear_radio_group_peers(rt: &mut JsRuntime, nid: NodeId, radio_name: &str) {
         })
         .collect();
     for peer in peers {
-        if let Some(pel) = rt.doc.as_element_mut(peer) {
+        let mut cleared = false;
+        if let Some(pel) = rt.doc.as_element_mut(peer)
+            && pel.checked
+        {
             pel.checked = false;
             pel.dirty_checked = true;
+            cleared = true;
         }
-        rt.doc.mark_tree_mutated(peer);
+        if cleared {
+            rt.doc.mark_tree_mutated(peer);
+        }
     }
 }
 
