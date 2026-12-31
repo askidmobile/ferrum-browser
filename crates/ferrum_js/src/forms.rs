@@ -151,11 +151,56 @@ pub(crate) fn controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
         })
         .collect()
 }
+/// Input type sanitizer (HTML §4.10.5.1.2): unknown, empty or whitespace
+/// values fall back to `text`, matching Chrome 159 (`input.type` and
+/// `<input type=foo>` behaves as text). The content attribute is untouched.
+pub(crate) fn sanitize_input_type(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return String::from("text");
+    };
+    let low = raw.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "hidden"
+            | "text"
+            | "search"
+            | "tel"
+            | "url"
+            | "email"
+            | "password"
+            | "date"
+            | "month"
+            | "week"
+            | "time"
+            | "datetime-local"
+            | "number"
+            | "range"
+            | "color"
+            | "checkbox"
+            | "radio"
+            | "file"
+            | "submit"
+            | "image"
+            | "reset"
+            | "button"
+    ) {
+        low
+    } else {
+        String::from("text")
+    }
+}
+
 pub(crate) fn control_kind(e: &ElementData) -> String {
-    let ty = e.get_attr("type").unwrap_or("").to_ascii_lowercase();
     match e.tag_name.as_str() {
-        "button" if !matches!(ty.as_str(), "button" | "reset") => "submit".into(),
-        "input" | "button" => ty,
+        "button" => {
+            let ty = e.get_attr("type").unwrap_or("").to_ascii_lowercase();
+            if matches!(ty.as_str(), "button" | "reset" | "submit") {
+                ty
+            } else {
+                String::from("submit")
+            }
+        }
+        "input" => sanitize_input_type(e.get_attr("type").as_deref()),
         _ => e.tag_name.clone(),
     }
 }
@@ -279,12 +324,12 @@ pub(crate) fn set_output_default_value(rt: &mut JsRuntime, id: NodeId, text: &st
 /// Labelable-element helper shared by `labels`: HTML form controls that can be
 /// associated with a `<label>` (HTML §4.10.2). Used by output/progress/meter
 /// now and ready to be reused by input/select/textarea/button.
+/// HTML labelable elements: button, input (not hidden), meter, output,
+/// progress, select and textarea (HTML §4.10.2, Chrome 159).
 pub fn is_labelable(el: &ElementData) -> bool {
     match el.tag_name.as_str() {
         "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
-        "input" => !el
-            .get_attr("type")
-            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        "input" => control_kind(el) != "hidden",
         _ => false,
     }
 }
@@ -315,6 +360,10 @@ pub fn label_control(doc: &Document, label: NodeId) -> Option<NodeId> {
 /// Chrome 159: labels resolve inside the control's own tree (document or
 /// shadow tree), like form association, and are reported in tree order only
 /// when the label's resolved control is this exact node.
+/// Chrome 159: labels resolve inside the control's own TreeScope (Document or
+/// ShadowRoot) and are reported in tree order only when the label's resolved
+/// control is this exact node. Detached subtrees and DocumentFragments yield an
+/// empty NodeList across all 7 labelable controls.
 pub fn labels(doc: &Document, id: NodeId) -> Vec<NodeId> {
     let Some(el) = doc.as_element(id) else {
         return Vec::new();
@@ -323,12 +372,10 @@ pub fn labels(doc: &Document, id: NodeId) -> Vec<NodeId> {
         return Vec::new();
     }
     let root = doc.tree_root(id);
-    let mut candidates = Vec::new();
-    if doc.as_element(root).is_some_and(|e| e.tag_name == "label") {
-        candidates.push(root);
+    if !is_document_or_shadow_root(doc, root) {
+        return Vec::new();
     }
-    candidates.extend(doc.descendants(root));
-    candidates
+    doc.descendants(root)
         .into_iter()
         .filter(|&n| {
             doc.as_element(n).is_some_and(|e| e.tag_name == "label")
@@ -868,10 +915,26 @@ fn reset(rt: &mut JsRuntime, form: NodeId) {
             vec![]
         };
         if let Some(e) = rt.doc.as_element_mut(n) {
+            let value_changed = e.input_value != value;
             e.input_value = value;
             e.dirty_value = false;
             e.user_edited = false;
-            e.selection = None;
+            // Chrome 159: reset() keeps the selection only while the restored
+            // default equals the current value; replacing the value moves the
+            // caret to the end and resets the direction to forward
+            // (form-debt-r4/probe2.py -> probe2.out).
+            if value_changed
+                && (e.tag_name == "textarea"
+                    || matches!(
+                        control_kind(e).as_str(),
+                        "text" | "search" | "url" | "tel" | "password"
+                    ))
+            {
+                let end = e.input_value.len();
+                e.selection = Some((end, end));
+                e.selection_backward = false;
+            }
+            // Chrome 159: reset() keeps the indeterminate flag.
             e.checked = e.default_checked;
             e.dirty_checked = false;
             e.sanitize_range_value();
@@ -899,17 +962,6 @@ pub fn implicit_submit(rt: &mut JsRuntime, form: NodeId) {
     }
 }
 
-fn labelled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
-    label_control(doc, label).filter(|&id| {
-        doc.as_element(id).is_some_and(|e| {
-            matches!(
-                e.tag_name.as_str(),
-                "input" | "select" | "button" | "textarea"
-            )
-        })
-    })
-}
-
 /// Native activation, including label forwarding and undoing the pre-click
 /// checked state when a listener cancels the event.
 ///
@@ -920,16 +972,32 @@ fn labelled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
 /// navigates, in a shadow `<label>` toggles its checkbox, and in a shadow
 /// `<summary>` toggles `<details>`.
 pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
-    let control = std::iter::once(id)
+    let path: Vec<NodeId> = std::iter::once(id)
         .chain(composed_ancestors(&rt.doc, id))
-        .find(|&n| {
-            rt.doc.as_element(n).is_some_and(|e| {
-                matches!(
-                    e.tag_name.as_str(),
-                    "label" | "button" | "select" | "input" | "textarea" | "summary" | "a"
-                )
-            })
-        });
+        .collect();
+    let control = path.iter().enumerate().find_map(|(idx, &n)| {
+        let el = rt.doc.as_element(n)?;
+        match el.tag_name.as_str() {
+            "button" | "select" | "input" | "textarea" | "summary" | "a" => Some(n),
+            "label" => {
+                // HTML §4.10.4 / Chrome 159: a <label> activates only when it
+                // has a labeled control not already on the click path, preventing
+                // recursion on passive labelables while letting ancestor
+                // button/summary/a activate. Skip labels already forwarding to
+                // break cross-label cycles without suppressing dispatch.
+                if rt.active_label_clicks.contains(&n) {
+                    return None;
+                }
+                let target = label_control(&rt.doc, n)?;
+                if path[..=idx].contains(&target) {
+                    None
+                } else {
+                    Some(n)
+                }
+            }
+            _ => None,
+        }
+    });
     let node = control.unwrap_or(id);
     if control.is_some() && disabled(&rt.doc, node) {
         return true;
@@ -955,7 +1023,19 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
         });
     }
     let toggled = kind == "checkbox" || (kind == "radio" && !checked);
+    let previous_indeterminate = if kind == "checkbox" {
+        rt.doc.as_element(node).is_some_and(|el| el.indeterminate)
+    } else {
+        false
+    };
     if toggled {
+        // Chrome 159: activating an indeterminate checkbox clears the
+        // indeterminate flag; setting `checked` programmatically does not.
+        if kind == "checkbox"
+            && let Some(el) = rt.doc.as_element_mut(node)
+        {
+            el.indeterminate = false;
+        }
         set_input_checked_state(rt, node, !checked);
         rt.doc.mark_tree_mutated(node);
     }
@@ -965,6 +1045,11 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     if dispatch_dom_event(rt, Some(id), init) {
         if toggled {
             set_input_checked_state(rt, node, checked);
+            if kind == "checkbox"
+                && let Some(el) = rt.doc.as_element_mut(node)
+            {
+                el.indeterminate = previous_indeterminate;
+            }
         }
         if let Some(old) = previous {
             set_input_checked_state(rt, old, true);
@@ -976,8 +1061,14 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     }
     match kind.as_str() {
         "label" => {
-            if let Some(other) = labelled_control(&rt.doc, node) {
+            if !rt.active_label_clicks.contains(&node)
+                && let Some(other) = label_control(&rt.doc, node)
+            {
+                rt.active_label_clicks.push(node);
                 click(rt, other, DomEventInit::default());
+                if let Some(pos) = rt.active_label_clicks.iter().rposition(|&n| n == node) {
+                    rt.active_label_clicks.remove(pos);
+                }
             }
         }
         "submit" | "image" => {
@@ -1020,6 +1111,20 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
 }
 
 pub(crate) fn install(rt: &mut JsRuntime) {
+    // Selection APIs live on HTMLInputElement / HTMLTextAreaElement only
+    // (Chrome 159: `'select' in Element.prototype === false`).
+    for name in ["HTMLInputElement", "HTMLTextAreaElement"] {
+        let proto = rt.dom_interfaces[name];
+        rt.set_native_method(proto, "setSelectionRange", |rt, this, args| {
+            crate::web_apis::selection_set_range(rt, this, args)
+        });
+        rt.set_native_method(proto, "select", |rt, this, args| {
+            crate::web_apis::selection_select(rt, this, args)
+        });
+        rt.set_native_method(proto, "setRangeText", |rt, this, args| {
+            crate::web_apis::selection_set_range_text(rt, this, args)
+        });
+    }
     let form = rt.dom_interfaces["HTMLFormElement"];
     rt.set_native_method(form, "submit", |rt, this, _| {
         if let Some(id) = unwrap_dom_node(rt, &this) {
@@ -1061,6 +1166,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         "HTMLButtonElement",
         "HTMLSelectElement",
         "HTMLTextAreaElement",
+        "HTMLOutputElement",
     ] {
         let proto = rt.dom_interfaces[name];
         if name != "HTMLFormElement" {
@@ -1072,23 +1178,62 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                     return Err(rt.throw_str("TypeError: setCustomValidity requires a message"));
                 };
                 let text = rt.val_to_string(value);
+                if let Some(result) = crate::frames::live::method(
+                    rt,
+                    id,
+                    "setCustomValidity",
+                    &[JsVal::str(text.clone())],
+                ) {
+                    return result;
+                }
                 if let Some(el) = rt.doc.as_element_mut(id) {
                     el.custom_validity = text;
                 }
+                rt.doc.mark_tree_mutated(id);
+                rt.doc.mark_style_mutated(id);
+                rt.view.invalidate();
+                rt.dom_mutated = true;
                 Ok(JsVal::Undefined)
             });
         }
         rt.set_native_method(proto, "checkValidity", |rt, this, _| {
-            Ok(JsVal::Bool(
-                unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, false)),
-            ))
+            let Some(id) = unwrap_dom_node(rt, &this) else {
+                return Ok(JsVal::Bool(true));
+            };
+            if let Some(result) = crate::frames::live::method(rt, id, "checkValidity", &[]) {
+                return result;
+            }
+            Ok(JsVal::Bool(validate(rt, id, false)))
         });
         rt.set_native_method(proto, "reportValidity", |rt, this, _| {
-            Ok(JsVal::Bool(
-                unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, true)),
-            ))
+            let Some(id) = unwrap_dom_node(rt, &this) else {
+                return Ok(JsVal::Bool(true));
+            };
+            if let Some(result) = crate::frames::live::method(rt, id, "reportValidity", &[]) {
+                return result;
+            }
+            Ok(JsVal::Bool(validate(rt, id, true)))
         });
     }
+    let fieldset = rt.dom_interfaces["HTMLFieldSetElement"];
+    rt.set_native_method(fieldset, "checkValidity", |rt, this, _| {
+        let Some(id) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(true));
+        };
+        if let Some(result) = crate::frames::live::method(rt, id, "checkValidity", &[]) {
+            return result;
+        }
+        Ok(JsVal::Bool(validate(rt, id, false)))
+    });
+    rt.set_native_method(fieldset, "reportValidity", |rt, this, _| {
+        let Some(id) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(true));
+        };
+        if let Some(result) = crate::frames::live::method(rt, id, "reportValidity", &[]) {
+            return result;
+        }
+        Ok(JsVal::Bool(validate(rt, id, true)))
+    });
 }
 
 #[cfg(test)]
@@ -1219,11 +1364,11 @@ mod tests {
         );
         // The light label never reaches into the shadow tree.
         let label = rt.doc.get_element_by_id("lightLabel").unwrap();
-        assert_eq!(labelled_control(&rt.doc, label), None);
+        assert_eq!(label_control(&rt.doc, label), None);
         // Same-tree label[for] reaches the shadow checkbox.
         let (_, shadow_label) = shadow_ids(&rt, "mform", "label", "sl");
         let (_, shadow_cb) = shadow_ids(&rt, "mform", "input", "cb");
-        assert_eq!(labelled_control(&rt.doc, shadow_label), Some(shadow_cb));
+        assert_eq!(label_control(&rt.doc, shadow_label), Some(shadow_cb));
     }
 
     #[test]
@@ -1329,6 +1474,991 @@ mod tests {
                 "[document.getElementById('host').shadowRoot.getElementById('sdis').matches(':disabled'), document.getElementById('host').shadowRoot.getElementById('sleg').matches(':disabled')].join('|')"
             ),
             "true|false"
+        );
+    }
+
+    #[test]
+    fn labels_and_label_control_match_chrome_159() {
+        // Chrome 159 probe: target/agent-tools/chrome-compare/form-idl-debt/
+        // probe_idl.py -> out-idl.txt (A labels, B label.control/label.form).
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="f">
+              <label id="l1" for="i1">L1</label><input id="i1">
+              <label id="l2">L2 <input id="i2"></label>
+              <label id="l3" for="i1">L3</label>
+            </form>
+            <label id="l5" for="i1">L5 outside</label>
+            <input id="i5" disabled><label id="l7" for="i5">L7</label>
+            <label id="l8"><input id="i6" type="hidden"></label>
+            <label id="l11"><input id="i7"><input id="i8"></label>
+            <label id="l12"><label id="l13"><input id="i9"></label></label>
+            <label id="l15" for="nonlabel">L15</label><div id="nonlabel"></div>
+            <label id="l21" for="m1">L21</label><meter id="m1" value="0.5"></meter>
+            <label id="l22" for="p1">L22</label><progress id="p1" value="0.5" max="1"></progress>
+            <label id="l23" for="o1">L23</label><output id="o1">out</output>
+            <input id="i11" type="hidden">
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  var ids = function(nl){ return Array.from(nl).map(function(e){ return e.id; }).join(','); };
+                  var i1 = g('i1'), out = [];
+                  out.push(ids(i1.labels));
+                  out.push(i1.labels === i1.labels);
+                  out.push(i1.labels instanceof NodeList);
+                  out.push(g('i6').labels === null);
+                  out.push(g('i11').labels === null);
+                  out.push(ids(g('i2').labels));
+                  out.push(g('l11').control.id);
+                  out.push(ids(g('i8').labels));
+                  out.push(g('l12').control.id);
+                  out.push(g('l13').control.id);
+                  out.push(g('l15').control === null);
+                  out.push(g('l8').control === null);
+                  out.push(g('l21').control.id);
+                  out.push(g('l22').control.id);
+                  out.push(g('l23').control.id);
+                  out.push(g('l1').form.id);
+                  out.push(g('l7').form === null);
+                  out.push('labels' in HTMLInputElement.prototype);
+                  out.push('labels' in HTMLMeterElement.prototype);
+                  out.push('labels' in HTMLProgressElement.prototype);
+                  out.push('labels' in HTMLOutputElement.prototype);
+                  out.push('control' in HTMLLabelElement.prototype);
+                  out.push('select' in Element.prototype);
+                  out.push('setSelectionRange' in HTMLInputElement.prototype);
+                  out.push('selectionStart' in HTMLTextAreaElement.prototype);
+                  out.push('labels' in HTMLLabelElement.prototype);
+                  return out.join('|');
+                })()"#,
+            ),
+            "l1,l3,l5|true|true|true|true|l2|i7||i9|i9|true|true|m1|p1|o1|f|true|true|true|true|true|true|false|true|true|false"
+        );
+        // Live NodeList: adding/removing a label updates the same object.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var i1 = document.getElementById('i1');
+                  var ids = function(){ return Array.from(i1.labels).map(function(e){ return e.id; }).join(','); };
+                  var extra = document.createElement('label');
+                  extra.id = 'lextra'; extra.htmlFor = 'i1';
+                  document.body.appendChild(extra);
+                  var added = ids();
+                  extra.remove();
+                  return added + '|' + ids();
+                })()"#,
+            ),
+            "l1,l3,l5,lextra|l1,l3,l5"
+        );
+    }
+
+    #[test]
+    fn default_value_default_checked_and_type_sanitizer_match_chrome_159() {
+        // Chrome 159 probe: form-idl-debt/probe_idl.py -> out-idl.txt
+        // (C defaults, D indeterminate, E type sanitizer).
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="df">
+              <input id="d1" value="init">
+              <input id="d3" type="checkbox" checked>
+              <input id="d5" value="attr0">
+              <textarea id="ta2">hello</textarea>
+              <textarea id="ta3"></textarea>
+              <input id="dc1" type="checkbox">
+              <input id="dc2" type="checkbox" checked>
+              <input id="dc3" type="checkbox">
+            </form>
+            </body>"##,
+        );
+        // input defaultValue: attribute reflection, dirty value flag and reset.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var d1 = document.getElementById('d1'), out = [];
+                  out.push(d1.value + ':' + d1.defaultValue);
+                  d1.defaultValue = 'changed'; out.push(d1.value + ':' + d1.defaultValue);
+                  d1.value = 'user'; out.push(d1.value + ':' + d1.defaultValue);
+                  d1.defaultValue = 'attr2';
+                  out.push(d1.value + ':' + d1.defaultValue + ':' + d1.getAttribute('value'));
+                  document.getElementById('df').reset(); out.push(d1.value + ':' + d1.defaultValue);
+                  d1.defaultValue = 'attr3'; out.push(d1.value + ':' + d1.defaultValue);
+                  d1.value = 'user2'; d1.setAttribute('value', 'attr4');
+                  out.push(d1.value + ':' + d1.defaultValue);
+                  document.getElementById('df').reset(); out.push(d1.value + ':' + d1.defaultValue);
+                  d1.removeAttribute('value'); out.push('[' + d1.value + ']:[' + d1.defaultValue + ']');
+                  return out.join('|');
+                })()"#,
+            ),
+            "init:init|changed:changed|user:changed|user:attr2:attr2|attr2:attr2|attr3:attr3|user2:attr4|attr4:attr4|[]:[]"
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  var d2 = document.createElement('input');
+                  d2.defaultValue = null; out.push(d2.defaultValue);
+                  d2.defaultValue = undefined; out.push(d2.defaultValue);
+                  var d3 = document.getElementById('d3');
+                  out.push(d3.value + ':' + d3.defaultValue + ':' + d3.defaultChecked);
+                  d3.defaultChecked = false;
+                  out.push(d3.checked + ':' + d3.defaultChecked + ':' + d3.hasAttribute('checked'));
+                  d3.defaultChecked = true;
+                  out.push(d3.checked + ':' + d3.defaultChecked + ':' + d3.hasAttribute('checked'));
+                  return out.join('|');
+                })()"#,
+            ),
+            "null|undefined|on::true|false:false:false|true:true:true"
+        );
+        // defaultChecked does not overwrite a dirty checkedness flag; reset clears it.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [], df = document.getElementById('df');
+                  var c1 = document.getElementById('dc1');
+                  c1.checked = true; c1.defaultChecked = false;
+                  out.push(c1.checked + ':' + c1.defaultChecked + ':' + c1.hasAttribute('checked'));
+                  df.reset(); out.push(c1.checked + ':' + c1.defaultChecked);
+                  var c2 = document.getElementById('dc2');
+                  c2.checked = false; c2.defaultChecked = true;
+                  out.push(c2.checked + ':' + c2.defaultChecked);
+                  df.reset(); out.push(c2.checked + ':' + c2.defaultChecked);
+                  var c3 = document.getElementById('dc3');
+                  c3.click(); c3.defaultChecked = false;
+                  out.push(c3.checked + ':' + c3.defaultChecked);
+                  df.reset(); out.push(c3.checked + ':' + c3.defaultChecked);
+                  return out.join('|');
+                })()"#,
+            ),
+            "true:false:false|false:false|false:true|true:true|true:false|false:false"
+        );
+        // Attribute changes while clean update value; dirty values survive; textarea defaultValue = textContent.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [], df = document.getElementById('df');
+                  var d5 = document.getElementById('d5');
+                  out.push(d5.value + ':' + d5.defaultValue);
+                  d5.setAttribute('value', 'attr1'); out.push(d5.value + ':' + d5.defaultValue);
+                  d5.value = 'u'; d5.setAttribute('value', 'attr2');
+                  out.push(d5.value + ':' + d5.defaultValue);
+                  var ta2 = document.getElementById('ta2');
+                  out.push(ta2.value + ':' + ta2.defaultValue + ':' + ta2.textContent + ':' + ta2.childNodes.length);
+                  ta2.defaultValue = 'world';
+                  out.push(ta2.value + ':' + ta2.defaultValue + ':' + ta2.textContent + ':' + ta2.childNodes.length);
+                  ta2.value = 'typed'; ta2.defaultValue = 'newdefault';
+                  out.push(ta2.value + ':' + ta2.defaultValue + ':' + ta2.textContent);
+                  df.reset(); out.push(ta2.value + ':' + ta2.defaultValue + ':' + ta2.textContent);
+                  var ta3 = document.getElementById('ta3');
+                  out.push('[' + ta3.value + ']:[' + ta3.defaultValue + ']');
+                  ta3.defaultValue = 'abc';
+                  out.push(ta3.value + ':' + ta3.defaultValue + ':' + ta3.textContent);
+                  return out.join('|');
+                })()"#,
+            ),
+            "attr0:attr0|attr1:attr1|u:attr2|hello:hello:hello:1|world:world:world:1|typed:newdefault:newdefault|newdefault:newdefault:newdefault|[]:[]|abc:abc:abc"
+        );
+        // input/button type sanitizer: raw attribute is kept, IDL value falls back.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function mk(v){
+                    var i = document.createElement('input');
+                    if (v !== undefined) i.setAttribute('type', v);
+                    return i.type + '/' + i.getAttribute('type');
+                  }
+                  out.push(mk(undefined)); out.push(mk('')); out.push(mk('foo'));
+                  out.push(mk('TEXT')); out.push(mk('TeXt')); out.push(mk(' text '));
+                  out.push(mk('checkbox')); out.push(mk('CHECKBOX'));
+                  out.push(mk('datetime')); out.push(mk('datetime-local'));
+                  out.push(mk(' checkbox ')); out.push(mk('DATE '));
+                  var i = document.createElement('input');
+                  i.type = 'foo'; out.push(i.type + '/' + i.getAttribute('type'));
+                  i.type = 'TEXT'; out.push(i.type + '/' + i.getAttribute('type'));
+                  i.type = 'checkbox'; out.push(i.type + '/' + i.getAttribute('type'));
+                  i.type = ''; out.push(i.type + '/' + i.getAttribute('type'));
+                  function bt(v){
+                    var b = document.createElement('button');
+                    if (v !== undefined) b.setAttribute('type', v);
+                    return b.type + '/' + b.getAttribute('type');
+                  }
+                  out.push(bt(undefined)); out.push(bt('foo'));
+                  out.push(bt('BUTTON')); out.push(bt('')); out.push(bt('reset'));
+                  var b = document.createElement('button');
+                  b.type = 'foo'; out.push(b.type + '/' + b.getAttribute('type'));
+                  b.type = 'BUTTON'; out.push(b.type + '/' + b.getAttribute('type'));
+                  return out.join('|');
+                })()"#,
+            ),
+            "text/null|text/|text/foo|text/TEXT|text/TeXt|text/ text |checkbox/checkbox|checkbox/CHECKBOX|text/datetime|datetime-local/datetime-local|text/ checkbox |text/DATE |text/foo|text/TEXT|checkbox/checkbox|text/|submit/null|submit/foo|button/BUTTON|submit/|reset/reset|submit/foo|button/BUTTON"
+        );
+    }
+
+    #[test]
+    fn indeterminate_property_and_pseudo_class_match_chrome_159() {
+        // Chrome 159 probes: form-idl-debt/probe_idl.py, probe_ind2.py,
+        // probe_ind3.py -> out-idl.txt, out-ind2.txt, out-ind3.txt.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="indf">
+              <input type="checkbox" id="ind1">
+              <input type="checkbox" id="ind2" checked>
+              <input type="checkbox" id="indc">
+              <input type="radio" name="indfc" id="indcr">
+            </form>
+            <input type="radio" id="r1" name="g"><input type="radio" id="r2" name="g">
+            <input type="radio" id="rn">
+            <input type="radio" name="" id="e1"><input type="radio" name="" id="e2">
+            <input type="radio" id="n1"><input type="radio" id="n2">
+            <input type="text" id="indt" value="x">
+            <progress id="indp"></progress>
+            <progress id="indp2" value="0.5"></progress>
+            <progress id="indp3" value=""></progress>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  var out = [];
+                  var c = g('ind1');
+                  out.push(c.indeterminate + ':' + c.matches(':indeterminate') + ':' + c.checked);
+                  c.indeterminate = true;
+                  out.push(c.indeterminate + ':' + c.matches(':indeterminate') + ':' + c.checked + ':' + c.matches(':checked') + ':' + c.matches(':valid') + ':' + c.matches(':invalid'));
+                  c.click();
+                  out.push(c.indeterminate + ':' + c.matches(':indeterminate') + ':' + c.checked + ':' + c.matches(':checked'));
+                  var c2 = g('indc'); c2.indeterminate = true;
+                  g('indf').reset();
+                  out.push(c2.indeterminate + ':' + c2.checked);
+                  var c3 = g('ind2'); c3.indeterminate = true;
+                  out.push(c3.checked + ':' + c3.matches(':checked') + ':' + c3.matches(':indeterminate'));
+                  var r1 = g('r1'), r2 = g('r2');
+                  out.push(r1.matches(':indeterminate') + ':' + r2.matches(':indeterminate'));
+                  r1.checked = true;
+                  out.push(r1.matches(':indeterminate') + ':' + r2.matches(':indeterminate'));
+                  out.push(g('rn').matches(':indeterminate'));
+                  var t = g('indt'); t.indeterminate = true;
+                  out.push(t.indeterminate + ':' + t.matches(':indeterminate'));
+                  out.push(g('indp').matches(':indeterminate') + ':' + g('indp2').matches(':indeterminate') + ':' + g('indp3').matches(':indeterminate'));
+                  var e1 = g('e1'), e2 = g('e2');
+                  out.push(e1.matches(':indeterminate') + ':' + e2.matches(':indeterminate'));
+                  e1.checked = true;
+                  out.push(e1.matches(':indeterminate') + ':' + e2.matches(':indeterminate'));
+                  var n1 = g('n1'), n2 = g('n2');
+                  n1.checked = true;
+                  out.push(n1.matches(':indeterminate') + ':' + n2.matches(':indeterminate'));
+                  return out.join('|');
+                })()"#,
+            ),
+            "false:false:false|true:true:false:false:true:false|false:false:true:true|true:false|true:false:true|true:true|false:false|true|true:false|true:false:false|true:true|false:true|false:true"
+        );
+    }
+
+    #[test]
+    fn selection_api_types_methods_and_ranges_match_chrome_159() {
+        // Chrome 159 probes: form-idl-debt/probe_selection*.py ->
+        // out-selection.txt, out-selection2.txt, out-selection3.txt, out-selection4.txt.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="sf">
+              <input id="t" value="hello">
+              <textarea id="ta">hello</textarea>
+              <input id="t2" value="hello">
+            </form>
+            </body>"##,
+        );
+        // Basic start/end/direction transitions on a text input.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var t = document.getElementById('t'), ta = document.getElementById('ta'), out = [];
+                  function sel(){ return t.selectionStart + ':' + t.selectionEnd + ':' + t.selectionDirection; }
+                  function err(fn){ try { fn(); return 'ok'; } catch(e){ return e.name; } }
+                  out.push(sel());
+                  out.push(String(t.textLength) + ':' + ta.textLength);
+                  t.setSelectionRange(1, 3); out.push(sel());
+                  t.setSelectionRange(1, 3, 'backward'); out.push(sel());
+                  t.setSelectionRange(1, 3, 'forward'); out.push(sel());
+                  t.setSelectionRange(1, 3, 'foo'); out.push(sel());
+                  t.setSelectionRange(1, 3, 'backward'); t.setSelectionRange(1, 3, 'foo'); out.push(sel());
+                  t.setSelectionRange(2, 2, 'backward'); out.push(sel());
+                  t.setSelectionRange(3, 1); out.push(sel());
+                  t.setSelectionRange(-2, 99); out.push(sel());
+                  out.push(err(function(){ t.setSelectionRange(2); }));
+                  out.push(err(function(){ t.setSelectionRange(); }));
+                  t.select(); out.push(sel());
+                  t.setSelectionRange(1, 3, 'backward'); t.setSelectionRange(4, 4); out.push(sel());
+                  t.setSelectionRange(1, 3); t.selectionStart = 4; out.push(sel());
+                  t.setSelectionRange(1, 3); t.selectionEnd = 0; out.push(sel());
+                  t.setSelectionRange(1, 3); t.selectionEnd = 99; out.push(sel());
+                  t.setSelectionRange(1, 3); t.selectionStart = -5; out.push(sel());
+                  t.setSelectionRange(1, 3); t.selectionStart = null; out.push(sel());
+                  t.setSelectionRange(1, 3, 'backward'); t.selectionStart = 1; out.push(sel());
+                  t.setSelectionRange(1, 3, 'backward'); t.selectionEnd = 3; out.push(sel());
+                  t.setSelectionRange(1, 3, 'backward'); t.selectionDirection = 'none'; out.push(sel());
+                  t.setSelectionRange(1, 3, 'backward'); t.selectionDirection = 'forward'; out.push(sel());
+                  t.setSelectionRange(1, 3, 'backward'); t.selectionDirection = 'foo'; out.push(sel());
+                  return out.join('|');
+                })()"#,
+            ),
+            "0:0:forward|undefined:5|1:3:forward|1:3:backward|1:3:forward|1:3:forward|1:3:forward|2:2:backward|1:1:forward|5:5:forward|TypeError|TypeError|0:5:forward|4:4:forward|4:4:forward|0:0:forward|1:5:forward|5:5:forward|0:3:forward|1:3:backward|1:3:backward|1:3:forward|1:3:forward|1:3:forward"
+        );
+        // Non-text input types return null and throw InvalidStateError;
+        // textarea and the text-like input types support selection.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function err(fn){ try { fn(); return 'ok'; } catch(e){ return e.name; } }
+                  var bad = ['email','number','date','time','month','week','datetime-local','hidden','checkbox','radio','range','color','file','submit','image','reset','button'];
+                  for (var i = 0; i < bad.length; i++) {
+                    var e = document.createElement('input');
+                    e.setAttribute('type', bad[i]); e.setAttribute('value', '123');
+                    var r = [e.selectionStart === null, e.selectionEnd === null, e.selectionDirection === null].join('');
+                    r += err(function(){ e.setSelectionRange(1, 2); });
+                    r += err(function(){ e.setRangeText('X'); });
+                    r += err(function(){ e.selectionStart = 2; });
+                    r += err(function(){ e.selectionEnd = 2; });
+                    r += err(function(){ e.selectionDirection = 'backward'; });
+                    r += ':' + err(function(){ e.select(); }) + ':' + String(e.selectionStart);
+                    out.push(bad[i] + '=' + r);
+                  }
+                  var good = ['text','search','url','tel','password'];
+                  for (var i = 0; i < good.length; i++) {
+                    var e = document.createElement('input');
+                    e.setAttribute('type', good[i]); e.setAttribute('value', 'hello');
+                    e.setSelectionRange(1, 3);
+                    out.push(good[i] + '=' + e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection);
+                  }
+                  return out.join('|');
+                })()"#,
+            ),
+            "email=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|number=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|date=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|time=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|month=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|week=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|datetime-local=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|hidden=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|checkbox=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|radio=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|range=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|color=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|file=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|submit=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|image=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|reset=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|button=truetruetrueInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateErrorInvalidStateError:ok:null|text=1:3:forward|search=1:3:forward|url=1:3:forward|tel=1:3:forward|password=1:3:forward"
+        );
+        // setRangeText modes, bounds, WebIDL unsigned conversion and UTF-16 offsets.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function err(fn){ try { fn(); return 'ok'; } catch(e){ return e.name; } }
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection; }
+                  function mk(){ var e = document.createElement('input'); e.setAttribute('value', 'hello'); e.setSelectionRange(1, 3); return e; }
+                  var e = mk(); e.setRangeText('XY'); out.push(e.value + ':' + sel(e));
+                  e = document.createElement('input'); e.setAttribute('value', 'hello'); e.setSelectionRange(4, 4);
+                  e.setRangeText('XY', 1, 3); out.push(e.value + ':' + sel(e));
+                  var modes = ['select', 'start', 'end', 'preserve'];
+                  for (var i = 0; i < modes.length; i++) {
+                    e = mk(); e.setRangeText('XY', 1, 3, modes[i]);
+                    out.push(modes[i] + '=' + e.value + ':' + sel(e));
+                  }
+                  e = mk(); out.push(err(function(){ e.setRangeText('X', 0, 1, 'foo'); }));
+                  e = mk(); out.push(err(function(){ e.setRangeText('X', 3, 1); }));
+                  e = document.createElement('input'); e.setAttribute('value', 'hello'); e.setSelectionRange(0, 0);
+                  e.setRangeText('X', 10, 20); out.push(e.value + ':' + sel(e));
+                  e = mk(); e.setRangeText('X', 2, 2); out.push(e.value + ':' + sel(e));
+                  e = mk(); out.push(err(function(){ e.setRangeText(); }));
+                  e = mk(); out.push(err(function(){ e.setRangeText('XY', 1); }));
+                  e = document.createElement('input'); e.setAttribute('value', 'a' + String.fromCodePoint(0x1F600) + 'b');
+                  e.setSelectionRange(1, 3);
+                  out.push(e.selectionStart + ':' + e.selectionEnd);
+                  e.setRangeText('X'); out.push(e.value);
+                  var s = document.createElement('input'); s.setAttribute('type', 'search'); s.setAttribute('value', 'hello');
+                  s.setRangeText('XY'); out.push(s.value + ':' + sel(s));
+                  var ta = document.createElement('textarea'); ta.textContent = 'hello';
+                  ta.setRangeText('XY'); out.push(ta.value + ':' + sel(ta));
+                  var ta2 = document.createElement('textarea'); ta2.textContent = 'hello'; ta2.setSelectionRange(1, 3);
+                  ta2.setRangeText('XY', 1, 3, 'end'); out.push(ta2.value + ':' + sel(ta2));
+                  return out.join('|');
+                })()"#,
+            ),
+            "hXYlo:1:3:forward|hXYlo:4:4:forward|select=hXYlo:1:3:forward|start=hXYlo:1:1:forward|end=hXYlo:3:3:forward|preserve=hXYlo:1:3:forward|TypeError|IndexSizeError|helloX:0:0:forward|heXllo:1:4:forward|TypeError|TypeError|1:3|aXb|XYhello:0:0:forward|XYhello:0:0:forward|hXYlo:3:3:forward"
+        );
+        // Selection survives reset/defaultValue/attribute changes; value setter moves it to the end.
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [], df = document.getElementById('sf');
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection; }
+                  var i = document.createElement('input'); i.setAttribute('value', 'hello'); df.appendChild(i);
+                  i.setSelectionRange(1, 3, 'backward'); df.reset(); out.push(sel(i));
+                  var j = document.createElement('input'); j.setAttribute('value', 'hello');
+                  j.setSelectionRange(1, 3, 'backward'); j.defaultValue = 'world';
+                  out.push(j.value + '/' + sel(j));
+                  var k = document.createElement('input'); k.setAttribute('value', 'hello');
+                  k.setSelectionRange(1, 3, 'backward'); k.setAttribute('value', 'other');
+                  out.push(k.value + '/' + sel(k));
+                  var t = document.getElementById('t2');
+                  t.setSelectionRange(1, 3, 'backward'); t.value = 'hello'; out.push(sel(t));
+                  t.value = 'hello2'; out.push(sel(t));
+                  var ta2 = document.createElement('textarea'); ta2.textContent = 'hello';
+                  ta2.setSelectionRange(1, 3, 'backward'); ta2.defaultValue = 'world';
+                  out.push(ta2.value + '/' + sel(ta2));
+                  return out.join('|');
+                })()"#,
+            ),
+            "1:3:backward|world/1:3:backward|other/1:3:backward|1:3:backward|6:6:forward|world/0:0:forward"
+        );
+    }
+
+    #[test]
+    fn validity_barred_elements_and_radio_groups_match_chrome_159() {
+        // Chrome 159 probes: form-idl-debt/probe_validity_css.py,
+        // probe_validity2.py, probe_validity3.py -> out-validity*.txt.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="vf">
+              <input id="req" required>
+              <input id="disReq" required disabled>
+              <input id="roReq" required readonly>
+              <input id="hiddenReq" type="hidden" required>
+              <input id="imageReq" type="image" required>
+              <input id="submit" type="submit">
+              <input id="button" type="button">
+              <input id="cbRo" type="checkbox" required readonly>
+              <input id="cbDis" type="checkbox" required disabled>
+              <input id="radioNoname" type="radio" required>
+              <input id="radioSolo" type="radio" required name="solo">
+              <input id="radioG1" type="radio" required name="grp"><input id="radioG2" type="radio" name="grp">
+              <input id="numberReq" type="number" required>
+              <input id="numberOutDis" type="number" min="0" max="10" value="20" disabled>
+              <input id="emailBad" type="email" value="bad">
+              <input id="emailBadDis" type="email" value="bad" disabled>
+              <input id="patternBad" required pattern="[a-z]+" value="123">
+              <input id="patternGood" pattern="[a-z]+" value="abc">
+              <select id="selReq" required><option value=""></option><option value="a">A</option></select>
+              <select id="selDis" required disabled><option value=""></option></select>
+              <textarea id="taReq" required></textarea>
+              <textarea id="taDis" required disabled></textarea>
+              <button id="btnReq" required></button>
+              <output id="out" required>out</output>
+              <input id="fileDis" type="file" required disabled>
+              <input id="dlList" required list="dl">
+              <datalist id="dl"><input id="dlChild" required></datalist>
+              <fieldset disabled><input id="fsDis" required></fieldset>
+            </form>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  var ids = ['req','disReq','roReq','hiddenReq','imageReq','submit','button',
+                    'cbRo','cbDis','radioNoname','radioSolo','radioG1','radioG2',
+                    'numberReq','numberOutDis','emailBad','emailBadDis','patternBad',
+                    'selReq','selDis','taReq','taDis','btnReq','out','fileDis',
+                    'dlList','dlChild','fsDis'];
+                  for (var i = 0; i < ids.length; i++) {
+                    var e = document.getElementById(ids[i]), v = e.validity;
+                    var row = [e.willValidate, v.valid, v.valueMissing, v.typeMismatch,
+                      v.patternMismatch, v.rangeUnderflow, v.rangeOverflow, v.stepMismatch,
+                      v.badInput, v.customError, e.checkValidity()];
+                    out.push(ids[i] + '=' + row.map(String).join(','));
+                  }
+                  return out.join('|');
+                })()"#,
+            ),
+            "req=true,false,true,false,false,false,false,false,false,false,false|disReq=false,true,false,false,false,false,false,false,false,false,true|roReq=false,true,false,false,false,false,false,false,false,false,true|hiddenReq=false,true,false,false,false,false,false,false,false,false,true|imageReq=false,true,false,false,false,false,false,false,false,false,true|submit=true,true,false,false,false,false,false,false,false,false,true|button=false,true,false,false,false,false,false,false,false,false,true|cbRo=false,false,true,false,false,false,false,false,false,false,true|cbDis=false,false,true,false,false,false,false,false,false,false,true|radioNoname=true,true,false,false,false,false,false,false,false,false,true|radioSolo=true,false,true,false,false,false,false,false,false,false,false|radioG1=true,false,true,false,false,false,false,false,false,false,false|radioG2=true,false,true,false,false,false,false,false,false,false,false|numberReq=true,false,true,false,false,false,false,false,false,false,false|numberOutDis=false,false,false,false,false,false,true,false,false,false,true|emailBad=true,false,false,true,false,false,false,false,false,false,false|emailBadDis=false,false,false,true,false,false,false,false,false,false,true|patternBad=true,false,false,false,true,false,false,false,false,false,false|selReq=true,false,true,false,false,false,false,false,false,false,false|selDis=false,false,true,false,false,false,false,false,false,false,true|taReq=true,false,true,false,false,false,false,false,false,false,false|taDis=false,true,false,false,false,false,false,false,false,false,true|btnReq=true,true,false,false,false,false,false,false,false,false,true|out=false,true,false,false,false,false,false,false,false,false,true|fileDis=false,false,true,false,false,false,false,false,false,false,true|dlList=true,false,true,false,false,false,false,false,false,false,false|dlChild=false,false,true,false,false,false,false,false,false,false,true|fsDis=false,true,false,false,false,false,false,false,false,false,true"
+        );
+        // CSS pattern validation uses the full ferrum_js regexp engine via
+        // the callback installed by JsRuntime initialization.
+        assert_eq!(
+            eval(
+                &mut rt,
+                "[document.getElementById('patternBad').matches(':invalid'), document.getElementById('patternGood').matches(':valid'), document.getElementById('patternBad').matches(':valid'), document.getElementById('patternGood').matches(':invalid')].join('|')"
+            ),
+            "true|true|false|false"
+        );
+        // Barred controls: IDL validity and CSS :valid/:invalid agree with the
+        // Chrome 159 measurements (barred inputs match neither pseudo-class
+        // even when validity.valid is false or true).
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var ids = ['req','disReq','roReq','hiddenReq','imageReq','submit','button',
+                    'cbRo','cbDis','radioNoname','numberOutDis','emailBadDis','selDis','taDis',
+                    'dlChild','fsDis'];
+                  return ids.map(function(id){
+                    var e = document.getElementById(id);
+                    return id + '=' + [e.willValidate, e.matches(':valid'), e.matches(':invalid'), e.validity.valid].join(',');
+                  }).join('|');
+                })()"#,
+            ),
+            "req=true,false,true,false|disReq=false,false,false,true|roReq=false,false,false,true|hiddenReq=false,false,false,true|imageReq=false,false,false,true|submit=true,true,false,true|button=false,false,false,true|cbRo=false,false,false,false|cbDis=false,false,false,false|radioNoname=true,true,false,true|numberOutDis=false,false,false,false|emailBadDis=false,false,false,false|selDis=false,false,false,false|taDis=false,false,false,true|dlChild=false,false,false,false|fsDis=false,false,false,true"
+        );
+    }
+
+    #[test]
+    fn set_range_text_fresh_text_input_matches_chrome_159() {
+        // Chrome 159 probe: form-idl-debt/probe_min.py -> out-min.txt and
+        // probe_selection2.py -> out-selection2.txt. A fresh input type=text
+        // whose selection was never initialized replaces the whole value in
+        // setRangeText even with explicit start/end; focus, setSelectionRange,
+        // value setter and other text-like types behave normally.
+        let mut rt = runtime("<!doctype html><body></body>");
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function mk(type){
+                    var e = document.createElement('input');
+                    if (type !== undefined) e.setAttribute('type', type);
+                    e.setAttribute('value', 'hello');
+                    return e;
+                  }
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection; }
+                  function err(fn){ try { fn(); return 'ok'; } catch(ex){ return ex.name; } }
+                  var e = mk();
+                  e.setRangeText('XY');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk('text');
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk();
+                  e.setSelectionRange(0, 0);
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk('text');
+                  document.body.appendChild(e);
+                  e.focus();
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk();
+                  e.value = 'hello';
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk('search');
+                  e.setRangeText('X', 0, 2, 'select');
+                  out.push(e.value + ':' + sel(e));
+                  e = mk('text');
+                  out.push(err(function(){ e.setRangeText('X', 3, 1); }));
+                  return out.join('|');
+                })()"#,
+            ),
+            "XY:0:0:forward|X:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|Xllo:0:1:forward|IndexSizeError"
+        );
+    }
+
+    #[test]
+    fn label_activation_forwards_to_meter_output_and_progress_without_recursion() {
+        // Chrome 159 probe: target/agent-tools/chrome-compare/editing-probe/
+        // form-debt-r3/label_probe.py -> probe.out. Clicking a label whose
+        // labelled control is a meter, output or progress fires the label
+        // click, then a bubbling click on the control; it must not forward
+        // back to the ancestor label forever.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <label id="lm"><meter id="m" value="0.5"></meter></label>
+            <label id="lo"><output id="o">out</output></label>
+            <label id="lp"><progress id="p" value="0.5" max="1"></progress></label>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  function trace(fn){
+                    var seen = [];
+                    var on = function(e){ seen.push(e.target.id); };
+                    document.addEventListener('click', on);
+                    fn();
+                    document.removeEventListener('click', on);
+                    return seen.join(',');
+                  }
+                  return [
+                    trace(function(){ g('lm').click(); }),
+                    trace(function(){ g('m').click(); }),
+                    trace(function(){ g('lo').click(); }),
+                    trace(function(){ g('o').click(); }),
+                    trace(function(){ g('lp').click(); }),
+                    trace(function(){ g('p').click(); })
+                  ].join('|');
+                })()"#,
+            ),
+            "lm,m|m|lo,o|o|lp,p|p"
+        );
+    }
+
+    #[test]
+    fn passive_labelables_preserve_ancestor_activation_like_chrome_159() {
+        // Live Chrome 159 probe: progress/meter/output have no activation
+        // behavior of their own, so clicking them activates ancestor
+        // button/summary controls; labels without an external target do not
+        // swallow ancestor button activation or recurse on passive children.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <form id="f1"><button type="submit" id="b1"><progress id="p1"></progress><meter id="m1"></meter><output id="o1">x</output></button></form>
+            <details id="d1"><summary><progress id="sp"></progress><meter id="sm"></meter></summary>body</details>
+            <form id="f2"><button type="submit"><label id="bl"><progress id="blp"></progress></label></button></form>
+            <form id="f3"><button type="submit"><label id="l4"><output id="o4"><span id="s4">hi</span></output></label></button></form>
+            <form id="f4"><button type="submit"><label id="el">hi</label></button></form>
+            <form id="f5"><input type="checkbox" id="extcb"><button type="submit"><label id="fl" for="extcb">x</label></button></form>
+            <form id="f6"><button type="submit"><progress id="p_in_btn"></progress></button></form><label id="lext" for="p_in_btn"></label>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  var out = [];
+                  for (var id of ['p1', 'm1', 'o1']) {
+                    var subs = 0;
+                    var onSub = function(e){ e.preventDefault(); subs++; };
+                    g('f1').addEventListener('submit', onSub);
+                    g(id).click();
+                    g('f1').removeEventListener('submit', onSub);
+                    out.push(id + ':' + subs);
+                  }
+                  g('d1').open = false; g('sp').click(); out.push('sp:' + g('d1').open);
+                  g('d1').open = false; g('sm').click(); out.push('sm:' + g('d1').open);
+                  var s2 = 0, blLog = [];
+                  g('f2').addEventListener('submit', function(e){ e.preventDefault(); s2++; });
+                  g('bl').addEventListener('click', function(){ blLog.push('bl'); });
+                  g('blp').addEventListener('click', function(){ blLog.push('blp'); });
+                  g('blp').click();
+                  out.push('f2:' + s2 + ':' + blLog.join(','));
+                  var s3 = 0;
+                  g('f3').addEventListener('submit', function(e){ e.preventDefault(); s3++; });
+                  g('s4').click();
+                  out.push('f3:' + s3);
+                  var s4 = 0;
+                  g('f4').addEventListener('submit', function(e){ e.preventDefault(); s4++; });
+                  g('el').click();
+                  out.push('f4:' + s4);
+                  var s5 = 0;
+                  g('f5').addEventListener('submit', function(e){ e.preventDefault(); s5++; });
+                  g('fl').click();
+                  out.push('f5:' + s5 + ':' + g('extcb').checked);
+                  var s6 = 0;
+                  g('f6').addEventListener('submit', function(e){ e.preventDefault(); s6++; });
+                  g('lext').click();
+                  out.push('f6:' + s6);
+                  return out.join('|');
+                })()"#,
+            ),
+            "p1:1|m1:1|o1:1|sp:true|sm:true|f2:1:blp,bl|f3:1|f4:1|f5:0:true|f6:1"
+        );
+    }
+
+    #[test]
+    fn unchanged_value_assignment_preserves_selection_like_chrome_159() {
+        // Live Chrome 159 measurement: assigning the same value leaves an
+        // uninitialized selection at 0..0 forward (and keeps an explicit
+        // selection/direction intact); changing the value moves it to the end.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <input id="i1" value="abc"><input id="i2" value="abc"><input id="i3" value="abc">
+            <textarea id="t1">abc</textarea><textarea id="t2">abc</textarea><textarea id="t3">abc</textarea>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection + ':' + e.value; }
+                  var out = [];
+                  var i1 = g('i1'); i1.value = i1.value; out.push(sel(i1));
+                  i1.setRangeText('X'); out.push(sel(i1));
+                  var i2 = g('i2'); i2.value = 'def'; out.push(sel(i2));
+                  i2.setRangeText('X'); out.push(sel(i2));
+                  var i3 = g('i3'); i3.setSelectionRange(1, 2, 'backward'); i3.value = 'abc'; out.push(sel(i3));
+                  i3.setRangeText('X'); out.push(sel(i3));
+                  var t1 = g('t1'); t1.value = t1.value; out.push(sel(t1));
+                  t1.setRangeText('X'); out.push(sel(t1));
+                  var t2 = g('t2'); t2.value = 'def'; out.push(sel(t2));
+                  t2.setRangeText('X'); out.push(sel(t2));
+                  var t3 = g('t3'); t3.setSelectionRange(1, 2, 'backward'); t3.value = 'abc'; out.push(sel(t3));
+                  return out.join('|');
+                })()"#,
+            ),
+            "0:0:forward:abc|0:0:forward:Xabc|3:3:forward:def|3:3:forward:defX|1:2:backward:abc|1:2:forward:aXc|\
+0:0:forward:abc|0:0:forward:Xabc|3:3:forward:def|3:3:forward:defX|1:2:backward:abc"
+        );
+    }
+
+    #[test]
+    fn canceled_checkbox_click_restores_indeterminate_state() {
+        // Chrome 159 probe: .../form-debt-r3/label_probe.py -> probe.out.
+        // A canceled click restores both checkedness and indeterminate.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <input id="c" type="checkbox">
+            <label id="lb"><input id="c2" type="checkbox"></label>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function cancel(id){
+                    var e = document.getElementById(id);
+                    e.addEventListener('click', function(ev){ ev.preventDefault(); });
+                    e.indeterminate = true;
+                    e.click();
+                    return e.indeterminate + ':' + e.checked + ':' + e.matches(':indeterminate') + ':' + e.matches(':checked');
+                  }
+                  out.push(cancel('c'));
+                  var c2 = document.getElementById('c2');
+                  c2.indeterminate = true;
+                  c2.addEventListener('click', function(ev){ ev.preventDefault(); });
+                  document.getElementById('lb').click();
+                  out.push(c2.indeterminate + ':' + c2.checked + ':' + c2.matches(':indeterminate'));
+                  var c3 = document.createElement('input');
+                  c3.type = 'checkbox';
+                  document.body.appendChild(c3);
+                  c3.indeterminate = true;
+                  c3.click();
+                  out.push(c3.indeterminate + ':' + c3.checked);
+                  return out.join('|');
+                })()"#,
+            ),
+            "true:false:true:false|true:false:true|false:true"
+        );
+    }
+
+    #[test]
+    fn attribute_value_change_remaps_utf16_selection_offsets() {
+        // Chrome 159 probe: .../form-debt-r3/label_probe.py -> probe.out.
+        // Clean value-attribute updates keep UTF-16 selection offsets (not
+        // UTF-8 byte offsets), clamping to the new value length.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <input id="s" value="abcd">
+            <input id="t" value="éx">
+            <input id="u" value="abcd">
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection; }
+                  var s = document.getElementById('s');
+                  s.setSelectionRange(2, 3, 'backward');
+                  s.defaultValue = 'éabc';
+                  out.push(s.value + '/' + sel(s));
+                  var t = document.getElementById('t');
+                  t.setSelectionRange(2, 2);
+                  t.setAttribute('value', 'abcd');
+                  out.push(t.value + '/' + sel(t));
+                  var u = document.getElementById('u');
+                  u.setSelectionRange(3, 4);
+                  u.setAttribute('value', 'é');
+                  out.push(u.value + '/' + sel(u));
+                  return out.join('|');
+                })()"#,
+            ),
+            "éabc/2:3:backward|abcd/2:2:forward|é/1:1:forward"
+        );
+    }
+
+    #[test]
+    fn default_checked_radio_group_exclusivity_matches_chrome_159() {
+        // Chrome 159 probe: .../form-debt-r4/probe.py -> probe4.out.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="f">
+              <input type="radio" name="g" id="a" checked>
+              <input type="radio" name="g" id="b">
+            </form>
+            <form id="f2"><input type="radio" name="g" id="c" checked></form>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  var a = g('a'), b = g('b'), c = g('c'), f = g('f');
+                  var out = [];
+                  function states(){ return [a.checked, b.checked, c.checked].join(':'); }
+                  out.push(states());
+                  out.push(a.defaultChecked + ':' + b.defaultChecked);
+                  b.defaultChecked = true;
+                  out.push(states());
+                  out.push(a.defaultChecked + ':' + b.defaultChecked + ':' + b.hasAttribute('checked'));
+                  var data = new FormData(f).getAll('g');
+                  out.push(data.length + ':' + data.join(','));
+                  b.defaultChecked = false;
+                  out.push(states());
+                  out.push(String(b.hasAttribute('checked')));
+                  a.defaultChecked = false;
+                  a.defaultChecked = true;
+                  out.push([a.checked, b.checked].join(':'));
+                  b.defaultChecked = true;
+                  out.push(states());
+                  return out.join('|');
+                })()"#,
+            ),
+            "true:false:true|true:false|false:true:true|true:true:true|1:on|false:false:true|false|false:false|false:true:true"
+        );
+    }
+
+    #[test]
+    fn radio_group_clear_preserves_clean_unchecked_peers_like_chrome_159() {
+        // Live Chrome 159 measurement: clearing a radio group dirties only the
+        // peer that was actually checked; already-unchecked clean peers stay
+        // clean so later `defaultChecked` assignments still take effect.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <form id="f1"><input type="radio" name="g1" id="a1"><input type="radio" name="g1" id="b1"></form>
+            <form id="f2"><input type="radio" name="g2" id="h1"><input type="radio" name="g2" id="h2"></form>
+            <form id="f3"><input type="radio" name="g3" id="r1" checked><input type="radio" name="g3" id="r2"></form>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  var out = [];
+                  var a1 = g('a1'), b1 = g('b1');
+                  a1.defaultChecked = true;
+                  out.push([a1.checked, b1.checked].join(':'));
+                  b1.defaultChecked = true;
+                  out.push([a1.checked, b1.checked].join(':'));
+                  a1.defaultChecked = false;
+                  a1.defaultChecked = true;
+                  out.push([a1.checked, b1.checked].join(':'));
+                  var h1 = g('h1'), h2 = g('h2');
+                  h1.checked = true;
+                  h2.defaultChecked = true;
+                  out.push([h1.checked, h2.checked].join(':'));
+                  var r1 = g('r1'), r2 = g('r2');
+                  r2.checked = true;
+                  r1.defaultChecked = false;
+                  r1.defaultChecked = true;
+                  out.push([r1.checked, r2.checked].join(':'));
+                  g('f3').reset();
+                  out.push([r1.checked, r2.checked].join(':'));
+                  return out.join('|');
+                })()"#,
+            ),
+            "true:false|false:true|false:true|false:true|false:true|true:false"
+        );
+    }
+
+    #[test]
+    fn reset_selection_follows_value_change_like_chrome_159() {
+        // Chrome 159 probes: .../form-debt-r4/probe2.py -> probe2.out,
+        // probe3.py -> probe3.out. reset() keeps selection only when the
+        // restored default equals the current value; a changed value moves
+        // the caret to the end and resets the direction to forward.
+        let mut rt = runtime(
+            r##"<!doctype html><body>
+            <form id="f1"><input id="i1" value="éabc"></form>
+            <form id="f2"><input id="i2" value="éabc"></form>
+            <form id="f3"><input id="i3" value="é"></form>
+            <form id="f4"><textarea id="t1">éabc</textarea></form>
+            </body>"##,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection; }
+                  var out = [];
+                  var i1 = g('i1');
+                  i1.setSelectionRange(2, 3, 'backward');
+                  g('f1').reset();
+                  out.push('clean=' + i1.value + '/' + sel(i1));
+                  var i2 = g('i2');
+                  i2.value = 'abcd';
+                  i2.setSelectionRange(2, 3, 'backward');
+                  g('f2').reset();
+                  out.push('dirty=' + i2.value + '/' + sel(i2));
+                  var i3 = g('i3');
+                  i3.value = 'abcd';
+                  i3.setSelectionRange(3, 4);
+                  g('f3').reset();
+                  out.push('clamp=' + i3.value + '/' + sel(i3));
+                  var t1 = g('t1');
+                  t1.value = 'abcd';
+                  t1.setSelectionRange(2, 3, 'backward');
+                  g('f4').reset();
+                  out.push('ta=' + t1.value + '/' + sel(t1));
+                  return out.join('|');
+                })()"#,
+            ),
+            "clean=éabc/2:3:backward|dirty=éabc/4:4:forward|clamp=é/1:1:forward|ta=éabc/4:4:forward"
+        );
+    }
+
+    #[test]
+    fn detached_label_tree_root_is_excluded_from_labels_like_chrome_159() {
+        // Live Chrome 159 probe: across all 7 labelable controls, `label.control`
+        // resolves in detached trees, while `element.labels` is populated only
+        // inside a Document or ShadowRoot (TreeScope).
+        let mut rt = runtime("<!doctype html><body></body>");
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var out = [];
+                  var label = document.createElement('label');
+                  label.innerHTML = '<input>';
+                  var input = label.firstChild;
+                  out.push(label.control === input);
+                  out.push(input.labels.length);
+                  out.push(Array.from(input.labels)[0] === label);
+                  var l2 = document.createElement('label');
+                  l2.innerHTML = '<input>';
+                  document.body.appendChild(l2);
+                  var i2 = l2.firstChild;
+                  var list = i2.labels;
+                  out.push(list.length);
+                  l2.remove();
+                  out.push(list.length);
+                  out.push(Array.from(list)[0] === l2);
+                  var wrap = document.createElement('div');
+                  var l3 = document.createElement('label');
+                  var i3 = document.createElement('input');
+                  l3.appendChild(i3);
+                  wrap.appendChild(l3);
+                  out.push(l3.control === i3);
+                  out.push(i3.labels.length);
+                  var df = document.createDocumentFragment();
+                  var l4 = document.createElement('label');
+                  var i4 = document.createElement('input');
+                  l4.appendChild(i4);
+                  df.appendChild(l4);
+                  out.push(l4.control === i4);
+                  out.push(i4.labels.length);
+                  var host = document.createElement('div');
+                  var sr = host.attachShadow({mode:'open'});
+                  sr.innerHTML = '<label><input id="a"></label><label for="b"></label><input id="b">';
+                  out.push(sr.getElementById('a').labels.length);
+                  out.push(sr.getElementById('b').labels.length);
+                  var d2 = document.implementation.createHTMLDocument('x');
+                  d2.body.innerHTML = '<label><input id="c"></label>';
+                  out.push(d2.getElementById('c').labels.length);
+                  return out.join(':');
+                })()"#,
+            ),
+            "true:0:false:1:0:false:true:0:true:0:1:1:1"
         );
     }
 
@@ -1749,6 +2879,187 @@ mod attr_mutation_and_dialog_cancel_tests {
                 "beforetoggle:closed>open | --rc-- | cancel:undefined>undefined | cancel-listener ",
                 "| inner:true: | sync-end:true:"
             )
+        );
+    }
+
+    #[test]
+    fn cyclic_label_forwarding_stops_without_stack_overflow_like_chrome_159() {
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+                <label id="l1" for="b"><progress id="a"></progress></label>
+                <label id="l2" for="a"><progress id="b"></progress></label>
+                <label id="c1" for="cb"><progress id="ca"></progress></label>
+                <label id="c2" for="cc"><progress id="cb"></progress></label>
+                <input id="cc" type="checkbox">
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"
+                (() => {
+                  const log = [];
+                  for (const id of ['l1', 'l2', 'a', 'b']) {
+                    document.getElementById(id).addEventListener('click', e => log.push(id + ':' + e.target.id));
+                  }
+                  document.getElementById('l1').click();
+                  return log.join(',');
+                })()
+                "#,
+            ),
+            "l1:l1,b:b,l2:b,a:a,l1:a"
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"
+                (() => {
+                  const log = [];
+                  for (const id of ['c1', 'c2', 'ca', 'cb', 'cc']) {
+                    document.getElementById(id).addEventListener('click', e => log.push(id + ':' + e.target.id));
+                  }
+                  document.getElementById('c1').click();
+                  return log.join(',') + '|' + document.getElementById('cc').checked;
+                })()
+                "#,
+            ),
+            "c1:c1,cb:cb,c2:cb,cc:cc|true"
+        );
+    }
+
+    #[test]
+    fn collapsed_selection_direction_change_queues_select_like_chrome_159() {
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+                <input id="inp" value="hello">
+                <textarea id="ta">hello</textarea>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"
+                window.__sel = [];
+                const inp = document.getElementById('inp');
+                const ta = document.getElementById('ta');
+                for (const el of [inp, ta]) {
+                  el.addEventListener('select', () => {
+                    window.__sel.push(el.id + ':' + el.selectionStart + ':' + el.selectionEnd + ':' + el.selectionDirection);
+                  });
+                }
+                inp.setSelectionRange(1, 1, 'forward');
+                ta.setSelectionRange(1, 1, 'forward');
+                'ok'
+                "#,
+            ),
+            "ok"
+        );
+        rt.flush_select_events();
+        assert_eq!(
+            eval(
+                &mut rt,
+                "(() => { const out = __sel.join(','); __sel = []; return out; })()"
+            ),
+            "inp:1:1:forward,ta:1:1:forward"
+        );
+        eval(
+            &mut rt,
+            "inp.setSelectionRange(1, 1, 'backward'); ta.setSelectionRange(1, 1, 'backward'); 'ok'",
+        );
+        rt.flush_select_events();
+        assert_eq!(
+            eval(
+                &mut rt,
+                "(() => { const out = __sel.join(','); __sel = []; return out; })()"
+            ),
+            "inp:1:1:backward,ta:1:1:backward"
+        );
+        eval(
+            &mut rt,
+            "inp.selectionDirection = 'forward'; ta.selectionDirection = 'forward'; 'ok'",
+        );
+        rt.flush_select_events();
+        assert_eq!(
+            eval(
+                &mut rt,
+                "(() => { const out = __sel.join(','); __sel = []; return out; })()"
+            ),
+            "inp:1:1:forward,ta:1:1:forward"
+        );
+        eval(
+            &mut rt,
+            "inp.setSelectionRange(1, 1, 'forward'); ta.setSelectionRange(1, 1, 'forward'); 'ok'",
+        );
+        rt.flush_select_events();
+        assert_eq!(eval(&mut rt, "__sel.join(',')"), "");
+    }
+
+    #[test]
+    fn label_form_requires_form_associated_control_like_chrome_159() {
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+              <form id="f1">
+                <label id="l_empty"></label>
+                <label id="l_progress"><progress id="p1"></progress></label>
+                <label id="l_meter"><meter id="m1"></meter></label>
+                <label id="l_output"><output id="o1"></output></label>
+                <label id="l_input"><input id="i1"></label>
+                <label id="l_select"><select id="s1"></select></label>
+                <label id="l_button"><button id="b1"></button></label>
+                <label id="l_textarea"><textarea id="t1"></textarea></label>
+                <label id="l_for_progress" for="p1"></label>
+                <label id="l_for_meter" for="m1"></label>
+                <label id="l_for_output" for="o1"></label>
+                <label id="l_for_ext_progress" for="p2"></label>
+                <label id="l_for_ext_input" for="i2"></label>
+              </form>
+              <form id="f2">
+                <progress id="p2"></progress>
+                <input id="i2">
+              </form>
+              <progress id="p3" form="f1"></progress>
+              <meter id="m3" form="f1"></meter>
+              <output id="o3" form="f1"></output>
+              <label id="l_p3" for="p3"></label>
+              <label id="l_m3" for="m3"></label>
+              <label id="l_o3" for="o3"></label>
+            </body>"#,
+        );
+        let expected = [
+            "l_empty:null:null",
+            "l_progress:p1:null",
+            "l_meter:m1:null",
+            "l_output:o1:f1",
+            "l_input:i1:f1",
+            "l_select:s1:f1",
+            "l_button:b1:f1",
+            "l_textarea:t1:f1",
+            "l_for_progress:p1:null",
+            "l_for_meter:m1:null",
+            "l_for_output:o1:f1",
+            "l_for_ext_progress:p2:null",
+            "l_for_ext_input:i2:f2",
+            "l_p3:p3:null",
+            "l_m3:m3:null",
+            "l_o3:o3:f1",
+        ]
+        .join(",");
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(() => {
+                  const ids = [
+                    'l_empty','l_progress','l_meter','l_output','l_input','l_select','l_button','l_textarea',
+                    'l_for_progress','l_for_meter','l_for_output','l_for_ext_progress','l_for_ext_input',
+                    'l_p3','l_m3','l_o3'
+                  ];
+                  return ids.map(id => {
+                    const el = document.getElementById(id);
+                    return id + ':' + (el.control ? el.control.id : 'null') + ':' + (el.form ? el.form.id : 'null');
+                  }).join(',');
+                })()"#,
+            ),
+            expected
         );
     }
 }

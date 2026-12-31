@@ -707,6 +707,43 @@ fn descriptors(rt: &mut JsRuntime) {
     read!(meter, "labels");
     mutable!(html, "innerText", "style", "hidden", "contentEditable");
     read!(html, "isContentEditable");
+    // HTML form control IDL: keeps descriptors on the interfaces that own
+    // them (Chrome 159: `'select' in Element.prototype === false`, selection
+    // accessors only on HTMLInputElement/HTMLTextAreaElement).
+    let input = rt.dom_interfaces["HTMLInputElement"];
+    let textarea = rt.dom_interfaces["HTMLTextAreaElement"];
+    let select = rt.dom_interfaces["HTMLSelectElement"];
+    let button = rt.dom_interfaces["HTMLButtonElement"];
+    let output = rt.dom_interfaces["HTMLOutputElement"];
+    let label = rt.dom_interfaces["HTMLLabelElement"];
+    mutable!(
+        input,
+        "defaultValue",
+        "defaultChecked",
+        "indeterminate",
+        "type",
+        "selectionStart",
+        "selectionEnd",
+        "selectionDirection"
+    );
+    read!(input, "labels", "form");
+    mutable!(
+        textarea,
+        "defaultValue",
+        "selectionStart",
+        "selectionEnd",
+        "selectionDirection"
+    );
+    read!(textarea, "labels", "textLength", "form");
+    mutable!(button, "type");
+    read!(button, "labels", "form");
+    read!(select, "labels", "form");
+    read!(label, "control", "form");
+    let fieldset = rt.dom_interfaces["HTMLFieldSetElement"];
+    read!(fieldset, "form");
+    for p in [input, textarea, select, button, fieldset, output] {
+        read!(p, "willValidate", "validity", "validationMessage");
+    }
     read!(
         doc,
         "all",

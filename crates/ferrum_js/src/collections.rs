@@ -18,9 +18,9 @@ pub(crate) enum Source {
     Name(String),
     Options,
     Selected,
+    Labels,
     Controls,
     NamedControls(String),
-    Labels,
     Links,
     All,
     AllNamed(String),
@@ -92,12 +92,12 @@ impl Collection {
                 .collect(),
             Source::Options => forms::options(doc, root),
             Source::Selected => forms::selected(doc, root),
+            Source::Labels => forms::labels(doc, root),
             Source::Controls => collect_form_controls(doc, root),
             Source::NamedControls(name) => collect_form_controls(doc, root)
                 .into_iter()
                 .filter(|&id| named(doc, id, name))
                 .collect(),
-            Source::Labels => forms::labels(doc, root),
             Source::All => doc.get_elements_by_tag_name(root, "*"),
             Source::AllNamed(name) => doc
                 .descendants(root)

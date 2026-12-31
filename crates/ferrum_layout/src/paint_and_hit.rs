@@ -1316,7 +1316,7 @@ fn paint_replaced_element(
                             .accent_color
                             .map(|c| c.with_opacity(opacity).to_rgba_array())
                             .unwrap_or([37, 99, 235, a]);
-                        if el.checked {
+                        if el.checked || el.indeterminate {
                             let r = if radii.iter().any(|&v| v > 0.0) {
                                 radii
                             } else {
@@ -1328,8 +1328,15 @@ fn paint_replaced_element(
                             let ix = bx + (bw - icon_sz) * 0.5;
                             let iy = by + (bh - icon_sz) * 0.5;
                             let stroke = (side / 16.0 * 2.2).clamp(1.6 * z, 6.0 * z);
+                            // An indeterminate checkbox paints a horizontal dash
+                            // instead of the check mark, even if `checked` is set.
+                            let path = if el.indeterminate {
+                                "M 5 12 L 19 12"
+                            } else {
+                                "M 5 12 L 10 17 L 19 7"
+                            };
                             painter.stroke_svg_icon(
-                                "M 5 12 L 10 17 L 19 7",
+                                path,
                                 ix,
                                 iy,
                                 icon_sz,
