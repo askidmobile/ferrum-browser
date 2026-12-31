@@ -972,17 +972,28 @@ pub fn implicit_submit(rt: &mut JsRuntime, form: NodeId) {
 /// navigates, in a shadow `<label>` toggles its checkbox, and in a shadow
 /// `<summary>` toggles `<details>`.
 pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
-    let control = std::iter::once(id)
+    let path: Vec<NodeId> = std::iter::once(id)
         .chain(composed_ancestors(&rt.doc, id))
-        .find(|&n| {
-            rt.doc.as_element(n).is_some_and(|e| {
-                matches!(
-                    e.tag_name.as_str(),
-                    "label" | "button" | "select" | "input" | "textarea" | "meter" | "output"
-                        | "progress" | "summary" | "a"
-                )
-            })
-        });
+        .collect();
+    let control = path.iter().enumerate().find_map(|(idx, &n)| {
+        let el = rt.doc.as_element(n)?;
+        match el.tag_name.as_str() {
+            "button" | "select" | "input" | "textarea" | "summary" | "a" => Some(n),
+            "label" => {
+                // HTML §4.10.4 / Chrome 159: a <label> activates only when it
+                // has a labeled control not already on the click path, preventing
+                // recursion on passive labelables while letting ancestor
+                // button/summary/a activate.
+                let target = label_control(&rt.doc, n)?;
+                if path[..=idx].contains(&target) {
+                    None
+                } else {
+                    Some(n)
+                }
+            }
+            _ => None,
+        }
+    });
     let node = control.unwrap_or(id);
     if control.is_some() && disabled(&rt.doc, node) {
         return true;
@@ -2049,6 +2060,68 @@ mod tests {
                 })()"#,
             ),
             "lm,m|m|lo,o|o|lp,p|p"
+        );
+    }
+
+    #[test]
+    fn passive_labelables_preserve_ancestor_activation_like_chrome_159() {
+        // Live Chrome 159 probe: progress/meter/output have no activation
+        // behavior of their own, so clicking them activates ancestor
+        // button/summary controls; labels without an external target do not
+        // swallow ancestor button activation or recurse on passive children.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <form id="f1"><button type="submit" id="b1"><progress id="p1"></progress><meter id="m1"></meter><output id="o1">x</output></button></form>
+            <details id="d1"><summary><progress id="sp"></progress><meter id="sm"></meter></summary>body</details>
+            <form id="f2"><button type="submit"><label id="bl"><progress id="blp"></progress></label></button></form>
+            <form id="f3"><button type="submit"><label id="l4"><output id="o4"><span id="s4">hi</span></output></label></button></form>
+            <form id="f4"><button type="submit"><label id="el">hi</label></button></form>
+            <form id="f5"><input type="checkbox" id="extcb"><button type="submit"><label id="fl" for="extcb">x</label></button></form>
+            <form id="f6"><button type="submit"><progress id="p_in_btn"></progress></button></form><label id="lext" for="p_in_btn"></label>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  var out = [];
+                  for (var id of ['p1', 'm1', 'o1']) {
+                    var subs = 0;
+                    var onSub = function(e){ e.preventDefault(); subs++; };
+                    g('f1').addEventListener('submit', onSub);
+                    g(id).click();
+                    g('f1').removeEventListener('submit', onSub);
+                    out.push(id + ':' + subs);
+                  }
+                  g('d1').open = false; g('sp').click(); out.push('sp:' + g('d1').open);
+                  g('d1').open = false; g('sm').click(); out.push('sm:' + g('d1').open);
+                  var s2 = 0, blLog = [];
+                  g('f2').addEventListener('submit', function(e){ e.preventDefault(); s2++; });
+                  g('bl').addEventListener('click', function(){ blLog.push('bl'); });
+                  g('blp').addEventListener('click', function(){ blLog.push('blp'); });
+                  g('blp').click();
+                  out.push('f2:' + s2 + ':' + blLog.join(','));
+                  var s3 = 0;
+                  g('f3').addEventListener('submit', function(e){ e.preventDefault(); s3++; });
+                  g('s4').click();
+                  out.push('f3:' + s3);
+                  var s4 = 0;
+                  g('f4').addEventListener('submit', function(e){ e.preventDefault(); s4++; });
+                  g('el').click();
+                  out.push('f4:' + s4);
+                  var s5 = 0;
+                  g('f5').addEventListener('submit', function(e){ e.preventDefault(); s5++; });
+                  g('fl').click();
+                  out.push('f5:' + s5 + ':' + g('extcb').checked);
+                  var s6 = 0;
+                  g('f6').addEventListener('submit', function(e){ e.preventDefault(); s6++; });
+                  g('lext').click();
+                  out.push('f6:' + s6);
+                  return out.join('|');
+                })()"#,
+            ),
+            "p1:1|m1:1|o1:1|sp:true|sm:true|f2:1:blp,bl|f3:1|f4:1|f5:0:true|f6:1"
         );
     }
 

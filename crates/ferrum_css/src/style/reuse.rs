@@ -922,7 +922,13 @@ impl StyleCache {
                 return true;
             }
         }
-        if doc.subtree_mutation(node) == entry.stamp && entry.element.ptr_eq(el) {
+        let form_cross_dirty = self.uses_form_state
+            && (doc.subtree_mutation(doc.root()) != self.root_stamp
+                || self.nodes.dom_generation != doc.dirty_generation);
+        if doc.subtree_mutation(node) == entry.stamp
+            && entry.element.ptr_eq(el)
+            && !form_cross_dirty
+        {
             // No mutation reached this subtree and the element data still
             // shares the cached allocation.
             return false;
@@ -1010,8 +1016,12 @@ impl StyleCache {
             let Some(entry) = self.nodes.entries.get(&id) else {
                 return true;
             };
+            let form_cross_dirty = self.uses_form_state
+                && (doc.subtree_mutation(doc.root()) != self.root_stamp
+                    || self.nodes.dom_generation != doc.dirty_generation);
             let unchanged = doc.subtree_mutation(id) == entry.stamp
-                && entry.element.ptr_eq(el);
+                && entry.element.ptr_eq(el)
+                && !form_cross_dirty;
             if unchanged {
                 if sibling_relations
                     && self.relation_eval_changed(doc, id, entry, lookup, relation_budget)
@@ -3366,6 +3376,13 @@ fn detect_attribute_changes(
     if html_stamp == html_entry.stamp {
         // The document node changed without any change inside <html>
         // (custom element registration, adopted sheets, ...): not provable.
+        return Detection::Unsupported;
+    }
+    if use_form_state {
+        // Cross-subtree form dependencies (external `form="id"`, `<form id>`
+        // edits, radio-group peers, `<fieldset>` ancestors) can alter another
+        // element's `form_state` while its own subtree stamp stays unchanged.
+        // Fall back to `prepare`, which scans once with `FormStateCache`.
         return Detection::Unsupported;
     }
     let lookup = InteractionLookup::new(doc, interaction);
@@ -8193,5 +8210,45 @@ mod tests {
         let s3 = cache.compute(&doc, &sheets, vp, &state);
         assert_eq!(s3[&cb].color, crate::CssColor::rgb(1, 2, 3));
         assert_eq!(s3[&sp].color, crate::CssColor::rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn external_form_owner_change_invalidates_form_styles_and_stale_probe() {
+        let mut doc = parse_html(
+            r#"<!doctype html><html><body><form id="f"></form><div id="after"></div><input id="i" required></body></html>"#,
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "form:valid { color: rgb(0, 128, 0); } \
+             form:invalid { color: rgb(255, 0, 0); } \
+             form:invalid + div { color: rgb(9, 9, 9); }",
+        ));
+        let sheets = [Rc::clone(&sheet)];
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let f = doc.get_element_by_id("f").unwrap();
+        let after = doc.get_element_by_id("after").unwrap();
+        let i = doc.get_element_by_id("i").unwrap();
+
+        let s1 = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(s1[&f].color, crate::CssColor::rgb(0, 128, 0));
+        assert!(!cache.node_style_stale(&doc, f, &state));
+        assert!(!cache.node_style_stale(&doc, after, &state));
+
+        doc.set_attribute(i, "form", "f");
+        assert!(cache.node_style_stale(&doc, f, &state));
+        assert!(cache.node_style_stale(&doc, after, &state));
+        let s2 = cache.compute(&doc, &sheets, vp, &state);
+        let mut fresh = StyleCache::default();
+        let sf = fresh.compute(&doc, &sheets, vp, &state);
+        assert_eq!(s2[&f].color, crate::CssColor::rgb(255, 0, 0));
+        assert_eq!(s2[&after].color, crate::CssColor::rgb(9, 9, 9));
+        assert_eq!(s2[&f].color, sf[&f].color);
+        assert_eq!(s2[&after].color, sf[&after].color);
+
+        doc.remove_attribute(i, "form");
+        assert!(cache.node_style_stale(&doc, f, &state));
+        let s3 = cache.compute(&doc, &sheets, vp, &state);
+        assert_eq!(s3[&f].color, crate::CssColor::rgb(0, 128, 0));
     }
 }
