@@ -96,9 +96,9 @@
 | FORM-10 | fieldset/legend disabled | ✅ есть | `forms.rs`, тесты |
 | FORM-11 | datalist: options, исключение из валидации, скрытие | 🟡 частично | UI-выпадашки нет |
 | FORM-12 | constraint validation (validity-флаги, `checkValidity`, `reportValidity`, `setCustomValidity`, `validationMessage`) | ✅ есть | `validity.rs`, `forms.rs`, `tests/url_and_forms.rs` |
-| FORM-13 | `output`: интерфейс, value/htmlFor | 🟡 частично | `form`/`labels` не отражены |
-| FORM-14 | `progress` (`value`, `max`, `position`, отрисовка) | 🟡 частично | зарегистрирован только интерфейс; IDL и отрисовка не найдены |
-| FORM-15 | `meter` (`value/min/max/low/high/optimum`, отрисовка) | 🟡 частично | зарегистрирован только интерфейс |
+| FORM-13 | `output`: интерфейс, value/htmlFor | ✅ есть | `web_apis.rs`, `forms.rs`, `interfaces.rs`, `collections.rs`; `value`/`defaultValue`/`htmlFor` (`DOMTokenList`)/`form`/`labels`/`type`/`name`, `reset()`/`FormData` по Chrome 159 (`tests/output_progress_meter.rs`) |
+| FORM-14 | `progress` (`value`, `max`, `position`, отрисовка) | ✅ есть | `control.rs`, `web_apis.rs`, `forms.rs`, `ua.rs`, `layout/controls.rs`, `paint_and_hit.rs`; IDL/санитайзинг, UA-стили, `:indeterminate`, `::-webkit-progress-*`, нативная отрисовка/анимация 60 Гц, fallback (`tests/output_progress_meter.rs`) |
+| FORM-15 | `meter` (`value/min/max/low/high/optimum`, отрисовка) | ✅ есть | `control.rs`, `web_apis.rs`, `forms.rs`, `ua.rs`, `layout/controls.rs`; IDL, регионы optimum/suboptimum/even-less-good, `::-webkit-meter-*`, нативная отрисовка/fallback (`tests/output_progress_meter.rs`) |
 | FORM-16 | CSS-псевдоклассы форм: `:valid`, `:invalid`, `:required`, `:optional`, `:indeterminate`, `:in-range`, `:out-of-range`, `:read-only`, `:read-write`, `:user-invalid` | ❌ нет | в `PseudoClass` отсутствуют; есть `:disabled`, `:checked`, `:placeholder-shown` |
 | FORM-17 | Form-associated custom elements / ElementInternals / `attachInternals`, `setFormValue`, `setValidity` | ❌ нет | не найдено |
 | FORM-18 | `dialog`-формы (`method=dialog`) | ❌ нет | `forms.rs` возвращает `None` |
@@ -395,7 +395,7 @@
 - [ ] **P1-18 SVG DOM и SMIL** (MED-07).
 - [ ] **P1-19 MathML DOM и вёрстка** (CSS-33, MED-23).
 - [ ] **P1-20 ReportingObserver и расширенные PerformanceObserver-типы** (EV-17, EV-10).
-- [ ] **P1-21 HTMLProgressElement/HTMLMeterElement, label.control/labels, datalist UI** (FORM-09, FORM-13, FORM-14, FORM-15).
+- [ ] **P1-21 HTMLProgressElement/HTMLMeterElement, label.control/labels, datalist UI** (FORM-09, FORM-13, FORM-14, FORM-15): `output`/`progress`/`meter` закрыты (FORM-13/14/15 ✅); `label.control`/`labels` и datalist UI — в отдельных ветках.
 - [ ] **P1-22 Canvas 2D: Path2D, patterns, roundRect, isPointInPath, shadows/filters, text metrics** (MED-01).
 - [ ] **P1-23 CSS zoom и print (`window.print`, `@media print`, `@page`)** (CSS-20, CSS-29, APP-16).
 - [ ] **P1-24 Accessibility tree/UIA, multi-profile/incognito, downloads pause/resume, автообновление, PDF viewer** (APP-15, APP-12, APP-06, APP-14, APP-24).

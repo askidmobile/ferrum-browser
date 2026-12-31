@@ -134,6 +134,7 @@ fn probe_live_sites_and_badssl() {
                         scroll_x: 0.0,
                         scroll_y: 0.0,
                         zoom: 1.0,
+                        animation_time_ms: 0.0,
                         focused_node: None,
                         caret_visible: true,
                         caret_rect: None,

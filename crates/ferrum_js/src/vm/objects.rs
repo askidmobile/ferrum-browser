@@ -119,9 +119,11 @@ impl JsRuntime {
                 Some(slot)
             }
             ObjectKind::Dataset(n) => crate::element_maps::data(self, *n, k).map(PropSlot::data),
-            ObjectKind::DomClassList(n) => {
-                let item = crate::element_maps::tokens(self, *n).get(array::index(k)?)?;
-                let mut slot = PropSlot::data(JsVal::str(item));
+            ObjectKind::DomClassList(n) | ObjectKind::DomForList(n) => {
+                let attr = if matches!(&o.kind, ObjectKind::DomForList(_)) { "for" } else { "class" };
+                let i = array::index(k)?;
+                let items = crate::element_maps::list_tokens(self, *n, attr);
+                let mut slot = PropSlot::data(JsVal::str(items.get(i)?));
                 slot.writable = false;
                 Some(slot)
             }
@@ -236,7 +238,8 @@ impl JsRuntime {
                 return keys
             }
             ObjectKind::Dataset(n) => return crate::element_maps::data_keys(self, *n),
-            ObjectKind::DomClassList(n) => Some(crate::element_maps::tokens(self, *n).len()),
+            ObjectKind::DomClassList(n) => Some(crate::element_maps::list_tokens(self, *n, "class").len()),
+            ObjectKind::DomForList(n) => Some(crate::element_maps::list_tokens(self, *n, "for").len()),
             ObjectKind::NodeCollection(c) => Some(c.len(&self.doc)),
             ObjectKind::NamedNodeMap(n) => {
                 Some(self.doc.as_element(*n).map_or(0, |e| e.attributes.len()))

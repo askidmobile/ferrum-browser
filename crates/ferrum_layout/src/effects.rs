@@ -514,6 +514,7 @@ mod tests {
                     height: 120.,
                 },
                 zoom: 1.,
+                animation_time_ms: 0.0,
                 scroll_x: 0.,
                 scroll_y: 0.,
                 frame_surfaces: None,

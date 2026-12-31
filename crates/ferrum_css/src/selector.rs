@@ -37,6 +37,12 @@ pub enum PseudoElement {
     After,
     Placeholder,
     WebkitScrollbar,
+    WebkitProgressBar,
+    WebkitProgressValue,
+    WebkitMeterBar,
+    WebkitMeterOptimumValue,
+    WebkitMeterSuboptimumValue,
+    WebkitMeterEvenLessGoodValue,
     FirstLetter,
     FirstLine,
 }
@@ -78,6 +84,7 @@ pub enum PseudoClass {
     Visited,
     PlaceholderShown,
     Checked,
+    Indeterminate,
     Disabled,
     Enabled,
     Empty,
@@ -443,6 +450,22 @@ fn parse_compound(
                     i = next;
                     continue;
                 }
+                if double_colon {
+                    let form_pseudo = match lname.as_str() {
+                        "-webkit-progress-bar" => Some(PseudoElement::WebkitProgressBar),
+                        "-webkit-progress-value" => Some(PseudoElement::WebkitProgressValue),
+                        "-webkit-meter-bar" => Some(PseudoElement::WebkitMeterBar),
+                        "-webkit-meter-optimum-value" => Some(PseudoElement::WebkitMeterOptimumValue),
+                        "-webkit-meter-suboptimum-value" => Some(PseudoElement::WebkitMeterSuboptimumValue),
+                        "-webkit-meter-even-less-good-value" => Some(PseudoElement::WebkitMeterEvenLessGoodValue),
+                        _ => None,
+                    };
+                    if let Some(pe) = form_pseudo {
+                        pseudo_el = Some(pe);
+                        i = next;
+                        continue;
+                    }
+                }
                 if lname == "before" {
                     pseudo_el = Some(PseudoElement::Before);
                     i = next;
@@ -522,6 +545,7 @@ fn parse_compound(
                     ("visited", None) => PseudoClass::Visited,
                     ("placeholder-shown", None) => PseudoClass::PlaceholderShown,
                     ("checked", None) => PseudoClass::Checked,
+                    ("indeterminate", None) => PseudoClass::Indeterminate,
                     ("disabled", None) => PseudoClass::Disabled,
                     ("enabled", None) => PseudoClass::Enabled,
                     ("empty", None) => PseudoClass::Empty,
@@ -1178,6 +1202,9 @@ fn matches_pseudo(
             "option" => el.selected,
             _ => false,
         },
+        PseudoClass::Indeterminate => {
+            el.tag_name == "progress" && el.get_attr("value").is_none()
+        }
         PseudoClass::Disabled => is_form_enableable(el) && is_actually_disabled(doc, node, el),
         PseudoClass::Enabled => is_form_enableable(el) && !is_actually_disabled(doc, node, el),
         PseudoClass::Empty => doc.children(node).into_iter().all(|c| match &doc.nodes[c.0].kind {

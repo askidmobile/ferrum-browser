@@ -805,6 +805,14 @@ impl ElementData {
             fields.selection = None;
             fields.custom_validity.clear();
         }
+        if self.tag_name == "output" {
+            // Chrome 159: an `<output>` default-value override is not part of
+            // cloning state (no cloning steps). A deep clone derives its
+            // defaultValue from its cloned text; a shallow clone has no text.
+            let fields = Arc::make_mut(&mut copy.0);
+            fields.input_value.clear();
+            fields.dirty_value = false;
+        }
         copy
     }
 }

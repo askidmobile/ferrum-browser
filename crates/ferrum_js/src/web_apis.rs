@@ -6703,9 +6703,13 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                 }
                 "value" => matches!(
                     tag,
-                    "input" | "textarea" | "select" | "option" | "button" | "li" | "meter" | "progress" | "param" | "data"
+                    "input" | "textarea" | "select" | "option" | "button" | "li" | "meter" | "progress" | "param" | "data" | "output"
                 ),
-                "defaultValue" => matches!(tag, "input" | "textarea"),
+                "defaultValue" => matches!(tag, "input" | "textarea" | "output"),
+                "labels" => matches!(tag, "output" | "progress" | "meter"),
+                "position" => tag == "progress",
+                "max" => matches!(tag, "progress" | "meter"),
+                "min" | "low" | "high" | "optimum" => tag == "meter",
                 "checked" | "files" | "valueAsNumber" => tag == "input",
                 "disabled" => matches!(
                     tag,
@@ -6726,7 +6730,7 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                 "formNoValidate" => matches!(tag, "input" | "button"),
                 "type" => matches!(
                     tag,
-                    "a" | "button" | "embed" | "input" | "link" | "object" | "ol" | "script" | "source" | "style" | "ul"
+                    "a" | "button" | "embed" | "input" | "link" | "object" | "ol" | "script" | "source" | "style" | "ul" | "output"
                 ),
                 "name" => matches!(
                     tag,
@@ -6904,6 +6908,23 @@ pub fn get_dom_node_prop(
     nid: NodeId,
     key: &str,
 ) -> Option<Result<JsVal, JsVal>> {
+    if key == "type" {
+        let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str());
+        if tag == Some("output") {
+            return Some(Ok(JsVal::str("output")));
+        }
+        if matches!(tag, Some("progress" | "meter")) {
+            return None;
+        }
+    }
+    if matches!(key, "name" | "disabled")
+        && rt
+            .doc
+            .as_element(nid)
+            .is_some_and(|e| matches!(e.tag_name.as_str(), "progress" | "meter"))
+    {
+        return None;
+    }
     if key == "tabIndex" && rt.doc.as_element(nid).is_some() {
         return Some(Ok(JsVal::Number(
             crate::focus::tab_index_property(&rt.doc, nid) as f64,
@@ -7566,8 +7587,17 @@ pub fn get_dom_node_prop(
         "maxLength" | "minLength" => Some(Ok(JsVal::Number(
             rt.doc.get_attribute(nid, key).and_then(|s| s.parse::<u32>().ok()).map_or(-1.0, f64::from)
         ))),
-        "form" if rt.doc.as_element(nid).is_some_and(|e| matches!(e.tag_name.as_str(), "input" | "select" | "button" | "textarea" | "fieldset")) =>
+        "form" if rt.doc.as_element(nid).is_some_and(|e| matches!(e.tag_name.as_str(), "input" | "select" | "button" | "textarea" | "fieldset" | "output")) =>
             Some(Ok(crate::forms::owner(&rt.doc, nid).map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null))),
+        "value" => {
+            let tag = rt.doc.as_element(nid).map(|e| e.tag_name.clone()).unwrap_or_default();
+            Some(Ok(match tag.as_str() {
+                "progress" => JsVal::Number(rt.doc.as_element(nid).unwrap().progress_value()),
+                "meter" => JsVal::Number(rt.doc.as_element(nid).unwrap().meter_spec().value),
+                "output" => JsVal::str(rt.doc.text_content(nid)),
+                _ => JsVal::str(crate::forms::value(&rt.doc, nid)),
+            }))
+        }
         // `defaultValue` is the `value` attribute of an `input` and the raw
         // value of a `textarea` (Chrome 159, textarea_default_159.py).
         "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "textarea") => {
@@ -7576,7 +7606,31 @@ pub fn get_dom_node_prop(
         "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
             Some(Ok(JsVal::str(rt.doc.get_attribute(nid, "value").unwrap_or_default())))
         }
-        "value" => Some(Ok(JsVal::str(crate::forms::value(&rt.doc, nid)))),
+        "defaultValue" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "output") => {
+            Some(Ok(JsVal::str(crate::forms::output_default_value(rt, nid))))
+        }
+        "labels" if rt.doc.as_element(nid).is_some_and(|e| matches!(e.tag_name.as_str(), "output" | "progress" | "meter")) => {
+            Some(Ok(lists::cached(rt, nid, "labels", Source::Labels)))
+        }
+        "position" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "progress") => {
+            Some(Ok(JsVal::Number(rt.doc.as_element(nid).unwrap().progress_position())))
+        }
+        "max" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "progress") => {
+            Some(Ok(JsVal::Number(rt.doc.as_element(nid).unwrap().progress_max())))
+        }
+        "min" | "max" | "low" | "high" | "optimum"
+            if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "meter") =>
+        {
+            let spec = rt.doc.as_element(nid).unwrap().meter_spec();
+            let value = match key {
+                "min" => spec.min,
+                "max" => spec.max,
+                "low" => spec.low,
+                "high" => spec.high,
+                _ => spec.optimum,
+            };
+            Some(Ok(JsVal::Number(value)))
+        }
         "valueAsNumber" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
             let el = rt.doc.as_element(nid).unwrap();
             let n = if el.is_range_control() {
@@ -7616,9 +7670,14 @@ pub fn get_dom_node_prop(
             };
             Some(Ok(JsVal::str(val)))
         }
-        "htmlFor" => Some(Ok(JsVal::str(
-            rt.doc.get_attribute(nid, "for").unwrap_or_default(),
-        ))),
+        "htmlFor" => {
+            if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "output") {
+                return Some(Ok(crate::element_maps::cached(rt, nid, "htmlFor")));
+            }
+            Some(Ok(JsVal::str(
+                rt.doc.get_attribute(nid, "for").unwrap_or_default(),
+            )))
+        }
         "httpEquiv" => Some(Ok(JsVal::str(
             rt.doc.get_attribute(nid, "http-equiv").unwrap_or_default(),
         ))),
@@ -7742,14 +7801,84 @@ pub fn get_dom_node_prop(
     }
 }
 
+fn set_progress_number_prop(
+    rt: &mut JsRuntime,
+    nid: NodeId,
+    key: &str,
+    val: &JsVal,
+) -> Result<bool, JsVal> {
+    let n = rt.number_checked(val)?;
+    if !n.is_finite() {
+        return Err(rt.throw_str(format!(
+            "TypeError: Failed to set the '{key}' property on 'HTMLProgressElement': The provided double value is non-finite."
+        )));
+    }
+    if key == "value" {
+        let reflected = if n < 0.0 { 0.0 } else { n };
+        rt.doc
+            .set_attribute(nid, "value", &crate::vm::format_js_number(reflected));
+    } else if n > 0.0 {
+        rt.doc
+            .set_attribute(nid, "max", &crate::vm::format_js_number(n));
+    } else {
+        rt.doc.remove_attribute(nid, "max");
+    }
+    rt.doc.mark_tree_mutated(nid);
+    rt.dom_mutated = true;
+    Ok(true)
+}
+
+fn set_meter_number_prop(
+    rt: &mut JsRuntime,
+    nid: NodeId,
+    key: &str,
+    val: &JsVal,
+) -> Result<bool, JsVal> {
+    let n = rt.number_checked(val)?;
+    if !n.is_finite() {
+        return Err(rt.throw_str(format!(
+            "TypeError: Failed to set the '{key}' property on 'HTMLMeterElement': The provided double value is non-finite."
+        )));
+    }
+    rt.doc
+        .set_attribute(nid, key, &crate::vm::format_js_number(n));
+    rt.doc.mark_tree_mutated(nid);
+    rt.dom_mutated = true;
+    Ok(true)
+}
+
 pub fn set_dom_node_prop(
     rt: &mut JsRuntime,
     nid: NodeId,
     key: &str,
     val: JsVal,
 ) -> Result<bool, JsVal> {
+    // Live iframe mirrors must forward assignments to the owning child
+    // runtime before local control-specific setters run.
     if let Some(result) = crate::frames::live::write(rt, nid, key, &val) {
         return result;
+    }
+    if let Some(tag) = rt.doc.as_element(nid).map(|e| e.tag_name.clone()) {
+        match (tag.as_str(), key) {
+            ("output", "value") => {
+                let s = rt.checked_text(&val)?.to_string();
+                crate::forms::set_output_value(rt, nid, &s);
+                return Ok(true);
+            }
+            ("output", "defaultValue") => {
+                let s = rt.checked_text(&val)?.to_string();
+                crate::forms::set_output_default_value(rt, nid, &s);
+                return Ok(true);
+            }
+            ("progress", "value" | "max") => {
+                return set_progress_number_prop(rt, nid, key, &val);
+            }
+            ("meter", "value" | "min" | "max" | "low" | "high" | "optimum") => {
+                return set_meter_number_prop(rt, nid, key, &val);
+            }
+            ("progress" | "meter", "name" | "disabled") => return Ok(false),
+            _ => {}
+        }
     }
     if key == "tabIndex" && rt.doc.as_element(nid).is_some() {
         // Web IDL `long`: ToNumber (errors propagate), then the ECMAScript
@@ -8238,7 +8367,7 @@ pub fn set_dom_node_prop(
             Ok(true)
         }
         "htmlFor" => {
-            let s = rt.val_to_string(&val);
+            let s = rt.checked_text(&val)?.to_string();
             rt.doc.set_attribute(nid, "for", &s);
             rt.dom_mutated = true;
             Ok(true)
