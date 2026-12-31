@@ -1955,3 +1955,141 @@ fn number_step_mismatch_above_2p24_and_temporal_milliseconds_match_chrome_159() 
     p.type_text("007");
     assert_eq!(p.eval("dt.value"), "2024-01-15T12:34:56.007");
 }
+
+#[test]
+fn codex_r4_number_decimal_alignment_temporal_precision_large_steps_and_cut_match_chrome_159() {
+    let mut p = Page::new(
+        r#"<!doctype html><style>
+        html,body{margin:0;background:#fff}
+        input{display:block;box-sizing:border-box;width:280px;height:32px;border:0;
+          outline:0;padding:4px;background:#fff;color:#000;font:16px/24px monospace}
+        </style><body>
+        <input id="n" type="number" value="12e3">
+        <input id="a1" type="number" min="0" step="1.000000000000000000" value="1">
+        <input id="a2" type="number" min="0" step="1e18" value="1000000000000000000">
+        <input id="a3" type="number" min="0" step="1000000000000000000" value="1e18">
+        <input id="a4" type="number" min="0" step="1.00000000000000000" value="100000000000000000">
+        <input id="l1" type="datetime-local" step="10000000000">
+        <input id="l2" type="datetime-local" step="10000000000">
+        <input id="l3" type="datetime-local" step="8640000000000">
+        <input id="l4" type="datetime-local" step="1e20">
+        <input id="tp" type="time" step="0.001" value="12:34">
+        <input id="dc" type="date" value="2024-01-15">
+        </body>"#,
+    );
+    let _writes = install_clipboard_peer(&mut p);
+    p.settle();
+
+    // 1. Inserting '.' before an existing exponent succeeds; after 'e' fails.
+    p.eval("n.focus()");
+    p.press(Key::Home, 36);
+    p.press(Key::Right, 39);
+    p.type_char('.');
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, n.validity.badInput])"),
+        r#"["1.2e3",false]"#
+    );
+    p.press(Key::End, 35);
+    p.type_char('.');
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, n.validity.badInput])"),
+        r#"["1.2e3",false]"#
+    );
+
+    // 2. Decimal operand alignment preserves units even when exponents differ by 18.
+    let aligned = p.eval(
+        r#"(() => {
+          const run = el => {
+            el.stepUp(); const up = el.value;
+            el.stepDown(); const down = el.value;
+            return [up, down];
+          };
+          return JSON.stringify([run(a1), run(a2), run(a3), run(a4)]);
+        })()"#,
+    );
+    assert_eq!(
+        aligned,
+        r#"[["2","1"],["2e+18","1e+18"],["2e+18","1e+18"],["100000000000000001","100000000000000000"]]"#
+    );
+
+    // 3. Large representable datetime-local steps are preserved; oversized steps snap to base.
+    let large = p.eval(
+        r#"(() => {
+          const out = [];
+          l1.value = '1970-01-01T00:00'; l1.stepUp(); out.push(l1.value);
+          l1.value = '1970-01-01T00:00'; l1.stepDown(); out.push(l1.value);
+          l2.value = '2000-01-01T00:00';
+          out.push(l2.validity.stepMismatch, l2.matches(':invalid'));
+          l2.stepUp(); out.push(l2.value);
+          l2.value = '2000-01-01T00:00'; l2.stepDown(); out.push(l2.value);
+          l3.value = '1970-01-01T00:00'; l3.stepUp(); out.push(l3.value);
+          l4.value = '1970-01-01T00:00'; l4.stepUp(); out.push(l4.value);
+          return JSON.stringify(out);
+        })()"#,
+    );
+    assert_eq!(
+        large,
+        r#"["2286-11-20T17:46:40","1653-02-10T06:13:20",true,true,"2286-11-20T17:46:40","1970-01-01T00:00","275760-09-13T00:00","1970-01-01T00:00"]"#
+    );
+
+    let snapshot = |p: &Page, id_name: &str| -> Vec<u32> {
+        let rect = {
+            let tab = p.app.cur_tab();
+            let doc = tab.doc().unwrap();
+            let id = doc.get_element_by_id(id_name).unwrap();
+            tab.layout.as_ref().unwrap().node_bounds[&id]
+        };
+        let vp = p.app.chrome_layout.webpage_viewport;
+        let width = p.app.painter.width as usize;
+        let mut out = Vec::with_capacity(rect.width as usize * rect.height as usize);
+        for y in 0..rect.height as usize {
+            let row = ((rect.y + vp.y) as usize + y) * width;
+            for x in 0..rect.width as usize {
+                let col = (rect.x + vp.x) as usize + x;
+                out.push(p.app.painter.pixels[row + col] & 0x00ff_ffff);
+            }
+        }
+        out
+    };
+
+    // 4. Absent precision segments render and highlight when navigated.
+    p.eval("tp.focus()");
+    p.settle();
+    let after_hour = snapshot(&p, "tp");
+    p.press(Key::Right, 39);
+    p.press(Key::Right, 39);
+    p.settle();
+    let after_sec = snapshot(&p, "tp");
+    assert_ne!(after_hour, after_sec, "seconds segment must highlight");
+    p.press(Key::Right, 39);
+    p.settle();
+    let after_ms = snapshot(&p, "tp");
+    assert_ne!(after_sec, after_ms, "milliseconds segment must highlight");
+    p.type_char('5');
+    assert_eq!(
+        p.eval("JSON.stringify([tp.value, tp.validity.badInput])"),
+        r#"["12:34:00.005",false]"#
+    );
+
+    // 5. Native Ctrl+A / Ctrl+X clears temporal segment state so Up does not resurrect it.
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    p.eval("dc.focus()");
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("dc.value"), "2024-01-16");
+    p.settle();
+    let before_cut = snapshot(&p, "dc");
+    p.key(Key::Char('a'), 65, ctrl, None);
+    p.key(Key::Char('x'), 88, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([dc.value, dc.validity.badInput])"),
+        r#"["",false]"#
+    );
+    p.settle();
+    let after_cut = snapshot(&p, "dc");
+    assert_ne!(before_cut, after_cut, "cut date must repaint");
+    p.press(Key::Up, 38);
+    assert_eq!(p.eval("dc.value"), "");
+}
