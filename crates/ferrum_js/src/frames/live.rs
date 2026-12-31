@@ -179,7 +179,13 @@ impl Mirror {
                                 || a.selected != b.selected
                                 || a.selection != b.selection
                                 || a.selection_backward != b.selection_backward
-                                || a.selection_initialized != b.selection_initialized =>
+                                || a.selection_initialized != b.selection_initialized
+                                || a.dirty_value != b.dirty_value
+                                || a.user_edited != b.user_edited
+                                || a.custom_validity != b.custom_validity
+                                || a.dirty_checked != b.dirty_checked
+                                || a.disabled != b.disabled
+                                || a.default_selected != b.default_selected =>
                         {
                             a.clone_from(b);
                         }
@@ -636,6 +642,8 @@ pub(crate) fn read(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<Result
             | "selected"
             | "selectedIndex"
             | "disabled"
+            | "willValidate"
+            | "validationMessage"
             | "selectionStart"
             | "selectionEnd"
             | "selectionDirection"
@@ -689,6 +697,10 @@ pub(crate) fn read(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<Result
             | "parentNode"
             | "parentElement"
             | "isConnected"
+            | "validity"
+            | "form"
+            | "control"
+            | "labels"
     ) {
         refresh(rt, node);
     }
@@ -2490,5 +2502,123 @@ mod tests {
             crate::frames::refresh_child(&mut parent, frame, &child);
         }
         assert!(parent.doc.as_element(find_mirrored(&parent, "inp")).unwrap().selection_backward);
+    }
+
+    #[test]
+    fn custom_validity_syncs_selectors_and_validity_across_iframe_mirror() {
+        let url = Url::parse("https://example.com/").unwrap();
+        let mut parent = JsRuntime::new(
+            parse_html("<!doctype html><html><body><iframe id='f'></iframe></body></html>"),
+            url.clone(),
+            HttpClient::new(),
+        );
+        let frame = parent.doc.get_element_by_id("f").unwrap();
+        let child = JsRuntime::new(
+            parse_html("<!doctype html><html><body><form id='cf'><input id='ci'></form></body></html>"),
+            url.clone(),
+            HttpClient::new(),
+        );
+        let cell = Rc::new(RefCell::new(child));
+        {
+            let child_ref = cell.borrow();
+            crate::frames::set_document_with_base(
+                &mut parent,
+                frame,
+                Some((&child_ref.doc, &url, &url)),
+            );
+        }
+        let handle = Rc::downgrade(&cell);
+        assert!(crate::frames::link_child(&mut parent, frame, &handle));
+
+        // Cache ValidityState wrapper on parent side before child mutates validity.
+        parent
+            .eval_script(
+                "var cd = document.getElementById('f').contentDocument; \
+                 window.__v = cd.getElementById('ci').validity;",
+            )
+            .unwrap();
+
+        // Child sets custom validity -> parent observes selectors, message, and cached ValidityState.
+        {
+            let mut child = cell.borrow_mut();
+            child
+                .eval_script("document.getElementById('ci').setCustomValidity('bad');")
+                .unwrap();
+        }
+        let out = parent
+            .eval_script(
+                "(() => { \
+                    var ci = cd.getElementById('ci'); \
+                    var cf = cd.getElementById('cf'); \
+                    return [ \
+                        ci.matches(':invalid'), \
+                        cf.matches(':invalid'), \
+                        cd.querySelector(':invalid') === cf, \
+                        cd.querySelector('input:invalid') === ci, \
+                        ci.validationMessage, \
+                        window.__v.customError, \
+                        window.__v.valid \
+                    ].join('|'); \
+                 })()",
+            )
+            .unwrap();
+        assert_eq!(
+            parent.val_to_string(&out),
+            "true|true|true|true|bad|true|false"
+        );
+
+        // Child clears custom validity -> parent stops matching :invalid.
+        {
+            let mut child = cell.borrow_mut();
+            child
+                .eval_script("document.getElementById('ci').setCustomValidity('');")
+                .unwrap();
+        }
+        let out = parent
+            .eval_script(
+                "(() => { \
+                    var ci = cd.getElementById('ci'); \
+                    var cf = cd.getElementById('cf'); \
+                    return [ \
+                        ci.matches(':invalid'), \
+                        cf.matches(':invalid'), \
+                        cd.querySelector(':invalid') === null, \
+                        ci.validationMessage, \
+                        window.__v.customError, \
+                        window.__v.valid \
+                    ].join('|'); \
+                 })()",
+            )
+            .unwrap();
+        assert_eq!(
+            parent.val_to_string(&out),
+            "false|false|true||false|true"
+        );
+
+        // Parent calls setCustomValidity -> child and parent both observe it.
+        parent
+            .eval_script("cd.getElementById('ci').setCustomValidity('from-parent');")
+            .unwrap();
+        let child_out = {
+            let mut child = cell.borrow_mut();
+            let v = child
+                .eval_script(
+                    "[document.getElementById('ci').validationMessage, \
+                      document.getElementById('ci').checkValidity()].join('|')",
+                )
+                .unwrap();
+            child.val_to_string(&v)
+        };
+        assert_eq!(child_out, "from-parent|false");
+        let parent_out = parent
+            .eval_script(
+                "(() => { \
+                    var ci = cd.getElementById('ci'); \
+                    var cf = cd.getElementById('cf'); \
+                    return [ci.matches(':invalid'), cf.matches(':invalid'), ci.checkValidity()].join('|'); \
+                 })()",
+            )
+            .unwrap();
+        assert_eq!(parent.val_to_string(&parent_out), "true|true|false");
     }
 }

@@ -7219,7 +7219,9 @@ impl JsRuntime {
                         if let Some(slot)=self.own_slot(obj_id,key) {return Ok(slot.value);}
                     }
                     ObjectKind::ValidityState(id) => {
-                        if let Some(val) = crate::validity::property(&self.doc, *id, key) {
+                        let id = *id;
+                        crate::frames::live::refresh(self, id);
+                        if let Some(val) = crate::validity::property(&self.doc, id, key) {
                             return Ok(val);
                         }
                     }

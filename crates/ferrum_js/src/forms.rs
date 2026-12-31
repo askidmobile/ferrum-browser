@@ -1178,6 +1178,14 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                     return Err(rt.throw_str("TypeError: setCustomValidity requires a message"));
                 };
                 let text = rt.val_to_string(value);
+                if let Some(result) = crate::frames::live::method(
+                    rt,
+                    id,
+                    "setCustomValidity",
+                    &[JsVal::str(text.clone())],
+                ) {
+                    return result;
+                }
                 if let Some(el) = rt.doc.as_element_mut(id) {
                     el.custom_validity = text;
                 }
@@ -1189,26 +1197,42 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             });
         }
         rt.set_native_method(proto, "checkValidity", |rt, this, _| {
-            Ok(JsVal::Bool(
-                unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, false)),
-            ))
+            let Some(id) = unwrap_dom_node(rt, &this) else {
+                return Ok(JsVal::Bool(true));
+            };
+            if let Some(result) = crate::frames::live::method(rt, id, "checkValidity", &[]) {
+                return result;
+            }
+            Ok(JsVal::Bool(validate(rt, id, false)))
         });
         rt.set_native_method(proto, "reportValidity", |rt, this, _| {
-            Ok(JsVal::Bool(
-                unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, true)),
-            ))
+            let Some(id) = unwrap_dom_node(rt, &this) else {
+                return Ok(JsVal::Bool(true));
+            };
+            if let Some(result) = crate::frames::live::method(rt, id, "reportValidity", &[]) {
+                return result;
+            }
+            Ok(JsVal::Bool(validate(rt, id, true)))
         });
     }
     let fieldset = rt.dom_interfaces["HTMLFieldSetElement"];
     rt.set_native_method(fieldset, "checkValidity", |rt, this, _| {
-        Ok(JsVal::Bool(
-            unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, false)),
-        ))
+        let Some(id) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(true));
+        };
+        if let Some(result) = crate::frames::live::method(rt, id, "checkValidity", &[]) {
+            return result;
+        }
+        Ok(JsVal::Bool(validate(rt, id, false)))
     });
     rt.set_native_method(fieldset, "reportValidity", |rt, this, _| {
-        Ok(JsVal::Bool(
-            unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, true)),
-        ))
+        let Some(id) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(true));
+        };
+        if let Some(result) = crate::frames::live::method(rt, id, "reportValidity", &[]) {
+            return result;
+        }
+        Ok(JsVal::Bool(validate(rt, id, true)))
     });
 }
 
@@ -2968,5 +2992,74 @@ mod attr_mutation_and_dialog_cancel_tests {
         );
         rt.flush_select_events();
         assert_eq!(eval(&mut rt, "__sel.join(',')"), "");
+    }
+
+    #[test]
+    fn label_form_requires_form_associated_control_like_chrome_159() {
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+              <form id="f1">
+                <label id="l_empty"></label>
+                <label id="l_progress"><progress id="p1"></progress></label>
+                <label id="l_meter"><meter id="m1"></meter></label>
+                <label id="l_output"><output id="o1"></output></label>
+                <label id="l_input"><input id="i1"></label>
+                <label id="l_select"><select id="s1"></select></label>
+                <label id="l_button"><button id="b1"></button></label>
+                <label id="l_textarea"><textarea id="t1"></textarea></label>
+                <label id="l_for_progress" for="p1"></label>
+                <label id="l_for_meter" for="m1"></label>
+                <label id="l_for_output" for="o1"></label>
+                <label id="l_for_ext_progress" for="p2"></label>
+                <label id="l_for_ext_input" for="i2"></label>
+              </form>
+              <form id="f2">
+                <progress id="p2"></progress>
+                <input id="i2">
+              </form>
+              <progress id="p3" form="f1"></progress>
+              <meter id="m3" form="f1"></meter>
+              <output id="o3" form="f1"></output>
+              <label id="l_p3" for="p3"></label>
+              <label id="l_m3" for="m3"></label>
+              <label id="l_o3" for="o3"></label>
+            </body>"#,
+        );
+        let expected = [
+            "l_empty:null:null",
+            "l_progress:p1:null",
+            "l_meter:m1:null",
+            "l_output:o1:f1",
+            "l_input:i1:f1",
+            "l_select:s1:f1",
+            "l_button:b1:f1",
+            "l_textarea:t1:f1",
+            "l_for_progress:p1:null",
+            "l_for_meter:m1:null",
+            "l_for_output:o1:f1",
+            "l_for_ext_progress:p2:null",
+            "l_for_ext_input:i2:f2",
+            "l_p3:p3:null",
+            "l_m3:m3:null",
+            "l_o3:o3:f1",
+        ]
+        .join(",");
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(() => {
+                  const ids = [
+                    'l_empty','l_progress','l_meter','l_output','l_input','l_select','l_button','l_textarea',
+                    'l_for_progress','l_for_meter','l_for_output','l_for_ext_progress','l_for_ext_input',
+                    'l_p3','l_m3','l_o3'
+                  ];
+                  return ids.map(id => {
+                    const el = document.getElementById(id);
+                    return id + ':' + (el.control ? el.control.id : 'null') + ':' + (el.form ? el.form.id : 'null');
+                  }).join(',');
+                })()"#,
+            ),
+            expected
+        );
     }
 }

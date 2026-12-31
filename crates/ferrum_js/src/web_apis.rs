@@ -7955,6 +7955,7 @@ pub fn get_dom_node_prop(
         ))),
         "form" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "label") => {
             let form = crate::forms::label_control(&rt.doc, nid)
+                .filter(|&cid| crate::forms::is_form_associated(&rt.doc, cid))
                 .and_then(|cid| crate::forms::owner(&rt.doc, cid));
             Some(Ok(form.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null)))
         }
