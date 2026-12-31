@@ -114,6 +114,8 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
         reset.after_positioned = None;
         reset.before_block = None;
         reset.after_block = None;
+        reset.progress_webkit = None;
+        reset.meter_webkit = None;
         reset.first_letter = None;
         reset.first_line = None;
         *st = reset;
@@ -139,6 +141,16 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
     if mask == super::text_prop_bits::TEXT_DECORATION {
         st.explicit_decoration_inherit = inherit;
     }
+    if matches!(name, "background" | "background-color") {
+        if explicit_inherit
+            || value.eq_ignore_ascii_case("initial")
+            || value.eq_ignore_ascii_case("unset")
+        {
+            st.background_authored = true;
+        } else {
+            st.background_authored = false;
+        }
+    }
 }
 
 pub(super) fn copy_all(st: &mut ComputedStyle, from: &ComputedStyle) {
@@ -153,6 +165,8 @@ pub(super) fn copy_all(st: &mut ComputedStyle, from: &ComputedStyle) {
     reset.after_positioned = None;
     reset.before_block = None;
     reset.after_block = None;
+    reset.progress_webkit = None;
+    reset.meter_webkit = None;
     reset.first_letter = None;
     reset.first_line = None;
     *st = reset;
@@ -332,6 +346,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         }
         "background" => fields!(
             background_color,
+            background_authored,
             background_gradient,
             background_image_url,
             background_layers,
@@ -342,7 +357,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             background_pos_y,
             background_clip_text
         ),
-        "background-color" => fields!(background_color),
+        "background-color" => fields!(background_color, background_authored),
         "background-image" => fields!(background_gradient, background_image_url, background_layers),
         "background-position" => fields!(background_pos_x, background_pos_y),
         "background-position-x" => fields!(background_pos_x),

@@ -18,6 +18,63 @@ fn parse_finite_f64(raw: Option<&str>) -> Option<f64> {
     raw?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Parses a floating-point attribute prefix per HTML §2.3.4.4
+/// ("rules for parsing floating-point number values").
+fn parse_html_f64(raw: Option<&str>) -> Option<f64> {
+    let s = raw?;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len()
+        && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+    {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut int_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        int_digits += 1;
+    }
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+                frac_digits += 1;
+            }
+        } else if int_digits == 0 {
+            return None;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    let mut end = i;
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+            j += 1;
+        }
+        let mut exp_digits = 0usize;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+            exp_digits += 1;
+        }
+        if exp_digits > 0 {
+            end = j;
+        }
+    }
+    s[start..end]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| if v == 0.0 { 0.0 } else { v })
+}
+
 /// Rounds halfway ties toward `+infinity` (HTML §4.10.5.1.13 chooses the greater valid step).
 fn round_half_up(x: f64) -> f64 {
     let f = x.floor();
@@ -275,7 +332,142 @@ impl RangeSpec {
     }
 }
 
+/// Which meter region the current value falls into, relative to the optimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeterQuality {
+    Optimum,
+    SubOptimum,
+    EvenLessGood,
+}
+
+/// Sanitized `<meter>` parameters per HTML §4.10.14 and Chrome 159
+/// measurements.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeterSpec {
+    pub min: f64,
+    pub max: f64,
+    pub low: f64,
+    pub high: f64,
+    pub optimum: f64,
+    pub value: f64,
+}
+
+impl MeterSpec {
+    /// Fraction of the track filled by the current value.
+    pub fn fraction(&self) -> f32 {
+        if self.max <= self.min {
+            return 0.0;
+        }
+        let span = self.max - self.min;
+        let frac = if span.is_finite() && span > 0.0 {
+            (self.value - self.min) / span
+        } else {
+            let half_span = self.max * 0.5 - self.min * 0.5;
+            if half_span.is_finite() && half_span > 0.0 {
+                (self.value * 0.5 - self.min * 0.5) / half_span
+            } else {
+                0.0
+            }
+        };
+        frac.clamp(0.0, 1.0) as f32
+    }
+
+    fn region(&self, value: f64) -> u8 {
+        // Chrome 159: strict comparisons normally place `low` in the middle
+        // region and `high` in the middle region too, except that a boundary
+        // equal to `low` moves into the lower region when optimum < low, and
+        // `high` moves into the upper region when optimum > high.
+        if value < self.low || (value == self.low && self.optimum < self.low) {
+            0
+        } else if value > self.high || (value == self.high && self.optimum > self.high) {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn quality(&self) -> MeterQuality {
+        let optimum_region = self.region(self.optimum);
+        let value_region = self.region(self.value);
+        if optimum_region == value_region {
+            MeterQuality::Optimum
+        } else if matches!((optimum_region, value_region), (0, 2) | (2, 0)) {
+            MeterQuality::EvenLessGood
+        } else {
+            MeterQuality::SubOptimum
+        }
+    }
+}
+
 impl ElementData {
+    /// Sanitized `max` IDL value for `<progress>` (default 1, only > 0).
+    pub fn progress_max(&self) -> f64 {
+        parse_html_f64(self.get_attr("max"))
+            .filter(|&v| v > 0.0)
+            .unwrap_or(1.0)
+    }
+
+    /// `<progress>` is indeterminate only when the `value` attribute is absent.
+    pub fn is_indeterminate_progress(&self) -> bool {
+        self.tag_name == "progress" && self.get_attr("value").is_none()
+    }
+
+    /// Sanitized `value` IDL value for `<progress>`: missing/invalid/negative
+    /// values are 0 and values above `max` clamp to `max`.
+    pub fn progress_value(&self) -> f64 {
+        match self.get_attr("value") {
+            None => 0.0,
+            Some(raw) => {
+                let parsed = parse_html_f64(Some(raw)).unwrap_or(0.0);
+                parsed.max(0.0).min(self.progress_max())
+            }
+        }
+    }
+
+    /// `position` IDL value for `<progress>`: -1 without a `value` attribute.
+    pub fn progress_position(&self) -> f64 {
+        match self.get_attr("value") {
+            None => -1.0,
+            Some(_) => self.progress_value() / self.progress_max(),
+        }
+    }
+
+    /// Sanitized `<meter>` parameters matching Chrome 159 getters.
+    pub fn meter_spec(&self) -> MeterSpec {
+        let min = parse_html_f64(self.get_attr("min")).unwrap_or(0.0);
+        let mut max = parse_html_f64(self.get_attr("max")).unwrap_or(1.0);
+        if max < min {
+            max = min;
+        }
+        let low = parse_html_f64(self.get_attr("low"))
+            .unwrap_or(min)
+            .clamp(min, max);
+        let mut high = parse_html_f64(self.get_attr("high"))
+            .unwrap_or(max)
+            .clamp(min, max);
+        if high < low {
+            high = low;
+        }
+        let midpoint = min * 0.5 + max * 0.5;
+        let optimum = parse_html_f64(self.get_attr("optimum"))
+            .unwrap_or(midpoint)
+            .clamp(min, max);
+        // HTML meter algorithm: a missing or unparseable `value` defaults to
+        // zero before clamping into [min, max] (Chrome 159: `min=-1 max=1`
+        // reports value 0 and paints half-filled, not an empty gauge).
+        let value = parse_html_f64(self.get_attr("value"))
+            .unwrap_or(0.0)
+            .clamp(min, max);
+        MeterSpec {
+            min,
+            max,
+            low,
+            high,
+            optimum,
+            value,
+        }
+    }
+
     pub fn is_range_control(&self) -> bool {
         self.tag_name == "input"
             && self
@@ -604,6 +796,149 @@ mod tests {
     }
 
     #[test]
+    fn progress_sanitization_matches_chrome_159() {
+        // Probe: target/agent-tools/chrome-compare/output-progress-meter/probe_idl.py
+        // and probe_idl2.py (Chrome 159.0.8154.113).
+        let doc = parse_html(
+            r#"
+            <progress id="def"></progress>
+            <progress id="half" value="0.5"></progress>
+            <progress id="neg" value="-1"></progress>
+            <progress id="over" value="5"></progress>
+            <progress id="max0" max="0" value="0.5"></progress>
+            <progress id="maxneg" max="-5" value="0.5"></progress>
+            <progress id="bad" value="abc"></progress>
+            <progress id="empty" value=""></progress>
+            <progress id="inf" value="Infinity"></progress>
+            <progress id="maxinf" max="Infinity" value="0.5"></progress>
+            <progress id="max10" max="10" value="5"></progress>
+            <progress id="maxhalf" max="0.5" value="0.5"></progress>
+            "#,
+        );
+        let el = |id: &str| doc.as_element(doc.get_element_by_id(id).unwrap()).unwrap();
+        let d = el("def");
+        assert_eq!((d.progress_value(), d.progress_max(), d.progress_position()), (0.0, 1.0, -1.0));
+        assert!(d.is_indeterminate_progress());
+        assert_eq!((el("half").progress_value(), el("half").progress_position()), (0.5, 0.5));
+        assert!(!el("half").is_indeterminate_progress());
+        assert_eq!((el("neg").progress_value(), el("neg").progress_position()), (0.0, 0.0));
+        assert_eq!((el("over").progress_value(), el("over").progress_position()), (1.0, 1.0));
+        assert_eq!(el("max0").progress_max(), 1.0);
+        assert_eq!(el("maxneg").progress_max(), 1.0);
+        assert_eq!((el("bad").progress_value(), el("bad").progress_position()), (0.0, 0.0));
+        assert_eq!((el("empty").progress_value(), el("empty").progress_position()), (0.0, 0.0));
+        assert_eq!((el("inf").progress_value(), el("inf").progress_position()), (0.0, 0.0));
+        assert_eq!(el("maxinf").progress_max(), 1.0);
+        assert_eq!((el("max10").progress_value(), el("max10").progress_position()), (5.0, 0.5));
+        assert_eq!((el("maxhalf").progress_value(), el("maxhalf").progress_position()), (0.5, 1.0));
+        // Every value attribute, even invalid, makes progress determinate.
+        assert!(!el("bad").is_indeterminate_progress());
+        assert!(!el("empty").is_indeterminate_progress());
+    }
+
+    #[test]
+    fn meter_sanitization_and_regions_match_chrome_159() {
+        // Probes: probe_idl.py, probe_idl2.py, probe_misc.py, probe_codex7.py
+        // (Chrome 159.0.8154.113).
+        let doc = parse_html(
+            r#"
+            <meter id="def"></meter>
+            <meter id="m1" min="-1" max="1" value="0"></meter>
+            <meter id="m2" min="2" max="1" value="5"></meter>
+            <meter id="m3" low="-5" value="0.5"></meter>
+            <meter id="m4" low="5" value="0.5"></meter>
+            <meter id="m5" high="-5" value="0.5"></meter>
+            <meter id="m6" low="0.8" high="0.2" value="0.5"></meter>
+            <meter id="m7" optimum="-5" value="0.5"></meter>
+            <meter id="m8" optimum="5" value="0.5"></meter>
+            <meter id="m9" min="1" max="1" low="0" high="2" optimum="0" value="5"></meter>
+            <meter id="m10" value="abc" min="abc" max="abc" low="abc" high="abc" optimum="abc"></meter>
+            <meter id="m11" min="-1" max="1"></meter>
+            <meter id="m12" min="-1" max="1" value="invalid"></meter>
+            <meter id="m13" min="0.5" max="2"></meter>
+            <meter id="m14" min="0.5" max="2" value="abc"></meter>
+            <meter id="m15" min="0.5" max="2" value="0"></meter>
+            "#,
+        );
+        let el = |id: &str| doc.as_element(doc.get_element_by_id(id).unwrap()).unwrap();
+        let s = el("def").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (0.0, 1.0, 0.0, 1.0, 0.5, 0.0));
+        let s = el("m1").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (-1.0, 1.0, -1.0, 1.0, 0.0, 0.0));
+        let s = el("m2").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (2.0, 2.0, 2.0, 2.0, 2.0, 2.0));
+        let s = el("m3").meter_spec();
+        assert_eq!((s.low, s.high), (0.0, 1.0));
+        let s = el("m4").meter_spec();
+        assert_eq!((s.low, s.high), (1.0, 1.0));
+        let s = el("m5").meter_spec();
+        assert_eq!((s.low, s.high), (0.0, 0.0));
+        let s = el("m6").meter_spec();
+        assert_eq!((s.low, s.high), (0.8, 0.8));
+        let s = el("m7").meter_spec();
+        assert_eq!(s.optimum, 0.0);
+        let s = el("m8").meter_spec();
+        assert_eq!(s.optimum, 1.0);
+        let s = el("m9").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (1.0, 1.0, 1.0, 1.0, 1.0, 1.0));
+        let s = el("m10").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (0.0, 1.0, 0.0, 1.0, 0.5, 0.0));
+        // Missing/invalid value defaults to zero before clamping into [min, max]
+        // (probe_codex7.py: Chrome reports value 0 and paints half-filled).
+        let s = el("m11").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (-1.0, 1.0, -1.0, 1.0, 0.0, 0.0));
+        assert_eq!(s.fraction(), 0.5);
+        let s = el("m12").meter_spec();
+        assert_eq!((s.min, s.max, s.low, s.high, s.optimum, s.value), (-1.0, 1.0, -1.0, 1.0, 0.0, 0.0));
+        assert_eq!(s.fraction(), 0.5);
+        for id in ["m13", "m14", "m15"] {
+            let s = el(id).meter_spec();
+            assert_eq!(
+                (s.min, s.max, s.low, s.high, s.optimum, s.value),
+                (0.5, 2.0, 0.5, 2.0, 1.25, 0.5),
+                "{id}"
+            );
+            assert_eq!(s.fraction(), 0.0, "{id}");
+        }
+
+        // Region boundaries measured on screenshots (probe_misc.py):
+        // optimum in the middle: [low, high] inclusive is optimum.
+        let mk = |low: &str, high: &str, optimum: &str, value: &str| {
+            let attrs = format!(
+                r#"<meter low="{low}" high="{high}" optimum="{optimum}" value="{value}"></meter>"#
+            );
+            let d = parse_html(&attrs);
+            let root = d.root();
+            let id = d
+                .descendant_ids(root)
+                .into_iter()
+                .find(|&n| d.as_element(n).is_some_and(|e| e.tag_name == "meter"))
+                .unwrap();
+            d.as_element(id).unwrap().meter_spec()
+        };
+        use super::MeterQuality::{EvenLessGood, Optimum, SubOptimum};
+        assert_eq!(mk("0.25", "0.75", "0.5", "0.249").quality(), SubOptimum);
+        assert_eq!(mk("0.25", "0.75", "0.5", "0.25").quality(), Optimum);
+        assert_eq!(mk("0.25", "0.75", "0.5", "0.75").quality(), Optimum);
+        assert_eq!(mk("0.25", "0.75", "0.5", "0.751").quality(), SubOptimum);
+        // optimum in the upper region: high belongs to the upper region.
+        assert_eq!(mk("0.25", "0.75", "0.9", "0.249").quality(), EvenLessGood);
+        assert_eq!(mk("0.25", "0.75", "0.9", "0.25").quality(), SubOptimum);
+        assert_eq!(mk("0.25", "0.75", "0.9", "0.75").quality(), Optimum);
+        assert_eq!(mk("0.25", "0.75", "0.9", "0.9").quality(), Optimum);
+        // optimum in the lower region: low belongs to the lower region.
+        assert_eq!(mk("0.25", "0.75", "0.1", "0.25").quality(), Optimum);
+        assert_eq!(mk("0.25", "0.75", "0.1", "0.75").quality(), SubOptimum);
+        assert_eq!(mk("0.25", "0.75", "0.1", "0.9").quality(), EvenLessGood);
+        assert_eq!(mk("0.25", "0.75", "0.5", "0.5").fraction(), 0.5);
+        // Equal low and high do not change the default 0..1 value range.
+        let mut full = mk("1", "1", "1", "1");
+        assert_eq!((full.min, full.max, full.fraction()), (0.0, 1.0, 1.0));
+        full.min = full.max;
+        assert_eq!(full.fraction(), 0.0);
+    }
+
+    #[test]
     fn range_spec_distant_step_base_avoids_cancellation() {
         let doc = parse_html(
             r#"<input id="r1" type="range" value="10000000000000000" step="1">
@@ -661,5 +996,68 @@ mod tests {
         let el = doc.as_element(id).unwrap();
         assert_eq!(el.selection_utf16(), (1, 1));
         assert!(!el.selection_backward);
+    }
+
+    #[test]
+    fn html_floating_point_parsing_for_progress_and_meter_matches_chrome_159() {
+        let cases: &[(&str, f64, f64, f64)] = &[
+            ("0.5foo", 0.5, 0.5, 0.5),
+            (" 0.5foo", 0.5, 0.5, 0.5),
+            ("+0.5foo", 0.5, 0.5, 0.5),
+            (".5foo", 0.5, 0.5, 0.5),
+            ("+.5foo", 0.5, 0.5, 0.5),
+            ("-.5foo", 0.0, 1.0, -0.5),
+            ("1e2foo", 100.0, 100.0, 100.0),
+            ("1e+2foo", 100.0, 100.0, 100.0),
+            ("1e-2foo", 0.01, 0.01, 0.01),
+            ("1efoo", 1.0, 1.0, 1.0),
+            ("1e+foo", 1.0, 1.0, 1.0),
+            ("1.foo", 1.0, 1.0, 1.0),
+            ("0.5e", 0.5, 0.5, 0.5),
+            ("0.5E", 0.5, 0.5, 0.5),
+            ("0.5e-", 0.5, 0.5, 0.5),
+            ("0.5e+1.5", 5.0, 5.0, 5.0),
+            ("\t\n\r\x0c 0.5", 0.5, 0.5, 0.5),
+            ("\u{00a0}0.5", 0.0, 1.0, 0.0),
+            ("\u{000b}0.5", 0.0, 1.0, 0.0),
+            ("Infinity", 0.0, 1.0, 0.0),
+            ("NaN", 0.0, 1.0, 0.0),
+            ("1e999", 0.0, 1.0, 0.0),
+            ("-1e999", 0.0, 1.0, 0.0),
+            ("", 0.0, 1.0, 0.0),
+            ("foo", 0.0, 1.0, 0.0),
+            ("0x10", 0.0, 1.0, 0.0),
+            ("-0.5foo", 0.0, 1.0, -0.5),
+            ("+foo", 0.0, 1.0, 0.0),
+            ("-foo", 0.0, 1.0, 0.0),
+            (".foo", 0.0, 1.0, 0.0),
+            ("  .5e2x", 50.0, 50.0, 50.0),
+            ("0.5e-2x", 0.005, 0.005, 0.005),
+        ];
+        for &(raw, exp_pv, exp_pmax, exp_mv) in cases {
+            let mut doc = parse_html(
+                r#"<progress id="p" max="1000"></progress><meter id="m" min="-10" max="1000"></meter>"#,
+            );
+            let p_id = doc.get_element_by_id("p").unwrap();
+            let m_id = doc.get_element_by_id("m").unwrap();
+            doc.set_attribute(p_id, "value", raw);
+            assert_eq!(
+                doc.as_element(p_id).unwrap().progress_value(),
+                exp_pv,
+                "progress value for {raw:?}"
+            );
+            doc.set_attribute(p_id, "max", raw);
+            assert_eq!(
+                doc.as_element(p_id).unwrap().progress_max(),
+                exp_pmax,
+                "progress max for {raw:?}"
+            );
+            doc.set_attribute(m_id, "value", raw);
+            assert_eq!(
+                doc.as_element(m_id).unwrap().meter_spec().value,
+                exp_mv,
+                "meter value for {raw:?}"
+            );
+        }
     }
 }
