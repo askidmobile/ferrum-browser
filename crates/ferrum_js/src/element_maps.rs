@@ -11,9 +11,11 @@ pub(crate) fn cached(rt: &mut JsRuntime, node: NodeId, name: &'static str) -> Js
     let kind = match name {
         "DOMStringMap" => ObjectKind::Dataset(node),
         "DOMTokenList" => ObjectKind::DomClassList(node),
+        "htmlFor" => ObjectKind::DomForList(node),
         _ => ObjectKind::DomStyle(node),
     };
-    let o = rt.alloc_obj(Some(rt.dom_interfaces[name]), kind);
+    let proto = if name == "htmlFor" { "DOMTokenList" } else { name };
+    let o = rt.alloc_obj(Some(rt.dom_interfaces[proto]), kind);
     rt.dom_collections.insert((node, name), o);
     JsVal::Object(o)
 }
@@ -109,11 +111,13 @@ pub(crate) fn delete(rt: &mut JsRuntime, node: NodeId, key: &str) {
         rt.dom_mutated = true;
     }
 }
-fn receiver(rt: &mut JsRuntime, t: &JsVal) -> Result<NodeId, JsVal> {
-    if let JsVal::Object(o) = t
-        && let ObjectKind::DomClassList(n) = rt.heap[o.0].kind
-    {
-        return Ok(n);
+fn receiver(rt: &mut JsRuntime, t: &JsVal) -> Result<(NodeId, &'static str), JsVal> {
+    if let JsVal::Object(o) = t {
+        match &rt.heap[o.0].kind {
+            ObjectKind::DomClassList(n) => return Ok((*n, "class")),
+            ObjectKind::DomForList(n) => return Ok((*n, "for")),
+            _ => {}
+        }
     }
     Err(rt.throw_str("TypeError: invalid DOMTokenList receiver"))
 }
@@ -123,8 +127,31 @@ pub(crate) fn tokens(rt: &JsRuntime, n: NodeId) -> &[String] {
         .map(|e| e.classes.as_slice())
         .unwrap_or_default()
 }
-pub(crate) fn value(rt: &JsRuntime, n: NodeId) -> JsVal {
-    JsVal::str(rt.doc.get_attribute(n, "class").unwrap_or_default())
+pub(crate) fn token_kind(kind: &ObjectKind) -> Option<(NodeId, &'static str)> {
+    match kind {
+        ObjectKind::DomClassList(n) => Some((*n, "class")),
+        ObjectKind::DomForList(n) => Some((*n, "for")),
+        _ => None,
+    }
+}
+/// Token list for a `DOMTokenList` view backed by either `class` or `for`.
+pub(crate) fn list_tokens(rt: &JsRuntime, n: NodeId, attr: &str) -> Vec<String> {
+    if attr == "class" {
+        return tokens(rt, n).to_vec();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let Some(raw) = rt.doc.get_attribute(n, attr) else {
+        return out;
+    };
+    for token in raw.split(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')) {
+        if !token.is_empty() && !out.iter().any(|v| v == token) {
+            out.push(token.to_owned());
+        }
+    }
+    out
+}
+pub(crate) fn value_for(rt: &JsRuntime, n: NodeId, attr: &str) -> JsVal {
+    JsVal::str(rt.doc.get_attribute(n, attr).unwrap_or_default())
 }
 fn validate(rt: &mut JsRuntime, token: &str) -> Result<(), JsVal> {
     if token.is_empty() {
@@ -149,30 +176,33 @@ fn validate(rt: &mut JsRuntime, token: &str) -> Result<(), JsVal> {
     Ok(())
 }
 pub(crate) fn set_value(rt: &mut JsRuntime, node: NodeId, v: &JsVal) {
+    set_value_for(rt, node, "class", v);
+}
+pub(crate) fn set_value_for(rt: &mut JsRuntime, node: NodeId, attr: &str, v: &JsVal) {
     let text = rt.val_to_string(v);
     let before = rt.doc.dirty_generation;
-    rt.doc.set_attribute(node, "class", &text);
+    rt.doc.set_attribute(node, attr, &text);
     if rt.doc.dirty_generation != before {
         rt.dom_mutated = true;
     }
 }
-fn update(rt: &mut JsRuntime, node: NodeId, parts: &[String]) {
-    if parts.is_empty() && rt.doc.as_element(node).and_then(|e| e.get_attr("class")).is_none() {
+fn update_for(rt: &mut JsRuntime, node: NodeId, attr: &str, parts: &[String]) {
+    if parts.is_empty() && rt.doc.as_element(node).and_then(|e| e.get_attr(attr)).is_none() {
         return;
     }
     let before = rt.doc.dirty_generation;
-    rt.doc.set_attribute(node, "class", &parts.join(" "));
+    rt.doc.set_attribute(node, attr, &parts.join(" "));
     if rt.doc.dirty_generation != before {
         rt.dom_mutated = true;
     }
 }
 fn change(rt: &mut JsRuntime, t: JsVal, arguments: &[JsVal], add: bool) -> Result<JsVal, JsVal> {
-    let node = receiver(rt, &t)?;
+    let (node, attr) = receiver(rt, &t)?;
     let names: Vec<_> = arguments.iter().map(|v| rt.val_to_string(v)).collect();
     for name in &names {
         validate(rt, name)?;
     }
-    let mut parts = tokens(rt, node).to_vec();
+    let mut parts = list_tokens(rt, node, attr);
     if add {
         if parts.len() <= 8 {
             for v in names {
@@ -197,7 +227,7 @@ fn change(rt: &mut JsRuntime, t: JsVal, arguments: &[JsVal], add: bool) -> Resul
         let names = names.into_iter().collect::<std::collections::HashSet<_>>();
         parts.retain(|part| !names.contains(part));
     }
-    update(rt, node, &parts);
+    update_for(rt, node, attr, &parts);
     Ok(JsVal::Undefined)
 }
 pub(crate) fn interface(rt: &mut JsRuntime, name: &'static str) -> ObjId {
@@ -217,9 +247,9 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     interface(rt, "CSSStyleDeclaration");
     let proto = interface(rt, "DOMTokenList");
     rt.set_native_method(proto, "item", |rt, t, args| {
-        let node = receiver(rt, &t)?;
+        let (node, attr) = receiver(rt, &t)?;
         let i = args.first().map(JsVal::to_u32).unwrap_or(0) as usize;
-        Ok(tokens(rt, node)
+        Ok(list_tokens(rt, node, attr)
             .get(i)
             .map(JsVal::str)
             .unwrap_or(JsVal::Null))
@@ -227,15 +257,15 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_native_method(proto, "add", |rt, t, a| change(rt, t, a, true));
     rt.set_native_method(proto, "remove", |rt, t, a| change(rt, t, a, false));
     rt.set_native_method(proto, "contains", |rt, t, a| {
-        let n = receiver(rt, &t)?;
+        let (n, attr) = receiver(rt, &t)?;
         let name = rt.val_to_string(a.first().unwrap_or(&JsVal::Undefined));
-        Ok(JsVal::Bool(tokens(rt, n).contains(&name)))
+        Ok(JsVal::Bool(list_tokens(rt, n, attr).contains(&name)))
     });
     rt.set_native_method(proto, "toggle", |rt, t, a| {
-        let n = receiver(rt, &t)?;
+        let (n, attr) = receiver(rt, &t)?;
         let name = rt.val_to_string(a.first().unwrap_or(&JsVal::Undefined));
         validate(rt, &name)?;
-        let mut parts = tokens(rt, n).to_vec();
+        let mut parts = list_tokens(rt, n, attr);
         let had = parts.contains(&name);
         let want = a
             .get(1)
@@ -248,17 +278,17 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             } else {
                 parts.retain(|v| *v != name)
             }
-            update(rt, n, &parts);
+            update_for(rt, n, attr, &parts);
         }
         Ok(JsVal::Bool(want))
     });
     rt.set_native_method(proto, "replace", |rt, t, a| {
-        let n = receiver(rt, &t)?;
+        let (n, attr) = receiver(rt, &t)?;
         let old = rt.val_to_string(a.first().unwrap_or(&JsVal::Undefined));
         let new = rt.val_to_string(a.get(1).unwrap_or(&JsVal::Undefined));
         validate(rt, &old)?;
         validate(rt, &new)?;
-        let mut parts = tokens(rt, n).to_vec();
+        let mut parts = list_tokens(rt, n, attr);
         let Some(i) = parts.iter().position(|p| *p == old) else {
             return Ok(JsVal::Bool(false));
         };
@@ -270,15 +300,15 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         } else {
             parts[i] = new;
         }
-        update(rt, n, &parts);
+        update_for(rt, n, attr, &parts);
         Ok(JsVal::Bool(true))
     });
     rt.set_native_method(proto, "supports", |rt, _, _| {
         Err(rt.throw_str("TypeError: classList has no supported token set"))
     });
     rt.set_native_method(proto, "toString", |rt, t, _| {
-        let n = receiver(rt, &t)?;
-        Ok(value(rt, n))
+        let (n, attr) = receiver(rt, &t)?;
+        Ok(value_for(rt, n, attr))
     });
     for name in ["@@iterator", "entries", "values", "keys", "forEach"] {
         if let Some(m) = rt.heap[rt.array_proto.0]

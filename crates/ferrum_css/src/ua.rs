@@ -153,6 +153,17 @@ video[controls], audio[controls] {
     cursor: pointer;
 }
 
+output {
+    display: inline;
+}
+
+progress, meter {
+    display: inline-block;
+    box-sizing: border-box;
+    appearance: auto;
+    vertical-align: -0.2em;
+}
+
 button, input, select, textarea {
     display: inline-block;
     font-family: Arial;

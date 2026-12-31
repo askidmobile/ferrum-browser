@@ -49,6 +49,19 @@ impl State<'_> {
     }
 }
 
+// Shared with ferrum_css through a callback so HTML `pattern` validation in
+// CSS pseudo-classes uses this full ECMAScript regexp engine instead of a
+// second matcher implementation (ferrum_css cannot depend on ferrum_js).
+fn css_pattern_validator(pattern: &str, text: &str) -> Option<bool> {
+    CompiledRegex::compile(&format!("^(?:{pattern})$"), "v")
+        .ok()
+        .map(|re| re.exec(text, 0).is_some())
+}
+
+pub(crate) fn install_css_pattern_validator() {
+    ferrum_css::selector::set_pattern_validator(css_pattern_validator);
+}
+
 fn email_ok(s: &str) -> bool {
     let Some((local, domain)) = s.trim().split_once('@') else {
         return false;
@@ -67,13 +80,21 @@ fn email_ok(s: &str) -> bool {
 }
 fn radio_missing(doc: &Document, id: NodeId) -> bool {
     let el = doc.as_element(id).unwrap();
+    // Chrome 159: `required` has no effect on a radio button without a
+    // (non-empty) name, even when it is the only radio in the document.
     let Some(name) = el.get_attr("name").filter(|n| !n.is_empty()) else {
-        return el.get_attr("required").is_some() && !el.checked;
+        return false;
     };
+    if el.checked {
+        return false;
+    }
     let form = owner(doc, id);
     let root = doc.ancestors(id).last().copied().unwrap_or(id);
-    let mut required = false;
+    let mut required = el.get_attr("required").is_some();
     for other in doc.descendants(root) {
+        if other == id {
+            continue;
+        }
         if let Some(e) = doc.as_element(other)
             && e.tag_name == "input"
             && e.get_attr("type")
@@ -99,16 +120,15 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
     }
     let kind = control_kind(e);
     let has = |name| e.get_attr(name).is_some();
+    // Chrome 159: `readonly` bars every input type (including checkbox,
+    // radio, file, range, color and submit) and textarea; select and button
+    // ignore it. `input type=image` is barred like hidden/reset/button.
     let candidate = !disabled(doc, id)
         && !matches!(
             kind.as_str(),
-            "hidden" | "button" | "reset" | "fieldset" | "output"
+            "hidden" | "image" | "button" | "reset" | "fieldset" | "output"
         )
-        && !(has("readonly")
-            && !matches!(
-                kind.as_str(),
-                "select" | "checkbox" | "radio" | "submit" | "image" | "file" | "range" | "color"
-            ))
+        && !(has("readonly") && matches!(e.tag_name.as_str(), "input" | "textarea"))
         && !doc
             .ancestors(id)
             .iter()
@@ -135,8 +155,13 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
                     && options(doc, id).first() == chosen.first()
                     && doc.nodes[chosen[0].0].parent == Some(id))
         }
-        "submit" | "image" | "button" | "reset" | "hidden" | "color" | "range" => false,
-        _ => required && text.is_empty(),
+        "submit" | "image" | "button" | "reset" | "hidden" | "color" | "range"
+        | "fieldset" | "output" => false,
+        "file" => required && text.is_empty(),
+        // Chrome 159: disabled/readonly text-like controls (and textarea)
+        // report no valueMissing flag; checkbox, radio, file and select keep
+        // computing it even while barred from validation.
+        _ => required && text.is_empty() && !disabled(doc, id) && !has("readonly"),
     };
     if matches!(
         kind.as_str(),

@@ -1153,6 +1153,10 @@ pub struct Tab {
 
     pub needs_style_and_layout: bool,
     pub needs_repaint: bool,
+    /// A visible `<progress>` without a `value` attribute is animating its
+    /// indeterminate sweep; drives 60 Hz repaint scheduling.
+    progress_animation_active: bool,
+    pub(super) last_paint_animation_time_ms: f64,
     pub(super) video_only_nodes: Vec<NodeId>,
     pub(super) deferred_tick_work: bool,
     /// Ready `async` scripts deferred because the previous script's
@@ -1866,6 +1870,8 @@ impl Tab {
             pending_fragment: None,
             needs_style_and_layout: true,
             needs_repaint: true,
+            progress_animation_active: false,
+            last_paint_animation_time_ms: 0.0,
             video_only_nodes: Vec::new(),
             deferred_tick_work: false,
             gpu_video_overlay_enabled: false,
@@ -2602,6 +2608,77 @@ impl Tab {
             .fold(own, |acc, d| Some(acc.map_or(d, |a| a.min(d))))
     }
 
+    pub(crate) fn has_progress_animation(&self) -> bool {
+        self.progress_animation_active
+    }
+
+    fn visible_indeterminate_progress(&self) -> bool {
+        let (Some(js), Some(layout)) = (&self.js, &self.layout) else {
+            return false;
+        };
+        let scale = self.zoom.max(0.1);
+        let sx = self.scroll_x / scale;
+        let sy = self.scroll_y / scale;
+        let offsets = ScrollAxes {
+            x: &self.elem_scroll_x,
+            y: &self.elem_scroll_y,
+        };
+        js.doc.nodes.iter().any(|node| {
+            let is_indeterminate = match &node.kind {
+                ferrum_html::NodeKind::Element(el) => {
+                    el.tag_name == "progress" && el.get_attr("value").is_none()
+                }
+                _ => false,
+            };
+            if !is_indeterminate {
+                return false;
+            }
+            let Some(&bounds) = layout.node_bounds.get(&node.id) else {
+                return false;
+            };
+            if bounds.width <= 0.5 || bounds.height <= 0.5 {
+                return false;
+            }
+            if !self
+                .styles
+                .get(&node.id)
+                .is_some_and(ferrum_layout::indeterminate_progress_paints_animation)
+            {
+                return false;
+            }
+            let mut ancestor = node.parent;
+            while let Some(pid) = ancestor {
+                if self
+                    .styles
+                    .get(&pid)
+                    .is_some_and(|st| st.opacity <= 0.0)
+                {
+                    return false;
+                }
+                ancestor = js.doc.nodes[pid.0].parent;
+            }
+            if let Some(vr) = layout.node_viewport_rect(node.id, sx, sy, Some(&offsets)) {
+                vr.width > 0.5
+                    && vr.height > 0.5
+                    && vr.right() > 0.0
+                    && vr.x < layout.viewport_width
+                    && vr.bottom() > 0.0
+                    && vr.y < layout.viewport_height
+            } else {
+                // Element has layout bounds inside a CSS filter layer; keep animating conservatively.
+                true
+            }
+        })
+    }
+
+    fn refresh_progress_animation(&mut self) {
+        let active = self.page_visible && self.visible_indeterminate_progress();
+        self.progress_animation_active = active;
+        if active {
+            self.needs_repaint = true;
+        }
+    }
+
     pub(super) fn has_fast_active_work(&self) -> bool {
         const IMMINENT_TIMER_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
         self.is_loading()
@@ -2610,6 +2687,7 @@ impl Tab {
             || self.font_set.has_coalesced_ready()
             || !self.pending_passive_wheel.is_empty()
             || (self.page_visible && self.smooth_scroll.is_active())
+            || (self.page_visible && self.progress_animation_active)
             || !self.pending_link_events.is_empty()
             || self.deferred_tick_work
             || (self.page_visible
@@ -5140,6 +5218,7 @@ impl Tab {
     /// Polls network workers and ticks JS timers / 60 FPS `requestAnimationFrame` + GC + Storage sync.
     pub fn tick(&mut self, storage: &mut BrowserStorage) -> TabAction {
         if self.worker.is_some() {return self.poll_worker();}
+        self.refresh_progress_animation();
         let mut action = TabAction::None;
         let tick_start = std::time::Instant::now();
         self.deferred_tick_work = false;
@@ -6450,6 +6529,7 @@ impl Tab {
         if self.worker.is_some() {
             return TabAction::None;
         }
+        self.refresh_progress_animation();
         self.deferred_tick_work = presentation_only;
         self.start_painted_media();
         let mut action = TabAction::None;
@@ -8657,6 +8737,27 @@ impl Tab {
                 if let Some(ref a) = st.after_block {
                     collect_style_urls(a);
                 }
+                if let Some(ref p) = st.progress_webkit {
+                    if let Some(ref ps) = p.bar {
+                        collect_style_urls(ps.as_ref());
+                    }
+                    if let Some(ref ps) = p.value {
+                        collect_style_urls(ps.as_ref());
+                    }
+                }
+                if let Some(ref m) = st.meter_webkit {
+                    for ps in [
+                        &m.bar,
+                        &m.optimum_value,
+                        &m.suboptimum_value,
+                        &m.even_less_good_value,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        collect_style_urls(ps.as_ref());
+                    }
+                }
             }
         }
         let mut pending_inline_imgs: Vec<(String, Vec<u8>, Option<String>)> = Vec::new();
@@ -9060,10 +9161,10 @@ impl Tab {
         self.has_fixed_bg = if js.view.cascade.summary_valid() {
             js.view.cascade.has_fixed_background()
         } else {
-            self.styles.values().any(|s| {
-                s.background_fixed || s.background_layers.iter().any(|l| l.fixed)
-            })
+            self.styles.values().any(|s| s.has_fixed_background())
         };
+        self.progress_animation_active =
+            self.page_visible && self.visible_indeterminate_progress();
         self.pointer.request_retest();
         self.needs_style_and_layout = false;
         self.layout_deferrable = false;
@@ -10729,8 +10830,35 @@ impl Tab {
                 let old_scroll_y = self.retained_scroll_bufs[slot_idx].scroll_y;
                 let old_anim_rects =
                     std::mem::take(&mut self.retained_scroll_bufs[slot_idx].pending_old_rects);
-                let hover_dirty_nodes =
+                let mut hover_dirty_nodes =
                     std::mem::take(&mut self.retained_scroll_bufs[slot_idx].pending_damage_nodes);
+                if self.progress_animation_active {
+                    // An indeterminate `<progress>` changes pixels every frame
+                    // without a style/layout/dirty-generation change. Treat
+                    // every painted visible one as localized damage so a
+                    // retained scroll blit repaints its sweep at the new
+                    // animation time and scroll position instead of shifting
+                    // a frozen frame.
+                    for node in &js.doc.nodes {
+                        let is_indeterminate = match &node.kind {
+                            ferrum_html::NodeKind::Element(el) => {
+                                el.tag_name == "progress" && el.get_attr("value").is_none()
+                            }
+                            _ => false,
+                        };
+                        if !is_indeterminate
+                            || !layout.node_bounds.contains_key(&node.id)
+                            || !self.styles.get(&node.id).is_some_and(
+                                ferrum_layout::indeterminate_progress_paints_animation,
+                            )
+                        {
+                            continue;
+                        }
+                        if !hover_dirty_nodes.contains(&node.id) {
+                            hover_dirty_nodes.push(node.id);
+                        }
+                    }
+                }
                 let raw_dy = self.scroll_y - old_scroll_y;
                 let cur_elem = elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y);
                 let elem_changed = cur_elem != self.retained_scroll_bufs[slot_idx].elem_scroll;
@@ -10822,6 +10950,8 @@ impl Tab {
                             .sum();
                         if dirty_area * 4 <= vp_area * 3 {
                             let dirty_spans = rects_to_viewport_row_spans(&merged, vp_y, vp_h);
+                            let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
                             paint_webpage_rects_fast(
                                 Some(&self.svg_sprites),
                                 painter,
@@ -10837,6 +10967,7 @@ impl Tab {
                                     scroll_x: self.scroll_x,
                                     scroll_y: self.scroll_y,
                                     zoom: self.zoom,
+                                    animation_time_ms,
                                     focused_node: self.interaction.focused,
                                     caret_visible: eff_caret,
                                     caret_rect: content_editable_caret,
@@ -11162,6 +11293,8 @@ impl Tab {
                                             sh as usize,
                                             inner_dy as isize,
                                         );
+                                        let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
                                         paint_webpage_rects_fast(
                                             Some(&self.svg_sprites),
                                             painter,
@@ -11177,6 +11310,7 @@ impl Tab {
                                                 scroll_x: self.scroll_x,
                                                 scroll_y: self.scroll_y,
                                                 zoom: self.zoom,
+                                                animation_time_ms,
                                                 focused_node: self.interaction.focused,
                                                 caret_visible: eff_caret,
                                                 caret_rect: content_editable_caret,
@@ -11290,6 +11424,8 @@ impl Tab {
                             .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
                             .sum();
                         let dirty_spans = rects_to_viewport_row_spans(&merged, vp_y, vp_h);
+                        let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
                         paint_webpage_rects_fast(
                             Some(&self.svg_sprites),
                             painter,
@@ -11305,6 +11441,7 @@ impl Tab {
                                 scroll_x: self.scroll_x,
                                 scroll_y: self.scroll_y,
                                 zoom: self.zoom,
+                                animation_time_ms,
                                 focused_node: self.interaction.focused,
                                 caret_visible: eff_caret,
                                 caret_rect: content_editable_caret,
@@ -11582,6 +11719,8 @@ impl Tab {
                                     sub_h as usize,
                                     dy as isize,
                                 );
+                                let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
                                 paint_webpage_rects_fast(
                                     Some(&self.svg_sprites),
                                     painter,
@@ -11597,6 +11736,7 @@ impl Tab {
                                         scroll_x: self.scroll_x,
                                         scroll_y: self.scroll_y,
                                         zoom: self.zoom,
+                                        animation_time_ms,
                                         focused_node: self.interaction.focused,
                                         caret_visible: eff_caret,
                                         caret_rect: content_editable_caret,
@@ -11643,6 +11783,8 @@ impl Tab {
             }
 
             let paint_rect = effective_dirty.unwrap_or(vp_rect);
+            let animation_time_ms = js.now_ms();
+self.last_paint_animation_time_ms = animation_time_ms;
             paint_webpage_rects_fast(
                 Some(&self.svg_sprites),
                 painter,
@@ -11658,6 +11800,7 @@ impl Tab {
                     scroll_x: self.scroll_x,
                     scroll_y: self.scroll_y,
                     zoom: self.zoom,
+                    animation_time_ms,
                     focused_node: self.interaction.focused,
                     caret_visible,
                     caret_rect: content_editable_caret,
@@ -12513,7 +12656,11 @@ impl Tab {
             && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, h.node, el,
                 (h.offset_x, h.offset_y), self.zoom, true)
         {
+            let before = el.selection;
             el.selection = Some((el.selection_ends().0, pos));
+            if el.selection != before {
+                js.queue_select_event(h.node);
+            }
             self.needs_repaint = true;
         }
 
@@ -12911,7 +13058,11 @@ impl Tab {
                             (h.offset_x, h.offset_y), self.zoom, self.interaction.focused == Some(id))
                     {
                         let start = if mods.shift { el.selection_ends().0 } else { pos };
+                        let before = el.selection;
                         el.selection = Some((start, pos));
+                        if el.selection != before {
+                            js.queue_select_event(id);
+                        }
                     }
                     if captured.is_none()
                         && let Some(host) = editable_host
@@ -14803,6 +14954,139 @@ mod scroll_blit_tests {
                 blitted_tab.scroll_y
             );
         }
+    }
+
+    #[test]
+    fn indeterminate_progress_repaints_during_retained_scroll_blit() {
+        // Chrome 159 (probe_codex7.py): the indeterminate sweep keeps moving
+        // while the page scrolls; the retained scroll blit must repaint the
+        // control at the new animation time instead of shifting a frozen frame.
+        let html = String::from(
+            "<!doctype html><html><head><style>html,body{margin:0;padding:0;background:#fff;}</style></head><body>\
+            <progress id='p' style='position:absolute;left:20px;top:200px;width:200px;height:20px'></progress>\
+            <div style='height:1200px;width:1px'></div></body></html>",
+        );
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/progress-scroll").unwrap();
+        let mut tab = Tab::empty(30, url.clone(), http, &storage, 360.0, 240.0);
+        tab.install_html_document(url, html, None, None, &mut storage);
+        let vp = Rect { x: 0.0, y: 0.0, width: 360.0, height: 240.0 };
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(360, 240);
+        let pixel = |painter: &Painter, x: usize, y: usize| -> (u8, u8, u8) {
+            let v = painter.pixels[y * painter.width as usize + x] & 0xffffff;
+            (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)
+        };
+
+        // Initial paint near animation time 0: the capsule sits at the left edge.
+        tab.js.as_mut().unwrap().start_instant = std::time::Instant::now();
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert_eq!(tab.retained_scroll_bufs.len(), 1);
+        assert_eq!(pixel(&painter, 45, 210), (0, 117, 255));
+        assert_eq!(pixel(&painter, 120, 210), (239, 239, 239));
+
+        tab.tick(&mut storage);
+        assert!(tab.has_progress_animation());
+        tab.scroll_by(0.0, 100.0);
+        tab.js.as_mut().unwrap().start_instant =
+            std::time::Instant::now() - std::time::Duration::from_millis(500);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert!(
+            tab.last_paint_damage.scroll_shift.is_some(),
+            "scroll blit stays active while progress animates"
+        );
+        assert_eq!(
+            pixel(&painter, 45, 110),
+            (239, 239, 239),
+            "left of the new capsule must be track, not the shifted old frame"
+        );
+        assert_eq!(
+            pixel(&painter, 120, 110),
+            (0, 117, 255),
+            "sweep must be repainted at the new animation time after scrolling"
+        );
+    }
+
+    #[test]
+    fn indeterminate_progress_scheduler_stops_when_offscreen_or_hidden_and_fixed_pseudo_disables_blit() {
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let vp = Rect { x: 0.0, y: 0.0, width: 360.0, height: 240.0 };
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(360, 240);
+
+        // Offscreen indeterminate progress must not keep the animation scheduler running.
+        let url = Url::parse("https://example.test/progress-offscreen").unwrap();
+        let mut tab = Tab::empty(31, url.clone(), http.clone(), &storage, 360.0, 240.0);
+        tab.install_html_document(
+            url,
+            "<!doctype html><html><body style='margin:0'>\
+            <progress style='position:absolute;left:20px;top:800px;width:200px;height:20px'></progress>\
+            <div style='height:1400px;width:1px'></div></body></html>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab.stop_loading();
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
+        tab.tick(&mut storage);
+        assert!(!tab.has_progress_animation());
+        assert!(!tab.needs_repaint);
+        assert!(!tab.has_fast_active_work());
+        tab.scroll_by(0.0, 700.0);
+        tab.needs_repaint = false;
+        tab.tick(&mut storage);
+        assert!(tab.has_progress_animation());
+        assert!(tab.needs_repaint);
+        assert!(tab.has_fast_active_work());
+
+        // Hidden fallback bar disables animation even inside the viewport.
+        let url2 = Url::parse("https://example.test/progress-hidden-bar").unwrap();
+        let mut tab2 = Tab::empty(32, url2.clone(), http.clone(), &storage, 360.0, 240.0);
+        tab2.install_html_document(
+            url2,
+            "<!doctype html><html><head><style>\
+            #h { appearance:none; position:absolute; left:20px; top:20px; width:200px; height:20px; }\
+            #h::-webkit-progress-bar { display:none; }\
+            #v { appearance:none; position:absolute; left:20px; top:60px; width:200px; height:20px; }\
+            #v::-webkit-progress-value { opacity:0; }\
+            </style></head><body style='margin:0'>\
+            <progress id='h'></progress><progress id='v'></progress></body></html>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab2.stop_loading();
+        tab2.paint(&mut painter, &mut fonts, vp, false);
+        tab2.needs_repaint = false;
+        tab2.tick(&mut storage);
+        assert!(!tab2.has_progress_animation());
+        assert!(!tab2.needs_repaint);
+        assert!(!tab2.has_fast_active_work());
+
+        // Fixed background on a control pseudo-element must disable retained scroll-blit.
+        let url3 = Url::parse("https://example.test/progress-fixed-pseudo").unwrap();
+        let mut tab3 = Tab::empty(33, url3.clone(), http, &storage, 360.0, 240.0);
+        tab3.install_html_document(
+            url3,
+            "<!doctype html><html><head><style>\
+            #p { appearance:none; position:absolute; left:20px; top:20px; width:200px; height:20px; }\
+            #p::-webkit-progress-value { background:linear-gradient(red, blue) fixed; }\
+            </style></head><body style='margin:0'>\
+            <progress id='p' value='0.5'></progress>\
+            <div style='height:1200px;width:1px'></div></body></html>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab3.paint(&mut painter, &mut fonts, vp, false);
+        assert!(tab3.has_fixed_bg);
+        assert!(tab3.retained_scroll_bufs.is_empty());
+        tab3.scroll_by(0.0, 100.0);
+        tab3.paint(&mut painter, &mut fonts, vp, false);
+        assert!(tab3.last_paint_damage.scroll_shift.is_none());
     }
 
     #[test]

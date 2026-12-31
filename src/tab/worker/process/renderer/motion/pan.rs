@@ -241,6 +241,7 @@ impl Pan {
         painter.pixels.copy_from_slice(frame.pixels_slice());
         let caret_rect =
             ferrum_js::content_editable::focused_caret_rect(js, layout, tab.zoom);
+        let animation_time_ms = tab.last_paint_animation_time_ms;
         let mut paint = |painter: &mut Painter, y, regions: &[Rect], fixed| {
             ferrum_layout::paint_plane(
                 Some(&tab.svg_sprites),
@@ -260,6 +261,7 @@ impl Pan {
                     scroll_x: 0.,
                     scroll_y: y,
                     zoom: tab.zoom,
+                    animation_time_ms,
                     focused_node: tab.interaction.focused,
                     caret_visible: caret,
                     caret_rect,

@@ -472,6 +472,8 @@ pub struct JsRuntime {
     pub(crate) ast_budget: usize,
     pub focused_node: Option<NodeId>,
     pub focus_changed: bool,
+    /// Labels currently inside native activation forwarding (prevents cross-label cycles).
+    pub(crate) active_label_clicks: Vec<NodeId>,
     /// Last visual X-goal for Up/Down caret movement inside an editing host.
     pub(crate) contenteditable_goal_x: Option<(NodeId, f32)>,
     /// Active IME composition session anchored in an editing host.
@@ -992,6 +994,7 @@ impl JsRuntime {
             canvas_dirty: false,
             focused_node: None,
             focus_changed: false,
+            active_label_clicks: Vec::new(),
             contenteditable_goal_x: None,
             composition: None,
             caret_placeholders: std::collections::HashSet::new(),
@@ -2531,7 +2534,8 @@ impl JsRuntime {
     pub(crate) fn trace_dom_nodes(&self, kind: &ObjectKind, mut visit: impl FnMut(NodeId)) {
         match kind {
             ObjectKind::DomNode(node) | ObjectKind::DomStyle(node)
-            | ObjectKind::DomClassList(node) | ObjectKind::Dataset(node)
+            | ObjectKind::DomClassList(node) | ObjectKind::DomForList(node)
+            | ObjectKind::Dataset(node)
             | ObjectKind::NamedNodeMap(node) | ObjectKind::ValidityState(node)
             | ObjectKind::ResolvedStyle(node, _) => {
                 visit(*node);
@@ -3637,6 +3641,8 @@ impl JsRuntime {
         live.extend(self.events.pointer_capture.capture.values().copied());
         live.extend(self.events.pointer_capture.pending.values().copied());
         live.extend(self.events.pending_scroll.iter().filter_map(|(_, node)| *node));
+        live.extend(self.events.pending_select.iter().map(|(_, node)| *node));
+        live.extend(self.events.pending_toggle.iter().map(|(_, node, ..)| *node));
         live.extend(self.events.listened_nodes.iter().copied());
         live.extend(self.events.attr_handlers.keys().map(|key| key.node));
         if let Some(node) = self.focused_node {
@@ -3721,6 +3727,12 @@ impl JsRuntime {
         self.events
             .pending_scroll
             .retain(|(_, node)| node.is_none_or(|node| !set.contains(&node)));
+        self.events
+            .pending_select
+            .retain(|(_, node)| !set.contains(node));
+        self.events
+            .pending_toggle
+            .retain(|(_, node, ..)| !set.contains(node));
         self.pending_selectionchange
             .retain(|doc_root| !set.contains(doc_root));
         self.events.listened_nodes.retain(|node| !set.contains(node));
@@ -4718,7 +4730,9 @@ impl JsRuntime {
             if !presentation_only {
                 dispatch!(crate::observers::deliver_after_frame(self));
             }
-            // 1. Coalesced `scroll` events and active video/audio presentation first.
+            // 1. Coalesced `select`/`scroll` events and active video/audio presentation first.
+            dispatch!(self.flush_select_events());
+            dispatch!(self.flush_toggle_events());
             dispatch!(self.flush_scroll_events());
             if !crate::interrupt::yield_requested() {
                 dispatch!(crate::web_apis::codecs::tick(self));
@@ -5019,10 +5033,14 @@ impl JsRuntime {
         if crate::interrupt::yield_requested() {
             return ran_any;
         }
+        // A select task queued before a timer is due is delivered first.
+        dispatch!(self.flush_select_events());
         dispatch!(self.run_timers(now, frame_deadline));
         if crate::interrupt::yield_requested() {
             return ran_any;
         }
+        dispatch!(self.flush_select_events());
+        dispatch!(self.flush_toggle_events());
         dispatch!(self.flush_scroll_events());
         if self.page_visible {
             dispatch!(crate::animations::tick(self, self.now_ms()));
@@ -5124,6 +5142,8 @@ impl JsRuntime {
     fn has_non_timer_active_work(&self) -> bool {
         !self.reads.is_empty()
             || !self.pending_selectionchange.is_empty()
+            || self.has_pending_select_events()
+            || self.has_pending_toggle_events()
             || self.gc_reclaim.busy()
             || !self.cleanups.is_empty()
             || self.scheduling.busy()
@@ -5493,7 +5513,20 @@ impl JsRuntime {
                     *jobs_left -= 1;
                     *ran_any = true;
                     self.granted_catch_grace = false;
+                    let slot_snapshot = self.doc.has_shadow_trees().then(|| {
+                        crate::components::shadow::snapshot_assignments(self)
+                    });
                     crate::mutations::notify(self);
+                    // Chrome 159 (probe 11): slotchange for slots signaled
+                    // before observer callbacks is delivered right after the
+                    // MutationObserver callbacks and before promises those
+                    // callbacks queued. Changes made inside a callback wait
+                    // for the next notification instead.
+                    if let Some(snapshot) = slot_snapshot
+                        && crate::components::shadow::notify_snapshot(self, snapshot)
+                    {
+                        *jobs_left = jobs_left.saturating_sub(1);
+                    }
                 }
                 None => {
                     // A slotchange listener can enqueue promises or cause
@@ -7186,7 +7219,9 @@ impl JsRuntime {
                         if let Some(slot)=self.own_slot(obj_id,key) {return Ok(slot.value);}
                     }
                     ObjectKind::ValidityState(id) => {
-                        if let Some(val) = crate::validity::property(&self.doc, *id, key) {
+                        let id = *id;
+                        crate::frames::live::refresh(self, id);
+                        if let Some(val) = crate::validity::property(&self.doc, id, key) {
                             return Ok(val);
                         }
                     }
@@ -7236,11 +7271,15 @@ impl JsRuntime {
                     ObjectKind::Dataset(nid) => {
                         if let Some(v)=crate::element_maps::data(self,*nid,key){return Ok(v);}
                     }
-                    ObjectKind::DomClassList(nid) => {
-                        let items=crate::element_maps::tokens(self,*nid);
-                        if key=="length" {return Ok(JsVal::Number(items.len() as f64));}
-                        if key=="value" {return Ok(crate::element_maps::value(self,*nid));}
-                        if let Some(i)=array::index(key) {
+                    ObjectKind::DomClassList(nid) | ObjectKind::DomForList(nid) => {
+                        let attr = match &self.heap[obj_id.0].kind {
+                            ObjectKind::DomForList(_) => "for",
+                            _ => "class",
+                        };
+                        let items = crate::element_maps::list_tokens(self, *nid, attr);
+                        if key == "length" { return Ok(JsVal::Number(items.len() as f64)); }
+                        if key == "value" { return Ok(crate::element_maps::value_for(self, *nid, attr)); }
+                        if let Some(i) = array::index(key) {
                             return Ok(items.get(i).map(JsVal::str).unwrap_or(JsVal::Undefined));
                         }
                     }
@@ -7434,12 +7473,12 @@ impl JsRuntime {
         if let ObjectKind::Dataset(nid)=self.heap[obj_id.0].kind && !key.starts_with("@@"){
             return crate::element_maps::write(self,nid,key,&val);
         }
-        if let ObjectKind::DomClassList(nid)=self.heap[obj_id.0].kind {
-            if key=="value" {
-                crate::element_maps::set_value(self,nid,&val);
+        if let Some((nid, attr)) = crate::element_maps::token_kind(&self.heap[obj_id.0].kind) {
+            if key == "value" {
+                crate::element_maps::set_value_for(self, nid, attr, &val);
                 return Ok(());
             }
-            if key=="length" || array::index(key).is_some() {return Ok(());}
+            if key == "length" || array::index(key).is_some() { return Ok(()); }
         }
         if matches!(key,"readyState"|"result"|"error") && matches!(self.heap[obj_id.0].kind,ObjectKind::FileReader{..}){
             return Ok(());
@@ -10548,7 +10587,8 @@ impl JsRuntime {
                     Ok(pairs.into_iter().map(|(k, v)| JsVal::Object(self.alloc_array(vec![k,v]))).collect())
                 }
                 ObjectKind::Array(_) => self.array_like(val),
-                ObjectKind::DomClassList(n) => Ok(crate::element_maps::tokens(self,*n).iter().map(JsVal::str).collect()),
+                ObjectKind::DomClassList(n) => Ok(crate::element_maps::list_tokens(self, *n, "class").into_iter().map(JsVal::str).collect()),
+                ObjectKind::DomForList(n) => Ok(crate::element_maps::list_tokens(self, *n, "for").into_iter().map(JsVal::str).collect()),
                 ObjectKind::TypedArray {..} => {
                     let Some((kind,buffer,byte_offset,length))=self.typed_info(*oid)
                         else{return Err(self.throw_str("TypeError: out-of-bounds typed array"));};
@@ -11274,7 +11314,7 @@ impl JsRuntime {
                     ObjectKind::SubtleCrypto => "SubtleCrypto",
                     ObjectKind::CryptoKey { .. } => "CryptoKey",
                     ObjectKind::NodeCollection(c) if c.is_all() => "HTMLAllCollection",
-                    ObjectKind::DomClassList(_) => "DOMTokenList",
+                    ObjectKind::DomClassList(_) | ObjectKind::DomForList(_) => "DOMTokenList",
                     ObjectKind::Dataset(_) => "DOMStringMap",
                     ObjectKind::DomStyle(_) | ObjectKind::ResolvedStyle(..) => "CSSStyleDeclaration",
                     ObjectKind::ValidityState(_) => "ValidityState",

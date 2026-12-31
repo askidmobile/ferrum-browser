@@ -24,6 +24,8 @@ struct Scene {
     targets: HashSet<NodeId>,
     scroll: (f32, f32),
     zoom: f32,
+    timeline_origin: Instant,
+    animation_time_ms: f64,
     regions: Vec<Rect>,
     painter: Painter,
     foreground: bool,
@@ -63,14 +65,32 @@ impl Fragment {
         }
         // No image resources are transferred. A covered background image
         // might only become visible after the first animated sample.
-        if node.style.background_image_url.is_some()
-            || node.style.mask_image_url.is_some()
-            || node.style.content_url.is_some()
-            || node
-                .style
-                .background_layers
-                .iter()
-                .any(|layer| matches!(layer.image, ferrum_css::BackgroundLayerImage::Url(_)))
+        let has_image_url = |s: &ComputedStyle| {
+            s.background_image_url.is_some()
+                || s.mask_image_url.is_some()
+                || s.content_url.is_some()
+                || s.background_layers
+                    .iter()
+                    .any(|layer| matches!(layer.image, ferrum_css::BackgroundLayerImage::Url(_)))
+        };
+        if has_image_url(&node.style)
+            || node.style.progress_webkit.as_deref().is_some_and(|p| {
+                [p.bar.as_deref(), p.value.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(has_image_url)
+            })
+            || node.style.meter_webkit.as_deref().is_some_and(|m| {
+                [
+                    m.bar.as_deref(),
+                    m.optimum_value.as_deref(),
+                    m.suboptimum_value.as_deref(),
+                    m.even_less_good_value.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(has_image_url)
+            })
         {
             return None;
         }
@@ -242,6 +262,8 @@ impl Scene {
         let targets = part.remap.values().copied().collect();
         let mut painter = Painter::new(frame.w, frame.h);
         painter.pixels.copy_from_slice(frame.pixels_slice());
+        let timeline_origin = js.start_instant;
+        let animation_time_ms = tab.last_paint_animation_time_ms;
         Some(Self {
             motion: tracks.take()??,
             tree: tree.paint_fragment(root),
@@ -251,6 +273,8 @@ impl Scene {
             targets,
             scroll,
             zoom: z,
+            timeline_origin,
+            animation_time_ms,
             regions,
             painter,
             foreground,
@@ -279,6 +303,7 @@ impl Scene {
                 scroll_x: self.scroll.0,
                 scroll_y: self.scroll.1,
                 zoom: self.zoom,
+                animation_time_ms: self.animation_time_ms,
                 focused_node: None,
                 caret_visible: false,
                 caret_rect: None,
@@ -362,6 +387,8 @@ impl Scene {
             return false;
         }
         self.styles.extend(layers);
+        self.animation_time_ms =
+            now.saturating_duration_since(self.timeline_origin).as_secs_f64() * 1000.0;
         self.paint(fonts);
         true
     }
@@ -1282,5 +1309,59 @@ mod tests {
         assert!(scene.advance(&mut fonts, Instant::now() + Duration::from_millis(220)));
         assert!(scene.painter.pixels != frame.pixels_slice());
         assert_eq!(&scene.painter.pixels[..8000], &frame.pixels_slice()[..8000]);
+    }
+
+    #[test]
+    fn indeterminate_progress_advances_during_compositor_replay() {
+        let mut storage = test_storage();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 400., 240.);
+        tab.install_html_document(
+            url,
+            r#"<!doctype html><style>
+                body { margin:0; background:white }
+                #p { position:absolute; left:20px; top:20px; width:200px; height:20px;
+                     animation: fade 10s linear infinite }
+                @keyframes fade { from { opacity:1 } to { opacity:0.99 } }
+            </style><progress id="p"></progress>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut painter = Painter::new(400, 240);
+        let mut fonts = FontSystem::new();
+        let rect = Rect {
+            x: 0.,
+            y: 0.,
+            width: 400.,
+            height: 240.,
+        };
+        let px = |pixels: &[u32], x: usize, y: usize| -> (u8, u8, u8) {
+            let v = pixels[y * 400 + x] & 0xffffff;
+            (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)
+        };
+        let origin = Instant::now();
+        tab.js.as_mut().unwrap().start_instant = origin;
+        tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, rect, false);
+        let frame = Frame::from_owned(400, 240, painter.pixels, 2);
+        let mut scene = Scene::capture(&tab, &frame, None).expect("progress scene");
+        drop(tab);
+        assert!(scene.validate(&mut fonts));
+        let left0 = px(&scene.painter.pixels, 45, 30);
+        let mid0 = px(&scene.painter.pixels, 120, 30);
+        assert!(
+            left0.0.abs_diff(0) <= 2 && left0.1.abs_diff(117) <= 2 && left0.2.abs_diff(255) <= 2,
+            "left capsule at t=0: {left0:?}"
+        );
+        assert_eq!(mid0, (239, 239, 239));
+        assert!(scene.advance(&mut fonts, origin + Duration::from_millis(500)));
+        assert_eq!(px(&scene.painter.pixels, 45, 30), (239, 239, 239));
+        let mid1 = px(&scene.painter.pixels, 120, 30);
+        assert!(
+            mid1.0 < 20 && mid1.1.abs_diff(117) <= 2 && mid1.2 > 200,
+            "center capsule at t=500ms: {mid1:?}"
+        );
     }
 }

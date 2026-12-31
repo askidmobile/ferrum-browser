@@ -230,7 +230,15 @@ pub(crate) fn get_attr(rt: &mut JsRuntime, attr: &AttrData, key: &str) -> Option
     })
 }
 
+/// Shared attribute setter: keeps pending `<details>` toggle state in sync.
+pub(crate) fn set(rt: &mut JsRuntime, node: NodeId, name: &str, value: &str) {
+    let was_open = rt.doc.get_attribute(node, "open").is_some();
+    rt.doc.set_attribute(node, name, value);
+    crate::forms::details_open_changed(rt, node, name, was_open);
+}
+
 pub(crate) fn remove(rt: &mut JsRuntime, node: NodeId, name: &str) {
+    let was_open = rt.doc.get_attribute(node, "open").is_some();
     let key = canonical(rt, node, name);
     let found = rt.doc.as_element(node).and_then(|el| {
         let idx = el.find_attr_by_qname(&key, false)?;
@@ -254,10 +262,11 @@ pub(crate) fn remove(rt: &mut JsRuntime, node: NodeId, name: &str) {
         }
     }
     rt.doc.remove_attribute(node, name);
+    crate::forms::details_open_changed(rt, node, name, was_open);
     rt.dom_mutated = true;
 }
 
-pub(crate) fn remove_ns(rt: &mut JsRuntime, node: NodeId, ns: Option<&str>, local_name: &str) {
+fn remove_ns_raw(rt: &mut JsRuntime, node: NodeId, ns: Option<&str>, local_name: &str) {
     let ns_clean = ns.filter(|s| !s.is_empty()).map(str::to_owned);
     let owner_doc = rt.doc.nodes[node.0].owner_doc;
     if let Some((old_qname, old_val)) =
@@ -277,6 +286,15 @@ pub(crate) fn remove_ns(rt: &mut JsRuntime, node: NodeId, ns: Option<&str>, loca
             }));
         }
         rt.dom_mutated = true;
+    }
+}
+
+pub(crate) fn remove_ns(rt: &mut JsRuntime, node: NodeId, ns: Option<&str>, local_name: &str) {
+    let track_open = ns.filter(|s| !s.is_empty()).is_none();
+    let was_open = track_open && rt.doc.get_attribute(node, "open").is_some();
+    remove_ns_raw(rt, node, ns, local_name);
+    if track_open {
+        crate::forms::details_open_changed(rt, node, local_name, was_open);
     }
 }
 
@@ -354,12 +372,17 @@ fn set_attr_node_impl(
         return Err(throw_dom_exception(rt, 10, "INUSE_ATTRIBUTE_ERR"));
     }
     let owner_doc = rt.doc.nodes[n.0].owner_doc;
+    let plain_ns = data.namespace_uri.as_deref().filter(|s| !s.is_empty()).is_none();
+    let was_open = rt.doc.get_attribute(n, "open").is_some();
     let old = by_ns(rt, n, data.namespace_uri.as_deref(), &local);
     if old.is_some() {
-        remove_ns(rt, n, data.namespace_uri.as_deref(), &local);
+        remove_ns_raw(rt, n, data.namespace_uri.as_deref(), &local);
     }
     rt.doc
         .set_attribute_ns(n, data.namespace_uri.as_deref(), &data.name, &value);
+    if plain_ns {
+        crate::forms::details_open_changed(rt, n, &local, was_open);
+    }
     rt.attributes
         .insert((n, data.namespace_uri.clone(), local), o);
     data.owner_element = Some(n);

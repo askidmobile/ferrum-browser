@@ -806,11 +806,17 @@ mod tests {
             ].join("|");
         "#;
         let res = rt.eval_script(script).expect("CSSStyleSheet + dialog test");
-        assert_eq!(rt.val_to_string(&res), "1|1|true|1|true|true|false|saved|true");
+        // `close` is queued as a task (Chrome 159), so it has not fired yet
+        // when `close()` returns.
+        assert_eq!(rt.val_to_string(&res), "1|1|true|1|true|true|false|saved|false");
 
         rt.drain_microtasks();
         let async_ok = rt.eval_script("asyncOk").expect("check replace() promise");
         assert_eq!(rt.val_to_string(&async_ok), "true");
+
+        rt.tick_timers_and_raf();
+        let closed_fired = rt.eval_script("closedFired").expect("check close event");
+        assert_eq!(rt.val_to_string(&closed_fired), "true");
 
         let all_adopted = rt.doc.all_adopted_stylesheets();
         assert_eq!(all_adopted.len(), 2, "expected doc + shadow adopted sheets");

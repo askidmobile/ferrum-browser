@@ -2,7 +2,7 @@
 
 use crate::values::split_top_level_commas;
 use ferrum_html::{Document, ElementData, NodeId, NodeKind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 mod relative;
 pub use relative::RelativeSelector;
 
@@ -37,6 +37,12 @@ pub enum PseudoElement {
     After,
     Placeholder,
     WebkitScrollbar,
+    WebkitProgressBar,
+    WebkitProgressValue,
+    WebkitMeterBar,
+    WebkitMeterOptimumValue,
+    WebkitMeterSuboptimumValue,
+    WebkitMeterEvenLessGoodValue,
     FirstLetter,
     FirstLine,
 }
@@ -80,6 +86,13 @@ pub enum PseudoClass {
     Checked,
     Disabled,
     Enabled,
+    Valid,
+    Invalid,
+    Required,
+    Optional,
+    InRange,
+    OutOfRange,
+    Indeterminate,
     Empty,
     FirstChild,
     LastChild,
@@ -443,6 +456,22 @@ fn parse_compound(
                     i = next;
                     continue;
                 }
+                if double_colon {
+                    let form_pseudo = match lname.as_str() {
+                        "-webkit-progress-bar" => Some(PseudoElement::WebkitProgressBar),
+                        "-webkit-progress-value" => Some(PseudoElement::WebkitProgressValue),
+                        "-webkit-meter-bar" => Some(PseudoElement::WebkitMeterBar),
+                        "-webkit-meter-optimum-value" => Some(PseudoElement::WebkitMeterOptimumValue),
+                        "-webkit-meter-suboptimum-value" => Some(PseudoElement::WebkitMeterSuboptimumValue),
+                        "-webkit-meter-even-less-good-value" => Some(PseudoElement::WebkitMeterEvenLessGoodValue),
+                        _ => None,
+                    };
+                    if let Some(pe) = form_pseudo {
+                        pseudo_el = Some(pe);
+                        i = next;
+                        continue;
+                    }
+                }
                 if lname == "before" {
                     pseudo_el = Some(PseudoElement::Before);
                     i = next;
@@ -524,6 +553,13 @@ fn parse_compound(
                     ("checked", None) => PseudoClass::Checked,
                     ("disabled", None) => PseudoClass::Disabled,
                     ("enabled", None) => PseudoClass::Enabled,
+                    ("valid", None) => PseudoClass::Valid,
+                    ("invalid", None) => PseudoClass::Invalid,
+                    ("required", None) => PseudoClass::Required,
+                    ("optional", None) => PseudoClass::Optional,
+                    ("in-range", None) => PseudoClass::InRange,
+                    ("out-of-range", None) => PseudoClass::OutOfRange,
+                    ("indeterminate", None) => PseudoClass::Indeterminate,
                     ("empty", None) => PseudoClass::Empty,
                     ("first-child", None) => PseudoClass::FirstChild,
                     ("last-child", None) => PseudoClass::LastChild,
@@ -1170,16 +1206,29 @@ fn matches_pseudo(
             && el.get_attr("placeholder").is_some()
             && el.is_text_control(),
         PseudoClass::Checked => match el.tag_name.as_str() {
-            "input" => {
-                let t = el.get_attr("type").unwrap_or("text");
-                (t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"))
-                    && el.checked
-            }
+            "input" => match control_kind_string(el).as_str() {
+                // Chrome 159: an indeterminate checkbox does not match
+                // `:checked` even while its checkedness is true; a checked
+                // radio with the indeterminate property does match.
+                "checkbox" => el.checked && !el.indeterminate,
+                "radio" => el.checked,
+                _ => false,
+            },
             "option" => el.selected,
             _ => false,
         },
         PseudoClass::Disabled => is_form_enableable(el) && is_actually_disabled(doc, node, el),
         PseudoClass::Enabled => is_form_enableable(el) && !is_actually_disabled(doc, node, el),
+        PseudoClass::Required => required_matches(el),
+        PseudoClass::Optional => {
+            matches!(el.tag_name.as_str(), "input" | "select" | "textarea" | "button")
+                && !required_matches(el)
+        }
+        PseudoClass::Valid => matches_choice_state(doc, node, el).is_some_and(|valid| valid),
+        PseudoClass::Invalid => matches_choice_state(doc, node, el).is_some_and(|valid| !valid),
+        PseudoClass::InRange => range_state(doc, node, el).is_some_and(|(in_range, _)| in_range),
+        PseudoClass::OutOfRange => range_state(doc, node, el).is_some_and(|(_, out)| out),
+        PseudoClass::Indeterminate => indeterminate_matches(doc, node, el),
         PseudoClass::Empty => doc.children(node).into_iter().all(|c| match &doc.nodes[c.0].kind {
             NodeKind::Comment(_) => true,
             NodeKind::Text(t) => t.is_empty(),
@@ -1392,6 +1441,988 @@ fn is_disabled_by_fieldset(doc: &Document, node: NodeId) -> bool {
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Form validation pseudo-classes (:valid, :invalid, :required, :optional,
+// :in-range, :out-of-range, :indeterminate). Chrome 159 measurements live in
+// target/agent-tools/chrome-compare/form-idl-debt/out-validity*.txt and
+// out-range.txt; the JS ValidityState lives in ferrum_js::validity and this
+// mirrors its flags with the document state available to the style engine.
+// ---------------------------------------------------------------------------
+
+fn sanitized_input_type(el: &ElementData) -> String {
+    let Some(raw) = el.get_attr("type") else {
+        return String::from("text");
+    };
+    let low = raw.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "hidden"
+            | "text"
+            | "search"
+            | "tel"
+            | "url"
+            | "email"
+            | "password"
+            | "date"
+            | "month"
+            | "week"
+            | "time"
+            | "datetime-local"
+            | "number"
+            | "range"
+            | "color"
+            | "checkbox"
+            | "radio"
+            | "file"
+            | "submit"
+            | "image"
+            | "reset"
+            | "button"
+    ) {
+        low
+    } else {
+        String::from("text")
+    }
+}
+
+fn control_kind_string(el: &ElementData) -> String {
+    match el.tag_name.as_str() {
+        "button" => {
+            let ty = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
+            if matches!(ty.as_str(), "button" | "reset" | "submit") {
+                ty
+            } else {
+                String::from("submit")
+            }
+        }
+        "input" => sanitized_input_type(el),
+        _ => el.tag_name.clone(),
+    }
+}
+
+fn form_scope_is_root(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.nodes[id.0].kind, NodeKind::Document) || doc.shadow(id).is_some()
+}
+
+fn form_find_by_id(doc: &Document, root: NodeId, target: &str) -> Option<NodeId> {
+    if target.is_empty() {
+        return None;
+    }
+    if root == doc.root() {
+        return doc.get_element_by_id(target);
+    }
+    doc.descendants(root).into_iter().find(|&n| {
+        doc.as_element(n)
+            .is_some_and(|e| e.id.as_deref() == Some(target))
+    })
+}
+
+fn form_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let el = doc.as_element(id)?;
+    if let Some(form) = el.get_attr("form") {
+        let root = doc.tree_root(id);
+        if form_scope_is_root(doc, root) {
+            return form_find_by_id(doc, root, form)
+                .filter(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"));
+        }
+        return None;
+    }
+    doc.ancestors(id)
+        .into_iter()
+        .find(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"))
+}
+
+/// JS `forms::disabled` only applies to enableable elements; CSS `:disabled`
+/// additionally covers optgroup/option/fieldset, so candidate checks reuse
+/// `is_actually_disabled` with the same tag gate as the JS validity code.
+fn control_actually_disabled(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    is_form_enableable(el) && is_actually_disabled(doc, node, el)
+}
+
+fn control_candidate(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    if !is_form_enableable(el) {
+        return false;
+    }
+    if control_actually_disabled(doc, node, el) {
+        return false;
+    }
+    let kind = control_kind_string(el);
+    if matches!(
+        kind.as_str(),
+        "hidden" | "image" | "button" | "reset" | "fieldset" | "output"
+    ) {
+        return false;
+    }
+    if matches!(el.tag_name.as_str(), "input" | "textarea") && el.get_attr("readonly").is_some() {
+        return false;
+    }
+    !doc
+        .ancestors(node)
+        .into_iter()
+        .any(|p| doc.as_element(p).is_some_and(|a| a.tag_name == "datalist"))
+}
+
+fn option_skipped_by_default_selection(doc: &Document, id: NodeId) -> bool {
+    let Some(el) = doc.as_element(id) else {
+        return true;
+    };
+    if el.disabled {
+        return true;
+    }
+    for parent in doc.ancestors(id) {
+        let Some(e) = doc.as_element(parent) else {
+            continue;
+        };
+        match e.tag_name.as_str() {
+            "select" | "datalist" => break,
+            "optgroup" if e.disabled => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn select_options(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    doc.descendants(id)
+        .into_iter()
+        .filter(|&n| doc.as_element(n).is_some_and(|e| e.tag_name == "option"))
+        .collect()
+}
+
+fn select_selected(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(el) = doc.as_element(id) else {
+        return vec![];
+    };
+    let opts = select_options(doc, id);
+    let selection: Vec<_> = opts
+        .iter()
+        .copied()
+        .filter(|&n| doc.as_element(n).is_some_and(|e| e.selected))
+        .collect();
+    if el.get_attr("multiple").is_some() {
+        return selection;
+    }
+    selection
+        .last()
+        .copied()
+        .or_else(|| {
+            if el.dirty_value {
+                return None;
+            }
+            opts.into_iter()
+                .find(|&n| !option_skipped_by_default_selection(doc, n))
+        })
+        .into_iter()
+        .collect()
+}
+
+fn form_value(doc: &Document, id: NodeId) -> String {
+    let Some(e) = doc.as_element(id) else {
+        return String::new();
+    };
+    match control_kind_string(e).as_str() {
+        "select" => select_selected(doc, id)
+            .first()
+            .map_or_else(String::new, |&o| form_value(doc, o)),
+        "option" => e.get_attr("value").map(str::to_owned).unwrap_or_else(|| {
+            doc.text_content(id)
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }),
+        "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
+        "range" => e.range_value_string(),
+        _ => e.input_value.clone(),
+    }
+}
+
+type RadioGroupMap = HashMap<(Option<NodeId>, String), (bool, bool)>;
+
+/// Per-pass cache for the document-wide scans behind the form validation
+/// pseudo-classes: named radio group membership (`:indeterminate`, radio
+/// `:valid`/`:invalid`) and `form` validity (`:valid`/`:invalid` on a form).
+/// Without it each named radio and each form rescans the whole tree.
+#[derive(Default)]
+pub(crate) struct FormStateCache {
+    roots: HashMap<NodeId, RootFormState>,
+}
+
+#[derive(Default)]
+struct RootFormState {
+    radio_groups: RadioGroupMap,
+    invalid_forms: HashSet<NodeId>,
+}
+
+impl FormStateCache {
+    /// Builds the tables for `root` once. Later lookups are O(1) and later
+    /// calls for the same root only query the stored tables.
+    fn ensure_root(&mut self, doc: &Document, root: NodeId) {
+        if self.roots.contains_key(&root) {
+            return;
+        }
+        let mut radio_groups = RadioGroupMap::new();
+        for other in std::iter::once(root).chain(doc.descendants(root)) {
+            let Some(o) = doc.as_element(other) else {
+                continue;
+            };
+            if o.tag_name != "input" || sanitized_input_type(o) != "radio" {
+                continue;
+            }
+            let name = o.get_attr("name").unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let form = form_owner(doc, other);
+            let entry = radio_groups
+                .entry((form, name.to_owned()))
+                .or_insert((false, false));
+            entry.0 |= o.checked;
+            entry.1 |= o.get_attr("required").is_some();
+        }
+        let mut invalid_forms = HashSet::new();
+        for other in doc.descendants(root) {
+            let Some(ce) = doc.as_element(other) else {
+                continue;
+            };
+            if !matches!(
+                ce.tag_name.as_str(),
+                "input" | "button" | "select" | "textarea"
+            ) {
+                continue;
+            }
+            let Some(form) = form_owner(doc, other) else {
+                continue;
+            };
+            let st = constraint_state_with(doc, other, ce, Some(&radio_groups));
+            if st.candidate && st.flags.any() {
+                invalid_forms.insert(form);
+            }
+        }
+        self.roots.insert(
+            root,
+            RootFormState {
+                radio_groups,
+                invalid_forms,
+            },
+        );
+    }
+}
+
+fn radio_group_info_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    radio_groups: Option<&RadioGroupMap>,
+) -> (bool, bool) {
+    let name = el.get_attr("name").unwrap_or("");
+    if name.is_empty() {
+        // HTML radio group definition: without a non-empty name the group
+        // consists only of the radio button itself (Chrome 159 out-ind3.txt:
+        // checking one unnamed radio does not clear another one's
+        // :indeterminate).
+        return (el.checked, el.get_attr("required").is_some());
+    }
+    let form = form_owner(doc, node);
+    if let Some(radio_groups) = radio_groups
+        && let Some(&info) = radio_groups.get(&(form, name.to_owned()))
+    {
+        return info;
+    }
+    let root = doc.tree_root(node);
+    let mut any_checked = false;
+    let mut any_required = false;
+    for other in std::iter::once(node).chain(
+        doc.descendants(root)
+            .into_iter()
+            .filter(|&n| n != node),
+    ) {
+        let Some(o) = doc.as_element(other) else {
+            continue;
+        };
+        if o.tag_name != "input" || sanitized_input_type(o) != "radio" {
+            continue;
+        }
+        if o.get_attr("name").unwrap_or("") != name {
+            continue;
+        }
+        if form_owner(doc, other) != form {
+            continue;
+        }
+        any_checked |= o.checked;
+        any_required |= o.get_attr("required").is_some();
+    }
+    (any_checked, any_required)
+}
+
+fn parse_finite_number(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn css_email_ok(s: &str) -> bool {
+    let Some((local, domain)) = s.trim().split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_{}|~-`".contains(c))
+        && domain.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_ascii_uint(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut val = 0i64;
+    for b in s.bytes() {
+        val = val.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_year_digits(s: &str) -> Option<i64> {
+    if s.len() < 4 {
+        return None;
+    }
+    let year = parse_ascii_uint(s)?;
+    (1..=275_760).contains(&year).then_some(year)
+}
+
+fn parse_two_digits(s: &str) -> Option<i64> {
+    (s.len() == 2).then(|| parse_ascii_uint(s)).flatten()
+}
+
+fn weeks_in_iso_year(year: i64) -> i64 {
+    let y = year - 1;
+    let jan1 = (y * 365 + y / 4 - y / 100 + y / 400) % 7;
+    if jan1 == 3 || (jan1 == 2 && is_leap_year(year)) {
+        53
+    } else {
+        52
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_date_value(s: &str) -> Option<i64> {
+    let mut it = s.split('-');
+    let year = parse_year_digits(it.next()?)?;
+    let month = parse_two_digits(it.next()?)?;
+    let day = parse_two_digits(it.next()?)?;
+    if it.next().is_some()
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+        || (year == 275_760 && (month > 9 || (month == 9 && day > 13)))
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+fn parse_month_value(s: &str) -> Option<i64> {
+    let (y, m) = s.split_once('-')?;
+    let year = parse_year_digits(y)?;
+    let month = parse_two_digits(m)?;
+    if !(1..=12).contains(&month) || (year == 275_760 && month > 9) {
+        return None;
+    }
+    (year - 1970).checked_mul(12)?.checked_add(month - 1)
+}
+
+fn parse_week_value(s: &str) -> Option<i64> {
+    let (y, w) = s.split_once("-W")?;
+    let year = parse_year_digits(y)?;
+    let week = parse_two_digits(w)?;
+    if !(1..=weeks_in_iso_year(year)).contains(&week) || (year == 275_760 && week > 37) {
+        return None;
+    }
+    let jan4 = days_from_civil(year, 1, 4);
+    let mon_w1 = jan4 - (jan4 + 3).rem_euclid(7);
+    let mon = mon_w1 + (week - 1) * 7;
+    Some((mon + 3).div_euclid(7))
+}
+
+fn parse_time_value(s: &str) -> Option<i64> {
+    let mut it = s.split(':');
+    let h = parse_two_digits(it.next()?)?;
+    let m = parse_two_digits(it.next()?)?;
+    let (s_int, ms): (i64, i64) = match it.next() {
+        Some(v) => match v.split_once('.') {
+            Some((ss, frac)) => {
+                let s_int = parse_two_digits(ss)?;
+                if !(0..60).contains(&s_int)
+                    || frac.is_empty()
+                    || frac.len() > 3
+                    || !frac.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let mut ms = parse_ascii_uint(frac)?;
+                for _ in frac.len()..3 {
+                    ms *= 10;
+                }
+                (s_int, ms)
+            }
+            None => {
+                let s_int = parse_two_digits(v)?;
+                if !(0..60).contains(&s_int) {
+                    return None;
+                }
+                (s_int, 0)
+            }
+        },
+        None => (0, 0),
+    };
+    if it.next().is_some() || !(0..24).contains(&h) || !(0..60).contains(&m) {
+        return None;
+    }
+    Some(h * 3_600_000 + m * 60_000 + s_int * 1_000 + ms)
+}
+
+fn parse_datetime_value(s: &str) -> Option<i64> {
+    let (d, t) = s.split_once('T').or_else(|| s.split_once(' '))?;
+    let day = parse_date_value(d)?;
+    let time_ms = parse_time_value(t)?;
+    day.checked_mul(86_400_000)?.checked_add(time_ms)
+}
+
+fn parse_range_value(kind: &str, s: &str) -> Option<i64> {
+    match kind {
+        "date" => parse_date_value(s),
+        "month" => parse_month_value(s),
+        "week" => parse_week_value(s),
+        "time" => parse_time_value(s),
+        "datetime-local" => parse_datetime_value(s),
+        _ => None,
+    }
+}
+
+fn parse_positive_step(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let mut int_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        int_digits += 1;
+    }
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            frac_digits += 1;
+        }
+        if frac_digits == 0 {
+            return None;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return None;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut exp_digits = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            exp_digits += 1;
+        }
+        if exp_digits == 0 {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0)
+}
+
+fn temporal_step_mismatch(kind: &str, el: &ElementData, v: i64, min: Option<i64>) -> bool {
+    if el
+        .get_attr("step")
+        .is_some_and(|s| s.eq_ignore_ascii_case("any"))
+    {
+        return false;
+    }
+    let base = min
+        .or_else(|| el.get_attr("value").and_then(|s| parse_range_value(kind, s)))
+        .unwrap_or(0);
+    let (default_step, scale) = match kind {
+        "date" | "month" | "week" => (1.0, 1.0),
+        _ => (60.0, 1000.0),
+    };
+    let raw = el
+        .get_attr("step")
+        .and_then(parse_positive_step)
+        .unwrap_or(default_step);
+    let scaled = (raw * scale).round();
+    if !scaled.is_finite() || scaled > i64::MAX as f64 {
+        return v != base;
+    }
+    let step = (scaled as i64).max(1);
+    (i128::from(v) - i128::from(base)).rem_euclid(i128::from(step)) != 0
+}
+
+// HTML `pattern` validation is delegated to the workspace ECMAScript regexp
+// engine in ferrum_js through this callback: ferrum_css cannot depend on
+// ferrum_js directly because ferrum_js already depends on ferrum_css.
+type PatternValidator = fn(&str, &str) -> Option<bool>;
+static PATTERN_VALIDATOR: std::sync::OnceLock<PatternValidator> = std::sync::OnceLock::new();
+
+/// Installs the workspace regexp matcher used for `input[pattern]` validity.
+/// The matcher returns `None` when the pattern itself is invalid (browsers
+/// ignore an invalid pattern attribute).
+pub fn set_pattern_validator(validator: PatternValidator) {
+    let _ = PATTERN_VALIDATOR.set(validator);
+}
+
+fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
+    let validator = *PATTERN_VALIDATOR.get()?;
+    validator(pattern, text)
+}
+
+fn pattern_full_match(pattern: &str, text: &str, multiple: bool) -> Option<bool> {
+    if multiple {
+        let mut ok = true;
+        for part in text.split(',') {
+            if !pattern_matches(pattern, part.trim())? {
+                ok = false;
+            }
+        }
+        Some(ok)
+    } else {
+        pattern_matches(pattern, text)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ValidityFlags {
+    value_missing: bool,
+    type_mismatch: bool,
+    pattern_mismatch: bool,
+    too_long: bool,
+    too_short: bool,
+    range_underflow: bool,
+    range_overflow: bool,
+    step_mismatch: bool,
+    bad_input: bool,
+    custom_error: bool,
+}
+
+impl ValidityFlags {
+    fn any(&self) -> bool {
+        self.value_missing
+            || self.type_mismatch
+            || self.pattern_mismatch
+            || self.too_long
+            || self.too_short
+            || self.range_underflow
+            || self.range_overflow
+            || self.step_mismatch
+            || self.bad_input
+            || self.custom_error
+    }
+}
+
+struct ConstraintState {
+    candidate: bool,
+    flags: ValidityFlags,
+}
+
+fn constraint_state_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    radio_groups: Option<&RadioGroupMap>,
+) -> ConstraintState {
+    let kind = control_kind_string(el);
+    let candidate = control_candidate(doc, node, el);
+    let has = |name: &str| el.get_attr(name).is_some();
+    let required = has("required");
+    let text = form_value(doc, node);
+    let textual = matches!(
+        kind.as_str(),
+        "text" | "password" | "search" | "tel" | "url" | "email"
+    );
+    let disabled_here = control_actually_disabled(doc, node, el);
+    let mut flags = ValidityFlags::default();
+    flags.value_missing = match kind.as_str() {
+        "checkbox" => required && !el.checked,
+        "radio" => {
+            let name = el.get_attr("name").unwrap_or("");
+            if name.is_empty() {
+                false
+            } else {
+                let (any_checked, any_required) =
+                    radio_group_info_with(doc, node, el, radio_groups);
+                any_required && !any_checked
+            }
+        }
+        "select" => {
+            if required {
+                let chosen = select_selected(doc, node);
+                chosen.is_empty()
+                    || (!has("multiple")
+                        && el
+                            .get_attr("size")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            <= 1
+                        && text.is_empty()
+                        && select_options(doc, node).first() == chosen.first()
+                        && doc.nodes[chosen[0].0].parent == Some(node))
+            } else {
+                false
+            }
+        }
+        "submit" | "image" | "button" | "reset" | "hidden" | "color" | "range" => false,
+        "file" => required && text.is_empty(),
+        _ => required && text.is_empty() && !disabled_here && !has("readonly"),
+    };
+    if !text.is_empty() {
+        let multiple = has("multiple") && kind == "email";
+        flags.type_mismatch = match kind.as_str() {
+            "email" => {
+                if multiple {
+                    !text.split(',').all(css_email_ok)
+                } else {
+                    !css_email_ok(text.as_str())
+                }
+            }
+            "url" => ferrum_net::Url::parse(text.trim()).is_err(),
+            _ => false,
+        };
+        if textual
+            && let Some(pattern) = el.get_attr("pattern")
+            && let Some(ok) = pattern_full_match(pattern, text.as_str(), multiple)
+        {
+            flags.pattern_mismatch = !ok;
+        }
+        if el.user_edited && (textual || kind == "textarea") {
+            let len = text.encode_utf16().count();
+            let limit = |name: &str| el.get_attr(name).and_then(|s| s.parse::<usize>().ok());
+            flags.too_long = limit("maxlength").is_some_and(|n| len > n);
+            flags.too_short = limit("minlength").is_some_and(|n| len < n);
+        }
+        match kind.as_str() {
+            "number" | "range" => {
+                let numeric = parse_finite_number;
+                let attr = |name: &str| el.get_attr(name).and_then(numeric);
+                if let Some(n) = numeric(text.as_str()) {
+                    let min = attr("min");
+                    flags.range_underflow = min.is_some_and(|m| n < m);
+                    flags.range_overflow = attr("max").is_some_and(|m| n > m);
+                    if !el
+                        .get_attr("step")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("any"))
+                    {
+                        let step = attr("step").filter(|n| *n > 0.).unwrap_or(1.);
+                        let raw_base = min.or_else(|| attr("value")).unwrap_or(0.);
+                        let base = ferrum_html::RangeSpec::normalized_step_base(n, raw_base, step);
+                        let units = (n - base) / step;
+                        flags.step_mismatch =
+                            units.is_finite() && (units - units.round()).abs() > 1e-8;
+                    }
+                } else {
+                    flags.bad_input = true;
+                }
+            }
+            "date" | "time" | "month" | "week" | "datetime-local" => {
+                if let Some(v) = parse_range_value(kind.as_str(), text.as_str()) {
+                    let min = el
+                        .get_attr("min")
+                        .and_then(|s| parse_range_value(kind.as_str(), s));
+                    let max = el
+                        .get_attr("max")
+                        .and_then(|s| parse_range_value(kind.as_str(), s));
+                    if kind == "time"
+                        && let (Some(min), Some(max)) = (min, max)
+                        && min > max
+                    {
+                        // HTML §4.10.5.1.10 / Chrome 159: reversed time bounds cross
+                        // midnight (v >= min || v <= max is valid; values strictly
+                        // between max and min suffer both underflow and overflow).
+                        let out = v < min && v > max;
+                        flags.range_underflow = out;
+                        flags.range_overflow = out;
+                    } else {
+                        flags.range_underflow = min.is_some_and(|m| v < m);
+                        flags.range_overflow = max.is_some_and(|m| v > m);
+                    }
+                    flags.step_mismatch = temporal_step_mismatch(kind.as_str(), el, v, min);
+                }
+            }
+            _ => {}
+        }
+    }
+    flags.custom_error = !el.custom_validity.is_empty();
+    ConstraintState { candidate, flags }
+}
+
+fn required_matches(el: &ElementData) -> bool {
+    let kind = control_kind_string(el);
+    match el.tag_name.as_str() {
+        "input" => {
+            matches!(
+                kind.as_str(),
+                "text"
+                    | "search"
+                    | "url"
+                    | "tel"
+                    | "email"
+                    | "password"
+                    | "date"
+                    | "month"
+                    | "week"
+                    | "time"
+                    | "datetime-local"
+                    | "number"
+                    | "checkbox"
+                    | "radio"
+                    | "file"
+            ) && el.get_attr("required").is_some()
+        }
+        "select" | "textarea" => el.get_attr("required").is_some(),
+        _ => false,
+    }
+}
+
+fn matches_choice_state(doc: &Document, node: NodeId, el: &ElementData) -> Option<bool> {
+    matches_choice_state_with(doc, node, el, None)
+}
+
+fn matches_choice_state_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: Option<&RootFormState>,
+) -> Option<bool> {
+    let radio_groups = cache.map(|state| &state.radio_groups);
+    match el.tag_name.as_str() {
+        "form" => {
+            if let Some(cache) = cache {
+                return Some(!cache.invalid_forms.contains(&node));
+            }
+            let root = doc.tree_root(node);
+            let invalid = doc.descendants(root).into_iter().any(|c| {
+                let Some(ce) = doc.as_element(c) else {
+                    return false;
+                };
+                if !matches!(ce.tag_name.as_str(), "input" | "button" | "select" | "textarea") {
+                    return false;
+                }
+                if form_owner(doc, c) != Some(node) {
+                    return false;
+                }
+                let st = constraint_state_with(doc, c, ce, radio_groups);
+                st.candidate && st.flags.any()
+            });
+            Some(!invalid)
+        }
+        "fieldset" => {
+            let invalid = doc.descendants(node).into_iter().any(|c| {
+                let Some(ce) = doc.as_element(c) else {
+                    return false;
+                };
+                if !matches!(ce.tag_name.as_str(), "input" | "button" | "select" | "textarea") {
+                    return false;
+                }
+                let st = constraint_state_with(doc, c, ce, radio_groups);
+                st.candidate && st.flags.any()
+            });
+            Some(!invalid)
+        }
+        "input" | "button" | "select" | "textarea" => {
+            let st = constraint_state_with(doc, node, el, radio_groups);
+            if !st.candidate {
+                None
+            } else {
+                Some(!st.flags.any())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn range_state(doc: &Document, node: NodeId, el: &ElementData) -> Option<(bool, bool)> {
+    range_state_with(doc, node, el, None)
+}
+
+fn range_state_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: Option<&RootFormState>,
+) -> Option<(bool, bool)> {
+    let kind = control_kind_string(el);
+    if !matches!(
+        kind.as_str(),
+        "number" | "range" | "date" | "time" | "month" | "week" | "datetime-local"
+    ) {
+        return None;
+    }
+    let st = constraint_state_with(doc, node, el, cache.map(|state| &state.radio_groups));
+    if !st.candidate {
+        return None;
+    }
+    if st.flags.range_underflow || st.flags.range_overflow {
+        return Some((false, true));
+    }
+    let value = form_value(doc, node);
+    let empty = if value.is_empty() {
+        true
+    } else {
+        match kind.as_str() {
+            "number" => parse_finite_number(value.as_str()).is_none(),
+            "range" => false,
+            other => parse_range_value(other, value.as_str()).is_none(),
+        }
+    };
+    let has_limits = match kind.as_str() {
+        "range" => true,
+        "number" => {
+            el.get_attr("min").and_then(parse_finite_number).is_some()
+                || el.get_attr("max").and_then(parse_finite_number).is_some()
+        }
+        other => {
+            el.get_attr("min")
+                .and_then(|s| parse_range_value(other, s))
+                .is_some()
+                || el
+                    .get_attr("max")
+                    .and_then(|s| parse_range_value(other, s))
+                    .is_some()
+        }
+    };
+    Some((empty || has_limits, false))
+}
+
+fn indeterminate_matches(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    indeterminate_matches_with(doc, node, el, None)
+}
+
+fn indeterminate_matches_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: Option<&RootFormState>,
+) -> bool {
+    match el.tag_name.as_str() {
+        "input" => match control_kind_string(el).as_str() {
+            "checkbox" => el.indeterminate,
+            "radio" => {
+                let (any_checked, _) =
+                    radio_group_info_with(doc, node, el, cache.map(|state| &state.radio_groups));
+                !any_checked
+            }
+            _ => false,
+        },
+        "progress" => el.get_attr("value").is_none(),
+        _ => false,
+    }
+}
+
+fn form_state_bits_with(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: Option<&RootFormState>,
+) -> u8 {
+    if !matches!(
+        el.tag_name.as_str(),
+        "input" | "button" | "select" | "textarea" | "form" | "fieldset" | "progress"
+    ) {
+        return 0;
+    }
+    let mut bits = 0u8;
+    let required = required_matches(el);
+    match matches_choice_state_with(doc, node, el, cache) {
+        Some(true) => bits |= 1,
+        Some(false) => bits |= 2,
+        None => {}
+    }
+    if required {
+        bits |= 4;
+    }
+    if matches!(el.tag_name.as_str(), "input" | "select" | "textarea" | "button") && !required {
+        bits |= 8;
+    }
+    if let Some((in_range, out_of_range)) = range_state_with(doc, node, el, cache) {
+        if in_range {
+            bits |= 16;
+        }
+        if out_of_range {
+            bits |= 32;
+        }
+    }
+    if indeterminate_matches_with(doc, node, el, cache) {
+        bits |= 64;
+    }
+    bits
+}
+
+/// Compact state of the form validation pseudo-classes, used by the style
+/// cache to detect changes that are not visible through attributes or the
+/// generic `:checked`/`:disabled` flags (exact value, range, validity,
+/// indeterminate).
+#[cfg(test)]
+pub(crate) fn form_state_bits(doc: &Document, node: NodeId, el: &ElementData) -> u8 {
+    form_state_bits_with(doc, node, el, None)
+}
+
+/// Same as `form_state_bits`, using the per-pass radio-group and form
+/// validity tables instead of rescanning the document for every element.
+pub(crate) fn form_state_bits_cached(
+    doc: &Document,
+    node: NodeId,
+    el: &ElementData,
+    cache: &mut FormStateCache,
+) -> u8 {
+    let root = doc.tree_root(node);
+    cache.ensure_root(doc, root);
+    let state = cache.roots.get(&root);
+    form_state_bits_with(doc, node, el, state)
 }
 
 fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
@@ -1644,5 +2675,493 @@ mod active_tests {
         state.active = None;
         let s2 = cache.compute(&doc, &[sheet], vp, &state);
         assert_eq!(s2[&btn].background_color, CssColor::rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn form_validation_pseudos_match_chrome_159() {
+        // Chrome 159 probes: target/agent-tools/chrome-compare/form-idl-debt/
+        // probe_validity_css.py, probe_validity2.py, probe_range.py ->
+        // out-validity-css.txt, out-validity2.txt, out-range.txt.
+        let mut doc = parse_html(
+            r##"<!doctype html><body>
+            <input id="req_empty" required>
+            <input id="req_val" required value="x">
+            <input id="opt">
+            <input id="req_dis" required disabled>
+            <input id="req_ro" required readonly>
+            <input id="hidden_req" type="hidden" required>
+            <input id="hidden_plain" type="hidden">
+            <input id="image_req" type="image" required>
+            <input id="submit_req" type="submit" required>
+            <input id="email_bad" type="email" value="bad">
+            <input id="cb_req" type="checkbox" required>
+            <input id="cb_req_checked" type="checkbox" required checked>
+            <input id="cb_ro_req" type="checkbox" required readonly>
+            <input id="radio_noname" type="radio" required>
+            <input id="radio_g1" type="radio" name="cr" required>
+            <input id="radio_g2" type="radio" name="cr">
+            <input id="radio_g3" type="radio" name="cr3" required checked>
+            <input id="num_in" type="number" min="0" max="10" value="5">
+            <input id="num_out" type="number" min="0" max="10" value="20">
+            <input id="num_empty" type="number" min="0" max="10">
+            <input id="num_nolimits" type="number" value="5">
+            <input id="num_step" type="number" min="0" max="10" step="2" value="5">
+            <input id="num_in_dis" type="number" min="0" max="10" value="5" disabled>
+            <input id="num_out_dis" type="number" min="0" max="10" value="20" disabled>
+            <input id="num_out_ro" type="number" min="0" max="10" value="20" readonly>
+            <input id="range_plain" type="range">
+            <input id="date_in" type="date" min="2020-01-01" max="2020-12-31" value="2020-06-01">
+            <input id="date_out" type="date" min="2020-01-01" max="2020-12-31" value="2021-01-01">
+            <input id="date_empty" type="date" min="2020-01-01" max="2020-12-31">
+            <input id="date_nolimits" type="date" value="2020-06-01">
+            <input id="time_in" type="time" min="09:00" max="17:00" value="10:00">
+            <input id="time_out" type="time" min="09:00" max="17:00" value="18:00">
+            <input id="text_minmax" type="text" min="0" max="10" value="20">
+            <textarea id="ta_req" required></textarea>
+            <select id="sel_req" required><option value=""></option></select>
+            <button id="btn_req" required></button>
+            <output id="out_req" required></output>
+            <fieldset id="fs_req" required></fieldset>
+            <fieldset id="fs_invalid"><input required></fieldset>
+            <form id="form_invalid"><input required></form>
+            <form id="form_valid"><input></form>
+            <form id="form_dis"><input required disabled></form>
+            <progress id="progress_none"></progress>
+            <progress id="progress_val" value="0.5"></progress>
+            <input id="cb_ind_req" type="checkbox" required>
+            <input id="cb_ind_checked" type="checkbox" checked>
+            </body>"##,
+        );
+        let cb_ind_req = doc.get_element_by_id("cb_ind_req").unwrap();
+        doc.as_element_mut(cb_ind_req).unwrap().indeterminate = true;
+        let cb_ind_checked = doc.get_element_by_id("cb_ind_checked").unwrap();
+        doc.as_element_mut(cb_ind_checked).unwrap().indeterminate = true;
+        let radio_g3 = doc.get_element_by_id("radio_g3").unwrap();
+        doc.as_element_mut(radio_g3).unwrap().indeterminate = true;
+
+        let state_of = |id: &str| -> [bool; 7] {
+            let node = doc
+                .get_element_by_id(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            let m = |sel: &str| {
+                element_matches_selector(&doc, node, sel)
+                    .unwrap_or_else(|e| panic!("{id} {sel}: {e}"))
+            };
+            [
+                m(":valid"),
+                m(":invalid"),
+                m(":required"),
+                m(":optional"),
+                m(":in-range"),
+                m(":out-of-range"),
+                m(":indeterminate"),
+            ]
+        };
+        // Columns: valid, invalid, required, optional, in-range, out-of-range, indeterminate.
+        for (id, want) in [
+            ("req_empty", [false, true, true, false, false, false, false]),
+            ("req_val", [true, false, true, false, false, false, false]),
+            ("opt", [true, false, false, true, false, false, false]),
+            ("req_dis", [false, false, true, false, false, false, false]),
+            ("req_ro", [false, false, true, false, false, false, false]),
+            ("hidden_req", [false, false, false, true, false, false, false]),
+            ("hidden_plain", [false, false, false, true, false, false, false]),
+            ("image_req", [false, false, false, true, false, false, false]),
+            ("submit_req", [true, false, false, true, false, false, false]),
+            ("email_bad", [false, true, false, true, false, false, false]),
+            ("cb_req", [false, true, true, false, false, false, false]),
+            ("cb_req_checked", [true, false, true, false, false, false, false]),
+            ("cb_ro_req", [false, false, true, false, false, false, false]),
+            ("radio_noname", [true, false, true, false, false, false, true]),
+            ("radio_g1", [false, true, true, false, false, false, true]),
+            ("radio_g2", [false, true, false, true, false, false, true]),
+            ("radio_g3", [true, false, true, false, false, false, false]),
+            ("num_in", [true, false, false, true, true, false, false]),
+            ("num_out", [false, true, false, true, false, true, false]),
+            ("num_empty", [true, false, false, true, true, false, false]),
+            ("num_nolimits", [true, false, false, true, false, false, false]),
+            ("num_step", [false, true, false, true, true, false, false]),
+            ("num_in_dis", [false, false, false, true, false, false, false]),
+            ("num_out_dis", [false, false, false, true, false, false, false]),
+            ("num_out_ro", [false, false, false, true, false, false, false]),
+            ("range_plain", [true, false, false, true, true, false, false]),
+            ("date_in", [true, false, false, true, true, false, false]),
+            ("date_out", [false, true, false, true, false, true, false]),
+            ("date_empty", [true, false, false, true, true, false, false]),
+            ("date_nolimits", [true, false, false, true, false, false, false]),
+            ("time_in", [true, false, false, true, true, false, false]),
+            ("time_out", [false, true, false, true, false, true, false]),
+            ("text_minmax", [true, false, false, true, false, false, false]),
+            ("ta_req", [false, true, true, false, false, false, false]),
+            ("sel_req", [false, true, true, false, false, false, false]),
+            ("btn_req", [true, false, false, true, false, false, false]),
+            ("out_req", [false, false, false, false, false, false, false]),
+            ("fs_req", [true, false, false, false, false, false, false]),
+            ("fs_invalid", [false, true, false, false, false, false, false]),
+            ("form_invalid", [false, true, false, false, false, false, false]),
+            ("form_valid", [true, false, false, false, false, false, false]),
+            ("form_dis", [true, false, false, false, false, false, false]),
+            ("progress_none", [false, false, false, false, false, false, true]),
+            ("progress_val", [false, false, false, false, false, false, false]),
+            ("cb_ind_req", [false, true, true, false, false, false, true]),
+            ("cb_ind_checked", [true, false, false, true, false, false, true]),
+        ] {
+            assert_eq!(state_of(id), want, "{id}");
+        }
+        // Chrome 159: indeterminate checkbox suppresses :checked; a checked
+        // radio keeps :checked even with the indeterminate property set.
+        assert!(!element_matches_selector(&doc, cb_ind_checked, ":checked").unwrap());
+        assert!(element_matches_selector(&doc, radio_g3, ":checked").unwrap());
+        assert!(!element_matches_selector(&doc, radio_g3, ":indeterminate").unwrap());
+        // CSS.supports('selector(...)') must accept every new pseudo-class.
+        for sel in [
+            ":valid",
+            ":invalid",
+            ":required",
+            ":optional",
+            ":in-range",
+            ":out-of-range",
+            ":indeterminate",
+        ] {
+            assert!(is_supported_selector(sel), "selector({sel})");
+        }
+    }
+
+    #[test]
+    fn form_pseudo_styles_refresh_after_value_and_indeterminate_changes() {
+        // Chrome 159 probe: form-idl-debt/out-validity-css.txt and
+        // out-idl.txt (:invalid -> :valid after value, :indeterminate after
+        // the property flips).
+        let mut doc = parse_html(
+            r#"<!doctype html><body><input id="i" required><input id="cb" type="checkbox"></body>"#,
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "input:invalid { color: rgb(1, 2, 3); } input:valid { color: rgb(4, 5, 6); } input:indeterminate { color: rgb(7, 8, 9); }",
+        ));
+        let vp = MediaViewport::default();
+        let state = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let i = doc.get_element_by_id("i").unwrap();
+        let cb = doc.get_element_by_id("cb").unwrap();
+        let s0 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
+        assert_eq!(s0[&i].color, CssColor::rgb(1, 2, 3));
+        assert_eq!(s0[&cb].color, CssColor::rgb(4, 5, 6));
+        doc.as_element_mut(i).unwrap().assign_value("x".into());
+        doc.mark_tree_mutated(i);
+        let s1 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
+        assert_eq!(s1[&i].color, CssColor::rgb(4, 5, 6));
+        doc.as_element_mut(cb).unwrap().indeterminate = true;
+        doc.mark_tree_mutated(cb);
+        let s2 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
+        assert_eq!(s2[&cb].color, CssColor::rgb(7, 8, 9));
+    }
+
+    #[test]
+    fn cached_form_state_matches_uncached_bits() {
+        let doc = parse_html(
+            r#"<!doctype html><body>
+            <form id="f1"><input id="i1" required><input type="radio" name="g" id="r1" required><input type="radio" name="g" id="r2"></form>
+            <form id="f2"><input id="i2" type="email" value="bad"></form>
+            <input id="i3" type="number" min="0" max="10" value="20">
+            <input id="r3" type="radio" name="g" form="f1">
+            <fieldset id="fs"><input required></fieldset>
+            <progress id="p"></progress>
+            <input id="cb" type="checkbox" required>
+            </body>"#,
+        );
+        let mut cache = FormStateCache::default();
+        for node in doc.descendants(doc.root()) {
+            let Some(el) = doc.as_element(node) else {
+                continue;
+            };
+            assert_eq!(
+                form_state_bits(&doc, node, el),
+                form_state_bits_cached(&doc, node, el, &mut cache),
+                "cached bits differ for node {node:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overnight_time_range_pseudos_match_chrome_159() {
+        let cases = [
+            ("", true, true),
+            ("21:59", false, false),
+            ("22:00", true, true),
+            ("23:00", true, true),
+            ("00:00", true, true),
+            ("03:00", true, true),
+            ("04:00", true, true),
+            ("04:01", false, false),
+            ("12:00", false, false),
+        ];
+        for (val, expect_valid, expect_in_range) in cases {
+            let doc = parse_html(&format!(
+                r#"<!doctype html><body><form id="f"><input id="t" type="time" min="22:00" max="04:00" value="{val}"></form></body>"#
+            ));
+            let f = doc.get_element_by_id("f").unwrap();
+            let t = doc.get_element_by_id("t").unwrap();
+            assert_eq!(
+                element_matches_selector(&doc, t, ":valid").unwrap(),
+                expect_valid,
+                "time={val:?} :valid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":invalid").unwrap(),
+                !expect_valid,
+                "time={val:?} :invalid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":in-range").unwrap(),
+                expect_in_range,
+                "time={val:?} :in-range"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":out-of-range").unwrap(),
+                !expect_in_range,
+                "time={val:?} :out-of-range"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, f, ":valid").unwrap(),
+                expect_valid,
+                "time={val:?} form :valid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, f, ":invalid").unwrap(),
+                !expect_valid,
+                "time={val:?} form :invalid"
+            );
+        }
+        // Linear date range: reversed min/max stays invalid and out-of-range.
+        let doc = parse_html(
+            r#"<!doctype html><body><input id="d" type="date" min="2025-12-01" max="2025-01-01" value="2025-06-01"></body>"#,
+        );
+        let d = doc.get_element_by_id("d").unwrap();
+        assert!(element_matches_selector(&doc, d, ":invalid").unwrap());
+        assert!(element_matches_selector(&doc, d, ":out-of-range").unwrap());
+    }
+
+    #[test]
+    fn extreme_temporal_year_bounds_do_not_overflow_and_match_chrome_159() {
+        let cases = [
+            ("date", "2024-01-01", "9223372036854775807-01-01", true, false, false),
+            ("date", "2024-01-01", "275760-09-13", false, false, true),
+            ("date", "2024-01-01", "275761-01-01", true, false, false),
+            ("month", "2024-01", "9223372036854775807-01", true, false, false),
+            ("week", "2024-W01", "9223372036854775807-W01", true, false, false),
+            ("datetime-local", "2024-01-01T00:00", "9223372036854775807-01-01T00:00", true, false, false),
+        ];
+        for (ty, val, min, expect_valid, expect_in_range, expect_out_of_range) in cases {
+            let doc = parse_html(&format!(
+                r#"<!doctype html><body><input id="t" type="{ty}" value="{val}" min="{min}"></body>"#
+            ));
+            let t = doc.get_element_by_id("t").unwrap();
+            assert_eq!(
+                element_matches_selector(&doc, t, ":valid").unwrap(),
+                expect_valid,
+                "{ty} min={min} :valid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":in-range").unwrap(),
+                expect_in_range,
+                "{ty} min={min} :in-range"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":out-of-range").unwrap(),
+                expect_out_of_range,
+                "{ty} min={min} :out-of-range"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_temporal_bounds_are_ignored_like_chrome_159() {
+        let cases = [
+            // (type, value, min, expect_out_of_range) — Chrome 159 reference probe
+            ("date", "2024-01-01", "2024-2-01", false),
+            ("date", "2024-01-01", "2024-02-1", false),
+            ("date", "2024-01-01", "2024-02-01", true),
+            ("date", "0999-01-01", "999-02-01", false),
+            ("date", "0999-01-01", "0999-02-01", true),
+            ("date", "2024-01-01", "+2025-01-01", false),
+            ("month", "2024-01", "2024-2", false),
+            ("month", "2024-01", "2024-02", true),
+            ("month", "0999-01", "999-02", false),
+            ("week", "2024-W01", "2024-W2", false),
+            ("week", "2024-W01", "2024-W02", true),
+            ("week", "2024-W01", "2024-w02", false),
+            ("week", "2024-W01", "2024-W53", false),
+            ("week", "2020-W01", "2020-W53", true),
+            ("time", "00:00", "1e1:00", false),
+            ("time", "00:00", "9:30", false),
+            ("time", "00:00", "09:5", false),
+            ("time", "00:00", "09:30:5", false),
+            ("time", "00:00", "09:30:05.5", true),
+            ("time", "00:00", "09:30:05.123", true),
+            ("time", "00:00", "09:30:05.1234", false),
+            ("time", "00:00", "09:30:05.", false),
+            ("time", "00:00", "+09:30", false),
+            ("datetime-local", "2024-01-01T00:00", "2024-01-01T1e1:00", false),
+            ("datetime-local", "2024-01-01T00:00", "2024-01-01 09:30", true),
+            ("datetime-local", "2024-01-01T00:00", "2024-01-01t09:30", false),
+            ("datetime-local", "2024-01-01T00:00", "2024-2-01T09:30", false),
+        ];
+        for (ty, val, min, expect_accepted) in cases {
+            let doc = parse_html(&format!(
+                r#"<!doctype html><body><input id="t" type="{ty}" value="{val}" min="{min}"></body>"#
+            ));
+            let t = doc.get_element_by_id("t").unwrap();
+            assert_eq!(
+                element_matches_selector(&doc, t, ":out-of-range").unwrap(),
+                expect_accepted,
+                "{ty} value={val} min={min} :out-of-range"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":invalid").unwrap(),
+                expect_accepted,
+                "{ty} value={val} min={min} :invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn temporal_step_mismatch_matches_chrome_159() {
+        // Codex example: <form><input type="date" min="2024-01-01" step="2" value="2024-01-02"></form>
+        let doc = parse_html(
+            r#"<!doctype html><body><form id="f"><input id="d" type="date" min="2024-01-01" step="2" value="2024-01-02"></form></body>"#,
+        );
+        let f = doc.get_element_by_id("f").unwrap();
+        let d = doc.get_element_by_id("d").unwrap();
+        assert!(element_matches_selector(&doc, d, ":invalid").unwrap());
+        assert!(element_matches_selector(&doc, d, ":in-range").unwrap());
+        assert!(element_matches_selector(&doc, f, ":invalid").unwrap());
+
+        let cases: &[(&str, &str, Option<&str>, Option<&str>, Option<&str>, Option<&str>, bool)] = &[
+            // (type, value, attr_value_override_or_none, min, max, step, expect_invalid)
+            // date
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("2"), true),
+            ("date", "2024-01-03", None, Some("2024-01-01"), None, Some("2"), false),
+            ("date", "2024-02-29", None, Some("2024-02-27"), None, Some("2"), false),
+            ("date", "2024-03-01", None, Some("2024-02-27"), None, Some("2"), true),
+            ("date", "2023-03-01", None, Some("2023-02-27"), None, Some("2"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("any"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("ANY"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some(" any "), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("0.5"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("1.49"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("1.5"), true),
+            ("date", "2024-01-03", None, Some("2024-01-01"), None, Some("2.4"), false),
+            ("date", "2024-01-03", None, Some("2024-01-01"), None, Some("2.5"), true),
+            ("date", "2024-01-04", None, Some("2024-01-01"), None, Some("2.5"), false),
+            ("date", "2024-01-03", None, Some("2024-01-01"), None, Some("2.6"), true),
+            ("date", "2024-01-04", None, Some("2024-01-01"), None, Some("2.6"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("2."), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("+2"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some(" 2 "), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("2px"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("1e1"), true),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("1e20"), true),
+            ("date", "2024-01-01", None, Some("2024-01-01"), None, Some("1e20"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("-2"), false),
+            ("date", "2024-01-02", None, Some("2024-01-01"), None, Some("0"), false),
+            // fallback base to content value attr when min missing or malformed
+            ("date", "2024-01-02", Some("2024-01-01"), None, None, Some("2"), true),
+            ("date", "2024-01-03", Some("2024-01-01"), None, None, Some("2"), false),
+            ("date", "2024-01-02", Some("2024-01-01"), Some("2024-2-01"), None, Some("2"), true),
+            ("date", "2024-01-03", Some("2024-01-01"), Some("2024-2-01"), None, Some("2"), false),
+            // default base 1970-01-01 when min and value attr absent
+            ("date", "1970-01-01", Some(""), None, None, Some("2"), false),
+            ("date", "1970-01-02", Some(""), None, None, Some("2"), true),
+            ("date", "1970-01-03", Some(""), None, None, Some("2"), false),
+            ("date", "1969-12-31", Some(""), None, None, Some("2"), true),
+            ("date", "1969-12-30", Some(""), None, None, Some("2"), false),
+            // month
+            ("month", "2024-02", None, Some("2024-01"), None, Some("3"), true),
+            ("month", "2024-04", None, Some("2024-01"), None, Some("3"), false),
+            ("month", "2025-02", None, Some("2024-11"), None, Some("3"), false),
+            ("month", "1970-01", Some(""), None, None, Some("2"), false),
+            ("month", "1970-02", Some(""), None, None, Some("2"), true),
+            ("month", "1970-03", Some(""), None, None, Some("2"), false),
+            ("month", "1969-12", Some(""), None, None, Some("2"), true),
+            ("month", "1969-11", Some(""), None, None, Some("2"), false),
+            // week
+            ("week", "2024-W02", None, Some("2024-W01"), None, Some("2"), true),
+            ("week", "2024-W03", None, Some("2024-W01"), None, Some("2"), false),
+            ("week", "2020-W53", None, Some("2020-W52"), None, Some("2"), true),
+            ("week", "2021-W01", None, Some("2020-W52"), None, Some("2"), false),
+            ("week", "1970-W01", Some(""), None, None, Some("2"), false),
+            ("week", "1970-W02", Some(""), None, None, Some("2"), true),
+            ("week", "1970-W03", Some(""), None, None, Some("2"), false),
+            ("week", "1969-W52", Some(""), None, None, Some("2"), true),
+            ("week", "1969-W51", Some(""), None, None, Some("2"), false),
+            // time (default step 60s, fractional steps, overnight linear check)
+            ("time", "09:30:05", Some(""), None, None, None, true),
+            ("time", "09:30:00", Some(""), None, None, None, false),
+            ("time", "09:30:00.5", Some(""), None, None, Some(".5"), false),
+            ("time", "09:30:05.123", Some(""), None, None, Some("0.001"), false),
+            ("time", "09:30:00.002", Some(""), None, None, Some("0.0015"), false),
+            ("time", "09:30:00.003", Some(""), None, None, Some("0.0015"), true),
+            ("time", "09:30:00.002", Some(""), None, None, Some("0.0025"), true),
+            ("time", "09:30:00.003", Some(""), None, None, Some("0.0025"), false),
+            ("time", "09:30:05.123", Some(""), None, None, Some("0.0004"), false),
+            ("time", "09:30:00.001", Some(""), None, None, Some("2e-3"), true),
+            ("time", "09:30:00.002", Some(""), None, None, Some("2e-3"), false),
+            ("time", "09:30:05.123", Some(""), None, None, Some("any"), false),
+            ("time", "09:30:05", Some(""), None, None, Some(" any "), true),
+            ("time", "01:00", None, Some("22:00"), Some("02:00"), Some("3600"), false),
+            ("time", "01:30", None, Some("22:00"), Some("02:00"), Some("3600"), true),
+            ("time", "00:30", None, Some("22:00"), Some("02:00"), Some("5400"), true),
+            ("time", "01:00", None, Some("22:00"), Some("02:00"), Some("5400"), false),
+            ("time", "23:30", None, Some("22:00"), Some("02:00"), Some("5400"), false),
+            ("time", "23:56:40", Some(""), Some("22:00"), Some("02:00"), Some("7000"), false),
+            ("time", "00:36:40", Some(""), Some("22:00"), Some("02:00"), Some("7000"), false),
+            ("time", "01:53:20", Some(""), Some("22:00"), Some("02:00"), Some("7000"), true),
+            ("time", "00:46:40", Some(""), Some("22:00"), Some("02:00"), Some("10000"), true),
+            // datetime-local
+            ("datetime-local", "2024-01-01T09:30:05", Some(""), None, None, None, true),
+            ("datetime-local", "2024-01-01T09:30", Some(""), None, None, None, false),
+            ("datetime-local", "2024-01-01T09:30:05", Some(""), None, None, Some("1"), false),
+            ("datetime-local", "2024-01-01T09:30:05.5", Some(""), None, None, Some("0.5"), false),
+            ("datetime-local", "2024-01-01T09:30:05.2", Some(""), None, None, Some("0.5"), true),
+            ("datetime-local", "2024-03-01T12:00", None, Some("2024-02-28T12:00"), None, Some("172800"), false),
+            ("datetime-local", "2024-02-29T12:00", None, Some("2024-02-28T12:00"), None, Some("172800"), true),
+            ("datetime-local", "2024-01-01T09:30:05.123", Some(""), None, None, Some("any"), false),
+        ];
+        for &(ty, live_val, attr_val, min, max, step, expect_invalid) in cases {
+            let mut attrs = format!(r#"id="t" type="{ty}""#);
+            if let Some(v) = attr_val {
+                if !v.is_empty() {
+                    attrs.push_str(&format!(r#" value="{v}""#));
+                }
+            } else {
+                attrs.push_str(&format!(r#" value="{live_val}""#));
+            }
+            if let Some(m) = min {
+                attrs.push_str(&format!(r#" min="{m}""#));
+            }
+            if let Some(m) = max {
+                attrs.push_str(&format!(r#" max="{m}""#));
+            }
+            if let Some(s) = step {
+                attrs.push_str(&format!(r#" step="{s}""#));
+            }
+            let mut doc = parse_html(&format!(r#"<!doctype html><body><input {attrs}></body>"#));
+            let t = doc.get_element_by_id("t").unwrap();
+            if attr_val.is_some() {
+                let el = doc.as_element_mut(t).unwrap();
+                el.input_value = live_val.to_string();
+                el.dirty_value = true;
+            }
+            assert_eq!(
+                element_matches_selector(&doc, t, ":invalid").unwrap(),
+                expect_invalid,
+                "{ty} val={live_val} attr={attr_val:?} min={min:?} max={max:?} step={step:?} :invalid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":valid").unwrap(),
+                !expect_invalid,
+                "{ty} val={live_val} attr={attr_val:?} min={min:?} max={max:?} step={step:?} :valid"
+            );
+        }
     }
 }

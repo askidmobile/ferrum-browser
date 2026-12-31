@@ -422,9 +422,18 @@ pub struct ElementFields {
     pub custom_validity: String,
     /// Anchor and active end in UTF-8 bytes. DOM accessors convert UTF-16 offsets.
     pub selection: Option<(usize, usize)>,
+    /// Direction of a collapsed selection; non-collapsed direction comes from
+    /// the anchor/caret order in `selection`.
+    pub selection_backward: bool,
+    /// Set once a text control's selection/editor is initialized (focus,
+    /// setSelectionRange, select, value setter or editing). Chrome 159 keeps
+    /// the fresh `input type=text` setRangeText quirk only while unset.
+    pub selection_initialized: bool,
     pub checked: bool,
     pub default_checked: bool,
     pub dirty_checked: bool,
+    /// Checkbox `indeterminate` state (not reflected to an attribute).
+    pub indeterminate: bool,
     pub disabled: bool,
     pub selected: bool,
     pub default_selected: bool,
@@ -613,9 +622,12 @@ impl ElementData {
             segment_fields: [u32::MAX; 8],
             custom_validity: String::new(),
             selection: None,
+            selection_backward: false,
+            selection_initialized: false,
             checked: false,
             default_checked: false,
             dirty_checked: false,
+            indeterminate: false,
             disabled: false,
             selected: false,
             default_selected: false,
@@ -657,9 +669,12 @@ impl ElementData {
             segment_fields: [u32::MAX; 8],
             custom_validity: String::new(),
             selection: None,
+            selection_backward: false,
+            selection_initialized: false,
             checked: false,
             default_checked: false,
             dirty_checked: false,
+            indeterminate: false,
             disabled: false,
             selected: false,
             default_selected: false,
@@ -762,6 +777,16 @@ impl ElementData {
     }
 
     pub fn sync_fast_fields(&mut self, update_form_defaults: bool, type_changed: bool) {
+        let previous_selection = (update_form_defaults
+            && matches!(self.tag_name.as_str(), "input" | "button")
+            && !self.dirty_value
+            && self.selection.is_some())
+        .then(|| {
+            let (start, end) = self.selection_utf16();
+            let (anchor, caret) = self.selection_ends();
+            let backward = anchor > caret || (anchor == caret && self.selection_backward);
+            (start, end, backward)
+        });
         let fields = Arc::make_mut(&mut self.0);
         let attr = |name: &str| {
             fields
@@ -797,7 +822,17 @@ impl ElementData {
                 && let Some(val) = attr("value")
             {
                 fields.input_value = val.to_owned();
-                fields.selection = None;
+                if let Some((start, end, backward)) = previous_selection {
+                    let end_byte = utf16_offset_to_byte(&fields.input_value, end);
+                    let start_byte =
+                        utf16_offset_to_byte(&fields.input_value, start).min(end_byte);
+                    fields.selection = Some(if backward {
+                        (end_byte, start_byte)
+                    } else {
+                        (start_byte, end_byte)
+                    });
+                    fields.selection_backward = backward;
+                }
                 value_replaced = true;
             }
             if !fields.dirty_checked {
@@ -826,7 +861,8 @@ impl ElementData {
             Arc::make_mut(&mut copy.0).input_value = exposed;
         }
         if self.attribute_generation != 0 || self.user_edited
-            || self.selection.is_some() || !self.custom_validity.is_empty()
+            || self.selection.is_some() || self.selection_backward
+            || self.selection_initialized || !self.custom_validity.is_empty()
             || self.bad_input || self.input_segment != 0 || !self.input_buffer.is_empty()
             || self.segment_fields != [u32::MAX; 8]
         {
@@ -834,14 +870,37 @@ impl ElementData {
             fields.attribute_generation = 0;
             fields.user_edited = false;
             fields.selection = None;
+            fields.selection_backward = false;
+            fields.selection_initialized = false;
             fields.custom_validity.clear();
             fields.bad_input = false;
             fields.input_segment = 0;
             fields.input_buffer.clear();
             fields.segment_fields = [u32::MAX; 8];
         }
+        if self.tag_name == "output" {
+            // Chrome 159: an `<output>` default-value override is not part of
+            // cloning state (no cloning steps). A deep clone derives its
+            // defaultValue from its cloned text; a shallow clone has no text.
+            let fields = Arc::make_mut(&mut copy.0);
+            fields.input_value.clear();
+            fields.dirty_value = false;
+        }
         copy
     }
+}
+
+/// Maps a UTF-16 code-unit offset into a UTF-8 byte offset at a character
+/// boundary, clamping beyond the end to the string length.
+fn utf16_offset_to_byte(value: &str, offset: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in value.char_indices() {
+        units += c.len_utf16();
+        if units > offset {
+            return i;
+        }
+    }
+    value.len()
 }
 
 /// Bounded per-document cache of *initial* parser state. A collision can
@@ -3134,7 +3193,6 @@ impl Document {
                 && !el.dirty_value
             {
                 el.input_value.clear();
-                el.selection = None;
             }
             let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
             if type_changed {
@@ -3346,7 +3404,6 @@ impl Document {
                 && !el.dirty_value
             {
                 el.input_value.clear();
-                el.selection = None;
             }
             let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
             if type_changed {
@@ -3497,6 +3554,7 @@ impl Document {
             && !el.dirty_value
         {
             el.selection = None;
+            el.selection_backward = false;
         }
         self.mark_tree_mutated(node);
     }

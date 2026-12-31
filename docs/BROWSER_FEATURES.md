@@ -58,7 +58,7 @@
 | DOM-06 | Custom Elements (реакции, upgrade, customized built-ins, disabledFeatures) | 🟡 частично | `components.rs`; scoped registries (`new CustomElementRegistry()`) отсутствуют |
 | DOM-07 | Shadow DOM (`attachShadow`, open/closed, delegatesFocus, slotAssignment, serializable, clonable, adoptedStyleSheets) | ✅ есть | `components/shadow.rs`, `tests/web_components.rs`; `::theme` нет |
 | DOM-08 | Declarative Shadow DOM (`template[shadowrootmode]`) | ✅ есть | `dom.rs`, `component.rs`, `tests/web_components.rs` |
-| DOM-09 | `template` / `slot` / `slotchange` | ✅ есть | `component.rs`, `components/shadow.rs`, `tests/web_components.rs` |
+| DOM-09 | `template` / `slot` / `slotchange` | ✅ есть | `component.rs`, `components/shadow.rs`, `tests/web_components.rs`; `slotchange` после колбэков `MutationObserver` и раньше их промисов (`tests/event_composition.rs`) |
 | DOM-10 | `iframe`: same-origin, `srcdoc`, `sandbox`, cross-origin | ✅ есть | `realms.rs`, `tests/frames.rs`, `tests/iframe_realms.rs` |
 | DOM-11 | `window.open` / popup / browsing contexts | ✅ есть | `popup.rs`, `web_apis.rs`, `src/app.rs`, `tests/page_input.rs` |
 | DOM-12 | History API (`pushState`, `replaceState`, `popstate`, `scrollRestoration`) | ✅ есть | `history.rs`, `tests/page_input.rs`, `tests/bfcache.rs` |
@@ -68,7 +68,7 @@
 | DOM-16 | Sanitizer API (`Sanitizer`, `sanitizeFor`, `setHTMLUnsafe({sanitizer})`) | ❌ нет | `setHTMLUnsafe` с санитайзером отклоняется `NotSupportedError` |
 | DOM-17 | Trusted Types | ✅ есть | `trusted.rs`, `tests/trusted_types.rs` |
 | DOM-18 | Popover API (`popover`, `showPopover`, `hidePopover`, `togglePopover`, `:popover-open`, light-dismiss) | ❌ нет | только UA-заглушка `[popover]:not(:popover-open)` |
-| DOM-19 | `<dialog>` / `showModal` / `show` / `close` | 🟡 частично | `interfaces.rs`, `dom.rs`; нет `::backdrop`, `cancel`/Esc, `form method=dialog`, focus-trap/inert фона |
+| DOM-19 | `<dialog>` / `showModal` / `show` / `close` | 🟡 частично | `interfaces.rs`, `dom.rs`, `forms.rs`; есть `beforetoggle`/`toggle`/`close`/`cancel`, `requestClose()` и Esc (замеры Chrome 159, `tests/event_composition.rs`); нет `::backdrop`, `form method=dialog`, focus-trap/inert фона |
 | DOM-20 | `inert` | 🟡 частично | учитывается в фокусе/интерактивности (`focus.rs`); IDL-свойство `element.inert` не найдено |
 | DOM-21 | Fullscreen API | ✅ есть | `fullscreen.rs`, `src/app/fullscreen.rs`, `tests/page_input.rs` |
 | DOM-22 | CSS Highlights API (`Highlight`, `::highlight`) | ❌ нет | не найдено |
@@ -87,19 +87,19 @@
 | FORM-01 | Ассоциация с form, `form.elements`, disabled fieldset/legend | ✅ есть | `forms.rs`, `tests/shadow_forms_activation.rs` |
 | FORM-02 | FormData (+ событие `formdata`), URLSearchParams | ✅ есть | `pairs.rs`, `tests/url_and_forms.rs` |
 | FORM-03 | input: text/search/email/url/tel/number/range/checkbox/radio/file/hidden/submit/reset/button/image/color | ✅ есть | `control.rs`, `web_apis.rs`, `tests/interactive_controls.rs` |
-| FORM-04 | input: `date`/`time`/`month`/`week`/`datetime-local`, `valueAsDate`, `indeterminate` | ✅ есть | `control.rs`, `web_apis.rs`, `src/tab/input.rs`; санитайзеры, `valueAsDate`/`valueAsNumber`, сегментная клавиатура, `validity` (Chrome 159, `tests/input_number_datetime.rs`); `indeterminate` — в ветке form-controls-idl; без календарных/временных popup-пикеров |
+| FORM-04 | input: `date`/`time`/`month`/`week`/`datetime-local`, `valueAsDate`, `indeterminate` | ✅ есть | `control.rs`, `web_apis.rs`, `selector.rs`, `src/tab/input.rs`; санитайзеры, `valueAsDate`/`valueAsNumber`, сегментная клавиатура, `validity`, `indeterminate` (Chrome 159, `tests/input_number_datetime.rs`); без календарных/временных popup-пикеров |
 | FORM-05 | `valueAsNumber`, `stepUp`/`stepDown`, санитайз значений | ✅ есть | `control.rs`, `web_apis.rs`; `number`/`range`/`date`/`time`/`datetime-local`/`month`/`week`, десятичная арифметика шага, `step="any"`, `badInput`/`stepMismatch` (Chrome 159, `tests/input_number_datetime.rs`); без spin-кнопок |
 | FORM-06 | select/option/optgroup: `multiple`, `selectedIndex`, `value`, `add`, `remove` | ✅ есть | `forms.rs`, `web_apis.rs`, `tests/interactive_controls.rs` |
 | FORM-07 | textarea: `value`, `selectionStart/End/Direction`, `setSelectionRange`, `select`, `setRangeText` | ✅ есть | `forms.rs`, `web_apis.rs`, `dom.rs` (`sync_textarea_value`/`textarea_raw_value`), `defaultValue` (textarea/input), тесты `url_and_forms::{textarea_raw_value_follows_text_children_like_chrome_159, textarea_default_value_is_the_raw_value_like_chrome_159}` |
 | FORM-08 | button: активация, submit/reset, disabled, value/type | 🟡 частично | `forms.rs`; `formAction`/`formMethod`/`formEnctype` не отражены |
-| FORM-09 | label: клик активирует control; `label.control`, `element.labels` | 🟡 частично | клик есть; IDL `control`/`labels` не найдены |
+| FORM-09 | label: клик активирует control; `label.control`, `element.labels` | ✅ есть | `forms.rs`, `web_apis.rs`, `interfaces.rs`; `label.control` (первый labelable-потомок / элемент с `for`), `element.labels` (живой `NodeList` своего дерева), `label.form`, клик по label; Chrome 159 (`tests/shadow_forms_activation.rs`, unit `labels_and_label_control_match_chrome_159`) |
 | FORM-10 | fieldset/legend disabled | ✅ есть | `forms.rs`, тесты |
 | FORM-11 | datalist: options, исключение из валидации, скрытие | 🟡 частично | UI-выпадашки нет |
 | FORM-12 | constraint validation (validity-флаги, `checkValidity`, `reportValidity`, `setCustomValidity`, `validationMessage`) | ✅ есть | `validity.rs`, `forms.rs`, `tests/url_and_forms.rs` |
-| FORM-13 | `output`: интерфейс, value/htmlFor | 🟡 частично | `form`/`labels` не отражены |
-| FORM-14 | `progress` (`value`, `max`, `position`, отрисовка) | 🟡 частично | зарегистрирован только интерфейс; IDL и отрисовка не найдены |
-| FORM-15 | `meter` (`value/min/max/low/high/optimum`, отрисовка) | 🟡 частично | зарегистрирован только интерфейс |
-| FORM-16 | CSS-псевдоклассы форм: `:valid`, `:invalid`, `:required`, `:optional`, `:indeterminate`, `:in-range`, `:out-of-range`, `:read-only`, `:read-write`, `:user-invalid` | ❌ нет | в `PseudoClass` отсутствуют; есть `:disabled`, `:checked`, `:placeholder-shown` |
+| FORM-13 | `output`: интерфейс, value/htmlFor | ✅ есть | `web_apis.rs`, `forms.rs`, `interfaces.rs`, `collections.rs`; `value`/`defaultValue`/`htmlFor` (`DOMTokenList`)/`form`/`labels`/`type`/`name`, `reset()`/`FormData` по Chrome 159 (`tests/output_progress_meter.rs`) |
+| FORM-14 | `progress` (`value`, `max`, `position`, отрисовка) | ✅ есть | `control.rs`, `web_apis.rs`, `forms.rs`, `ua.rs`, `layout/controls.rs`, `paint_and_hit.rs`; IDL/санитайзинг, UA-стили, `:indeterminate`, `::-webkit-progress-*`, нативная отрисовка/анимация 60 Гц, fallback (`tests/output_progress_meter.rs`) |
+| FORM-15 | `meter` (`value/min/max/low/high/optimum`, отрисовка) | ✅ есть | `control.rs`, `web_apis.rs`, `forms.rs`, `ua.rs`, `layout/controls.rs`; IDL, регионы optimum/suboptimum/even-less-good, `::-webkit-meter-*`, нативная отрисовка/fallback (`tests/output_progress_meter.rs`) |
+| FORM-16 | CSS-псевдоклассы форм: `:valid`, `:invalid`, `:required`, `:optional`, `:indeterminate`, `:in-range`, `:out-of-range`, `:read-only`, `:read-write`, `:user-invalid` | 🟡 частично | `selector.rs`, `style/reuse.rs`; добавлены `:valid`/`:invalid`/`:required`/`:optional`/`:in-range`/`:out-of-range`/`:indeterminate` по состоянию валидации с инвалидацией кэша стилей (Chrome 159); нет `:read-only`, `:read-write`, `:user-invalid` |
 | FORM-17 | Form-associated custom elements / ElementInternals / `attachInternals`, `setFormValue`, `setValidity` | ❌ нет | не найдено |
 | FORM-18 | `dialog`-формы (`method=dialog`) | ❌ нет | `forms.rs` возвращает `None` |
 | FORM-19 | Autofill / менеджер паролей | ❌ нет | вне задачи браузерного движка; отдельный план |
@@ -110,7 +110,7 @@
 
 | ID | Возможность | Статус | Где / комментарий |
 |---|---|---|---|
-| EV-01 | EventTarget/Event/CustomEvent, `addEventListener` options (`capture/once/passive/signal`) | ✅ есть | `events.rs`, `tests/dom_events.rs` |
+| EV-01 | EventTarget/Event/CustomEvent, `addEventListener` options (`capture/once/passive/signal`) | ✅ есть | `events.rs`, `tests/dom_events.rs`; `composed`/`bubbles` доверенных событий по замерам Chrome 159, `ToggleEvent` (`details`/`dialog`), событие `select` (`tests/event_composition.rs`) |
 | EV-02 | Mouse, pointer, keyboard, wheel, scroll, input, change, submit, focus/blur/focusin/focusout | ✅ есть | `events.rs`, `src/tab/input.rs`, `tests/page_input.rs` |
 | EV-03 | Pointer capture (`setPointerCapture` и др.) | ✅ есть | `web_apis.rs`, `tests/interactive_controls.rs` |
 | EV-04 | Touch Events (`TouchEvent`, `TouchList`, `Touch`) | ❌ нет | `maxTouchPoints = 0`; только Pointer Events |
@@ -375,11 +375,11 @@
 
 ### P1 — пользовательская и платформенная полнота
 
-- [ ] **P1-01 CSS-псевдоклассы валидации форм** (FORM-16) — `:valid/:invalid/:required/:optional/:indeterminate/...`.
+- [ ] **P1-01 CSS-псевдоклассы валидации форм** (FORM-16) — сделаны `:valid/:invalid/:required/:optional/:in-range/:out-of-range/:indeterminate`; остаются `:read-only/:read-write/:user-invalid`.
 - [ ] **P1-02 Form-associated custom elements / ElementInternals** (DOM-24, FORM-17).
 - [ ] **P1-03 Датовые input-типы, `valueAsDate`, `stepUp/stepDown` для number, `indeterminate`, `defaultValue`** (FORM-04, FORM-05, FORM-07).
 - [ ] **P1-04 Popover API** (DOM-18).
-- [ ] **P1-05 Полнота `<dialog>`** (DOM-19) — `::backdrop`, `cancel`/Esc, `form method=dialog`, focus-trap/inert.
+- [ ] **P1-05 Полнота `<dialog>`** (DOM-19) — `::backdrop`, `form method=dialog`, focus-trap/inert (события `cancel`/Esc и `beforetoggle`/`toggle`/`close` уже есть).
 - [ ] **P1-06 Sanitizer API и parseHTMLUnsafe** (DOM-16).
 - [ ] **P1-07 Drag & Drop API** (EV-05).
 - [ ] **P1-08 Touch Events и touch-жесты** (EV-04, APP-19).
@@ -395,7 +395,7 @@
 - [ ] **P1-18 SVG DOM и SMIL** (MED-07).
 - [ ] **P1-19 MathML DOM и вёрстка** (CSS-33, MED-23).
 - [ ] **P1-20 ReportingObserver и расширенные PerformanceObserver-типы** (EV-17, EV-10).
-- [ ] **P1-21 HTMLProgressElement/HTMLMeterElement, label.control/labels, datalist UI** (FORM-09, FORM-13, FORM-14, FORM-15).
+- [ ] **P1-21 HTMLProgressElement/HTMLMeterElement, label.control/labels, datalist UI** (FORM-09, FORM-13, FORM-14, FORM-15): `output`/`progress`/`meter` (FORM-13/14/15 ✅) и `label.control`/`labels` (FORM-09 ✅) закрыты; остаётся datalist UI.
 - [ ] **P1-22 Canvas 2D: Path2D, patterns, roundRect, isPointInPath, shadows/filters, text metrics** (MED-01).
 - [ ] **P1-23 CSS zoom и print (`window.print`, `@media print`, `@page`)** (CSS-20, CSS-29, APP-16).
 - [ ] **P1-24 Accessibility tree/UIA, multi-profile/incognito, downloads pause/resume, автообновление, PDF viewer** (APP-15, APP-12, APP-06, APP-14, APP-24).
