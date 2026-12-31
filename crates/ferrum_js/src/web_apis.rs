@@ -6654,15 +6654,11 @@ fn unsupported_selection_error(
 }
 
 fn dom_selection_utf16(el: &ferrum_html::ElementData) -> (usize, usize, bool) {
-    // Chrome 159: a value that came only from the content attribute starts
-    // with the selection at 0..0 and direction "forward"; the value property
-    // setter moves it to the end (selection stays None with dirty_value).
+    // Chrome 159: an uninitialized selection (`selection == None`) stays at
+    // 0..0 forward even after assigning an unchanged `value` (`dirty_value`);
+    // changing `value` explicitly moves `el.selection` to `Some((end, end))`.
     if el.selection.is_none() {
-        if !el.dirty_value {
-            return (0, 0, false);
-        }
-        let len = JsString::utf16_len_str(&el.input_value);
-        return (len, len, false);
+        return (0, 0, false);
     }
     let (start, end) = el.selection_utf16();
     let (anchor, caret) = el.selection_ends();

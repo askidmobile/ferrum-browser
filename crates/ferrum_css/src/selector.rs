@@ -1798,33 +1798,41 @@ fn parse_date_value(s: &str) -> Option<i64> {
     let month: i64 = it.next()?.parse().ok()?;
     let day: i64 = it.next()?.parse().ok()?;
     if it.next().is_some()
+        || !(1..=275_760).contains(&year)
         || !(1..=12).contains(&month)
         || day < 1
         || day > days_in_month(year, month)
+        || (year == 275_760 && (month > 9 || (month == 9 && day > 13)))
     {
         return None;
     }
-    Some(year * 512 + month * 32 + day)
+    year.checked_mul(512)?.checked_add(month * 32)?.checked_add(day)
 }
 
 fn parse_month_value(s: &str) -> Option<i64> {
     let (y, m) = s.split_once('-')?;
     let year: i64 = y.parse().ok()?;
     let month: i64 = m.parse().ok()?;
-    if !(1..=12).contains(&month) {
+    if !(1..=275_760).contains(&year)
+        || !(1..=12).contains(&month)
+        || (year == 275_760 && month > 9)
+    {
         return None;
     }
-    Some(year * 16 + month)
+    year.checked_mul(16)?.checked_add(month)
 }
 
 fn parse_week_value(s: &str) -> Option<i64> {
     let (y, w) = s.split_once("-W")?;
     let year: i64 = y.parse().ok()?;
     let week: i64 = w.parse().ok()?;
-    if !(1..=53).contains(&week) {
+    if !(1..=275_760).contains(&year)
+        || !(1..=53).contains(&week)
+        || (year == 275_760 && week > 37)
+    {
         return None;
     }
-    Some(year * 64 + week)
+    year.checked_mul(64)?.checked_add(week)
 }
 
 fn parse_time_value(s: &str) -> Option<f64> {
@@ -2803,5 +2811,38 @@ mod active_tests {
         let d = doc.get_element_by_id("d").unwrap();
         assert!(element_matches_selector(&doc, d, ":invalid").unwrap());
         assert!(element_matches_selector(&doc, d, ":out-of-range").unwrap());
+    }
+
+    #[test]
+    fn extreme_temporal_year_bounds_do_not_overflow_and_match_chrome_159() {
+        let cases = [
+            ("date", "2024-01-01", "9223372036854775807-01-01", true, false, false),
+            ("date", "2024-01-01", "275760-09-13", false, false, true),
+            ("date", "2024-01-01", "275761-01-01", true, false, false),
+            ("month", "2024-01", "9223372036854775807-01", true, false, false),
+            ("week", "2024-W01", "9223372036854775807-W01", true, false, false),
+            ("datetime-local", "2024-01-01T00:00", "9223372036854775807-01-01T00:00", true, false, false),
+        ];
+        for (ty, val, min, expect_valid, expect_in_range, expect_out_of_range) in cases {
+            let doc = parse_html(&format!(
+                r#"<!doctype html><body><input id="t" type="{ty}" value="{val}" min="{min}"></body>"#
+            ));
+            let t = doc.get_element_by_id("t").unwrap();
+            assert_eq!(
+                element_matches_selector(&doc, t, ":valid").unwrap(),
+                expect_valid,
+                "{ty} min={min} :valid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":in-range").unwrap(),
+                expect_in_range,
+                "{ty} min={min} :in-range"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":out-of-range").unwrap(),
+                expect_out_of_range,
+                "{ty} min={min} :out-of-range"
+            );
+        }
     }
 }

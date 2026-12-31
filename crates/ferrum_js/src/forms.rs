@@ -2126,6 +2126,43 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_value_assignment_preserves_selection_like_chrome_159() {
+        // Live Chrome 159 measurement: assigning the same value leaves an
+        // uninitialized selection at 0..0 forward (and keeps an explicit
+        // selection/direction intact); changing the value moves it to the end.
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+            <input id="i1" value="abc"><input id="i2" value="abc"><input id="i3" value="abc">
+            <textarea id="t1">abc</textarea><textarea id="t2">abc</textarea><textarea id="t3">abc</textarea>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"(function(){
+                  var g = function(id){ return document.getElementById(id); };
+                  function sel(e){ return e.selectionStart + ':' + e.selectionEnd + ':' + e.selectionDirection + ':' + e.value; }
+                  var out = [];
+                  var i1 = g('i1'); i1.value = i1.value; out.push(sel(i1));
+                  i1.setRangeText('X'); out.push(sel(i1));
+                  var i2 = g('i2'); i2.value = 'def'; out.push(sel(i2));
+                  i2.setRangeText('X'); out.push(sel(i2));
+                  var i3 = g('i3'); i3.setSelectionRange(1, 2, 'backward'); i3.value = 'abc'; out.push(sel(i3));
+                  i3.setRangeText('X'); out.push(sel(i3));
+                  var t1 = g('t1'); t1.value = t1.value; out.push(sel(t1));
+                  t1.setRangeText('X'); out.push(sel(t1));
+                  var t2 = g('t2'); t2.value = 'def'; out.push(sel(t2));
+                  t2.setRangeText('X'); out.push(sel(t2));
+                  var t3 = g('t3'); t3.setSelectionRange(1, 2, 'backward'); t3.value = 'abc'; out.push(sel(t3));
+                  return out.join('|');
+                })()"#,
+            ),
+            "0:0:forward:abc|0:0:forward:Xabc|3:3:forward:def|3:3:forward:defX|1:2:backward:abc|1:2:forward:aXc|\
+0:0:forward:abc|0:0:forward:Xabc|3:3:forward:def|3:3:forward:defX|1:2:backward:abc"
+        );
+    }
+
+    #[test]
     fn canceled_checkbox_click_restores_indeterminate_state() {
         // Chrome 159 probe: .../form-debt-r3/label_probe.py -> probe.out.
         // A canceled click restores both checkedness and indeterminate.
