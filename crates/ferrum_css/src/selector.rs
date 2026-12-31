@@ -1777,12 +1777,16 @@ fn css_email_ok(s: &str) -> bool {
         })
 }
 
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
 fn days_in_month(year: i64, month: i64) -> i64 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+            if is_leap_year(year) {
                 29
             } else {
                 28
@@ -1792,13 +1796,45 @@ fn days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
+fn parse_ascii_uint(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut val = 0i64;
+    for b in s.bytes() {
+        val = val.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_year_digits(s: &str) -> Option<i64> {
+    if s.len() < 4 {
+        return None;
+    }
+    let year = parse_ascii_uint(s)?;
+    (1..=275_760).contains(&year).then_some(year)
+}
+
+fn parse_two_digits(s: &str) -> Option<i64> {
+    (s.len() == 2).then(|| parse_ascii_uint(s)).flatten()
+}
+
+fn weeks_in_iso_year(year: i64) -> i64 {
+    let y = year - 1;
+    let jan1 = (y * 365 + y / 4 - y / 100 + y / 400) % 7;
+    if jan1 == 3 || (jan1 == 2 && is_leap_year(year)) {
+        53
+    } else {
+        52
+    }
+}
+
 fn parse_date_value(s: &str) -> Option<i64> {
     let mut it = s.split('-');
-    let year: i64 = it.next()?.parse().ok()?;
-    let month: i64 = it.next()?.parse().ok()?;
-    let day: i64 = it.next()?.parse().ok()?;
+    let year = parse_year_digits(it.next()?)?;
+    let month = parse_two_digits(it.next()?)?;
+    let day = parse_two_digits(it.next()?)?;
     if it.next().is_some()
-        || !(1..=275_760).contains(&year)
         || !(1..=12).contains(&month)
         || day < 1
         || day > days_in_month(year, month)
@@ -1811,12 +1847,9 @@ fn parse_date_value(s: &str) -> Option<i64> {
 
 fn parse_month_value(s: &str) -> Option<i64> {
     let (y, m) = s.split_once('-')?;
-    let year: i64 = y.parse().ok()?;
-    let month: i64 = m.parse().ok()?;
-    if !(1..=275_760).contains(&year)
-        || !(1..=12).contains(&month)
-        || (year == 275_760 && month > 9)
-    {
+    let year = parse_year_digits(y)?;
+    let month = parse_two_digits(m)?;
+    if !(1..=12).contains(&month) || (year == 275_760 && month > 9) {
         return None;
     }
     year.checked_mul(16)?.checked_add(month)
@@ -1824,12 +1857,9 @@ fn parse_month_value(s: &str) -> Option<i64> {
 
 fn parse_week_value(s: &str) -> Option<i64> {
     let (y, w) = s.split_once("-W")?;
-    let year: i64 = y.parse().ok()?;
-    let week: i64 = w.parse().ok()?;
-    if !(1..=275_760).contains(&year)
-        || !(1..=53).contains(&week)
-        || (year == 275_760 && week > 37)
-    {
+    let year = parse_year_digits(y)?;
+    let week = parse_two_digits(w)?;
+    if !(1..=weeks_in_iso_year(year)).contains(&week) || (year == 275_760 && week > 37) {
         return None;
     }
     year.checked_mul(64)?.checked_add(week)
@@ -1837,30 +1867,43 @@ fn parse_week_value(s: &str) -> Option<i64> {
 
 fn parse_time_value(s: &str) -> Option<f64> {
     let mut it = s.split(':');
-    let h: f64 = it.next()?.parse().ok()?;
-    let m: f64 = it.next()?.parse().ok()?;
+    let h = parse_two_digits(it.next()?)?;
+    let m = parse_two_digits(it.next()?)?;
     let sec: f64 = match it.next() {
-        Some(v) => v.parse().ok()?,
+        Some(v) => match v.split_once('.') {
+            Some((ss, frac)) => {
+                let s_int = parse_two_digits(ss)?;
+                if !(0..60).contains(&s_int)
+                    || frac.is_empty()
+                    || frac.len() > 3
+                    || !frac.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let mut ms = parse_ascii_uint(frac)?;
+                for _ in frac.len()..3 {
+                    ms *= 10;
+                }
+                s_int as f64 + ms as f64 / 1000.0
+            }
+            None => {
+                let s_int = parse_two_digits(v)?;
+                if !(0..60).contains(&s_int) {
+                    return None;
+                }
+                s_int as f64
+            }
+        },
         None => 0.0,
     };
-    if it.next().is_some()
-        || !h.is_finite()
-        || !m.is_finite()
-        || !sec.is_finite()
-        || !(0.0..24.0).contains(&h)
-        || !(0.0..60.0).contains(&m)
-        || !(0.0..60.0).contains(&sec)
-    {
+    if it.next().is_some() || !(0..24).contains(&h) || !(0..60).contains(&m) {
         return None;
     }
-    Some(h * 3600.0 + m * 60.0 + sec)
+    Some(h as f64 * 3600.0 + m as f64 * 60.0 + sec)
 }
 
 fn parse_datetime_value(s: &str) -> Option<f64> {
-    let (d, t) = s
-        .split_once('T')
-        .or_else(|| s.split_once('t'))
-        .or_else(|| s.split_once(' '))?;
+    let (d, t) = s.split_once('T').or_else(|| s.split_once(' '))?;
     let day = parse_date_value(d)?;
     let time = parse_time_value(t)?;
     Some(day as f64 * 86400.0 + time)
@@ -2842,6 +2885,56 @@ mod active_tests {
                 element_matches_selector(&doc, t, ":out-of-range").unwrap(),
                 expect_out_of_range,
                 "{ty} min={min} :out-of-range"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_temporal_bounds_are_ignored_like_chrome_159() {
+        let cases = [
+            // (type, value, min, expect_out_of_range) — Chrome 159 reference probe
+            ("date", "2024-01-01", "2024-2-01", false),
+            ("date", "2024-01-01", "2024-02-1", false),
+            ("date", "2024-01-01", "2024-02-01", true),
+            ("date", "0999-01-01", "999-02-01", false),
+            ("date", "0999-01-01", "0999-02-01", true),
+            ("date", "2024-01-01", "+2025-01-01", false),
+            ("month", "2024-01", "2024-2", false),
+            ("month", "2024-01", "2024-02", true),
+            ("month", "0999-01", "999-02", false),
+            ("week", "2024-W01", "2024-W2", false),
+            ("week", "2024-W01", "2024-W02", true),
+            ("week", "2024-W01", "2024-w02", false),
+            ("week", "2024-W01", "2024-W53", false),
+            ("week", "2020-W01", "2020-W53", true),
+            ("time", "00:00", "1e1:00", false),
+            ("time", "00:00", "9:30", false),
+            ("time", "00:00", "09:5", false),
+            ("time", "00:00", "09:30:5", false),
+            ("time", "00:00", "09:30:05.5", true),
+            ("time", "00:00", "09:30:05.123", true),
+            ("time", "00:00", "09:30:05.1234", false),
+            ("time", "00:00", "09:30:05.", false),
+            ("time", "00:00", "+09:30", false),
+            ("datetime-local", "2024-01-01T00:00", "2024-01-01T1e1:00", false),
+            ("datetime-local", "2024-01-01T00:00", "2024-01-01 09:30", true),
+            ("datetime-local", "2024-01-01T00:00", "2024-01-01t09:30", false),
+            ("datetime-local", "2024-01-01T00:00", "2024-2-01T09:30", false),
+        ];
+        for (ty, val, min, expect_accepted) in cases {
+            let doc = parse_html(&format!(
+                r#"<!doctype html><body><input id="t" type="{ty}" value="{val}" min="{min}"></body>"#
+            ));
+            let t = doc.get_element_by_id("t").unwrap();
+            assert_eq!(
+                element_matches_selector(&doc, t, ":out-of-range").unwrap(),
+                expect_accepted,
+                "{ty} value={val} min={min} :out-of-range"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, t, ":invalid").unwrap(),
+                expect_accepted,
+                "{ty} value={val} min={min} :invalid"
             );
         }
     }

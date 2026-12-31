@@ -472,6 +472,8 @@ pub struct JsRuntime {
     pub(crate) ast_budget: usize,
     pub focused_node: Option<NodeId>,
     pub focus_changed: bool,
+    /// Labels currently inside native activation forwarding (prevents cross-label cycles).
+    pub(crate) active_label_clicks: Vec<NodeId>,
     /// Last visual X-goal for Up/Down caret movement inside an editing host.
     pub(crate) contenteditable_goal_x: Option<(NodeId, f32)>,
     /// Active IME composition session anchored in an editing host.
@@ -992,6 +994,7 @@ impl JsRuntime {
             canvas_dirty: false,
             focused_node: None,
             focus_changed: false,
+            active_label_clicks: Vec::new(),
             contenteditable_goal_x: None,
             composition: None,
             caret_placeholders: std::collections::HashSet::new(),

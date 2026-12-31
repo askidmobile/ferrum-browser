@@ -983,7 +983,11 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
                 // HTML §4.10.4 / Chrome 159: a <label> activates only when it
                 // has a labeled control not already on the click path, preventing
                 // recursion on passive labelables while letting ancestor
-                // button/summary/a activate.
+                // button/summary/a activate. Skip labels already forwarding to
+                // break cross-label cycles without suppressing dispatch.
+                if rt.active_label_clicks.contains(&n) {
+                    return None;
+                }
                 let target = label_control(&rt.doc, n)?;
                 if path[..=idx].contains(&target) {
                     None
@@ -1057,8 +1061,14 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     }
     match kind.as_str() {
         "label" => {
-            if let Some(other) = label_control(&rt.doc, node) {
+            if !rt.active_label_clicks.contains(&node)
+                && let Some(other) = label_control(&rt.doc, node)
+            {
+                rt.active_label_clicks.push(node);
                 click(rt, other, DomEventInit::default());
+                if let Some(pos) = rt.active_label_clicks.iter().rposition(|&n| n == node) {
+                    rt.active_label_clicks.remove(pos);
+                }
             }
         }
         "submit" | "image" => {
@@ -2846,5 +2856,117 @@ mod attr_mutation_and_dialog_cancel_tests {
                 "| inner:true: | sync-end:true:"
             )
         );
+    }
+
+    #[test]
+    fn cyclic_label_forwarding_stops_without_stack_overflow_like_chrome_159() {
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+                <label id="l1" for="b"><progress id="a"></progress></label>
+                <label id="l2" for="a"><progress id="b"></progress></label>
+                <label id="c1" for="cb"><progress id="ca"></progress></label>
+                <label id="c2" for="cc"><progress id="cb"></progress></label>
+                <input id="cc" type="checkbox">
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"
+                (() => {
+                  const log = [];
+                  for (const id of ['l1', 'l2', 'a', 'b']) {
+                    document.getElementById(id).addEventListener('click', e => log.push(id + ':' + e.target.id));
+                  }
+                  document.getElementById('l1').click();
+                  return log.join(',');
+                })()
+                "#,
+            ),
+            "l1:l1,b:b,l2:b,a:a,l1:a"
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"
+                (() => {
+                  const log = [];
+                  for (const id of ['c1', 'c2', 'ca', 'cb', 'cc']) {
+                    document.getElementById(id).addEventListener('click', e => log.push(id + ':' + e.target.id));
+                  }
+                  document.getElementById('c1').click();
+                  return log.join(',') + '|' + document.getElementById('cc').checked;
+                })()
+                "#,
+            ),
+            "c1:c1,cb:cb,c2:cb,cc:cc|true"
+        );
+    }
+
+    #[test]
+    fn collapsed_selection_direction_change_queues_select_like_chrome_159() {
+        let mut rt = runtime(
+            r#"<!doctype html><body>
+                <input id="inp" value="hello">
+                <textarea id="ta">hello</textarea>
+            </body>"#,
+        );
+        assert_eq!(
+            eval(
+                &mut rt,
+                r#"
+                window.__sel = [];
+                const inp = document.getElementById('inp');
+                const ta = document.getElementById('ta');
+                for (const el of [inp, ta]) {
+                  el.addEventListener('select', () => {
+                    window.__sel.push(el.id + ':' + el.selectionStart + ':' + el.selectionEnd + ':' + el.selectionDirection);
+                  });
+                }
+                inp.setSelectionRange(1, 1, 'forward');
+                ta.setSelectionRange(1, 1, 'forward');
+                'ok'
+                "#,
+            ),
+            "ok"
+        );
+        rt.flush_select_events();
+        assert_eq!(
+            eval(
+                &mut rt,
+                "(() => { const out = __sel.join(','); __sel = []; return out; })()"
+            ),
+            "inp:1:1:forward,ta:1:1:forward"
+        );
+        eval(
+            &mut rt,
+            "inp.setSelectionRange(1, 1, 'backward'); ta.setSelectionRange(1, 1, 'backward'); 'ok'",
+        );
+        rt.flush_select_events();
+        assert_eq!(
+            eval(
+                &mut rt,
+                "(() => { const out = __sel.join(','); __sel = []; return out; })()"
+            ),
+            "inp:1:1:backward,ta:1:1:backward"
+        );
+        eval(
+            &mut rt,
+            "inp.selectionDirection = 'forward'; ta.selectionDirection = 'forward'; 'ok'",
+        );
+        rt.flush_select_events();
+        assert_eq!(
+            eval(
+                &mut rt,
+                "(() => { const out = __sel.join(','); __sel = []; return out; })()"
+            ),
+            "inp:1:1:forward,ta:1:1:forward"
+        );
+        eval(
+            &mut rt,
+            "inp.setSelectionRange(1, 1, 'forward'); ta.setSelectionRange(1, 1, 'forward'); 'ok'",
+        );
+        rt.flush_select_events();
+        assert_eq!(eval(&mut rt, "__sel.join(',')"), "");
     }
 }

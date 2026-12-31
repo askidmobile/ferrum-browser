@@ -6666,6 +6666,11 @@ fn dom_selection_utf16(el: &ferrum_html::ElementData) -> (usize, usize, bool) {
     (start, end, backward)
 }
 
+fn selection_snapshot(el: &ferrum_html::ElementData) -> ((usize, usize), bool) {
+    let (start, end, backward) = dom_selection_utf16(el);
+    ((start, end), backward)
+}
+
 fn apply_selection(
     el: &mut ferrum_html::ElementData,
     start: usize,
@@ -6724,9 +6729,9 @@ pub(crate) fn selection_set_range(
     }
     let mut changed = false;
     if let Some(el) = rt.doc.as_element_mut(nid) {
-        let before = el.selection_ends();
+        let before = selection_snapshot(el);
         apply_selection(el, start, end, backward);
-        changed = el.selection_ends() != before;
+        changed = selection_snapshot(el) != before;
     }
     if changed {
         rt.queue_select_event(nid);
@@ -6755,9 +6760,9 @@ pub(crate) fn selection_select(
             .unwrap_or(0);
         let mut changed = false;
         if let Some(el) = rt.doc.as_element_mut(nid) {
-            let before = el.selection_ends();
+            let before = selection_snapshot(el);
             apply_selection(el, 0, len, false);
-            changed = el.selection_ends() != before;
+            changed = selection_snapshot(el) != before;
         }
         if changed {
             rt.queue_select_event(nid);
@@ -6884,10 +6889,10 @@ pub(crate) fn selection_set_range_text(
         .unwrap_or(true);
     let mut changed = false;
     if let Some(el) = rt.doc.as_element_mut(nid) {
-        let before = el.selection_ends();
+        let before = selection_snapshot(el);
         el.replace_range(start_byte..end_byte, &repl);
         apply_selection(el, sel_start, sel_end, false);
-        changed = el.selection_ends() != before;
+        changed = selection_snapshot(el) != before;
     }
     if changed {
         rt.queue_select_event(nid);
@@ -8570,13 +8575,13 @@ pub fn set_dom_node_prop(
             };
             let mut changed = false;
             if let Some(el) = rt.doc.as_element_mut(nid) {
-                let before = el.selection_ends();
+                let before = selection_snapshot(el);
                 match key {
                     "selectionStart" => apply_selection(el, pos, pos.max(end), backward),
                     "selectionEnd" => apply_selection(el, start.min(pos), pos, backward),
                     _ => apply_selection(el, start, end, new_backward),
                 }
-                changed = el.selection_ends() != before;
+                changed = selection_snapshot(el) != before;
             }
             if changed {
                 rt.queue_select_event(nid);
