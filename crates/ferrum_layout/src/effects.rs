@@ -277,7 +277,7 @@ impl Layers {
         if self.work.saturating_add(cost) > 160 << 20 {
             return fallback;
         }
-        let Some(surface) = Painter::transparent(width as u32, height as u32) else {
+        let Some(mut surface) = Painter::transparent(width as u32, height as u32) else {
             return fallback;
         };
         let mut curves = Vec::new();

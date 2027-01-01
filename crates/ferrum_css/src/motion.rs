@@ -1034,7 +1034,7 @@ fn insert_frame_property<'a>(
                 Some(v) => v,
                 None => return,
             },
-            None => resolved,
+            None => resolved.into_owned(),
         };
         frame_vals.insert(name, Value::Custom(computed));
         return;
