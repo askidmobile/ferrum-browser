@@ -22,6 +22,7 @@ enum VAtom {
     Atomic {
         node: LayoutNode,
         width: f32,
+        advance: f32,
     },
 }
 
