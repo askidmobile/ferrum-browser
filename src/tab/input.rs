@@ -195,6 +195,39 @@ fn number_key_relevant(key: Key) -> bool {
     matches!(key, Key::Up | Key::Down | Key::Backspace | Key::Delete)
 }
 
+fn number_delete_input_type(key: Key, word: bool) -> &'static str {
+    match (word, key == Key::Backspace) {
+        (true, true) => "deleteWordBackward",
+        (true, false) => "deleteWordForward",
+        (false, true) => "deleteContentBackward",
+        (false, false) => "deleteContentForward",
+    }
+}
+
+fn delete_number_key(el: &mut ferrum_html::ElementData, key: Key, word: bool) -> bool {
+    if !word {
+        return if key == Key::Backspace {
+            el.number_backspace()
+        } else {
+            el.number_delete()
+        };
+    }
+    let mut range = el.selection_range();
+    if range.is_empty() {
+        if key == Key::Backspace {
+            range.start = next_position(&el.input_value, range.start, false, true);
+        } else {
+            range.end = next_position(&el.input_value, range.end, true, true);
+        }
+    }
+    if range.is_empty() {
+        return false;
+    }
+    el.replace_range(range, "");
+    el.user_edited = true;
+    true
+}
+
 pub(super) fn move_focus(js: &mut JsRuntime, next: Option<NodeId>, edited: &mut Option<NodeId>) {
     if js.focused_node == next {
         return;
@@ -1803,11 +1836,8 @@ impl Tab {
                         return true;
                     }
                     _ => {
-                        let input_type = if key == Key::Backspace {
-                            "deleteContentBackward"
-                        } else {
-                            "deleteContentForward"
-                        };
+                        let word = mods.ctrl && !mods.alt;
+                        let input_type = number_delete_input_type(key, word);
                         let canceled = self.frames.with_children(js, |js| {
                             dispatch_beforeinput_event(js, id, input_type, None)
                         });
@@ -1819,13 +1849,7 @@ impl Tab {
                             .doc
                             .as_element_mut(id)
                             .filter(|el| el.can_edit())
-                            .is_some_and(|el| {
-                                if key == Key::Backspace {
-                                    el.number_backspace()
-                                } else {
-                                    el.number_delete()
-                                }
-                            });
+                            .is_some_and(|el| delete_number_key(el, key, word));
                         if changed {
                             js.doc.mark_tree_mutated(id);
                             self.edited_field = Some(id);
@@ -2672,11 +2696,8 @@ impl Tab {
                     return true;
                 }
                 _ => {
-                    let input_type = if key == Key::Backspace {
-                        "deleteContentBackward"
-                    } else {
-                        "deleteContentForward"
-                    };
+                    let word = mods.ctrl && !mods.alt;
+                    let input_type = number_delete_input_type(key, word);
                     let canceled = dispatch_beforeinput_event(js, id, input_type, None);
                     if canceled || js.focused_node != Some(id) {
                         js.leave_realm(prev);
@@ -2687,13 +2708,7 @@ impl Tab {
                         .doc
                         .as_element_mut(id)
                         .filter(|el| el.can_edit())
-                        .is_some_and(|el| {
-                            if key == Key::Backspace {
-                                el.number_backspace()
-                            } else {
-                                el.number_delete()
-                            }
-                        });
+                        .is_some_and(|el| delete_number_key(el, key, word));
                     if changed {
                         js.doc.mark_tree_mutated(id);
                         js.doc.mark_dirty();

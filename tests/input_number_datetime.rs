@@ -2093,3 +2093,208 @@ fn codex_r4_number_decimal_alignment_temporal_precision_large_steps_and_cut_matc
     p.press(Key::Up, 38);
     assert_eq!(p.eval("dc.value"), "");
 }
+
+#[test]
+fn codex_r6_number_word_delete_and_temporal_min_precision_match_chrome_159() {
+    let (base, srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body>
+        <input id="n" type="number" value="123">
+        <input id="t_s" type="time" min="00:00:30">
+        <input id="t_ms" type="time" min="00:00:00.500">
+        <input id="t_any" type="time" min="00:00:30" step="any">
+        <input id="t_def" type="time" value="12:34:30">
+        <input id="dt_s" type="datetime-local" min="2020-01-01T00:00:30">
+        <input id="dt_ms" type="datetime-local" min="2020-01-01T00:00:00.500">
+        <iframe id="f" style="display:block;width:420px;height:120px;border:0"></iframe>
+        <script>
+          window.log = [];
+          window.bi = [];
+          window.cancelBI = false;
+          n.addEventListener('beforeinput', e => {
+            bi.push([e.inputType, e.cancelable]);
+            if (cancelBI) e.preventDefault();
+          });
+          n.addEventListener('input', e => log.push([e.inputType, n.value]));
+          document.getElementById('f').srcdoc = `<!doctype html><body>
+          <input id="n" type="number" value="123">
+          <script>
+            window.log=[];
+            window.bi=[];
+            window.cancelBI=false;
+            const el = document.getElementById('n');
+            el.addEventListener('beforeinput', e => {
+              window.bi.push(e.inputType);
+              if (window.cancelBI) e.preventDefault();
+            });
+            el.addEventListener('input', e => window.log.push([e.inputType, el.value]));
+          <\/script></body>`;
+        </script>
+        </body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    p.settle();
+    srv.join().unwrap();
+    p.settle();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline
+        && p.eval("!!(document.getElementById('f').contentDocument && document.getElementById('f').contentDocument.getElementById('n') && document.getElementById('f').contentWindow && document.getElementById('f').contentWindow.log)")
+            != "true"
+    {
+        p.app.tick(&mut p.window);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+
+    // 1. Main document number input: Ctrl+Backspace / Ctrl+Delete delete words and report word inputType.
+    p.eval("n.focus()");
+    p.press(Key::End, 35);
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, n.validity.badInput, bi, log])"),
+        r#"["",false,[["deleteWordBackward",true]],[["deleteWordBackward",""]]]"#
+    );
+
+    p.eval("bi.length=0; log.length=0; n.value='12.34'; n.focus();");
+    p.press(Key::End, 35);
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, bi, log])"),
+        r#"["",[["deleteWordBackward",true]],[["deleteWordBackward",""]]]"#
+    );
+
+    p.eval("bi.length=0; log.length=0; n.value='12.34'; n.focus();");
+    p.press(Key::End, 35);
+    p.press(Key::Left, 37);
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(p.eval("n.value"), "4");
+
+    p.eval("bi.length=0; log.length=0; n.value='12.34'; n.focus();");
+    p.press(Key::Home, 36);
+    p.press(Key::Right, 39);
+    p.key(Key::Delete, 46, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, bi, log])"),
+        r#"["1",[["deleteWordForward",true]],[["deleteWordForward","1"]]]"#
+    );
+
+    p.eval("bi.length=0; log.length=0; n.value='12345'; n.focus();");
+    p.press(Key::Home, 36);
+    p.key(Key::Delete, 46, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, bi, log])"),
+        r#"["",[["deleteWordForward",true]],[["deleteWordForward",""]]]"#
+    );
+
+    p.eval("bi.length=0; log.length=0; n.value='-123e4'; n.focus();");
+    p.press(Key::Home, 36);
+    p.key(Key::Delete, 46, ctrl, None);
+    assert_eq!(p.eval("n.value"), "123e4");
+
+    p.eval("bi.length=0; log.length=0; n.value='-123e4'; n.focus();");
+    p.press(Key::End, 35);
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, n.validity.badInput])"),
+        r#"["",true]"#
+    );
+
+    // Non-empty selection is removed directly even with Ctrl held.
+    p.eval("bi.length=0; log.length=0; n.value='123'; n.focus();");
+    p.press(Key::End, 35);
+    p.key(Key::Left, 37, shift, None);
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(p.eval("n.value"), "12");
+
+    // Cancelable beforeinput prevents word deletion.
+    p.eval("bi.length=0; log.length=0; cancelBI=true; n.value='123'; n.focus();");
+    p.press(Key::End, 35);
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([n.value, bi, log])"),
+        r#"["123",[["deleteWordBackward",true]],[]]"#
+    );
+
+    // 2. Mirrored iframe number input preserves word-wise deletion and cancelable beforeinput.
+    p.eval("(() => { const w=f.contentWindow, d=f.contentDocument; w.bi.length=0; w.log.length=0; w.cancelBI=true; d.getElementById('n').value='123'; d.getElementById('n').focus(); })()");
+    p.press(Key::End, 35);
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([f.contentDocument.getElementById('n').value, f.contentWindow.bi])"),
+        r#"["123",["deleteWordBackward"]]"#
+    );
+    p.eval("f.contentWindow.cancelBI=false");
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([f.contentDocument.getElementById('n').value, f.contentWindow.log])"),
+        r#"["",[["deleteWordBackward",""]]]"#
+    );
+    p.eval("(() => { const w=f.contentWindow, d=f.contentDocument; w.bi.length=0; w.log.length=0; d.getElementById('n').value='12345'; d.getElementById('n').focus(); })()");
+    p.press(Key::Home, 36);
+    p.key(Key::Delete, 46, ctrl, None);
+    assert_eq!(
+        p.eval("JSON.stringify([f.contentDocument.getElementById('n').value, f.contentWindow.bi, f.contentWindow.log])"),
+        r#"["",["deleteWordForward"],[["deleteWordForward",""]]]"#
+    );
+
+    // 3. Temporal `min` precision enables seconds / milliseconds segments on empty inputs.
+    p.eval("t_s.focus()");
+    p.type_text("123430");
+    assert_eq!(
+        p.eval("JSON.stringify([t_s.value, t_s.validity.stepMismatch, t_s.validity.badInput])"),
+        r#"["12:34:30",false,false]"#
+    );
+
+    p.eval("t_ms.focus()");
+    p.type_text("123400500");
+    assert_eq!(
+        p.eval("JSON.stringify([t_ms.value, t_ms.validity.stepMismatch, t_ms.validity.badInput])"),
+        r#"["12:34:00.500",false,false]"#
+    );
+
+    p.eval("t_any.focus()");
+    p.type_text("123430");
+    assert_eq!(
+        p.eval("JSON.stringify([t_any.value, t_any.validity.stepMismatch])"),
+        r#"["12:34:30",false]"#
+    );
+
+    // Cleared value attribute does not enable seconds (matches Chrome 159 width 74px),
+    // while stepMismatch still checks against the value attribute step base.
+    p.eval("t_def.value=''; t_def.focus()");
+    p.type_text("1234");
+    p.press(Key::Right, 39);
+    p.type_text("30");
+    assert_eq!(
+        p.eval("JSON.stringify([t_def.value, t_def.validity.stepMismatch])"),
+        r#"["12:30",true]"#
+    );
+
+    p.eval("dt_s.focus()");
+    p.type_text("01022020");
+    p.press(Key::Right, 39);
+    p.type_text("123430");
+    assert_eq!(
+        p.eval("JSON.stringify([dt_s.value, dt_s.validity.stepMismatch, dt_s.validity.badInput])"),
+        r#"["2020-02-01T12:34:30",false,false]"#
+    );
+
+    p.eval("dt_ms.focus()");
+    p.type_text("01022020");
+    p.press(Key::Right, 39);
+    p.type_text("123400500");
+    assert_eq!(
+        p.eval("JSON.stringify([dt_ms.value, dt_ms.validity.stepMismatch, dt_ms.validity.badInput])"),
+        r#"["2020-02-01T12:34:00.5",false,false]"#
+    );
+}

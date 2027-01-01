@@ -2866,6 +2866,11 @@ impl ElementData {
         builder.field(F_DAY, fields[F_DAY], "dd");
     }
 
+    fn temporal_min_precision_base(&self, kind: TemporalKind) -> Option<i128> {
+        self.get_attr("min")
+            .and_then(|s| temporal_parse_numeric(kind, s))
+    }
+
     fn temporal_has_milliseconds(&self, kind: TemporalKind) -> bool {
         let parsed_has_ms = match kind {
             TemporalKind::Time => parse_time_parts(&self.input_value).is_some_and(|t| t.has_ms),
@@ -2876,7 +2881,10 @@ impl ElementData {
         matches!(kind, TemporalKind::Time | TemporalKind::DateTimeLocal)
             && (parsed_has_ms
                 || self.segment_fields[F_MS] != SEGMENT_NONE
-                || matches!(self.temporal_step_spec(kind).step, Some(ms) if ms % 1_000 != 0))
+                || matches!(self.temporal_step_spec(kind).step, Some(ms) if ms % 1_000 != 0)
+                || self
+                    .temporal_min_precision_base(kind)
+                    .is_some_and(|base| base % 1_000 != 0))
     }
 
     fn append_time_display_fields(
@@ -2965,6 +2973,9 @@ impl ElementData {
                 }
                 let step = self.temporal_step_spec(kind).step.unwrap_or(60_000);
                 step % i128::from(MS_PER_MINUTE) != 0
+                    || self
+                        .temporal_min_precision_base(kind)
+                        .is_some_and(|base| base % i128::from(MS_PER_MINUTE) != 0)
             }
             _ => false,
         }
@@ -5139,5 +5150,70 @@ mod tests {
         el.replace_range(0..4, "");
         assert_eq!((el.input_value.as_str(), el.bad_input), ("", false));
         assert_eq!(el.temporal_display(false), None);
+    }
+
+    #[test]
+    fn temporal_min_precision_enables_seconds_and_milliseconds_like_chrome_159() {
+        // Chrome 159.0.8154.113 widths: time without seconds=74, seconds=98,
+        // seconds+ms=129. Only `min` (not `max` or cleared `value` attr) adds
+        // precision segments; `step="any"` keeps them.
+        let doc = parse_html(
+            r#"
+            <input id="t_min_s" type="time" min="00:00:30">
+            <input id="t_min_ms" type="time" min="00:00:00.500">
+            <input id="t_min_s_any" type="time" min="00:00:30" step="any">
+            <input id="t_min_ms_any" type="time" min="00:00:00.500" step="any">
+            <input id="t_min_s_120" type="time" min="00:00:30" step="120">
+            <input id="t_min_ms_60" type="time" min="00:00:00.500" step="60">
+            <input id="t_min_s_000" type="time" min="00:00:30.000">
+            <input id="t_min_zero" type="time" min="00:00:00">
+            <input id="t_min_zero_ms" type="time" min="00:00:00.000">
+            <input id="t_max_s" type="time" max="00:00:30">
+            <input id="t_max_ms" type="time" max="00:00:00.500">
+            <input id="dt_min_s" type="datetime-local" min="2020-01-01T00:00:30">
+            <input id="dt_min_ms" type="datetime-local" min="2020-01-01T00:00:00.500">
+            <input id="dt_min_pre1970" type="datetime-local" min="1969-12-31T23:59:30.500">
+            <input id="dt_min_zero" type="datetime-local" min="2020-01-01T00:00:00">
+            <input id="dt_max_s" type="datetime-local" max="2020-01-01T00:00:30">
+            <input id="t_def_cleared" type="time" value="12:34:30">
+            "#,
+        );
+        let cases = [
+            ("t_min_s", 3, Some(("hh:mm:ss", 0..2))),
+            ("t_min_ms", 4, Some(("hh:mm:ss.sss", 0..2))),
+            ("t_min_s_any", 3, Some(("hh:mm:ss", 0..2))),
+            ("t_min_ms_any", 4, Some(("hh:mm:ss.sss", 0..2))),
+            ("t_min_s_120", 3, Some(("hh:mm:ss", 0..2))),
+            ("t_min_ms_60", 4, Some(("hh:mm:ss.sss", 0..2))),
+            ("t_min_s_000", 3, Some(("hh:mm:ss", 0..2))),
+            ("t_min_zero", 2, Some(("hh:mm", 0..2))),
+            ("t_min_zero_ms", 2, Some(("hh:mm", 0..2))),
+            ("t_max_s", 2, Some(("hh:mm", 0..2))),
+            ("t_max_ms", 2, Some(("hh:mm", 0..2))),
+            ("dt_min_s", 6, Some(("yyyy-mm-ddThh:mm:ss", 8..10))),
+            ("dt_min_ms", 7, Some(("yyyy-mm-ddThh:mm:ss.sss", 8..10))),
+            ("dt_min_pre1970", 7, Some(("yyyy-mm-ddThh:mm:ss.sss", 8..10))),
+            ("dt_min_zero", 5, Some(("yyyy-mm-ddThh:mm", 8..10))),
+            ("dt_max_s", 5, Some(("yyyy-mm-ddThh:mm", 8..10))),
+        ];
+        for (id, expected_count, expected_display) in cases {
+            let el = doc.as_element(doc.get_element_by_id(id).unwrap()).unwrap();
+            assert_eq!(el.temporal_segment_count(), expected_count, "{id}");
+            assert_eq!(
+                el.temporal_display(true),
+                expected_display.map(|(text, range)| (text.to_owned(), Some(range))),
+                "{id}"
+            );
+        }
+        let mut cleared = doc
+            .as_element(doc.get_element_by_id("t_def_cleared").unwrap())
+            .unwrap()
+            .clone();
+        cleared.assign_value(String::new());
+        assert_eq!(cleared.temporal_segment_count(), 2);
+        assert_eq!(
+            cleared.temporal_display(true),
+            Some(("hh:mm".to_owned(), Some(0..2)))
+        );
     }
 }
