@@ -102,7 +102,7 @@
 | FORM-16 | CSS-псевдоклассы форм: `:valid`, `:invalid`, `:required`, `:optional`, `:indeterminate`, `:in-range`, `:out-of-range`, `:read-only`, `:read-write`, `:user-invalid` | 🟡 частично | `selector.rs`, `style/reuse.rs`; добавлены `:valid`/`:invalid`/`:required`/`:optional`/`:in-range`/`:out-of-range`/`:indeterminate` по состоянию валидации с инвалидацией кэша стилей (Chrome 159); нет `:read-only`, `:read-write`, `:user-invalid` |
 | FORM-17 | Form-associated custom elements / ElementInternals / `attachInternals`, `setFormValue`, `setValidity` | ❌ нет | не найдено |
 | FORM-18 | `dialog`-формы (`method=dialog`) | ❌ нет | `forms.rs` возвращает `None` |
-| FORM-19 | Autofill / менеджер паролей | ❌ нет | вне задачи браузерного движка; отдельный план |
+| FORM-19 | Autofill / менеджер паролей | 🟡 частично | `crates/ferrum_platform/src/keystore.rs`, `src/storage/passwords.rs`, `tests/password_autofill.rs`: защита секретов через Windows DPAPI (`CryptProtectData`/`CryptUnprotectData` с entropy `(origin, username)` и без plaintext-fallback), `SecretBytes` с обнулением памяти при `Drop`, атомарный `passwords.tsv`, строгая привязка к `scheme://host[:port]` (запрет downgrade HTTPS→HTTP, поддоменов, чужих портов и opaque-схем), блокировка cross-origin `action`/`formaction`, учёт `autocomplete="off"`/`new-password`/`current-password`/`username`, `disabled`/`readonly` и явный prompt сохранения/обновления. UI-панель сохранения/подстановки и автохук в `Tab` ещё не подключены |
 
 ---
 
@@ -340,7 +340,7 @@
 | APP-17 | Поиск по странице, масштаб | ✅ есть | `src/tab.rs`, `Ctrl+F`, `Ctrl+/-/0` |
 | APP-18 | Клавиатурные сокращения | ✅ есть | `src/app.rs`, README |
 | APP-19 | Жесты / touch / pinch | 🟡 частично | колесо/трекпад-скролл; touch/pinch/swipe нет |
-| APP-20 | Менеджер паролей / autofill | ❌ нет | не найдено |
+| APP-20 | Менеджер паролей / autofill | 🟡 частично | `crates/ferrum_platform/src/keystore.rs`, `src/storage/passwords.rs`, `src/storage.rs` (`BrowserStorage::passwords`), `tests/password_autofill.rs`: ядро менеджера паролей с Windows DPAPI, `SecretBytes`, `passwords.tsv`, детектором форм входа и origin-scoped autofill. Ограничения: на не-Windows платформе возвращается `ErrorKind::Unsupported` (без plaintext-fallback), нет UI-диалога сохранения/выбора аккаунта и автоматического перехвата submit в `Tab` |
 | APP-21 | Расширения / WebExtensions | ❌ нет | не найдено |
 | APP-22 | Пользовательские скрипты (userscripts) | ❌ нет | не найдено |
 | APP-23 | Приватный режим / incognito | ✅ есть | `BrowserStorage::incognito()`, `BrowserApp::new_incognito(_desktop)`, CLI `--incognito`/`--private`, `Ctrl+Shift+N`; полностью эфемерные cookies/HTTP cache/localStorage/IndexedDB/OPFS в памяти, нулевые записи на диск (history/bookmarks/downloads/session/spell_dict), отдельный индикатор `Incognito` в полосе вкладок |
@@ -369,7 +369,7 @@
 - [ ] **P0-07 Захват и запись медиа** (MED-13, MED-14, MED-15) — getUserMedia/getDisplayMedia/MediaRecorder/PiP.
 - [ ] **P0-08 WebGL 2 / WebGPU / GPU-растеризация** (MED-04, MED-06).
 - [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21).
-- [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04).
+- [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04) — ядро менеджера паролей и autofill реализовано (`keystore.rs`, `src/storage/passwords.rs`, `tests/password_autofill.rs`); остаются UI-промпт/управление, автохук submit в `Tab`, non-Windows keystore и WebAuthn/passkeys.
 - [ ] **P0-11 Safe Browsing** (APP-13, SEC-17).
 - [ ] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22).
 

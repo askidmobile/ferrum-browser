@@ -4,6 +4,7 @@
 
 pub(crate) mod bookmarks;
 pub(crate) mod links;
+pub mod passwords;
 mod preferences;
 mod shared;
 pub use bookmarks::BookmarkFolderNode;
@@ -157,6 +158,7 @@ pub struct BrowserStorage {
     pub profile_id: crate::profile::ProfileId,
     pub profile_dir: PathBuf,
     pub incognito: bool,
+    pub passwords: passwords::PasswordStore,
     next_visit: u64,
     persistent: bool,
     replica: bool,
@@ -231,6 +233,7 @@ impl BrowserStorage {
             profile_id: crate::profile::ProfileId::default_profile(),
             profile_dir: PathBuf::from(DATA_DIR),
             incognito: false,
+            passwords: passwords::PasswordStore::in_memory(),
             next_visit: 1,
             channels: Default::default(),
             persistent: false,
@@ -417,6 +420,9 @@ impl BrowserStorage {
             settings,
             origin_storage: ferrum_js::StorageNamespace::from_serialized(origin_storage)
                 .with_indexed_db(indexed_dir),
+            passwords: passwords::PasswordStore::load_from_or_empty(
+                profile_dir.join("passwords.tsv"),
+            ),
             profile_id,
             profile_dir,
             incognito: false,
@@ -729,6 +735,13 @@ impl BrowserStorage {
                 self.settings.serialize().as_bytes(),
             )
             .is_ok()
+    }
+
+    pub fn save_passwords(&self) -> Result<(), String> {
+        if !self.is_persistent() {
+            return Ok(());
+        }
+        self.passwords.save()
     }
 }
 

@@ -13,6 +13,7 @@ pub mod headless;
 pub mod ipc;
 pub mod js_kernels;
 pub mod js_vm;
+pub mod keystore;
 pub mod media;
 pub mod pixels;
 pub mod pipe;
