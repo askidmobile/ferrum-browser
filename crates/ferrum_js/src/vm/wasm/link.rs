@@ -12,6 +12,7 @@ pub struct Instance {
     exports: ObjId,
     roots: Vec<ObjId>,
     pub(super) gc_wrappers: RefCell<HashMap<u32, ObjId>>,
+    pub(super) gc_imported: RefCell<HashMap<(ObjId, u32), u32>>,
     /// Retained JS exception values referenced by live `exn_heap` handles.
     pub(super) js_exceptions: RefCell<HashMap<u32, JsVal>>,
     next_js_exn: Cell<u32>,
@@ -314,6 +315,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         exports,
         roots,
         gc_wrappers: RefCell::new(HashMap::new()),
+        gc_imported: RefCell::new(HashMap::new()),
         js_exceptions: RefCell::new(HashMap::new()),
         next_js_exn: Cell::new(0),
         invoke_depth: Cell::new(0),

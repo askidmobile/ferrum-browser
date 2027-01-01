@@ -310,9 +310,31 @@ pub(super) fn to_wasm_in(
                     ));
                 };
                 if owner != inst {
-                    return Err(rt.throw_str(
-                        "TypeError: WebAssembly GC reference belongs to a different instance",
-                    ));
+                    let (store, owner_store) = match (&rt.heap[inst.0].kind, &rt.heap[owner.0].kind) {
+                        (ObjectKind::WasmInstance(s), ObjectKind::WasmInstance(os)) => {
+                            (s.clone(), os.clone())
+                        }
+                        _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+                    };
+                    let cached = store.gc_imported.borrow().get(&(owner, id)).copied();
+                    let local_id = if let Some(local_id) = cached {
+                        local_id
+                    } else {
+                        let local_id = store
+                            .vm
+                            .import_gc_ref(&owner_store.vm, id, ht)
+                            .map_err(|e| rt.throw_str(format!("TypeError: {e}")))?;
+                        store.gc_imported.borrow_mut().insert((owner, id), local_id);
+                        store.gc_wrappers.borrow_mut().insert(local_id, *oid);
+                        local_id
+                    };
+                    let candidate = WasmVal::GcRef(Some(local_id));
+                    if !store.vm.matches_heap_type(candidate, ht, nullable) {
+                        return Err(rt.throw_str(
+                            "TypeError: WebAssembly GC reference type mismatch",
+                        ));
+                    }
+                    return Ok(candidate);
                 }
                 let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind else {
                     return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));

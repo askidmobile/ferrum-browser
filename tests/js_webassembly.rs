@@ -473,7 +473,7 @@ fn codex_gc_wrappers_and_exception_identity_match_chrome_159() {
         const s2 = b.m(42);
         log.push(typeof s1, Object.getPrototypeOf(s1) === null, a.g(s1), s1 !== s2);
         try {{ a.g(0); log.push('bad-num') }} catch(e) {{ log.push(e.name) }}
-        try {{ b.g(s1); log.push('bad-inst') }} catch(e) {{ log.push(e.name) }}
+        log.push(b.g(s1));
 
         const tag = new W.Tag({{parameters:['i32']}});
         const orig = new W.Exception(tag, [99]);
@@ -486,7 +486,7 @@ fn codex_gc_wrappers_and_exception_identity_match_chrome_159() {
     );
     assert_eq!(
         eval(&mut rt, "log.join('/')"),
-        "object/true/42/true/TypeError/TypeError/true/keep"
+        "object/true/42/true/TypeError/42/true/keep"
     );
 
     // Codex r2-2 & r2-3: any.convert_extern unwraps JS values; v128 return throws TypeError.

@@ -615,12 +615,12 @@ impl From<&str> for WasmExecError {
 pub enum GcObject {
     Struct {
         type_idx: u32,
-        fields: Vec<WasmVal>,
+        fields: Rc<RefCell<Vec<WasmVal>>>,
     },
     Array {
         type_idx: u32,
         elem_storage: StorageType,
-        elems: Vec<WasmVal>,
+        elems: Rc<RefCell<Vec<WasmVal>>>,
     },
     ExternWrap(Option<u32>),
 }
