@@ -22,7 +22,7 @@
   - `crates/ferrum_js/src/typed_om.rs`: `append_separator` соединяет списки через `", "` (кроме `filter` и `transform`, где оставлен `" "`); обновлены ожидания `tests/css_typed_om.rs` (`url("a.png"), url("b.png")`, добавлены `animation-name` и `filter`).
   - `crates/ferrum_layout/src/layout.rs`: `overflow-wrap: anywhere`/`break-word` и `word-break: break-word` больше не дробят все слова на графемы заранее — сохраняют обычные границы слов и включают экстренный перенос только при переполнении пустой строки (тест `overflow_wrap_preserves_word_boundaries_before_emergency_break`).
   - `crates/ferrum_layout/src/layout/grid/vertical.rs`: выравнивание элементов по обеим логическим осям через `flex_align::cross_offset` с учётом `align-self`/`justify-self`, `block_rtl`, `inline_rtl` и `auto`-отступов (тест `vertical_grid_applies_align_self_and_justify_self`).
-- Ожидается повторный прогон полной батареи и `css_reftests.py` (`wave-a-r5`, цель: 0 предупреждений, 60/60 exact) от `@pr-shepherd`.
+- **Проверки (`1373e5a8`, батарея `wave-a-r5`, затем удалён только лишний `mut` на `src/tab.rs:14149` для 0 предупреждений)**: `cargo test --workspace --locked --no-fail-fast` — **137 наборов, 3192 passed, 0 failed, 110 ignored** (все наборы прошли с первой попытки, 0 ретраев); CSS reftests **60/60 точных**; Test262 **346/346 (`skipped: 0`)**.
 
 ### CSS-30/CSS-31: same-document View Transitions и scroll-driven animations
 

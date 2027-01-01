@@ -14146,7 +14146,7 @@ fn paint_webpage_rects_fast(
     sprites: Option<&ferrum_image::svg::SvgSprites>,
     painter: &mut Painter,
     fonts: &mut FontSystem,
-    mut params: PaintWebpageParams<'_>,
+    params: PaintWebpageParams<'_>,
     dirty_rects: &[Rect],
 ) {
     const PARALLEL_BAND_MIN_PIXELS: usize = 360_000;
