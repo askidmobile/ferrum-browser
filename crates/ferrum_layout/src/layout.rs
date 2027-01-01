@@ -1636,6 +1636,8 @@ impl LayoutTree {
                     // text shadow is present; keep the band index consistent.
                     || node.style.mask_gradients.is_none() != st.mask_gradients.is_none()
                     || node.style.text_shadow.is_none() != st.text_shadow.is_none()
+                    || node.style.progress_webkit != st.progress_webkit
+                    || node.style.meter_webkit != st.meter_webkit
                     || node.style.stacking_context_flags() != st.stacking_context_flags()
                 {
                     *stacking_changed = true;
@@ -3538,6 +3540,8 @@ fn is_replaced_or_atomic_inline(
             | "textarea"
             | "select"
             | "iframe"
+            | "progress"
+            | "meter"
     ) {
         return true;
     }
@@ -3738,6 +3742,8 @@ fn intrinsic_replaced_size_ex(
                 }
             }
         }
+        "progress" => (style.font_size * 10.0, style.font_size),
+        "meter" => (style.font_size * 5.0, style.font_size),
         "textarea" => {
             let cols = el
                 .get_attr("cols")
@@ -3829,6 +3835,10 @@ fn intrinsic_replaced_size_ex(
     let is_media_replaced =
         matches!(tag, "img" | "svg" | "video" | "canvas" | "object") || is_image_input;
     let is_form_control = matches!(tag, "input" | "textarea") && !is_image_input && !content_sized_control;
+    // Progress and meter have a 1em intrinsic height independent of their
+    // width; a width-only override must not clamp the height to 12/16px
+    // (Chrome 159: `font-size:10px;width:200px` stays 10px tall).
+    let is_progress_or_meter = matches!(tag, "progress" | "meter");
 
     let aspect = style.aspect_ratio
         .unwrap_or_else(|| if nat_h > 0.01 { nat_w / nat_h } else { 1.0 });
@@ -3840,6 +3850,8 @@ fn intrinsic_replaced_size_ex(
             if is_media_replaced && aspect > 0.01 {
                 let height = if ratio_box { ((ew+horiz_pb)/aspect-vert_pb).max(0.) } else { ew/aspect };
                 (ew,height)
+            } else if is_progress_or_meter {
+                (ew, (nat_h - vert_pb).max(0.0))
             } else {
                 let min_content_h = if is_form_control || content_sized_control { 12.0 } else { 16.0 };
                 (ew, (nat_h - vert_pb).max(min_content_h))

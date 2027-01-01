@@ -296,6 +296,9 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             "HTMLSelectElement",
             "HTMLOptionElement",
             "HTMLButtonElement",
+            "HTMLOutputElement",
+            "HTMLProgressElement",
+            "HTMLMeterElement",
         ] {
             let id = rt.dom_interfaces[name];
             rt.heap[id.0].put("value", slot.clone());
@@ -698,8 +701,54 @@ fn descriptors(rt: &mut JsRuntime) {
     mutable!(script, "src", "text", "innerText", "textContent", "async", "defer", "noModule");
     let frame = rt.dom_interfaces["HTMLIFrameElement"];
     mutable!(frame, "srcdoc", "allow", "allowFullscreen");
+    let output = rt.dom_interfaces["HTMLOutputElement"];
+    mutable!(output, "defaultValue", "htmlFor", "name");
+    read!(output, "form", "labels", "type");
+    let progress = rt.dom_interfaces["HTMLProgressElement"];
+    mutable!(progress, "max");
+    read!(progress, "labels", "position");
+    let meter = rt.dom_interfaces["HTMLMeterElement"];
+    mutable!(meter, "min", "max", "low", "high", "optimum");
+    read!(meter, "labels");
     mutable!(html, "innerText", "style", "hidden", "contentEditable");
     read!(html, "isContentEditable");
+    // HTML form control IDL: keeps descriptors on the interfaces that own
+    // them (Chrome 159: `'select' in Element.prototype === false`, selection
+    // accessors only on HTMLInputElement/HTMLTextAreaElement).
+    let input = rt.dom_interfaces["HTMLInputElement"];
+    let textarea = rt.dom_interfaces["HTMLTextAreaElement"];
+    let select = rt.dom_interfaces["HTMLSelectElement"];
+    let button = rt.dom_interfaces["HTMLButtonElement"];
+    let output = rt.dom_interfaces["HTMLOutputElement"];
+    let label = rt.dom_interfaces["HTMLLabelElement"];
+    mutable!(
+        input,
+        "defaultValue",
+        "defaultChecked",
+        "indeterminate",
+        "type",
+        "selectionStart",
+        "selectionEnd",
+        "selectionDirection"
+    );
+    read!(input, "labels", "form");
+    mutable!(
+        textarea,
+        "defaultValue",
+        "selectionStart",
+        "selectionEnd",
+        "selectionDirection"
+    );
+    read!(textarea, "labels", "textLength", "form");
+    mutable!(button, "type");
+    read!(button, "labels", "form");
+    read!(select, "labels", "form");
+    read!(label, "control", "form");
+    let fieldset = rt.dom_interfaces["HTMLFieldSetElement"];
+    read!(fieldset, "form");
+    for p in [input, textarea, select, button, fieldset, output] {
+        read!(p, "willValidate", "validity", "validationMessage");
+    }
     read!(
         doc,
         "all",

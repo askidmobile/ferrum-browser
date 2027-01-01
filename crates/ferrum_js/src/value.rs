@@ -628,6 +628,7 @@ pub enum ObjectKind {
     StyleValue(Box<crate::typed_om::StyleValue>),
     StyleMap { node: NodeId, computed: bool },
     DomClassList(NodeId),
+    DomForList(NodeId),
     Dataset(NodeId),
     TreeWalker(usize),
     DomRange(usize),

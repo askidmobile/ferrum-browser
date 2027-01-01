@@ -73,6 +73,7 @@ fn render_at(html: &str, width: f32, height: f32, viewport_dark: bool) -> Render
             scroll_x: 0.,
             scroll_y: 0.,
             zoom: 1.,
+            animation_time_ms: 0.0,
             focused_node: None,
             caret_visible: false,
             caret_rect: None,

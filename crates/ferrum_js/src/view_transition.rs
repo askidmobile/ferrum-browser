@@ -215,6 +215,7 @@ fn capture(rt: &mut JsRuntime) -> Captured {
         x: &rt.view.offsets_x,
         y: &rt.view.offsets,
     };
+    let animation_time_ms = rt.now_ms();
     {
         let params = PaintWebpageParams {
             doc: &rt.doc,
@@ -232,6 +233,7 @@ fn capture(rt: &mut JsRuntime) -> Captured {
             scroll_x: scroll.0,
             scroll_y: scroll.1,
             zoom: 1.0,
+            animation_time_ms,
             focused_node: None,
             caret_visible: false,
             caret_rect: None,

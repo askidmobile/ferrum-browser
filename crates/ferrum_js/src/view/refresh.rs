@@ -4646,4 +4646,45 @@ mod tests {
         assert!(rt.view.layout.is_none());
     }
 
+    #[test]
+    fn custom_validity_invalidates_control_and_ancestor_form_styles() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                r#"<style>
+                    #f:valid { color: rgb(1, 2, 3); }
+                    #f:invalid { color: rgb(4, 5, 6); }
+                    #i:valid { outline-color: rgb(7, 8, 9); }
+                    #i:invalid { outline-color: rgb(10, 11, 12); }
+                </style><div id="wrap"><form id="f"><input id="i"></form></div>"#,
+            ),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        let colors = |rt: &mut JsRuntime| {
+            let v = rt
+                .eval_script(
+                    "[getComputedStyle(document.getElementById('i')).outlineColor, \
+                      getComputedStyle(document.getElementById('f')).color].join('|')",
+                )
+                .unwrap();
+            rt.val_to_string(&v)
+        };
+        assert_eq!(colors(&mut rt), "rgb(7, 8, 9)|rgb(1, 2, 3)");
+
+        let dirty = rt.doc.dirty_generation;
+        let visual = rt.doc.visual_generation;
+        let style_generation = rt.view.style_generation;
+        rt.eval_script("document.getElementById('i').setCustomValidity('bad')")
+            .unwrap();
+        assert_ne!(rt.doc.dirty_generation, dirty);
+        assert_ne!(rt.doc.visual_generation, visual);
+        assert_ne!(rt.view.style_generation, style_generation);
+        assert_eq!(colors(&mut rt), "rgb(10, 11, 12)|rgb(4, 5, 6)");
+
+        rt.eval_script("document.getElementById('i').setCustomValidity('')")
+            .unwrap();
+        assert_eq!(colors(&mut rt), "rgb(7, 8, 9)|rgb(1, 2, 3)");
+    }
+
 }

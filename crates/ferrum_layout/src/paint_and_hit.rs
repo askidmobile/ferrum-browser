@@ -13,6 +13,42 @@ use ferrum_render::{FontSystem, Painter};
 use std::collections::HashMap;
 mod background;
 
+/// Paints a computed style's background (color, gradients, images) into an
+/// arbitrary box; used by native form-control pseudo-element painting.
+pub(crate) fn paint_box_background(
+    painter: &mut Painter,
+    params: &PaintWebpageParams<'_>,
+    bounds: Rect,
+    radii: [f32; 4],
+    opacity: f32,
+    style: &ComputedStyle,
+) {
+    let z = params.zoom.max(0.1);
+    let ref_w = (bounds.width / z).max(0.0);
+    let border = crate::box_model::EdgeSizes {
+        top: style.border_top_width,
+        right: style.border_right_width,
+        bottom: style.border_bottom_width,
+        left: style.border_left_width,
+    };
+    let padding = crate::box_model::EdgeSizes {
+        top: style.padding_top.resolve_or(ref_w, 0.0).max(0.0),
+        right: style.padding_right.resolve_or(ref_w, 0.0).max(0.0),
+        bottom: style.padding_bottom.resolve_or(ref_w, 0.0).max(0.0),
+        left: style.padding_left.resolve_or(ref_w, 0.0).max(0.0),
+    };
+    background::paint(
+        painter,
+        params,
+        bounds,
+        radii,
+        [border, padding],
+        opacity,
+        style,
+        true,
+    );
+}
+
 /// Cache key for rasterized inline `<svg>` elements:
 /// `(node, pixel_w, pixel_h, current_color, css_viewport_w_bits, css_viewport_h_bits)`.
 pub type SvgCacheKey = (NodeId, u32, u32, [u8; 4], u32, u32);
@@ -28,6 +64,9 @@ pub struct PaintWebpageParams<'a> {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub zoom: f32,
+    /// Monotonic page/JS timeline in milliseconds used by native animations
+    /// such as indeterminate `<progress>`.
+    pub animation_time_ms: f64,
     pub focused_node: Option<NodeId>,
     pub caret_visible: bool,
     /// Page-space caret rectangle for a focused contenteditable editing host.
@@ -1448,7 +1487,7 @@ fn paint_replaced_element(
                             .accent_color
                             .map(|c| c.with_opacity(opacity).to_rgba_array())
                             .unwrap_or([37, 99, 235, a]);
-                        if el.checked {
+                        if el.checked || el.indeterminate {
                             let r = if radii.iter().any(|&v| v > 0.0) {
                                 radii
                             } else {
@@ -1460,8 +1499,15 @@ fn paint_replaced_element(
                             let ix = bx + (bw - icon_sz) * 0.5;
                             let iy = by + (bh - icon_sz) * 0.5;
                             let stroke = (side / 16.0 * 2.2).clamp(1.6 * z, 6.0 * z);
+                            // An indeterminate checkbox paints a horizontal dash
+                            // instead of the check mark, even if `checked` is set.
+                            let path = if el.indeterminate {
+                                "M 5 12 L 19 12"
+                            } else {
+                                "M 5 12 L 10 17 L 19 7"
+                            };
                             painter.stroke_svg_icon(
-                                "M 5 12 L 10 17 L 19 7",
+                                path,
                                 ix,
                                 iy,
                                 icon_sz,
@@ -1650,6 +1696,24 @@ fn paint_replaced_element(
                     Rect { x: cx, y: cy, width: cw, height: ch }, opacity),
             }
         }
+        "progress" => crate::controls::paint_progress(
+            painter,
+            params,
+            dom_id,
+            ln,
+            el,
+            Rect { x: cx, y: cy, width: cw, height: ch },
+            opacity,
+        ),
+        "meter" => crate::controls::paint_meter(
+            painter,
+            params,
+            dom_id,
+            ln,
+            el,
+            Rect { x: cx, y: cy, width: cw, height: ch },
+            opacity,
+        ),
         "textarea" => crate::controls::paint(painter, fonts, params, dom_id, ln,
             Rect { x: cx, y: cy, width: cw, height: ch }, opacity),
         "select" => {

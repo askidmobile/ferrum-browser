@@ -24,6 +24,7 @@ name = "ferrum_css"
 version = "0.1.0"
 dependencies = [
  "ferrum_html",
+ "ferrum_net",
 ]
 
 [[package]]
