@@ -97,6 +97,7 @@ pub use debugger::{
     PauseReason, PauseSnapshot, ScopeEntry, ScopeSnapshot, SourceMap, StepMode, decode_vlq,
     extract_source_mapping_url,
 };
+pub use webcrypto::{p256_public_key_from_d, p256_sign_with_d, p256_verify};
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::{
     CompileProfile, FallbackReason, FunctionCost, FunctionProfile, GcStats, HeapMemoryStats,

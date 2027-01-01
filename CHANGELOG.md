@@ -39,6 +39,21 @@
 - **Ограничения**: без RDP/A11y-инспектора и трассировки v2-байткода (`FERRUM_V2=on`); в PDF пока не поддерживаются встроенные XObject-изображения, CMap/subset-TTF и интерактивные формы/аннотации.
 - **Проверка**: сборка и прогон `cargo check`/`cargo test` делегируются `@pr-shepherd` (статический аудит в ветке пройден).
 
+### Расширения WebExtensions MV3, userscripts и подписанный updater (`APP-21`, `APP-22`, `P0-12`, `APP-14`)
+
+- **Криптоподпись (`crates/ferrum_js/src/webcrypto.rs`, `lib.rs`)**: экспортированы тонкие обёртки `p256_verify`, `p256_public_key_from_d`, `p256_sign_with_d` поверх существующего constant-time NIST P-256 ECDSA-SHA256 (`webcrypto::ec` + `webcrypto::hash`) без дублирования криптографии.
+- **Подписанный updater и каналы обновлений (`src/updater.rs`, `about:updates`)**:
+  - `ReleaseChannel` (`stable`/`beta`/`nightly`) с атомарным сохранением `update_channel.txt`.
+  - Разбор и сравнение SemVer 2.0 (включая prerelease), проверка `https://` URL, доменно-разделённой подписи ECDSA P-256 по закреплённым SEC1-ключам, защита от отката (`allow_downgrade=false`), `min_current_version`, проверка размера и SHA-256 (`ferrum_net::Sha2::Sha256`) и атомарная подготовка пакета (`tmp -> rename`).
+- **WebExtensions Manifest V3 (`src/extensions/{mod,manifest}.rs`, `about:extensions`)**:
+  - Строгий парсер `manifest_version: 3` (отклоняет MV2), проверка путей ресурсов (блокировка `..`, абсолютных путей и префиксов дисков), `MatchPattern` (`<all_urls>`, `*.example.com`, `*://`, `exclude_matches`, блокировка `about:`/`chrome:`/`javascript:`), `ExtensionManager` с загрузкой распакованных расширений, состоянием `disabled.txt`, изолированным `storage.local` и обёрткой `chrome`/`browser` для `content_scripts`.
+- **Userscripts (`src/extensions/userscripts.rs`)**:
+  - Парсер блоков `// ==UserScript== ... // ==/UserScript==` (`@name`, `@namespace`, `@version`, `@match`, `@include`, `@exclude`, `@exclude-match`, `@run-at`, `@grant`, `@noframes`, `@require`), персистентное изолированное хранилище `GM_getValue`/`GM_setValue`/`GM_deleteValue`/`GM_listValues`/`GM.*`, `GM_addStyle`, `GM_info` и режим `@grant none`.
+- **Интеграция в `Tab` (`src/tab.rs`)**: инъекция подходящих `DocumentEnd` content scripts и userscripts перед `DOMContentLoaded` (обращение к диску происходит только при наличии каталогов `browser_data/extensions` или `browser_data/userscripts`).
+- **Тесты**: добавлен `tests/extensions_and_updater.rs`.
+- **Ограничения**: без CRX3/магазина/background service worker IPC, без загрузки внешних `@require` и без удалённого сервера автообновлений.
+- **Проверка**: сборка и прогон `cargo check`/`cargo test` делегируются `@pr-shepherd` (статический аудит пройден).
+
 ### HTMLMediaElement: загрузка source, IDL-свойства и приёмка W3C mediaevents (Chrome 159)
 
 - Приёмочная сверка страницы W3C `mediaevents.html` (`run_mediaevents.py` + `driver.js`: шесть снимков состояний и всех 23 событий, 32 свойств, таблицы `canPlayType` и `Tracks` в Ferrum и Chrome 159). `crates/ferrum_js/src/media.rs`: при `preload=none` выбор ресурса сразу заполняет `currentSrc` и `networkState` (NETWORK_IDLE=1), а явный `load()` или смена `src` обходят отложенный старт и запускают загрузку; `load()`/смена источника сбрасывают `playbackRate` к `defaultPlaybackRate` с событием `ratechange` и выдают `abort`/`emptied`; `suspend` выдаётся при достижении готовности/полной загрузки; завершение `seek` сбрасывает `readyState` и выдаёт `timeupdate`, `seeked`, `canplay`, `canplaythrough` в порядке Chrome; `volume` хранится как `double` (0.9 вместо 0.899999976); `video.width`/`height` отражают атрибуты (0 по умолчанию) вместо размеров вёрстки; `video.textTracks` возвращает общий объект `TextTrackList` (`length=0`, `item()`, `getTrackById()`, наследник `EventTarget`: `addEventListener`/`removeEventListener`/`dispatchEvent`); `audioTracks`/`videoTracks` остаются `undefined`, как в Chrome 159.

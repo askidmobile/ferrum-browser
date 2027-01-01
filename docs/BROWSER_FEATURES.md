@@ -334,15 +334,15 @@
 | APP-11 | DevTools (Elements/Console/Network/Performance/Sources/Application) | 🟡 частично | `src/ui/{sources,application}.rs`, `crates/ferrum_js/src/debugger.rs`: точки останова (вкл. условные), step over/into/out, call stack, scope inspector, VLQ source maps v3, Application storage summary (`localStorage`/`sessionStorage`/cookies/IndexedDB/Cache API/OPFS); нет A11y-инспектора/RDP и отладки v2-байткода (`FERRUM_V2=on`) |
 | APP-12 | Профили и изоляция данных | ✅ есть | `src/profile.rs`, `src/storage.rs`, `src/app.rs`, `src/ui/menu.rs`; `ProfileId` с валидацией, изолированные каталоги `browser_data/profiles/<id>/`, `profiles.tsv`, переключатель/создание профилей в UI и CLI `--profile <name>` |
 | APP-13 | Safe Browsing / фишинг / malware | ❌ нет | не найдено |
-| APP-14 | Автообновление и релиз-каналы | ❌ нет | ручной ZIP, подписи/updater нет |
+| APP-14 | Автообновление и релиз-каналы | 🟡 частично | `src/updater.rs`, `about:updates`: SemVer 2.0, каналы `stable`/`beta`/`nightly`, проверка ECDSA P-256 (SHA-256) подписей манифеста (`ferrum_js::p256_verify`), HTTPS-ограничение, защита от отката (anti-downgrade), проверка размера/SHA-256 и атомарная подготовка пакета; без встроенного удалённого CDN/фонового установщика |
 | APP-15 | Доступность (A11y tree, UIA, screen reader) | ✅ есть | `crates/ferrum_layout/src/a11y.rs` (implicit HTML/ARIA roles, AccName 1.2 с защитой от циклов, states, bounding rects), `crates/ferrum_platform/src/uia.rs` (`IRawElementProviderSimple`/`Fragment`/`FragmentRoot` COM FFI + `WM_GETOBJECT`), подключено в `src/app.rs` |
 | APP-16 | Печать / print preview / `window.print` | ❌ нет | не найдено |
 | APP-17 | Поиск по странице, масштаб | ✅ есть | `src/tab.rs`, `Ctrl+F`, `Ctrl+/-/0` |
 | APP-18 | Клавиатурные сокращения | ✅ есть | `src/app.rs`, README |
 | APP-19 | Жесты / touch / pinch | 🟡 частично | колесо/трекпад-скролл; touch/pinch/swipe нет |
 | APP-20 | Менеджер паролей / autofill | 🟡 частично | `crates/ferrum_platform/src/keystore.rs`, `src/storage/passwords.rs`, `src/storage.rs` (`BrowserStorage::passwords`), `tests/password_autofill.rs`: ядро менеджера паролей с Windows DPAPI, `SecretBytes`, `passwords.tsv`, детектором форм входа и origin-scoped autofill. Ограничения: на не-Windows платформе возвращается `ErrorKind::Unsupported` (без plaintext-fallback), нет UI-диалога сохранения/выбора аккаунта и автоматического перехвата submit в `Tab` |
-| APP-21 | Расширения / WebExtensions | ❌ нет | не найдено |
-| APP-22 | Пользовательские скрипты (userscripts) | ❌ нет | не найдено |
+| APP-21 | Расширения / WebExtensions | 🟡 частично | `src/extensions/{mod,manifest}.rs`, `about:extensions`: распакованные MV3-расширения (`manifest_version: 3`, отказ от MV2), `MatchPattern` (`<all_urls>`, `*.host`, `exclude_matches`), защита от path traversal, `content_scripts` JS/CSS (`run_at`/`all_frames`), изолированный мост `chrome`/`browser` (`runtime.id`, `runtime.getManifest`, `storage.local` при праве `storage`); нет CRX3/магазина/background service worker IPC |
+| APP-22 | Пользовательские скрипты (userscripts) | 🟡 частично | `src/extensions/userscripts.rs`, `about:extensions`: разбор `==UserScript==` (`@name`, `@namespace`, `@version`, `@match`, `@include`, `@exclude`, `@exclude-match`, `@run-at`, `@grant`, `@noframes`), изолированное хранилище `GM_getValue`/`GM_setValue`/`GM_deleteValue`/`GM_listValues`/`GM.*`, `GM_addStyle`, `GM_info`, режим `@grant none`; нет автообновления `@updateURL` и загрузки внешних `@require` |
 | APP-23 | Приватный режим / incognito | ✅ есть | `BrowserStorage::incognito()`, `BrowserApp::new_incognito(_desktop)`, CLI `--incognito`/`--private`, `Ctrl+Shift+N`; полностью эфемерные cookies/HTTP cache/localStorage/IndexedDB/OPFS в памяти, нулевые записи на диск (history/bookmarks/downloads/session/spell_dict), отдельный индикатор `Incognito` в полосе вкладок |
 | APP-24 | PDF-просмотрщик | 🟡 частично | `src/pdf/{mod,parser,render}.rs`, `about:pdf`, `application/pdf`, `navigator.pdfViewerEnabled === true` (пустые `plugins`/`mimeTypes`); PDF 1.4–1.7 xref/xref-stream/ObjStm/`FlateDecode`/`ASCIIHex`/`ASCII85`/PNG predictors, текст (`BT/ET/Tf/Tj/TJ/Td/Tm`), векторная графика (`m/l/c/re/S/f/f*/rg/RG/g/G/k/K/q/Q/cm`), навигация по страницам и zoom; нет встроенных растровых изображений/XObject, шрифтовых CMap/subset-TTF и аннотаций/форм |
 | APP-25 | i18n (36 языков), fullscreen, site-info | ✅ есть | `src/i18n.rs`, `src/app/fullscreen.rs`, `src/ui/site_info.rs` |
@@ -371,7 +371,7 @@
 - [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21).
 - [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04) — ядро менеджера паролей и autofill реализовано (`keystore.rs`, `src/storage/passwords.rs`, `tests/password_autofill.rs`); остаются UI-промпт/управление, автохук submit в `Tab`, non-Windows keystore и WebAuthn/passkeys.
 - [ ] **P0-11 Safe Browsing** (APP-13, SEC-17).
-- [ ] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22).
+- [x] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22) — реализованы загрузчик MV3, `MatchPattern`, защита от path traversal, изолированный мост `chrome.runtime`/`chrome.storage.local`, движок `*.user.js` с `==UserScript==` и `GM_*`/`GM_addStyle` (`src/extensions/`, `about:extensions`). Ограничения: без CRX3/магазина/фонового SW-IPC и загрузки внешних `@require`.
 
 ### P1 — пользовательская и платформенная полнота
 

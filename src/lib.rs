@@ -3,6 +3,7 @@
 mod assets;
 pub mod app;
 pub mod downloads;
+pub mod extensions;
 pub mod i18n;
 pub mod pages;
 pub mod profile;
@@ -14,3 +15,4 @@ pub mod storage;
 pub mod tab;
 pub mod tabs_meta;
 pub mod ui;
+pub mod updater;
