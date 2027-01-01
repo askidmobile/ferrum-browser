@@ -506,3 +506,32 @@ fn paused_scroll_driven_animation_holds_progress_while_scrolling() {
         "resumed scroll animation must jump to current scroll progress (~0.5), got {resumed}"
     );
 }
+
+#[test]
+fn reversed_scroll_axis_progress_goes_from_zero_to_one() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 100px; overflow: auto;
+            writing-mode: vertical-rl;
+            animation: fade linear both;
+            animation-timeline: scroll(self block);
+        }
+        #wide { width: 600px; height: 100px; }
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    </style><div id="sc"><div id="wide"></div></div>"#;
+    let mut h = Harness::open(html);
+    h.render();
+    let start = parse_f32(&h.eval("getComputedStyle(document.getElementById('sc')).opacity"));
+    assert!(
+        start < 0.05,
+        "vertical-rl scroll(self block) at origin 0 must start at progress 0, got {start}"
+    );
+    h.eval("document.getElementById('sc').scrollLeft = -400; 0");
+    h.render();
+    let end = parse_f32(&h.eval("getComputedStyle(document.getElementById('sc')).opacity"));
+    assert!(
+        end > 0.95,
+        "vertical-rl scroll(self block) at negative end must reach progress 1, got {end}"
+    );
+}

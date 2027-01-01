@@ -481,3 +481,18 @@ fn to_matrix_rejects_unresolved_percentages() {
     );
     assert_eq!(result, "TypeError|TypeError|TypeError");
 }
+
+#[test]
+fn css_math_negate_preserves_type_and_invert_negates() {
+    let mut rt = make_rt("<!doctype html><body></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const neg = new CSSMathNegate(CSS.px(5));
+        const inv = new CSSMathInvert(CSS.px(5));
+        const sum = neg.add(CSS.px(10));
+        [neg.type().length, inv.type().length, sum.constructor.name].join('|')
+        "#,
+    );
+    assert_eq!(result, "1|-1|CSSMathSum");
+}

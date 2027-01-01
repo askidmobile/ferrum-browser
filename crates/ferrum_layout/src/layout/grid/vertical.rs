@@ -145,7 +145,7 @@ pub(super) fn layout(
     let row_total =
         row_sizes.iter().sum::<f32>() + block_gap * row_sizes.len().saturating_sub(1) as f32;
     let col_axis = Axis::new(
-        cy,
+        0.,
         &col_sizes,
         inline_gap,
         height.or(Some(col_total)),
@@ -161,10 +161,18 @@ pub(super) fn layout(
     ln.grid_extent = [row_total, col_total];
 
     let parent_style = ln.style.clone();
+    let inline_rtl = parent_style.direction_rtl
+        ^ matches!(parent_style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
+    let inline_extent = height.unwrap_or(col_total);
     for cell in &grid.cells {
         let cell_h = col_axis.span(cell.c0, cell.c1);
         let cell_w = row_axis.span(cell.r0, cell.r1);
-        let cell_y = col_axis.lines[cell.c0];
+        let col_start = col_axis.lines[cell.c0];
+        let cell_y = if inline_rtl {
+            cy + inline_extent - (col_start + cell_h)
+        } else {
+            cy + col_start
+        };
         let row_start = row_axis.lines[cell.r0];
         let cell_x = if block_rtl {
             cx + cw - (row_start + cell_w)
@@ -224,8 +232,6 @@ pub(super) fn layout(
         let mb = child.dims.margin_box();
         let align_block = child.style.align_self.unwrap_or(parent_style.align_items);
         let align_inline = child.style.justify_self.unwrap_or(parent_style.justify_items);
-        let inline_rtl = parent_style.direction_rtl
-            ^ matches!(parent_style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
         let dx = flex_align::cross_offset(
             align_block,
             cell_w - mb.width,

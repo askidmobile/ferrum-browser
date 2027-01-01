@@ -12,7 +12,7 @@ use ferrum_css::style::ComputedStyle;
 use ferrum_css::{Display, MediaViewport, UnitContext};
 use ferrum_html::{NodeId, NodeKind};
 use ferrum_image::RgbaImage;
-use ferrum_layout::{paint_webpage, PaintWebpageParams, Rect};
+use ferrum_layout::{paint_webpage, paint_webpage_filtered, PaintWebpageParams, Rect};
 use ferrum_render::Painter;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -196,14 +196,41 @@ fn capture(rt: &mut JsRuntime) -> Captured {
         return Captured::empty();
     };
     let scroll = rt.realms.scroll_pos_for(0, rt.scroll_pos);
-    let mut painter = Painter::new(w, h);
-    painter.clear([255, 255, 255, 255]);
     let mut svg_cache = HashMap::new();
     let axes = ferrum_layout::ScrollAxes {
         x: &rt.view.offsets_x,
         y: &rt.view.offsets,
     };
     let animation_time_ms = rt.now_ms();
+    let document_element = rt.doc.document_element();
+    let mut raw: Vec<(String, NodeId)> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    counts.insert("root".to_owned(), 1);
+    for (&node, style) in rt.view.styles.iter() {
+        if matches!(style.display, Display::None | Display::Contents) {
+            continue;
+        }
+        let Some(raw_name) = style.view_transition_name.as_deref() else {
+            continue;
+        };
+        let Some(name) = resolve_transition_name(rt, node, raw_name) else {
+            continue;
+        };
+        if Some(node) == document_element && name == "root" {
+            continue;
+        }
+        *counts.entry(name.clone()).or_insert(0) += 1;
+        raw.push((name, node));
+    }
+    let duplicate = counts.values().any(|&count| count > 1);
+    let named_nodes: HashSet<NodeId> = raw
+        .iter()
+        .filter(|(name, _)| name != "root")
+        .map(|(_, node)| *node)
+        .collect();
+
+    let mut painter = Painter::new(w, h);
+    painter.clear([255, 255, 255, 255]);
     {
         let params = PaintWebpageParams {
             doc: &rt.doc,
@@ -231,7 +258,11 @@ fn capture(rt: &mut JsRuntime) -> Captured {
             inspected_node: None,
             elem_scroll_y: Some(&axes),
         };
-        paint_webpage(&mut painter, &mut rt.fonts, params);
+        if named_nodes.is_empty() {
+            paint_webpage(&mut painter, &mut rt.fonts, params);
+        } else {
+            paint_webpage_filtered(&mut painter, &mut rt.fonts, params, &named_nodes, None);
+        }
     }
     let mut participants = HashMap::new();
     let root_image = full_viewport_image(&painter);
@@ -247,31 +278,6 @@ fn capture(rt: &mut JsRuntime) -> Captured {
             image: root_image,
         },
     );
-    let document_element = rt.doc.document_element();
-    let mut raw: Vec<(String, NodeId)> = Vec::new();
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    counts.insert("root".to_owned(), 1);
-    let mut styles: Vec<(NodeId, String)> = Vec::new();
-    for (&node, style) in rt.view.styles.iter() {
-        if matches!(style.display, Display::None | Display::Contents) {
-            continue;
-        }
-        let Some(raw_name) = style.view_transition_name.as_deref() else {
-            continue;
-        };
-        let Some(name) = resolve_transition_name(rt, node, raw_name) else {
-            continue;
-        };
-        if Some(node) == document_element && name == "root" {
-            continue;
-        }
-        *counts.entry(name.clone()).or_insert(0) += 1;
-        styles.push((node, name));
-    }
-    let duplicate = counts.values().any(|&count| count > 1);
-    for (node, name) in styles {
-        raw.push((name, node));
-    }
     for (name, node) in raw {
         if name == "root" {
             continue;
@@ -284,7 +290,50 @@ fn capture(rt: &mut JsRuntime) -> Captured {
         ) else {
             continue;
         };
-        let Some(image) = crop_painter(&painter, border) else {
+        let other_named: HashSet<NodeId> = named_nodes
+            .iter()
+            .copied()
+            .filter(|&id| id != node)
+            .collect();
+        let image = if let Some(mut node_painter) = Painter::transparent(w, h) {
+            let params = PaintWebpageParams {
+                doc: &rt.doc,
+                layout: &tree,
+                styles: &rt.view.styles,
+                images: &rt.images,
+                frame_surfaces: None,
+                svg_cache: &mut svg_cache,
+                viewport_rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: vw,
+                    height: vh,
+                },
+                scroll_x: scroll.0,
+                scroll_y: scroll.1,
+                zoom: 1.0,
+                animation_time_ms,
+                focused_node: None,
+                caret_visible: false,
+                caret_rect: None,
+                search_matches: &[],
+                active_match_idx: None,
+                selection_rects: &[],
+                inspected_node: None,
+                elem_scroll_y: Some(&axes),
+            };
+            paint_webpage_filtered(
+                &mut node_painter,
+                &mut rt.fonts,
+                params,
+                &other_named,
+                Some(node),
+            );
+            crop_painter(&node_painter, border)
+        } else {
+            crop_painter(&painter, border)
+        };
+        let Some(image) = image else {
             continue;
         };
         participants.entry(name.clone()).or_insert(Participant {
@@ -814,8 +863,8 @@ fn post_callback(
         }
         Err(err) => {
             rt.settle_promise(t.update_done, err.clone(), true);
-            rt.settle_promise(t.ready, err, true);
-            rt.settle_promise(t.finished, JsVal::Undefined, false);
+            rt.settle_promise(t.ready, err.clone(), true);
+            rt.settle_promise(t.finished, err, true);
             return;
         }
     }

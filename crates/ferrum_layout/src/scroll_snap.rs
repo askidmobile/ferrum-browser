@@ -172,6 +172,7 @@ impl LayoutTree {
         let mut areas = Vec::new();
         collect_snap_areas(container_node, &mut areas);
         let mut candidates: Vec<(f32, bool)> = Vec::with_capacity(areas.len());
+        let mut cover_ranges: Vec<(f32, f32)> = Vec::new();
         for area in areas {
             let align = area.style.scroll_snap_align_on_axis(axis);
             if align == ScrollSnapAlign::None {
@@ -189,9 +190,17 @@ impl LayoutTree {
                     bb.bottom() + area.style.scroll_margin_bottom,
                 )
             };
+            let cover_lo = area_start - snapport_start;
+            let cover_hi = area_end - snapport_end;
+            if cover_hi > cover_lo + 0.01 {
+                cover_ranges.push((
+                    cover_lo.clamp(min_limit, max_limit),
+                    cover_hi.clamp(min_limit, max_limit),
+                ));
+            }
             let position = match align {
-                ScrollSnapAlign::Start => area_start - snapport_start,
-                ScrollSnapAlign::End => area_end - snapport_end,
+                ScrollSnapAlign::Start => cover_lo,
+                ScrollSnapAlign::End => cover_hi,
                 ScrollSnapAlign::Center => {
                     (area_start + area_end) * 0.5 - (snapport_start + snapport_end) * 0.5
                 }
@@ -244,6 +253,13 @@ impl LayoutTree {
                     return (*entry).0;
                 }
             }
+        }
+
+        if cover_ranges
+            .iter()
+            .any(|&(lo, hi)| proposed >= lo - 0.01 && proposed <= hi + 0.01)
+        {
+            return proposed;
         }
 
         let mut best = dedup[0];

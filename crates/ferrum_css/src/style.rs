@@ -2265,14 +2265,22 @@ impl RuleIndex {
         let layer_ranks = layers::ranks(sheets, viewport);
         for sheet in sheets {
             for rule in &sheet.property_rules {
-                idx.registered
-                    .entry(rule.name.clone())
-                    .or_insert_with(|| ferrum_html::RegisteredProperty {
+                if let Some(cond) = &rule.media
+                    && !*media
+                        .entry(cond)
+                        .or_insert_with(|| matches_media_query(cond, viewport))
+                {
+                    continue;
+                }
+                idx.registered.insert(
+                    rule.name.clone(),
+                    ferrum_html::RegisteredProperty {
                         name: rule.name.clone(),
                         syntax: rule.syntax.clone(),
                         inherits: rule.inherits,
                         initial_value: rule.initial_value.clone(),
-                    });
+                    },
+                );
             }
         }
         for (s, sheet) in sheets.iter().enumerate() {

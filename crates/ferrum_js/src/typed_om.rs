@@ -2441,7 +2441,12 @@ fn add_value_type(map: &mut HashMap<String, i32>, value: &StyleValue, sign: i32)
                     add_value_type(map, item, sign);
                 }
             }
-            MathKind::Negate | MathKind::Invert => {
+            MathKind::Negate => {
+                if let Some(first) = values.first() {
+                    add_value_type(map, first, sign);
+                }
+            }
+            MathKind::Invert => {
                 if let Some(first) = values.first() {
                     add_value_type(map, first, -sign);
                 }

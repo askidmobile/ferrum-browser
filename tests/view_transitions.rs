@@ -256,7 +256,7 @@ fn view_transition_duplicate_names_errors_skip_and_transform() {
     assert!(
         log.contains("doneErr:boom")
             && log.contains("readyErr:Error:boom")
-            && log.contains("finished"),
+            && log.contains("finishedErr:Error:boom"),
         "throwing update callback promises mismatch: {log}"
     );
 
@@ -409,5 +409,39 @@ fn skipped_async_transition_does_not_cross_complete_next_transition() {
     assert!(
         after.contains("B:ready"),
         "B must resolve independently once its own promise settles: {after}"
+    );
+}
+
+#[test]
+fn named_participant_is_excluded_from_root_snapshot() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #hero { position: absolute; left: 40px; top: 40px; width: 80px; height: 80px;
+                background: rgb(220, 30, 30); view-transition-name: hero; }
+        ::view-transition-group(*), ::view-transition-image-pair(*) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(root), ::view-transition-new(root),
+        ::view-transition-old(hero), ::view-transition-new(hero) {
+            animation-name: none;
+        }
+        ::view-transition-old(root) { opacity: 1; }
+        ::view-transition-new(root), ::view-transition-old(hero), ::view-transition-new(hero) {
+            opacity: 0;
+        }
+    </style><div id="hero"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        r#"
+        window.__vt = document.startViewTransition(() => {
+            document.getElementById('hero').style.left = '240px';
+        });
+        0"#,
+    );
+    h.render();
+    let (r, g, b) = h.rgb_at(80.0, 80.0);
+    assert!(
+        r > 200 && g > 200 && b > 200,
+        "old root snapshot must exclude named participant #hero, got ({r}, {g}, {b})"
     );
 }

@@ -98,6 +98,59 @@ pub fn paint_webpage_clipped(
     paint_with_sprites(None, painter, fonts, params, dirty_rect)
 }
 
+struct PaintNodeFilter {
+    skip: std::collections::HashSet<NodeId>,
+    only_subtree: Option<NodeId>,
+}
+
+std::thread_local! {
+    static NODE_FILTER: std::cell::RefCell<Option<PaintNodeFilter>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn is_in_subtree(doc: &Document, mut node: NodeId, root: NodeId) -> bool {
+    let mut steps = 0usize;
+    loop {
+        if node == root {
+            return true;
+        }
+        let Some(parent) = doc.nodes.get(node.0).and_then(|n| n.parent) else {
+            return false;
+        };
+        node = parent;
+        steps += 1;
+        if steps > 512 {
+            return false;
+        }
+    }
+}
+
+/// Paints the webpage while excluding `skip` subtrees and optionally
+/// restricting rendering to `only_subtree` (used to isolate View Transition
+/// participant snapshots from ancestor snapshots).
+pub fn paint_webpage_filtered(
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    params: PaintWebpageParams<'_>,
+    skip: &std::collections::HashSet<NodeId>,
+    only_subtree: Option<NodeId>,
+) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NODE_FILTER.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    NODE_FILTER.with(|cell| {
+        *cell.borrow_mut() = Some(PaintNodeFilter {
+            skip: skip.clone(),
+            only_subtree,
+        });
+    });
+    let _reset = Reset;
+    paint_webpage(painter, fonts, params);
+}
+
 pub fn paint_with_sprites(
     sprites: Option<&ferrum_image::svg::SvgSprites>,
     painter: &mut Painter,
@@ -365,6 +418,7 @@ fn paint_placed_clip(
     let base_clip = painter.current_clip();
     let mut layers = crate::effects::Layers::default();
     let mut skip_until = 0;
+    let mut only_until = 0;
     let candidates = layout_ref.paint_candidates(
         &placed,
         params.scroll_x / scale,
@@ -402,6 +456,39 @@ fn paint_placed_clip(
         };
         let step = &layout_ref.plan[index];
         if index < skip_until {
+            continue;
+        }
+        let filter_action = NODE_FILTER.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(filter) = borrow.as_ref() else {
+                return 0u8;
+            };
+            let dom_opt = placed.node(step.index).dom_node;
+            if let Some(dom) = dom_opt {
+                if filter
+                    .skip
+                    .iter()
+                    .any(|&skip_id| is_in_subtree(params.doc, dom, skip_id))
+                {
+                    return 2u8;
+                }
+                if let Some(root) = filter.only_subtree {
+                    if dom == root {
+                        only_until = only_until.max(step.group_end as usize);
+                    } else if !is_in_subtree(params.doc, dom, root) {
+                        return 1u8;
+                    }
+                }
+            } else if filter.only_subtree.is_some() && index >= only_until {
+                return 1u8;
+            }
+            0u8
+        });
+        if filter_action == 2 {
+            skip_until = step.group_end as usize;
+            continue;
+        }
+        if filter_action == 1 {
             continue;
         }
         if !layers.is_empty() {

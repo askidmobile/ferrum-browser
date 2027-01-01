@@ -239,7 +239,7 @@ fn scroll_metrics(
                 if limit_x < 0.0 {
                     let span = -limit_x;
                     Some(ScrollMetrics {
-                        fraction: ((offset - limit_x) / span).clamp(0.0, 1.0),
+                        fraction: ((-offset) / span).clamp(0.0, 1.0),
                         max: span,
                     })
                 } else if limit_x > 0.0 {
@@ -252,13 +252,20 @@ fn scroll_metrics(
                 }
             } else {
                 let offset = rt.view.offsets.get(&id).copied().unwrap_or(0.0);
-                if limit_y <= 0.0 {
-                    return None;
+                if limit_y < 0.0 {
+                    let span = -limit_y;
+                    Some(ScrollMetrics {
+                        fraction: ((-offset) / span).clamp(0.0, 1.0),
+                        max: span,
+                    })
+                } else if limit_y > 0.0 {
+                    Some(ScrollMetrics {
+                        fraction: (offset / limit_y).clamp(0.0, 1.0),
+                        max: limit_y,
+                    })
+                } else {
+                    None
                 }
-                Some(ScrollMetrics {
-                    fraction: (offset / limit_y).clamp(0.0, 1.0),
-                    max: limit_y,
-                })
             }
         }
     }

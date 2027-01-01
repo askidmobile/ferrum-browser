@@ -475,3 +475,24 @@ fn vertical_grid_applies_align_self_and_justify_self() {
         c.y - g.y
     );
 }
+
+#[test]
+fn vertical_rtl_grid_mirrors_column_tracks() {
+    let (doc, tree) = layout(
+        r#"<div id="g"><div id="c"></div></div>"#,
+        "body { margin: 0; } \
+         #g { display: grid; writing-mode: vertical-rl; direction: rtl; \
+              grid-template-columns: 50px 50px; grid-template-rows: 50px; \
+              width: 50px; height: 100px; } \
+         #c { width: 20px; height: 20px; }",
+        300.0,
+        200.0,
+    );
+    let g = node_of(&tree, &doc, "g").dims.content;
+    let c = node_of(&tree, &doc, "c").dims.content;
+    assert!(
+        ((c.y - g.y) - 80.0).abs() < 0.5,
+        "vertical-rl + direction:rtl first track item must sit at top=80, got dy={}",
+        c.y - g.y
+    );
+}

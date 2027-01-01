@@ -336,3 +336,27 @@ fn animated_registered_custom_property_updates_dependents_and_resolves_keyframes
     );
     assert_eq!(result, "32px|32px|32px|12px");
 }
+
+#[test]
+fn media_scoped_and_duplicate_property_rules() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @media print {
+            @property --pw { syntax: "<length>"; inherits: false; initial-value: 10px; }
+          }
+          @property --dup { syntax: "<length>"; inherits: false; initial-value: 10px; }
+          @property --dup { syntax: "<length>"; inherits: false; initial-value: 20px; }
+          #print { width: var(--pw, 100px); }
+          #dup { width: var(--dup); }
+        </style></head><body><div id="print"></div><div id="dup"></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const p = getComputedStyle(document.getElementById('print'));
+        const d = getComputedStyle(document.getElementById('dup'));
+        [p.width, d.width].join('|')
+        "#,
+    );
+    assert_eq!(result, "100px|20px");
+}

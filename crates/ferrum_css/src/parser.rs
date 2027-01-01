@@ -45,6 +45,7 @@ pub struct PropertyRule {
     pub inherits: bool,
     pub initial_value: Option<String>,
     pub css_text: String,
+    pub media: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +322,7 @@ pub fn serialize_property_rule(
     }
 }
 
-fn parse_property_rule(header: &str, block: &str) -> Option<PropertyRule> {
+fn parse_property_rule(header: &str, block: &str, media: Option<&str>) -> Option<PropertyRule> {
     let h = header.trim();
     if !h.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("@property")) {
         return None;
@@ -380,6 +381,7 @@ fn parse_property_rule(header: &str, block: &str) -> Option<PropertyRule> {
         inherits,
         initial_value,
         css_text,
+        media: media.map(str::to_owned),
     })
 }
 
@@ -394,7 +396,7 @@ pub fn parse_property_rule_text(raw: &str) -> Option<PropertyRule> {
     if after != s.len() {
         return None;
     }
-    parse_property_rule(&s[..open], block)
+    parse_property_rule(&s[..open], block, None)
 }
 
 fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
@@ -1142,7 +1144,7 @@ fn parse_rules_into(
                 } else if lower_hdr.starts_with("@scope") {
                     parse_scoped_block(header, block_inner, None, media, sheet, depth + 1, budget);
                 } else if lower_hdr.starts_with("@property") {
-                    if let Some(rule) = parse_property_rule(&header, block_inner) {
+                    if let Some(rule) = parse_property_rule(&header, block_inner, media) {
                         let cost = rule.name.len()
                             + rule.syntax.len()
                             + rule.initial_value.as_ref().map_or(0, String::len)

@@ -459,3 +459,34 @@ fn small_wheel_delta_escapes_mandatory_snap_point() {
     root.pump();
     assert!((root.app.cur_tab().scroll_y - 0.0).abs() < 1.0, "root wheel escapes 200 -> 0");
 }
+
+#[test]
+fn oversized_mandatory_snap_area_allows_free_scrolling_inside() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        #tall { height: 600px; scroll-snap-align: start; }
+        #next { height: 300px; scroll-snap-align: start; }
+    </style><div id="sc"><div id="tall"></div><div id="next"></div></div>"#;
+    let mut page = Page::open(html, 400, 300);
+    let top = |p: &mut Page| -> f32 {
+        p.eval("document.getElementById('sc').scrollTop").parse().unwrap_or(-1.0)
+    };
+    page.wheel(50.0, 50.0, 40.0);
+    page.pump();
+    assert!(
+        (top(&mut page) - 40.0).abs() < 1.0,
+        "scrolling inside oversized snap area must not snap back to 0, got {}",
+        top(&mut page)
+    );
+    page.eval("document.getElementById('sc').scrollTo(0, 250); 0");
+    page.pump();
+    assert!(
+        (top(&mut page) - 250.0).abs() < 1.0,
+        "scrollTo inside oversized snap area must stay at 250, got {}",
+        top(&mut page)
+    );
+}
