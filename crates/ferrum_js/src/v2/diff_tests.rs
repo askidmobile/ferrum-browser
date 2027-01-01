@@ -686,3 +686,14 @@ fn strict_tail_calls_in_conditional_and_logical_positions_decline_v2() {
         );
     }
 }
+
+#[test]
+fn v2_catch_receives_recovery_budget_after_exhaustion() {
+    let stmts = parse_script("function f(){try{for(;;){}}catch(e){return 'caught'}} f()")
+        .expect("parses");
+    let mut rt = runtime_with(true);
+    let val = rt
+        .eval_parsed(&stmts, 4096)
+        .expect("catch grace must let recovery body execute");
+    assert_eq!(rt.val_to_string(&val), "caught");
+}

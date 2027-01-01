@@ -332,7 +332,9 @@ pub(super) fn from_wasm_in(
     Ok(match v {
         WasmVal::I64(i) => JsVal::BigInt(BigInt::signed(i)),
         WasmVal::I31(i) => JsVal::Number(((i << 1) >> 1) as f64),
-        WasmVal::V128(_) => JsVal::Undefined,
+        WasmVal::V128(_) => {
+            return Err(rt.throw_str("TypeError: v128 values cannot be converted at JS boundary"));
+        }
         WasmVal::Ref(None) | WasmVal::GcRef(None) | WasmVal::ExnRef(None) => JsVal::Null,
         WasmVal::Ref(Some(UNDEFINED)) => JsVal::Undefined,
         WasmVal::Ref(Some(index)) => {
@@ -348,12 +350,18 @@ pub(super) fn from_wasm_in(
                     "TypeError: cannot expose unowned WebAssembly GC reference to JavaScript",
                 ));
             };
-            let existing = match &rt.heap[inst.0].kind {
-                ObjectKind::WasmInstance(store) => store.gc_wrappers.borrow().get(&id).copied(),
+            let (unwrapped, existing) = match &rt.heap[inst.0].kind {
+                ObjectKind::WasmInstance(store) => (
+                    store.vm.unwrap_extern_ref(id),
+                    store.gc_wrappers.borrow().get(&id).copied(),
+                ),
                 _ => {
                     return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
                 }
             };
+            if let Some(ext) = unwrapped {
+                return from_wasm_in(rt, instance, WasmVal::Ref(ext));
+            }
             if let Some(oid) = existing {
                 return Ok(JsVal::Object(oid));
             }

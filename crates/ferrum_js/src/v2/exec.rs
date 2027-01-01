@@ -525,6 +525,7 @@ fn run_loop(rt: &mut crate::vm::JsRuntime, base: usize) -> Result<JsVal, JsVal> 
                             .copied()
                     };
                     if let Some(h) = match_h {
+                        rt.grant_catch_grace();
                         let caught_v2 = to_v2(&mut rt.v2.heap, &err);
                         let f = rt.v2.frames.last_mut().unwrap();
                         f.refs.clear();

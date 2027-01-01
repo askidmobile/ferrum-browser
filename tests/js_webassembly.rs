@@ -488,4 +488,40 @@ fn codex_gc_wrappers_and_exception_identity_match_chrome_159() {
         eval(&mut rt, "log.join('/')"),
         "object/true/42/true/TypeError/TypeError/true/keep"
     );
+
+    // Codex r2-2 & r2-3: any.convert_extern unwraps JS values; v128 return throws TypeError.
+    let ext_any: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x6F, 0x01, 0x6E,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00,
+        0x0A, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0xFB, 0x1A, 0x0B,
+    ];
+    let v128_ret: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7B,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00,
+        0x0A, 0x16, 0x01, 0x14, 0x00, 0xFD, 0x0C,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x0B,
+    ];
+    let ea_js = ext_any.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    let v128_js = v128_ret.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    assert_eq!(
+        eval(
+            &mut rt,
+            &format!(
+                r#"
+                const ea = new W.Instance(new W.Module(new Uint8Array([{ea_js}]))).exports.f;
+                const obj = {{k:1}};
+                let v128Err = '';
+                try {{ new W.Instance(new W.Module(new Uint8Array([{v128_js}]))).exports.f(); }}
+                catch (e) {{ v128Err = e.name; }}
+                [ea(obj) === obj, ea(7) === 7, ea('hi') === 'hi', v128Err].join('/')
+                "#
+            )
+        ),
+        "true/true/true/TypeError"
+    );
 }

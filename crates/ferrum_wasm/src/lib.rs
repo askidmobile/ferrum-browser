@@ -516,7 +516,7 @@ mod tests {
                 0x41, 0x00, 0x25, 0x00, 0xFB, 0x16, 0x6C, 0xFB, 0x1E, // table.get 0 -> ref.cast i31 -> i31.get_u
             ],
         ));
-        let wasm = wasm_mod(&[type_sec, func_sec.clone(), table_sec, export_sec, section(10, &code_payload)]);
+        let wasm = wasm_mod(&[type_sec, func_sec.clone(), table_sec, export_sec.clone(), section(10, &code_payload)]);
         let module = Rc::new(decode_module(&wasm).expect("i31 eqref table decode"));
         let inst = WasmInstance::instantiate(module, WasmImports::new()).expect("instantiate");
         assert_eq!(
@@ -529,5 +529,42 @@ mod tests {
         bad_code.extend(fn_body(&[], &[0x20, 0x00, 0xFB, 0x17, 0x70])); // ref.cast null func
         let bad_cast = wasm_mod(&[bad_cast_type, func_sec, section(10, &bad_code)]);
         assert!(decode_module(&bad_cast).is_err(), "externref -> func cast must fail validation");
+
+        // Codex r2-1: equivalent structural struct types in distinct rec groups match.
+        let eq_type = section(
+            1,
+            &[0x03, 0x5F, 0x00, 0x5F, 0x00, 0x60, 0x00, 0x01, 0x7F],
+        );
+        let eq_func = section(3, &[0x01, 0x02]);
+        let mut eq_code = vec![0x01];
+        eq_code.extend(fn_body(&[], &[0xFB, 0x00, 0x00, 0xFB, 0x14, 0x01]));
+        let eq_mod = wasm_mod(&[eq_type, eq_func, export_sec.clone(), section(10, &eq_code)]);
+        let eq_inst = WasmInstance::instantiate(
+            Rc::new(decode_module(&eq_mod).expect("canon eq decode")),
+            WasmImports::new(),
+        )
+        .expect("canon eq instantiate");
+        assert_eq!(eq_inst.call_export("f", &[], 100_000).unwrap(), vec![WasmVal::I32(1)]);
+
+        // Codex r2-5: passive element segment with ref.i31(7) initializes array.new_elem.
+        let ae_type = section(1, &[0x02, 0x5E, 0x6D, 0x00, 0x60, 0x00, 0x01, 0x7F]);
+        let ae_func = section(3, &[0x01, 0x01]);
+        let ae_elem = section(9, &[0x01, 0x05, 0x6D, 0x01, 0x41, 0x07, 0xFB, 0x1C, 0x0B]);
+        let mut ae_code = vec![0x01];
+        ae_code.extend(fn_body(
+            &[],
+            &[
+                0x41, 0x00, 0x41, 0x01, 0xFB, 0x0A, 0x00, 0x00, // array.new_elem 0 0
+                0x41, 0x00, 0xFB, 0x0B, 0x00, // array.get 0
+                0xFB, 0x16, 0x6C, 0xFB, 0x1E, // ref.cast i31; i31.get_u
+            ],
+        ));
+        let ae_mod = wasm_mod(&[ae_type, ae_func, export_sec, ae_elem, section(10, &ae_code)]);
+        let ae_inst = WasmInstance::instantiate(
+            Rc::new(decode_module(&ae_mod).expect("array.new_elem decode")),
+            WasmImports::new(),
+        )
+        .expect("array.new_elem instantiate");
+        assert_eq!(ae_inst.call_export("f", &[], 100_000).unwrap(), vec![WasmVal::I32(7)]);
     }
 }

@@ -230,6 +230,7 @@ pub struct WasmInstance {
     exn_heap: RefCell<Vec<Rc<WasmException>>>,
     dropped_datas: RefCell<Vec<bool>>,
     dropped_elements: RefCell<Vec<bool>>,
+    evaluated_elements: Vec<Vec<WasmVal>>,
     pub exports: HashMap<String, ExportValue>,
 }
 
@@ -439,11 +440,38 @@ impl WasmInstance {
             exports.insert(exp.name.clone(), val);
         }
 
-        let dropped_elements = module
+        let dropped_elements: Vec<bool> = module
             .elements
             .iter()
             .map(|seg| seg.declarative || seg.active_table.is_some())
             .collect();
+        let mut evaluated_elements = Vec::with_capacity(module.elements.len());
+        for (idx, seg) in module.elements.iter().enumerate() {
+            if dropped_elements[idx] {
+                evaluated_elements.push(Vec::new());
+                continue;
+            }
+            if let Some(exprs) = &seg.exprs {
+                let mut vals = Vec::with_capacity(exprs.len());
+                for expr in exprs {
+                    vals.push(eval_const_expr(
+                        &module,
+                        expr,
+                        &globals,
+                        &references,
+                        &mut gc_heap,
+                    )?);
+                }
+                evaluated_elements.push(vals);
+            } else {
+                let mut vals = Vec::with_capacity(seg.func_indices.len());
+                for &fidx in &seg.func_indices {
+                    let r = fidx.map(|f| address(&references, f)).transpose()?;
+                    vals.push(WasmVal::Ref(r));
+                }
+                evaluated_elements.push(vals);
+            }
+        }
         let inst = Self {
             module: Rc::clone(&module),
             funcs,
@@ -457,6 +485,7 @@ impl WasmInstance {
             exn_heap: RefCell::new(Vec::new()),
             dropped_datas: RefCell::new(dropped_datas),
             dropped_elements: RefCell::new(dropped_elements),
+            evaluated_elements,
             exports,
         };
 
@@ -472,6 +501,13 @@ impl WasmInstance {
             RuntimeFunc::External { type_idx, .. }
             | RuntimeFunc::Host { type_idx, .. }
             | RuntimeFunc::Defined { type_idx, .. } => Some(*type_idx),
+        }
+    }
+
+    pub fn unwrap_extern_ref(&self, id: u32) -> Option<Option<u32>> {
+        match self.gc_heap.borrow().get(id as usize)? {
+            GcObject::ExternWrap(ext) => Some(*ext),
+            _ => None,
         }
     }
 
@@ -508,6 +544,17 @@ impl WasmInstance {
         }
         for exn in self.exn_heap.borrow().iter() {
             for v in &exn.payload {
+                if let WasmVal::Ref(Some(slot)) = *v {
+                    mark(slot);
+                }
+            }
+        }
+        let dropped = self.dropped_elements.borrow();
+        for (idx, seg) in self.evaluated_elements.iter().enumerate() {
+            if dropped.get(idx).copied().unwrap_or(true) {
+                continue;
+            }
+            for v in seg {
                 if let WasmVal::Ref(Some(slot)) = *v {
                     mark(slot);
                 }
@@ -1419,19 +1466,20 @@ impl WasmInstance {
                     let seg = if self.dropped_elements.borrow()[*segment as usize] {
                         &[][..]
                     } else {
-                        &self.module.elements[*segment as usize].func_indices[..]
+                        &self.evaluated_elements[*segment as usize][..]
                     };
                     let mut tbl_elems = self.tables[*i as usize].elements.borrow_mut();
                     let mut tbl_kinds = self.tables[*i as usize].kinds.borrow_mut();
                     let from = table_span(src, n, seg.len())?;
                     let to = table_span(dst, n, tbl_elems.len())?;
-                    for ((slot, kind), fidx) in tbl_elems[to.clone()]
+                    for ((slot, kind), &val) in tbl_elems[to.clone()]
                         .iter_mut()
                         .zip(&mut tbl_kinds[to])
                         .zip(&seg[from])
                     {
-                        *slot = fidx.map(|f| address(&self.references, f)).transpose()?;
-                        *kind = TableRefKind::Ref;
+                        let (raw, k) = TableRefKind::from_val(val)?;
+                        *slot = raw;
+                        *kind = k;
                     }
                 }
                 Instr::ElemDrop(i) => self.dropped_elements.borrow_mut()[*i as usize] = true,
@@ -2322,14 +2370,10 @@ impl WasmInstance {
                     let seg = if self.dropped_elements.borrow()[*eidx as usize] {
                         &[][..]
                     } else {
-                        &self.module.elements[*eidx as usize].func_indices[..]
+                        &self.evaluated_elements[*eidx as usize][..]
                     };
                     let range = table_span(off, len, seg.len())?;
-                    let mut elems = Vec::with_capacity(len);
-                    for &fidx in &seg[range] {
-                        let r = fidx.map(|f| address(&self.references, f)).transpose()?;
-                        elems.push(WasmVal::Ref(r));
-                    }
+                    let elems = seg[range].to_vec();
                     let id = self.alloc_gc(GcObject::Array {
                         type_idx: *tidx,
                         elem_storage: ft.storage,
@@ -2512,7 +2556,7 @@ impl WasmInstance {
                     let seg = if self.dropped_elements.borrow()[*eidx as usize] {
                         &[][..]
                     } else {
-                        &self.module.elements[*eidx as usize].func_indices[..]
+                        &self.evaluated_elements[*eidx as usize][..]
                     };
                     let src_range = table_span(src_idx, len, seg.len())?;
                     let mut heap = self.gc_heap.borrow_mut();
@@ -2520,10 +2564,7 @@ impl WasmInstance {
                         return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
                     };
                     let dst_range = table_span(dst_idx, len, elems.len())?;
-                    for (slot, &fidx) in elems[dst_range].iter_mut().zip(&seg[src_range]) {
-                        let r = fidx.map(|f| address(&self.references, f)).transpose()?;
-                        *slot = WasmVal::Ref(r);
-                    }
+                    elems[dst_range].copy_from_slice(&seg[src_range]);
                 }
                 Instr::RefTest {
                     heap_type,
