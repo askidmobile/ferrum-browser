@@ -1492,11 +1492,18 @@ fn paint_devtools_panel(
     } else {
         std::borrow::Cow::Borrowed(s.devtools_network)
     };
-    let tabs: [(DevToolsTab, std::borrow::Cow<'_, str>); 4] = [
+    let (sources_lbl, app_lbl) = if lang == crate::i18n::Language::Ru {
+        ("Код", "Данн.")
+    } else {
+        ("Sources", "App")
+    };
+    let tabs: [(DevToolsTab, std::borrow::Cow<'_, str>); 6] = [
         (DevToolsTab::Elements, std::borrow::Cow::Borrowed(s.devtools_elements)),
         (DevToolsTab::Console, std::borrow::Cow::Borrowed(s.devtools_console)),
         (DevToolsTab::Network, net_tab_label),
         (DevToolsTab::Performance, std::borrow::Cow::Borrowed(s.devtools_perf)),
+        (DevToolsTab::Sources, std::borrow::Cow::Borrowed(sources_lbl)),
+        (DevToolsTab::Application, std::borrow::Cow::Borrowed(app_lbl)),
     ];
     for (i, (kind, label)) in tabs.iter().enumerate() {
         let br = layout.devtools_tab_btns[i];
@@ -1720,6 +1727,43 @@ fn paint_devtools_panel(
                 &mut layout.devtools_perf_hits,
                 state.mouse_pos,
                 now,
+                pal,
+                lang,
+            );
+            painter.pop_clip();
+        }
+        DevToolsTab::Sources => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
+            let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
+            sources::paint(
+                painter,
+                fonts,
+                body,
+                &info.sources,
+                &info.breakpoints,
+                info.pause_state.as_ref(),
+                state.sources_view,
+                &mut layout.devtools_sources_hits,
+                state.mouse_pos,
+                pal,
+                lang,
+            );
+            painter.pop_clip();
+        }
+        DevToolsTab::Application => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
+            let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
+            let site_usage = ferrum_net::SiteDataScope::site(&tab.url)
+                .map(|sc| state.storage.origin_storage.storage_bytes(&sc))
+                .unwrap_or((0, 0, 0));
+            application::paint(
+                painter,
+                fonts,
+                body,
+                info.application.as_ref(),
+                site_usage,
+                state.app_view,
+                &mut layout.devtools_app_hits,
                 pal,
                 lang,
             );

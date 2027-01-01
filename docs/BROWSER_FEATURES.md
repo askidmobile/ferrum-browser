@@ -331,7 +331,7 @@
 | APP-08 | Кэш обработанных ресурсов L1/L2 | 🟡 частично | L1 256 МиБ/1024; L2 host-store и кодеки AST/изображений/шрифтов добавлены, в загрузке страниц L2 ещё не участвует |
 | APP-09 | bfcache (back/forward cache) | 🟡 частично | `tests/bfcache.rs` 35/35 для in-process; Windows process-per-document не использует `Tab::bfcache` и не шлёт `pagehide` при навигации |
 | APP-10 | Process-renderer, sandbox, восстановление после crash | ✅ есть | Windows AppContainer на документ, Job Object-лимит 2–8 ГиБ |
-| APP-11 | DevTools (Elements/Console/Network/Performance) | 🟡 частично | `src/ui.rs`; нет Sources/debugger/breakpoints/source maps/Application/A11y/RDP |
+| APP-11 | DevTools (Elements/Console/Network/Performance/Sources/Application) | 🟡 частично | `src/ui/{sources,application}.rs`, `crates/ferrum_js/src/debugger.rs`: точки останова (вкл. условные), step over/into/out, call stack, scope inspector, VLQ source maps v3, Application storage summary (`localStorage`/`sessionStorage`/cookies/IndexedDB/Cache API/OPFS); нет A11y-инспектора/RDP и отладки v2-байткода (`FERRUM_V2=on`) |
 | APP-12 | Профили и изоляция данных | ✅ есть | `src/profile.rs`, `src/storage.rs`, `src/app.rs`, `src/ui/menu.rs`; `ProfileId` с валидацией, изолированные каталоги `browser_data/profiles/<id>/`, `profiles.tsv`, переключатель/создание профилей в UI и CLI `--profile <name>` |
 | APP-13 | Safe Browsing / фишинг / malware | ❌ нет | не найдено |
 | APP-14 | Автообновление и релиз-каналы | ❌ нет | ручной ZIP, подписи/updater нет |
@@ -344,7 +344,7 @@
 | APP-21 | Расширения / WebExtensions | ❌ нет | не найдено |
 | APP-22 | Пользовательские скрипты (userscripts) | ❌ нет | не найдено |
 | APP-23 | Приватный режим / incognito | ✅ есть | `BrowserStorage::incognito()`, `BrowserApp::new_incognito(_desktop)`, CLI `--incognito`/`--private`, `Ctrl+Shift+N`; полностью эфемерные cookies/HTTP cache/localStorage/IndexedDB/OPFS в памяти, нулевые записи на диск (history/bookmarks/downloads/session/spell_dict), отдельный индикатор `Incognito` в полосе вкладок |
-| APP-24 | PDF-просмотрщик | ❌ нет | `navigator.pdfViewerEnabled === false` |
+| APP-24 | PDF-просмотрщик | 🟡 частично | `src/pdf/{mod,parser,render}.rs`, `about:pdf`, `application/pdf`, `navigator.pdfViewerEnabled === true` (пустые `plugins`/`mimeTypes`); PDF 1.4–1.7 xref/xref-stream/ObjStm/`FlateDecode`/`ASCIIHex`/`ASCII85`/PNG predictors, текст (`BT/ET/Tf/Tj/TJ/Td/Tm`), векторная графика (`m/l/c/re/S/f/f*/rg/RG/g/G/k/K/q/Q/cm`), навигация по страницам и zoom; нет встроенных растровых изображений/XObject, шрифтовых CMap/subset-TTF и аннотаций/форм |
 | APP-25 | i18n (36 языков), fullscreen, site-info | ✅ есть | `src/i18n.rs`, `src/app/fullscreen.rs`, `src/ui/site_info.rs` |
 | APP-26 | Spellcheck в полях/contenteditable | ✅ есть | `crates/ferrum_layout/src/spellcheck.rs`: EN+RU словари, Damerau-Levenshtein подсказки (1–2), пользовательский словарь (`spell_dict.tsv`), наследование `spellcheck="true|false"`, красное волнистое подчёркивание в `<input>`/`<textarea>`/`contenteditable` и подсказки замены в контекстном меню |
 | APP-27 | Расширенное управление вкладками (pin/mute/duplicate/vertical/tab groups/сессии) | 🟡 частично | `src/tabs_meta.rs`, `src/app.rs`, `src/ui.rs`, `src/ui/paint.rs`; реализованы pin, реальный mute аудио (`JsRuntime::set_tab_muted` + IPC `SetAudioMuted`), duplicate, именованные цветные сворачиваемые tab groups, контекстное меню вкладки и save/restore сессий (`session.tsv`); вертикальных вкладок нет |
@@ -364,7 +364,7 @@
 - [ ] **P0-02 Поколенческий/инкрементальный GC и точные stack maps** (JS-18).
 - [ ] **P0-03 Service Worker + Push + Background Sync** (NET-21, DEV-03) — есть CacheStorage/IndexedDB/OPFS; без ServiceWorker нет PWA/offline.
 - [ ] **P0-04 OOPIF/site isolation и bfcache в production-пути Windows** (APP-09, APP-10).
-- [ ] **P0-05 Полноценный DevTools debugger** (APP-11).
+- [x] **P0-05 Полноценный DevTools debugger** (APP-11) — реализованы `Sources`/`Application` панели, хук VM с точками останова/условными точками останова/step over/into/out, call stack, scope inspector и VLQ source maps v3 (`crates/ferrum_js/src/debugger.rs`). Ограничения: без RDP/A11y-инспектора и v2-байткода (`FERRUM_V2=on`).
 - [ ] **P0-06 WebRTC / ORTC** (NET-08, MED-14) — `RTCPeerConnection`, `RTCDataChannel`, `RTCCertificate`, ICE/DTLS/SRTP, tracks; крупная отдельная подсистема.
 - [ ] **P0-07 Захват и запись медиа** (MED-13, MED-14, MED-15) — getUserMedia/getDisplayMedia/MediaRecorder/PiP.
 - [ ] **P0-08 WebGL 2 / WebGPU / GPU-растеризация** (MED-04, MED-06).

@@ -7,12 +7,14 @@
 //! - Docked DevTools Inspector (`F12`: Live DOM Elements + Computed CSS, Interactive JS Console REPL, Network Monitor)
 
 pub(crate) mod address;
+pub mod application;
 pub mod console;
 mod menu;
 mod motion;
 pub mod network;
 mod paint;
 pub mod perf;
+pub mod sources;
 pub use menu::{BrowserCommand, MenuPage};
 pub use paint::{
     is_hovering_top_tooltip_control, paint_browser_chrome, paint_hovered_link_pill, paint_scrollbar,
@@ -82,6 +84,8 @@ pub enum DevToolsTab {
     Console,
     Network,
     Performance,
+    Sources,
+    Application,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,7 +478,7 @@ pub struct ChromeLayout {
     pub scrollbar_track: Rect,
     pub scrollbar_thumb: Rect,
     pub devtools_rect: Rect,
-    pub devtools_tab_btns: [Rect; 4],
+    pub devtools_tab_btns: [Rect; 6],
     pub devtools_telemetry_strip: Rect,
     pub devtools_console_toolbar: Rect,
     pub devtools_console_copy_btn: Rect,
@@ -486,6 +490,8 @@ pub struct ChromeLayout {
     pub devtools_repl_rect: Rect,
     pub devtools_network_hits: network::NetworkHitRects,
     pub devtools_perf_hits: perf::PerfHitRects,
+    pub devtools_sources_hits: sources::SourcesHitRects,
+    pub devtools_app_hits: application::AppHitRects,
     pub webpage_viewport: Rect,
 }
 
@@ -682,12 +688,12 @@ impl ChromeLayout {
                 width: dt_w,
                 height: content_h,
             };
-            let tab_btn_w = (dt_w - 16.0) / 4.0;
-            for i in 0..4 {
+            let tab_btn_w = (dt_w - 16.0) / 6.0;
+            for i in 0..6 {
                 cl.devtools_tab_btns[i] = Rect {
                     x: dx + 8.0 + (i as f32) * tab_btn_w,
                     y: content_y + 6.0,
-                    width: (tab_btn_w - 4.0).max(16.0),
+                    width: (tab_btn_w - 3.0).max(16.0),
                     height: 26.0,
                 };
             }
@@ -930,6 +936,8 @@ pub struct ChromeRenderState<'a> {
     pub console_view: Option<&'a console::ConsoleViewState>,
     pub network_view: Option<&'a network::NetworkViewState>,
     pub perf_state: Option<&'a perf::AppPerfState>,
+    pub sources_view: Option<&'a sources::SourcesViewState>,
+    pub app_view: Option<&'a application::AppViewState>,
     pub mouse_pos: (f32, f32),
     pub anim_phase: f32,
     pub caret_visible: bool,
@@ -1150,6 +1158,8 @@ mod tests {
                 console_view: None,
                 network_view: None,
                 perf_state: None,
+                sources_view: None,
+                app_view: None,
                 mouse_pos: (0.0, 0.0),
                 anim_phase: 0.0,
                 caret_visible: false,

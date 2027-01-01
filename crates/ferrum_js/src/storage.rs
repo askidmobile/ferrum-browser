@@ -417,6 +417,22 @@ impl State {
             .unwrap_or_else(|e| e.into_inner())
             .bytes
     }
+    pub(crate) fn session_bytes(&self) -> usize {
+        self.session
+            .bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes
+    }
+    pub(crate) fn snapshot_entries(&self, persistent: bool, limit: usize) -> Vec<(String, String)> {
+        let store = self.area(persistent).bucket.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .values
+            .iter()
+            .take(limit)
+            .map(|(k, v)| (utf8(k.clone()), utf8(v.clone())))
+            .collect()
+    }
     pub(crate) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.objects.into_iter().flatten()
     }

@@ -1255,6 +1255,30 @@ impl Client {
         }
         self.pipe.wake.notify_one();
     }
+    pub(super) fn debug_toggle_breakpoint(&mut self, url: String, line: u32) {
+        let mut state = self.pipe.lock();
+        if state.closed {
+            return;
+        }
+        state.enqueue(Input::Task(Command::DebugToggleBreakpoint(url, line)));
+        state.serial = state.serial.wrapping_add(1);
+        if self.work_dispatched_at.get().is_none() {
+            self.work_dispatched_at.set(Some(Instant::now()));
+        }
+        self.pipe.wake.notify_one();
+    }
+    pub(super) fn debug_command(&mut self, cmd: u8) {
+        let mut state = self.pipe.lock();
+        if state.closed {
+            return;
+        }
+        state.enqueue(Input::Task(Command::DebugCommand(cmd)));
+        state.serial = state.serial.wrapping_add(1);
+        if self.work_dispatched_at.get().is_none() {
+            self.work_dispatched_at.set(Some(Instant::now()));
+        }
+        self.pipe.wake.notify_one();
+    }
     pub(super) fn stop(&mut self) {
         let old_output = {
             let mut state = self.pipe.lock();

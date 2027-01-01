@@ -33,6 +33,8 @@ pub(in crate::tab) enum Command {
     OpenerClosed(u32, u64, u64),
     DeliverPopupMessage(ferrum_js::PopupSource, Vec<u8>, String, String),
     SetAudioMuted(bool),
+    DebugToggleBreakpoint(String, u32),
+    DebugCommand(u8),
 }
 impl Command {
     pub(super) fn run(
@@ -109,6 +111,12 @@ impl Command {
             Self::SetAudioMuted(muted) => {
                 tab.set_audio_muted(muted);
             }
+            Self::DebugToggleBreakpoint(url, line) => {
+                tab.debug_toggle_breakpoint(&url, line);
+            }
+            Self::DebugCommand(cmd) => {
+                tab.debug_command(cmd);
+            }
         }
         TabAction::None
     }
@@ -126,5 +134,7 @@ ferrum_platform::wire_enum!(Command{
     27=>SyncNamedWindows(names),
     28=>PopupNavigated(expected_gen,id,url,origin),
     29=>PopupClosable(expected_gen,id,closable),
-    30=>SetAudioMuted(muted)
+    30=>SetAudioMuted(muted),
+    31=>DebugToggleBreakpoint(url,line),
+    32=>DebugCommand(cmd)
 });

@@ -75,6 +75,7 @@ pub fn generate_internal_page(
             ),
         ),
         "blank" => (String::from("about:blank"), String::from("<html><body></body></html>")),
+        "pdf" => crate::pdf::build_welcome_html(dark_mode),
         _ => {
             let _ = url_str;
             (
