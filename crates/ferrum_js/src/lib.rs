@@ -32,6 +32,7 @@ mod element_maps;
 mod declarations;
 mod events;
 pub mod channels;
+pub mod debugger;
 pub mod forms;
 mod validity;
 mod visibility;
@@ -90,6 +91,11 @@ pub use realms::{InHeapRemoteFrame, MirrorDoc};
 pub use requests::{
     Transfer, TransferKind, TransferState, current_net_request_epoch, current_net_request_id,
     next_net_request_id, seed_net_request_namespace,
+};
+pub use debugger::{
+    Breakpoint, CallFrameSnapshot, DebugAction, DebuggerState, LoadedSource, MappedPosition,
+    PauseReason, PauseSnapshot, ScopeEntry, ScopeSnapshot, SourceMap, StepMode, decode_vlq,
+    extract_source_mapping_url,
 };
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::{

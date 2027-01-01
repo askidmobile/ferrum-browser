@@ -159,6 +159,8 @@ pub struct BrowserApp {
     pub devtools_console: crate::ui::console::DevToolsConsoleStore,
     pub devtools_network: crate::ui::network::DevToolsNetworkStore,
     pub perf_state: crate::ui::perf::AppPerfState,
+    pub devtools_sources: crate::ui::sources::DevToolsSourcesStore,
+    pub devtools_app: crate::ui::application::DevToolsAppStore,
 
     pub mouse_pos: (f32, f32),
     pub dragging_scrollbar: Option<f32>,
@@ -301,6 +303,8 @@ impl BrowserApp {
             devtools_console: crate::ui::console::DevToolsConsoleStore::default(),
             devtools_network: crate::ui::network::DevToolsNetworkStore::default(),
             perf_state: crate::ui::perf::AppPerfState::default(),
+            devtools_sources: crate::ui::sources::DevToolsSourcesStore::default(),
+            devtools_app: crate::ui::application::DevToolsAppStore::default(),
             mouse_pos: (-1000.0, -1000.0),
             dragging_scrollbar: None,
             dragging_console_scrollbar: None,
@@ -2205,6 +2209,36 @@ impl BrowserApp {
                                     self.needs_redraw = true;
                                 }
                             }
+                            DevToolsTab::Sources => {
+                                let tab_id = self.cur_tab().id;
+                                let max_scroll = self.chrome_layout.devtools_sources_hits.max_scroll;
+                                let v = self.devtools_sources.get_or_default_mut(tab_id);
+                                let next = if delta_y > 0.0 {
+                                    v.scroll.saturating_sub(3)
+                                } else {
+                                    (v.scroll + 3).min(max_scroll)
+                                };
+                                if next != v.scroll {
+                                    v.scroll = next;
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
+                            DevToolsTab::Application => {
+                                let tab_id = self.cur_tab().id;
+                                let max_scroll = self.chrome_layout.devtools_app_hits.max_scroll;
+                                let v = self.devtools_app.get_or_default_mut(tab_id);
+                                let next = if delta_y > 0.0 {
+                                    v.scroll.saturating_sub(3)
+                                } else {
+                                    (v.scroll + 3).min(max_scroll)
+                                };
+                                if next != v.scroll {
+                                    v.scroll = next;
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
                             DevToolsTab::Elements => {}
                         }
                     }
@@ -2388,6 +2422,18 @@ impl BrowserApp {
                 && cl.devtools_perf_hits.clear_btn.contains(x, y)
             {
                 return CursorIcon::Pointer;
+            } else if self.devtools_tab == DevToolsTab::Sources {
+                let sh = &cl.devtools_sources_hits;
+                if sh.pause_btn.contains(x, y)
+                    || sh.resume_btn.contains(x, y)
+                    || sh.step_over_btn.contains(x, y)
+                    || sh.step_into_btn.contains(x, y)
+                    || sh.step_out_btn.contains(x, y)
+                    || sh.source_rows.iter().any(|(r, _)| r.contains(x, y))
+                    || sh.line_rows.iter().any(|(r, _, _)| r.contains(x, y))
+                {
+                    return CursorIcon::Pointer;
+                }
             }
             return CursorIcon::Default;
         }
@@ -2709,6 +2755,8 @@ impl BrowserApp {
                 DevToolsTab::Console,
                 DevToolsTab::Network,
                 DevToolsTab::Performance,
+                DevToolsTab::Sources,
+                DevToolsTab::Application,
             ]
             .into_iter()
             .enumerate()
@@ -2789,6 +2837,49 @@ impl BrowserApp {
                     self.top_chrome_dirty = true;
                     self.needs_redraw = true;
                 }
+                return;
+            }
+            if self.devtools_tab == DevToolsTab::Sources {
+                let sh = &self.chrome_layout.devtools_sources_hits;
+                let cmd = if sh.pause_btn.contains(x, y) {
+                    Some(0u8)
+                } else if sh.resume_btn.contains(x, y) {
+                    Some(1u8)
+                } else if sh.step_over_btn.contains(x, y) {
+                    Some(2u8)
+                } else if sh.step_into_btn.contains(x, y) {
+                    Some(3u8)
+                } else if sh.step_out_btn.contains(x, y) {
+                    Some(4u8)
+                } else {
+                    None
+                };
+                if let Some(c) = cmd {
+                    self.cur_tab_mut().debug_command(c);
+                    self.notify_active_devtools_panel();
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                if let Some((_, url)) = sh.source_rows.iter().find(|(r, _)| r.contains(x, y)).cloned() {
+                    let tab_id = self.cur_tab().id;
+                    let v = self.devtools_sources.get_or_default_mut(tab_id);
+                    v.selected_url = Some(url);
+                    v.scroll = 0;
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                if let Some((_, url, line)) = sh.line_rows.iter().find(|(r, _, _)| r.contains(x, y)).cloned() {
+                    self.cur_tab_mut().debug_toggle_breakpoint(&url, line);
+                    self.notify_active_devtools_panel();
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                return;
+            }
+            if self.devtools_tab == DevToolsTab::Application {
                 return;
             }
             if self.devtools_tab == DevToolsTab::Console {
@@ -3873,6 +3964,8 @@ impl BrowserApp {
                     console_view: self.devtools_console.get(self.tabs[self.active_tab].id),
                     network_view: self.devtools_network.get(self.tabs[self.active_tab].id),
                     perf_state: Some(&self.perf_state),
+                    sources_view: self.devtools_sources.get(self.tabs[self.active_tab].id),
+                    app_view: self.devtools_app.get(self.tabs[self.active_tab].id),
                     mouse_pos: self.mouse_pos,
                     anim_phase,
                     caret_visible: caret_on,

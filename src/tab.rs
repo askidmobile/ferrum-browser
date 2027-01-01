@@ -60,7 +60,7 @@ pub(crate) fn tab_ast_budget() -> usize {
 mod input;
 mod pointer;
 pub(crate) mod pool;
-mod inspector;
+pub mod inspector;
 mod worker;
 use worker::Command;
 mod fonts;
@@ -1112,6 +1112,7 @@ pub struct Tab {
     pub layout: Option<Rc<LayoutTree>>,
     pub js: Option<JsRuntime>,
     session_storage: ferrum_js::StorageNamespace,
+    pdf_doc: Option<(String, crate::pdf::PdfDocument, usize, f32)>,
 
     pub interaction: InteractionState,
     pub hovered_link: Option<String>,
@@ -1835,6 +1836,7 @@ impl Tab {
             layout: None,
             js: None,
             session_storage: Default::default(),
+            pdf_doc: None,
             interaction: InteractionState::default(),
             hovered_link: None,
             mouse_buttons_mask: 0,
@@ -3311,6 +3313,35 @@ impl Tab {
 
         // 1. Internal `about:*` pages
         if url.scheme == "about" {
+            if let Some(opaque) = url.opaque.as_deref()
+                && (opaque == "pdf" || opaque.starts_with("pdf?"))
+                && let Some((src_url, pdf, cur_page, cur_zoom)) = self.pdf_doc.as_mut()
+            {
+                let (req_page, req_zoom) = if opaque.contains('?') {
+                    crate::pdf::parse_pdf_query(opaque)
+                } else {
+                    (*cur_page, *cur_zoom)
+                };
+                let page_idx = req_page.min(pdf.page_count().saturating_sub(1));
+                *cur_page = page_idx;
+                *cur_zoom = req_zoom;
+                let mut fonts = FontSystem::new();
+                let html = crate::pdf::build_viewer_html(
+                    pdf,
+                    src_url,
+                    page_idx,
+                    req_zoom,
+                    self.dark_mode,
+                    &mut fonts,
+                )
+                .unwrap_or_else(|e| crate::pdf::build_error_html(src_url, &e, self.dark_mode));
+                let title = pdf
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("PDF ({}/{})", page_idx + 1, pdf.page_count()));
+                self.install_html_document(url.clone(), html, Some(title), None, storage);
+                return;
+            }
             let (title,html)=self.internal_page(&url,storage);
             self.net_logs.push(NetLogEntry {
                 id: ferrum_js::next_net_request_id(),
@@ -3402,6 +3433,7 @@ impl Tab {
         }
 
         // 4. Async HTTP / HTTPS / File / Data fetch on worker thread
+        self.pdf_doc = None;
         self.title = self
             .language
             .strings()
@@ -4823,6 +4855,7 @@ impl Tab {
         if !opaque_frame {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, &top);
         }
+        rt.debugger.track_sources = true;
         rt.connect_initial_blank_iframes();
 
         // Start parser-inserted `<link rel="preload">` fetches before stylesheets
@@ -5526,6 +5559,38 @@ impl Tab {
                         };
                         doc.set_doc_meta(doc.root(), mime, &url_str, false, wrapper_kind);
                         self.install_document(final_url, resp.text(), doc, None, resp.csp, storage);
+                    } else if mime == "application/pdf" {
+                        let u_str = final_url.to_string();
+                        match crate::pdf::PdfDocument::parse(&resp.body) {
+                            Ok(pdf) => {
+                                let mut fonts = FontSystem::new();
+                                let html = crate::pdf::build_viewer_html(
+                                    &pdf,
+                                    &u_str,
+                                    0,
+                                    1.0,
+                                    self.dark_mode,
+                                    &mut fonts,
+                                )
+                                .unwrap_or_else(|e| {
+                                    crate::pdf::build_error_html(&u_str, &e, self.dark_mode)
+                                });
+                                let title = pdf.title.clone();
+                                self.pdf_doc = Some((u_str, pdf, 0, 1.0));
+                                self.install_html_document(final_url, html, title, resp.csp, storage);
+                            }
+                            Err(err) => {
+                                self.pdf_doc = None;
+                                let html = crate::pdf::build_error_html(&u_str, &err, self.dark_mode);
+                                self.install_html_document(
+                                    final_url,
+                                    html,
+                                    Some(String::from("PDF Error")),
+                                    resp.csp,
+                                    storage,
+                                );
+                            }
+                        }
                     } else if mime.starts_with("image/") {
                         if let Ok(mut img) = decode_image_resource(&resp.body) {
                             let u_str = final_url.to_string();

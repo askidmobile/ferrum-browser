@@ -2222,7 +2222,9 @@ fn install_navigator(rt: &mut JsRuntime) {
             if !navigator_brand(rt, &this) {
                 return Err(rt.throw_str("TypeError: Illegal invocation"));
             }
-            Ok(JsVal::Bool(false))
+            // Built-in pure-Rust PDF parser/renderer (`src/pdf/`) handles
+            // `application/pdf` responses and `about:pdf` viewer pages.
+            Ok(JsVal::Bool(true))
         },
     );
     native_getter_enum(

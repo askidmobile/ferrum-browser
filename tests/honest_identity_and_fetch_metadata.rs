@@ -163,9 +163,12 @@ fn honest_ferrum_identity_and_no_chrome_or_google_leaks() {
         "#,
     );
     let expected_app_ver = expected_ua.strip_prefix("Mozilla/").unwrap();
+    // `navigator.pdfViewerEnabled` is `true` because the built-in pure-Rust
+    // PDF viewer (`src/pdf/`) renders `application/pdf` and `about:pdf`.
+    // `navigator.plugins` and `navigator.mimeTypes` stay honestly empty.
     assert_eq!(
         res,
-        format!("{expected_ua}|{expected_app_ver}||undefined|false|false|0|0|true|true|true|true")
+        format!("{expected_ua}|{expected_app_ver}||undefined|false|true|0|0|true|true|true|true")
     );
     for forbidden in ["Chrome/", "Safari/", "158", "Google Inc.", "Chrome PDF"] {
         assert!(

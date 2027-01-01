@@ -165,7 +165,7 @@ wire_fields!(Init {
     resource_cache_scope,
     ephemeral_scope_base
 });
-wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance});
+wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance,4=>Sources,5=>Application});
 wire_enum!(NetReqState{0=>Queued,1=>Pending,2=>Streaming,3=>Done,4=>Failed,5=>Canceled,6=>Opaque});
 wire_enum!(NetInitiatorKind{
     0=>Document,1=>Style,2=>Script,3=>Module,4=>Fetch,5=>Xhr,6=>Beacon,
@@ -285,6 +285,39 @@ wire_fields!(PerfSnapshot {
     image_media_bytes,
     long_tasks
 });
+wire_fields!(crate::tab::inspector::SourceSummary {
+    url,
+    lines,
+    has_source_map,
+    preview
+});
+wire_fields!(crate::tab::inspector::BreakpointSummary {
+    id,
+    url,
+    line,
+    enabled,
+    hit_count
+});
+wire_fields!(crate::tab::inspector::PauseSummary {
+    reason,
+    url,
+    line,
+    column,
+    frames,
+    scopes
+});
+wire_fields!(crate::tab::inspector::ApplicationSnapshot {
+    origin,
+    local_storage,
+    session_storage,
+    local_bytes,
+    session_bytes,
+    cookie_count,
+    cookie_preview,
+    indexed_db_bytes,
+    cache_api_bytes,
+    opfs_bytes
+});
 wire_fields!(Inspector {
     rows,
     node,
@@ -292,7 +325,11 @@ wire_fields!(Inspector {
     console,
     network,
     network_collected,
-    perf
+    perf,
+    sources,
+    breakpoints,
+    pause_state,
+    application
 });
 wire_fields!(crate::storage::DownloadItem {
     filename,
@@ -473,6 +510,13 @@ impl Update {
                 || panel.perf.as_ref().is_some_and(|p| {
                     p.long_tasks.len() > ferrum_js::LONG_TASK_RING_CAP
                         || p.long_tasks.iter().any(|t| t.detail.len() > 512)
+                })
+                || panel.sources.len() > crate::tab::inspector::MAX_INSPECTOR_SOURCES
+                || panel.breakpoints.len() > crate::tab::inspector::MAX_INSPECTOR_BREAKPOINTS
+                || panel.application.as_ref().is_some_and(|a| {
+                    a.local_storage.len() > crate::tab::inspector::MAX_INSPECTOR_STORAGE_ROWS
+                        || a.session_storage.len() > crate::tab::inspector::MAX_INSPECTOR_STORAGE_ROWS
+                        || a.cookie_preview.len() > 1024
                 })
                 || panel
                     .rows
