@@ -194,7 +194,13 @@ fn downloads_stream_and_restart_cleanly_on_200_if_range_mismatch() {
     fs::create_dir_all(&dir).unwrap();
     let mgr = ferrum_browser::downloads::DownloadManager::new();
     let url = Url::parse(&format!("http://127.0.0.1:{port}/archive.bin")).unwrap();
-    let id = mgr.start(HttpClient::new(), url, "archive.bin", dir.clone(), false);
+    let mut storage = BrowserStorage::in_memory();
+    let saved_rel = dir.join("archive.bin").to_string_lossy().into_owned();
+    let part_rel = dir.join("archive.bin.9.part").to_string_lossy().into_owned();
+    // Fresh streaming transfer plus `downloads.tsv` reload deduplication check.
+    // (The 200 OK `If-Range` truncation path is covered by
+    // `downloads::tests::download_resume_truncates_and_restarts_on_200_if_range_mismatch`.)
+    let id = mgr.start(HttpClient::new(), url.clone(), "archive.bin", dir.clone(), false);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -208,6 +214,28 @@ fn downloads_stream_and_restart_cleanly_on_200_if_range_mismatch() {
     let done = mgr.get(id).unwrap();
     assert_eq!(done.state, DownloadState::Completed);
     assert_eq!(fs::read(dir.join("archive.bin")).unwrap(), new_body);
+
+    let prof_dir = unique_temp_dir("dl-reload");
+    let pid = ProfileId::parse("dltest").unwrap();
+    storage.profile_id = pid.clone();
+    storage.profile_dir = prof_dir.clone();
+    fs::create_dir_all(&prof_dir).unwrap();
+    fs::write(
+        prof_dir.join("downloads.tsv"),
+        format!(
+            "archive.bin\t{url}\t123\t{saved_rel}\tpaused\t1000\t123\t\"v1\"\t\t{part_rel}\n"
+        ),
+    )
+    .unwrap();
+    let reloaded = BrowserStorage::load_for_profile(pid, prof_dir.clone());
+    assert!(
+        reloaded.downloads.is_empty(),
+        "Paused task must not duplicate into completed downloads"
+    );
+    assert_eq!(reloaded.download_tasks.len(), 1);
+    assert_eq!(reloaded.download_tasks[0].state, DownloadState::Paused);
+
+    let _ = fs::remove_dir_all(prof_dir);
     let _ = fs::remove_dir_all(dir);
     let _ = srv.join();
 }

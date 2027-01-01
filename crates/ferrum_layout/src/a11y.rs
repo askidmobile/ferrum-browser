@@ -409,7 +409,7 @@ impl<'a> Builder<'a> {
                 ) {
                     return;
                 }
-                let hidden = ancestor_hidden || is_element_hidden(el);
+                let hidden = ancestor_hidden || is_element_hidden(&el);
                 if hidden && self.focused != Some(dom_id) {
                     return;
                 }
@@ -439,17 +439,17 @@ impl<'a> Builder<'a> {
 
                 let mut role = explicit_role
                     .flatten()
-                    .unwrap_or_else(|| implicit_role(el, in_sectioning));
-                let heading_level = heading_level_for(el, role);
+                    .unwrap_or_else(|| implicit_role(&el, in_sectioning));
+                let heading_level = heading_level_for(&el, role);
                 let mut visited = HashSet::new();
-                let name = self.compute_acc_name(dom_id, el, role, &mut visited, true);
+                let name = self.compute_acc_name(dom_id, &el, role, &mut visited, true);
                 if role == A11yRole::Region && name.is_empty() && explicit_role.is_none() {
                     role = A11yRole::Generic;
                 }
 
-                let description = self.compute_acc_description(el);
-                let value = compute_value(el, role);
-                let states = self.compute_states(dom_id, el, role, hidden);
+                let description = self.compute_acc_description(&el);
+                let value = compute_value(&el, role);
+                let states = self.compute_states(dom_id, &el, role, hidden);
                 let bounds = self.layout.node_bounds.get(&dom_id).copied().unwrap_or_default();
 
                 // Skip pure unlabelled layout wrappers (`<div>`/`<span>`) unless focused or carrying ARIA.

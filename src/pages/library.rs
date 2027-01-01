@@ -283,7 +283,7 @@ fn preferences(storage: &BrowserStorage, dark: bool, lang: Language) -> String {
     ] {
         result.push_str(&value(label, &display, ltr));
     }
-    out.push_str(&value(
+    result.push_str(&value(
         "Profile",
         if storage.incognito {
             "Incognito (ephemeral)"

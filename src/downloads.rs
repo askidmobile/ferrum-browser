@@ -752,4 +752,66 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
         let _ = srv.join();
     }
+
+    #[test]
+    fn download_resume_truncates_and_restarts_on_200_if_range_mismatch() {
+        let new_payload = b"fresh-v2-server-body-after-etag-changed-".repeat(25);
+        let srv_body = new_payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v2\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    srv_body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&srv_body);
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("ferrum-dl-mismatch-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = DownloadManager::new();
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/file.bin")).unwrap();
+        let part_path = dir.join("file.bin.1.part");
+        fs::write(&part_path, b"stale-v1-prefix-that-must-be-truncated").unwrap();
+        mgr.inner.lock().unwrap().tasks.push(DownloadTask {
+            id: 1,
+            filename: String::from("file.bin"),
+            url: url.to_string(),
+            saved_rel_path: dir.join("file.bin").to_string_lossy().into_owned(),
+            part_rel_path: part_path.to_string_lossy().into_owned(),
+            received_bytes: 38,
+            total_bytes: Some(500),
+            speed_bps: 0,
+            eta_secs: None,
+            etag: Some(String::from("\"v1\"")),
+            last_modified: None,
+            accept_ranges: true,
+            state: DownloadState::Paused,
+            error: None,
+            started_at_ms: now_ms(),
+            completed_at_ms: None,
+        });
+        assert!(mgr.resume(1, HttpClient::new(), dir.clone(), false));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(t) = mgr.get(1)
+                && t.state == DownloadState::Completed
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let done = mgr.get(1).unwrap();
+        assert_eq!(done.state, DownloadState::Completed);
+        assert_eq!(done.received_bytes, new_payload.len() as u64);
+        assert_eq!(fs::read(dir.join("file.bin")).unwrap(), new_payload);
+        let _ = fs::remove_dir_all(dir);
+        let _ = srv.join();
+    }
 }

@@ -358,6 +358,7 @@ impl BrowserApp {
                 Some(Page::Provider) => self.open_menu(Page::Preferences, Some(1)),
                 Some(Page::Language) => self.open_menu(Page::Preferences, Some(5)),
                 Some(Page::ReducedMotion) => self.open_menu(Page::Preferences, Some(6)),
+                Some(Page::Profiles) => self.open_menu(Page::Main, None),
                 Some(Page::Preferences) => self.open_menu(Page::Main, Some(6)),
                 Some(Page::Zoom) => self.open_menu(Page::Main, Some(5)),
                 _ => self.context_menu = None,

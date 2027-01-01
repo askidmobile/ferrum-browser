@@ -359,6 +359,9 @@ impl BrowserStorage {
                                     completed_at_ms: None,
                                 });
                                 next_dl_id += 1;
+                                if state != crate::downloads::DownloadState::Completed {
+                                    return None;
+                                }
                             }
                             Some(DownloadItem {
                                 filename,
