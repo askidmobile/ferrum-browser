@@ -7,12 +7,21 @@ use ferrum_browser::pdf::{
 };
 use ferrum_browser::tab::Tab;
 use ferrum_browser::ui::DevToolsTab;
+use ferrum_html::parse_html;
 use ferrum_image::bmp_ico::decode_bmp;
 use ferrum_js::{DebugAction, JsRuntime, PauseReason, SourceMap, decode_vlq, extract_source_mapping_url};
-use ferrum_net::{base64, deflate::compress_zlib};
+use ferrum_net::{HttpClient, Url, base64, deflate::compress_zlib};
 use ferrum_render::FontSystem;
 use std::cell::RefCell;
 use std::rc::Rc;
+
+fn make_rt() -> JsRuntime {
+    JsRuntime::new(
+        parse_html("<!doctype html><html><head></head><body></body></html>"),
+        Url::parse("https://example.test/").unwrap(),
+        HttpClient::new(),
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Source Maps v3 & VLQ
@@ -74,7 +83,7 @@ fn inline_source_mapping_url_is_parsed_automatically() {
     let src = format!("const x = 1;\n//# sourceMappingURL=data:application/json;base64,{b64}");
     assert!(extract_source_mapping_url(&src).is_some());
 
-    let mut rt = JsRuntime::new();
+    let mut rt = make_rt();
     rt.debugger.set_enabled(true);
     let _ = rt.eval_script_with_url(&src, Some("https://example.test/bundle.js"));
     let mapped = rt
@@ -103,7 +112,7 @@ result;\n";
         Rc::new(RefCell::new(Vec::new()));
     let ev_clone = Rc::clone(&events);
 
-    let mut rt = JsRuntime::new();
+    let mut rt = make_rt();
     let bp_id = rt.debugger.set_breakpoint("https://example.test/calc.js", 2);
     assert!(bp_id > 0);
     rt.debugger.set_pause_handler(move |snap| {
@@ -156,7 +165,7 @@ total;\n";
     let hits: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
     let hits_c = Rc::clone(&hits);
 
-    let mut rt = JsRuntime::new();
+    let mut rt = make_rt();
     rt.debugger
         .set_breakpoint_with_condition("cond.js", 3, Some(String::from("i === 3")));
     rt.debugger.set_pause_handler(move |_| {
@@ -171,7 +180,7 @@ total;\n";
 
 #[test]
 fn debugger_disabled_fast_path_skips_hooks() {
-    let mut rt = JsRuntime::new();
+    let mut rt = make_rt();
     assert!(!rt.debugger.enabled);
     let res = rt.eval_script("let s = 0; for (let i = 0; i < 100; i++) s += i; s;").unwrap();
     assert_eq!(res.to_number(), 4950.0);
@@ -181,7 +190,7 @@ fn debugger_disabled_fast_path_skips_hooks() {
 
 #[test]
 fn debugger_application_storage_snapshot_reports_entries() {
-    let mut rt = JsRuntime::new();
+    let mut rt = make_rt();
     let _ = rt.eval_script("localStorage.setItem('theme', 'dark'); sessionStorage.setItem('tab', '1');");
     let (local, session, local_b, session_b) = rt.storage_inspector_snapshot(32);
     assert!(local.iter().any(|(k, v)| k == "theme" && v == "dark") || local_b == 0);
@@ -419,7 +428,7 @@ fn pdf_rejects_malformed_input_honestly() {
 
 #[test]
 fn navigator_pdf_viewer_enabled_matches_real_viewer() {
-    let mut rt = JsRuntime::new();
+    let mut rt = make_rt();
     let enabled = rt.eval_script("navigator.pdfViewerEnabled").unwrap();
     assert!(enabled.to_bool(), "navigator.pdfViewerEnabled should be true with built-in PDF viewer");
     let plugins_len = rt.eval_script("navigator.plugins.length").unwrap();
