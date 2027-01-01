@@ -22,7 +22,6 @@ enum VAtom {
     Atomic {
         node: LayoutNode,
         width: f32,
-        advance: f32,
     },
 }
 
@@ -40,7 +39,6 @@ enum VPlacedKind {
     Atomic {
         node: LayoutNode,
         width: f32,
-        advance: f32,
     },
 }
 
@@ -191,34 +189,61 @@ fn layout_vertical_atoms(
     let align = parent_style.text_align.physical(inline_rtl);
     let wrap_limit = columns.map(|c| c.width).or(limit);
     let vatoms = convert_atoms(ctx.fonts, atoms);
+    let no_soft_wrap = |ws: WhiteSpace| matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre);
     let mut group_widths = vec![0.0f32; vatoms.len()];
-    for i in 0..vatoms.len() {
-        let VAtom::Word {
-            advance,
-            break_before: true,
-            ..
-        } = vatoms[i]
-        else {
-            continue;
-        };
-        let mut sum = advance;
-        for next in &vatoms[i + 1..] {
-            match next {
-                VAtom::Anchor(_) => continue,
+    let mut gi = 0usize;
+    while gi < vatoms.len() {
+        match &vatoms[gi] {
+            VAtom::Anchor(_) | VAtom::LineBreak | VAtom::Atomic { .. } => {
+                gi += 1;
+                continue;
+            }
+            VAtom::Word { text, .. } if text.is_empty() => {
+                gi += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let mut total = 0.0f32;
+        let mut pending = 0.0f32;
+        let mut first = true;
+        let mut gj = gi;
+        while gj < vatoms.len() {
+            match &vatoms[gj] {
+                VAtom::Anchor(_) => gj += 1,
+                VAtom::LineBreak | VAtom::Atomic { .. } => break,
                 VAtom::Word {
-                    break_before: false,
-                    advance: next_adv,
                     text,
+                    advance,
+                    leading_space,
+                    style,
+                    break_before,
                     ..
                 } => {
-                    if !text.is_empty() {
-                        sum += *next_adv;
+                    if text.is_empty() {
+                        if !no_soft_wrap(style.white_space) {
+                            break;
+                        }
+                        pending = pending.max(*leading_space + *advance);
+                        gj += 1;
+                        continue;
                     }
+                    if !first && *break_before {
+                        break;
+                    }
+                    if first {
+                        total = *advance;
+                        first = false;
+                    } else {
+                        total += pending.max(*leading_space) + *advance;
+                    }
+                    pending = 0.0;
+                    gj += 1;
                 }
-                _ => break,
             }
         }
-        group_widths[i] = sum;
+        group_widths[gi] = total;
+        gi = if gj > gi { gj } else { gi + 1 };
     }
 
     let line_height = parent_style.line_height;
@@ -238,6 +263,7 @@ fn layout_vertical_atoms(
     let mut current: Vec<VPlaced> = Vec::new();
     let mut col_len = 0.0f32;
     let mut pending_space = 0.0f32;
+    let mut pending_space_wrappable = false;
     // (anchor, line_idx, item_idx, pen, lead_gap, follows_content)
     let mut anchors: Vec<(InlineAnchor, usize, usize, f32, f32, bool)> = Vec::new();
     for i in 0..vatoms.len() {
@@ -245,20 +271,35 @@ fn layout_vertical_atoms(
             VAtom::Anchor(anchor) => {
                 let mut lead_gap = 0.0f32;
                 if !current.is_empty() {
-                    for next in &vatoms[i + 1..] {
+                    let prev_is_nowrap = current.last().is_some_and(|p| match &p.kind {
+                        VPlacedKind::Word { style: ps, .. } => no_soft_wrap(ps.white_space),
+                        VPlacedKind::Atomic { .. } => false,
+                    });
+                    let prev_is_atomic = current
+                        .last()
+                        .is_some_and(|p| matches!(&p.kind, VPlacedKind::Atomic { .. }));
+                    for (j, next) in vatoms[i + 1..].iter().enumerate() {
+                        let next_idx = i + 1 + j;
                         match next {
                             VAtom::Anchor(_) => continue,
                             VAtom::Word {
                                 text,
+                                style,
                                 leading_space,
                                 advance,
                                 break_before,
                                 ..
                             } if !text.is_empty() => {
                                 let sp = pending_space.max(*leading_space);
-                                let wraps = *break_before
-                                    && wrap_limit
-                                        .is_some_and(|lim| col_len + sp + *advance > lim + 0.5);
+                                let can_break =
+                                    pending_space_wrappable || *break_before || prev_is_atomic;
+                                let no_break = !pending_space_wrappable
+                                    && no_soft_wrap(style.white_space)
+                                    && prev_is_nowrap;
+                                let gw = group_widths[next_idx].max(*advance);
+                                let wraps = can_break
+                                    && !no_break
+                                    && wrap_limit.is_some_and(|lim| col_len + sp + gw > lim + 0.5);
                                 if !wraps {
                                     lead_gap = sp;
                                 }
@@ -287,6 +328,7 @@ fn layout_vertical_atoms(
                 });
                 col_len = 0.0;
                 pending_space = 0.0;
+                pending_space_wrappable = false;
             }
             VAtom::Word {
                 text_node,
@@ -302,16 +344,30 @@ fn layout_vertical_atoms(
                 if text.is_empty() {
                     if !current.is_empty() {
                         pending_space = pending_space.max(*leading_space);
+                        if !no_soft_wrap(style.white_space) {
+                            pending_space_wrappable = true;
+                        }
                     }
                     continue;
                 }
+                let prev_is_nowrap = current.last().is_some_and(|p| match &p.kind {
+                    VPlacedKind::Word { style: ps, .. } => no_soft_wrap(ps.white_space),
+                    VPlacedKind::Atomic { .. } => false,
+                });
+                let prev_is_atomic = current
+                    .last()
+                    .is_some_and(|p| matches!(&p.kind, VPlacedKind::Atomic { .. }));
+                let can_break_before = pending_space_wrappable || *break_before || prev_is_atomic;
+                let no_break_before =
+                    !pending_space_wrappable && no_soft_wrap(style.white_space) && prev_is_nowrap;
                 let sp = if current.is_empty() {
                     0.0
                 } else {
                     pending_space.max(*leading_space)
                 };
                 let gw = group_widths[i].max(*advance);
-                if *break_before
+                if can_break_before
+                    && !no_break_before
                     && !current.is_empty()
                     && wrap_limit.is_some_and(|lim| col_len + sp + gw > lim + 0.5)
                 {
@@ -345,6 +401,7 @@ fn layout_vertical_atoms(
                 });
                 col_len = y_rel + *advance;
                 pending_space = 0.0;
+                pending_space_wrappable = false;
             }
             VAtom::Atomic {
                 node,
@@ -369,11 +426,11 @@ fn layout_vertical_atoms(
                     kind: VPlacedKind::Atomic {
                         node: node.clone(),
                         width: *width,
-                        advance: *advance,
                     },
                 });
                 col_len = y_rel + *advance;
                 pending_space = 0.0;
+                pending_space_wrappable = false;
             }
         }
     }
@@ -460,7 +517,7 @@ fn layout_vertical_atoms(
                         vertical_rotated: !*upright,
                     });
                 }
-                VPlacedKind::Atomic { node, width, .. } => {
+                VPlacedKind::Atomic { node, width } => {
                     let mut cloned = node.clone();
                     let mb = cloned.dims.margin_box();
                     let target_x = line.x_col + ((line.thickness - *width) * 0.5).max(0.0);

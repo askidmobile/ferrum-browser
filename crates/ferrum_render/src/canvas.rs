@@ -2800,7 +2800,9 @@ impl Painter {
             rtl: Some(style.direction_rtl),
             visual: style.unicode_bidi.is_override(),
         };
-        let base_x = x + col_width - asc;
+        // Mirror the horizontal row range `[0, col_width)` into pixel indices
+        // `[x, x + col_width - 1]` so rotated glyphs stay inside the column box.
+        let base_x = x + col_width - asc - 1.0;
         let base_x_i = base_x.round() as i32;
         if self.recorder.is_some() {
             let mut glyphs_start = 0usize;
