@@ -1528,10 +1528,10 @@ fn control(rt: &mut JsRuntime, t: JsVal, action: &str) -> V {
         }
         "pause" => {
             if a.status != Status::Paused {
-                a.paused_q = e.timeline.as_ref().and_then(|spec| {
+                a.paused_q = e.timeline.as_ref().map(|spec| {
                     e.target
                         .and_then(|target| crate::timeline::scroll_sample(rt, target, spec))
-                        .map(|sample| sample.q)
+                        .map_or(0.0, |sample| sample.q)
                 });
             }
             a.anchor = time;
