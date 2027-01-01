@@ -11,7 +11,8 @@ pub use decoder::{decode_module, validate_wasm};
 pub use shared::{MAX_PENDING_WAITERS, MAX_SHARED_BYTES, SharedBlock, WaitList, Waiter};
 pub use types::{
     AtomicRmwOp, CatchClause, CompositeType, ExportEntry, ExportKind, FieldType, FuncType,
-    GcObject, GlobalType, HeapType, ImportEntry, ImportKind, LegacyCatch, Limits, MemArg,
+    GcFieldVal, GcObject, GlobalType, HeapType, ImportEntry, ImportKind, LegacyCatch, Limits,
+    MemArg,
     MAX_EXN_OBJECTS, MAX_GC_OBJECTS, MAX_MEMORY64_PAGES, MAX_MEMORY_PAGES, MAX_TABLE_SLOTS,
     SimdOp, StorageType, SubType, TableRefKind, TableType, ValType, WASM_PAGE_SIZE,
     WasmException, WasmExecError, WasmGlobal, WasmMemory, WasmModule, WasmTable, WasmTag, WasmVal,

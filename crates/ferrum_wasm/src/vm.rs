@@ -4,8 +4,11 @@
 
 use crate::types::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_INSTANCE_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
 pub type HostFunc =
     Rc<RefCell<dyn FnMut(&[WasmVal], Option<&WasmMemory>) -> Result<Vec<WasmVal>, String>>>;
@@ -226,7 +229,10 @@ pub struct WasmInstance {
     pub tables: Vec<WasmTable>,
     pub globals: Vec<WasmGlobal>,
     pub tags: Vec<Rc<WasmTag>>,
-    gc_heap: RefCell<Vec<GcObject>>,
+    owner_id: u64,
+    type_defs_rc: Rc<[SubType]>,
+    gc_heap: RefCell<Vec<Rc<GcObject>>>,
+    gc_intern: RefCell<HashMap<usize, u32>>,
     exn_heap: RefCell<Vec<Rc<WasmException>>>,
     dropped_datas: RefCell<Vec<bool>>,
     dropped_elements: RefCell<Vec<bool>>,
@@ -251,7 +257,10 @@ impl WasmInstance {
         let mut tables = Vec::new();
         let mut globals = Vec::new();
         let mut tags = Vec::new();
-        let mut gc_heap = Vec::new();
+        let owner_id = NEXT_INSTANCE_OWNER_ID.fetch_add(1, Ordering::Relaxed);
+        let type_defs_rc: Rc<[SubType]> = Rc::from(module.type_defs.as_slice());
+        let mut gc_heap: Vec<Rc<GcObject>> = Vec::new();
+        let mut gc_intern: HashMap<usize, u32> = HashMap::new();
 
         let references = imports.function_refs;
         let indices = references
@@ -344,7 +353,16 @@ impl WasmInstance {
             tags.push(Rc::new(WasmTag::new(sig)));
         }
         for (gt, init_expr) in &module.globals {
-            let val = eval_const_expr(&module, init_expr, &globals, &references, &mut gc_heap)?;
+            let val = eval_const_expr(
+                &module,
+                &type_defs_rc,
+                owner_id,
+                init_expr,
+                &globals,
+                &references,
+                &mut gc_heap,
+                &mut gc_intern,
+            )?;
             globals.push(WasmGlobal {
                 ty: *gt,
                 value: Rc::new(RefCell::new(val)),
@@ -354,9 +372,17 @@ impl WasmInstance {
         // 3. Active element segments (initialize function tables)
         for seg in &module.elements {
             if let Some((tidx, off_expr)) = &seg.active_table {
-                let offset =
-                    eval_const_expr(&module, off_expr, &globals, &references, &mut gc_heap)?
-                        .as_i32()? as u32 as usize;
+                let offset = eval_const_expr(
+                    &module,
+                    &type_defs_rc,
+                    owner_id,
+                    off_expr,
+                    &globals,
+                    &references,
+                    &mut gc_heap,
+                    &mut gc_intern,
+                )?
+                .as_i32()? as u32 as usize;
                 let tbl = tables
                     .get(*tidx as usize)
                     .ok_or("Element segment references invalid table")?;
@@ -370,7 +396,16 @@ impl WasmInstance {
                 if let Some(exprs) = &seg.exprs {
                     let mut kinds = tbl.kinds.borrow_mut();
                     for (i, expr) in exprs.iter().enumerate() {
-                        let v = eval_const_expr(&module, expr, &globals, &references, &mut gc_heap)?;
+                        let v = eval_const_expr(
+                            &module,
+                            &type_defs_rc,
+                            owner_id,
+                            expr,
+                            &globals,
+                            &references,
+                            &mut gc_heap,
+                            &mut gc_intern,
+                        )?;
                         let (r, k) = TableRefKind::from_val(v)?;
                         elems[offset + i] = r;
                         kinds[offset + i] = k;
@@ -392,8 +427,16 @@ impl WasmInstance {
                 let mem = memories
                     .get(*midx as usize)
                     .ok_or("Data segment references invalid memory")?;
-                let off_val =
-                    eval_const_expr(&module, off_expr, &globals, &references, &mut gc_heap)?;
+                let off_val = eval_const_expr(
+                    &module,
+                    &type_defs_rc,
+                    owner_id,
+                    off_expr,
+                    &globals,
+                    &references,
+                    &mut gc_heap,
+                    &mut gc_intern,
+                )?;
                 let offset = if mem.memory64 {
                     usize::try_from(off_val.as_i64()? as u64)
                         .map_err(|_| String::from("Data segment offset overflow"))?
@@ -456,10 +499,13 @@ impl WasmInstance {
                 for expr in exprs {
                     vals.push(eval_const_expr(
                         &module,
+                        &type_defs_rc,
+                        owner_id,
                         expr,
                         &globals,
                         &references,
                         &mut gc_heap,
+                        &mut gc_intern,
                     )?);
                 }
                 evaluated_elements.push(vals);
@@ -481,7 +527,10 @@ impl WasmInstance {
             tables,
             globals,
             tags,
+            owner_id,
+            type_defs_rc,
             gc_heap: RefCell::new(gc_heap),
+            gc_intern: RefCell::new(gc_intern),
             exn_heap: RefCell::new(Vec::new()),
             dropped_datas: RefCell::new(dropped_datas),
             dropped_elements: RefCell::new(dropped_elements),
@@ -505,14 +554,20 @@ impl WasmInstance {
     }
 
     pub fn unwrap_extern_ref(&self, id: u32) -> Option<Option<u32>> {
-        match self.gc_heap.borrow().get(id as usize)? {
-            GcObject::ExternWrap(ext) => Some(*ext),
+        let shared = self.references.is_some();
+        match self.gc_heap.borrow().get(id as usize).map(|rc| rc.as_ref())? {
+            GcObject::ExternWrap { owner_id, slot } if *owner_id == self.owner_id || shared => {
+                Some(*slot)
+            }
             _ => None,
         }
     }
 
     pub fn wrap_extern_ref(&self, ext: Option<u32>) -> Result<WasmVal, String> {
-        let id = self.alloc_gc(GcObject::ExternWrap(ext))?;
+        let id = self.alloc_gc(GcObject::ExternWrap {
+            owner_id: self.owner_id,
+            slot: ext,
+        })?;
         Ok(WasmVal::GcRef(Some(id)))
     }
 
@@ -534,74 +589,54 @@ impl WasmInstance {
         false
     }
 
-    fn find_canonical_type_idx(&self, src_tidx: u32, src_defs: &[SubType]) -> Option<u32> {
-        (0..self.module.type_defs.len() as u32)
-            .find(|&t| canonical_type_eq_across(src_tidx, src_defs, t, &self.module.type_defs))
-    }
-
-    /// Share a GC object from another instance's heap when its canonical type matches `expected`.
+    /// Share a GC object from another instance's heap while preserving its
+    /// exact `Rc<GcObject>` identity, dynamic subtype, and nested reference ownership.
     pub fn import_gc_ref(
         &self,
         source: &WasmInstance,
         src_id: u32,
         expected: HeapType,
     ) -> Result<u32, String> {
-        let imported = {
-            let src_heap = source.gc_heap.borrow();
-            let obj = src_heap
-                .get(src_id as usize)
-                .ok_or("Invalid WebAssembly GC reference")?;
-            match obj {
-                GcObject::Struct { type_idx, fields } => {
-                    let local_tidx = match expected {
-                        HeapType::TypeIdx(t) => {
-                            if !self.type_matches_across(*type_idx, source.type_defs(), t) {
-                                return Err("WebAssembly GC struct type mismatch".into());
-                            }
-                            t
-                        }
-                        HeapType::Any | HeapType::Eq | HeapType::Struct => self
-                            .find_canonical_type_idx(*type_idx, source.type_defs())
-                            .unwrap_or(u32::MAX),
-                        _ => return Err("WebAssembly GC reference type mismatch".into()),
-                    };
-                    GcObject::Struct {
-                        type_idx: local_tidx,
-                        fields: Rc::clone(fields),
+        let src_rc = source
+            .gc_heap
+            .borrow()
+            .get(src_id as usize)
+            .cloned()
+            .ok_or("Invalid WebAssembly GC reference")?;
+        match src_rc.as_ref() {
+            GcObject::Struct {
+                type_defs,
+                type_idx,
+                ..
+            } => match expected {
+                HeapType::TypeIdx(t) => {
+                    if !self.type_matches_across(*type_idx, type_defs, t) {
+                        return Err("WebAssembly GC struct type mismatch".into());
                     }
                 }
-                GcObject::Array {
-                    type_idx,
-                    elem_storage,
-                    elems,
-                } => {
-                    let local_tidx = match expected {
-                        HeapType::TypeIdx(t) => {
-                            if !self.type_matches_across(*type_idx, source.type_defs(), t) {
-                                return Err("WebAssembly GC array type mismatch".into());
-                            }
-                            t
-                        }
-                        HeapType::Any | HeapType::Eq | HeapType::Array => self
-                            .find_canonical_type_idx(*type_idx, source.type_defs())
-                            .unwrap_or(u32::MAX),
-                        _ => return Err("WebAssembly GC reference type mismatch".into()),
-                    };
-                    GcObject::Array {
-                        type_idx: local_tidx,
-                        elem_storage: *elem_storage,
-                        elems: Rc::clone(elems),
+                HeapType::Any | HeapType::Eq | HeapType::Struct => {}
+                _ => return Err("WebAssembly GC reference type mismatch".into()),
+            },
+            GcObject::Array {
+                type_defs,
+                type_idx,
+                ..
+            } => match expected {
+                HeapType::TypeIdx(t) => {
+                    if !self.type_matches_across(*type_idx, type_defs, t) {
+                        return Err("WebAssembly GC array type mismatch".into());
                     }
                 }
-                GcObject::ExternWrap(ext) => {
-                    if !matches!(expected, HeapType::Any | HeapType::Extern) {
-                        return Err("WebAssembly GC reference type mismatch".into());
-                    }
-                    GcObject::ExternWrap(*ext)
+                HeapType::Any | HeapType::Eq | HeapType::Array => {}
+                _ => return Err("WebAssembly GC reference type mismatch".into()),
+            },
+            GcObject::ExternWrap { .. } => {
+                if !matches!(expected, HeapType::Any | HeapType::Extern) {
+                    return Err("WebAssembly GC reference type mismatch".into());
                 }
             }
-        };
-        self.alloc_gc(imported)
+        }
+        self.intern_gc(src_rc)
     }
 
     pub fn is_func_type(&self, tidx: u32) -> bool {
@@ -626,26 +661,53 @@ impl WasmInstance {
             .collect()
     }
 
-    /// Trace any JS externref handles retained inside this instance's GC or exception heaps.
+    /// Trace any JS externref handles retained inside this instance's GC or exception heaps
+    /// (including nested shared `GcObject` graphs not yet unpacked into this instance).
     pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
-        for obj in self.gc_heap.borrow().iter() {
-            match obj {
-                GcObject::ExternWrap(Some(slot)) => mark(*slot),
+        let shared = self.references.is_some();
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut work: Vec<Rc<GcObject>> = self.gc_heap.borrow().iter().cloned().collect();
+        while let Some(obj) = work.pop() {
+            let ptr = Rc::as_ptr(&obj) as usize;
+            if !visited.insert(ptr) {
+                continue;
+            }
+            match obj.as_ref() {
+                GcObject::ExternWrap {
+                    owner_id,
+                    slot: Some(slot),
+                } => {
+                    if *owner_id == self.owner_id || shared {
+                        mark(*slot);
+                    }
+                }
+                GcObject::ExternWrap { slot: None, .. } => {}
                 GcObject::Struct { fields, .. } => {
                     for v in fields.borrow().iter() {
-                        if let WasmVal::Ref(Some(slot)) = *v {
-                            mark(slot);
+                        match v {
+                            GcFieldVal::Extern { owner_id, slot } => {
+                                if *owner_id == self.owner_id || shared {
+                                    mark(*slot);
+                                }
+                            }
+                            GcFieldVal::Gc(child) => work.push(Rc::clone(child)),
+                            GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
                         }
                     }
                 }
                 GcObject::Array { elems, .. } => {
                     for v in elems.borrow().iter() {
-                        if let WasmVal::Ref(Some(slot)) = *v {
-                            mark(slot);
+                        match v {
+                            GcFieldVal::Extern { owner_id, slot } => {
+                                if *owner_id == self.owner_id || shared {
+                                    mark(*slot);
+                                }
+                            }
+                            GcFieldVal::Gc(child) => work.push(Rc::clone(child)),
+                            GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
                         }
                     }
                 }
-                GcObject::ExternWrap(None) => {}
             }
         }
         for exn in self.exn_heap.borrow().iter() {
@@ -716,14 +778,71 @@ impl WasmInstance {
         .map_err(|e| e.to_string())
     }
 
-    fn alloc_gc(&self, obj: GcObject) -> Result<u32, String> {
+    fn intern_gc(&self, obj: Rc<GcObject>) -> Result<u32, String> {
+        let ptr = Rc::as_ptr(&obj) as usize;
+        if let Some(&id) = self.gc_intern.borrow().get(&ptr) {
+            return Ok(id);
+        }
         let mut heap = self.gc_heap.borrow_mut();
         if heap.len() >= MAX_GC_OBJECTS {
             return Err(String::from("Wasm GC heap limit exceeded"));
         }
         let id = heap.len() as u32;
         heap.push(obj);
+        self.gc_intern.borrow_mut().insert(ptr, id);
         Ok(id)
+    }
+
+    fn alloc_gc(&self, obj: GcObject) -> Result<u32, String> {
+        self.intern_gc(Rc::new(obj))
+    }
+
+    fn pack_field_val(&self, val: WasmVal) -> Result<GcFieldVal, String> {
+        match val {
+            WasmVal::GcRef(Some(cid)) => {
+                let rc = self
+                    .gc_heap
+                    .borrow()
+                    .get(cid as usize)
+                    .cloned()
+                    .ok_or("Invalid WebAssembly GC reference")?;
+                Ok(GcFieldVal::Gc(rc))
+            }
+            WasmVal::Ref(Some(slot)) => Ok(GcFieldVal::Extern {
+                owner_id: self.owner_id,
+                slot,
+            }),
+            WasmVal::ExnRef(Some(id)) => Ok(GcFieldVal::LocalExn {
+                owner_id: self.owner_id,
+                id,
+            }),
+            other => Ok(GcFieldVal::Scalar(other)),
+        }
+    }
+
+    fn unpack_field_val(&self, fv: &GcFieldVal) -> Result<WasmVal, String> {
+        match fv {
+            GcFieldVal::Scalar(v) => Ok(*v),
+            GcFieldVal::Gc(rc) => Ok(WasmVal::GcRef(Some(self.intern_gc(Rc::clone(rc))?))),
+            GcFieldVal::Extern { owner_id, slot } => {
+                if *owner_id == self.owner_id || self.references.is_some() {
+                    Ok(WasmVal::Ref(Some(*slot)))
+                } else {
+                    Err(String::from(
+                        "Foreign reference cannot be accessed in another standalone instance",
+                    ))
+                }
+            }
+            GcFieldVal::LocalExn { owner_id, id } => {
+                if *owner_id == self.owner_id {
+                    Ok(WasmVal::ExnRef(Some(*id)))
+                } else {
+                    Err(String::from(
+                        "Foreign exception reference cannot be accessed in another instance",
+                    ))
+                }
+            }
+        }
     }
 
     fn store_exn(&self, exn: Rc<WasmException>) -> Result<u32, String> {
@@ -750,30 +869,32 @@ impl WasmInstance {
             WasmVal::I31(_) => matches!(ht, HeapType::Any | HeapType::Eq | HeapType::I31),
             WasmVal::GcRef(Some(id)) => {
                 let heap = self.gc_heap.borrow();
-                match heap.get(id as usize) {
-                    Some(GcObject::Struct { type_idx, .. }) => {
-                        if *type_idx == u32::MAX {
-                            matches!(ht, HeapType::Any | HeapType::Eq | HeapType::Struct)
-                        } else {
-                            is_heap_subtype(
-                                HeapType::TypeIdx(*type_idx),
-                                ht,
-                                &self.module.type_defs,
-                            )
+                match heap.get(id as usize).map(|rc| rc.as_ref()) {
+                    Some(GcObject::Struct {
+                        type_defs,
+                        type_idx,
+                        ..
+                    }) => match ht {
+                        HeapType::Any | HeapType::Eq | HeapType::Struct => true,
+                        HeapType::TypeIdx(sup) => {
+                            self.type_matches_across(*type_idx, type_defs, sup)
                         }
-                    }
-                    Some(GcObject::Array { type_idx, .. }) => {
-                        if *type_idx == u32::MAX {
-                            matches!(ht, HeapType::Any | HeapType::Eq | HeapType::Array)
-                        } else {
-                            is_heap_subtype(
-                                HeapType::TypeIdx(*type_idx),
-                                ht,
-                                &self.module.type_defs,
-                            )
+                        _ => false,
+                    },
+                    Some(GcObject::Array {
+                        type_defs,
+                        type_idx,
+                        ..
+                    }) => match ht {
+                        HeapType::Any | HeapType::Eq | HeapType::Array => true,
+                        HeapType::TypeIdx(sup) => {
+                            self.type_matches_across(*type_idx, type_defs, sup)
                         }
+                        _ => false,
+                    },
+                    Some(GcObject::ExternWrap { .. }) => {
+                        matches!(ht, HeapType::Any | HeapType::Extern)
                     }
-                    Some(GcObject::ExternWrap(_)) => matches!(ht, HeapType::Any | HeapType::Extern),
                     None => false,
                 }
             }
@@ -2347,13 +2468,15 @@ impl WasmInstance {
                     let def = self.module.struct_def(*tidx).ok_or("Invalid struct type")?;
                     let n = def.len();
                     let base = stack.len().checked_sub(n).ok_or("Stack underflow")?;
-                    let mut fields = stack.split_off(base);
-                    for (val, ft) in fields.iter_mut().zip(def) {
-                        *val = pack_val(ft.storage, *val)?;
+                    let raw = stack.split_off(base);
+                    let mut fields = Vec::with_capacity(n);
+                    for (val, ft) in raw.into_iter().zip(def) {
+                        fields.push(self.pack_field_val(pack_val(ft.storage, val)?)?);
                     }
                     let id = self.alloc_gc(GcObject::Struct {
+                        type_defs: Rc::clone(&self.type_defs_rc),
                         type_idx: *tidx,
-                        fields: Rc::new(RefCell::new(fields)),
+                        fields: RefCell::new(fields),
                     })?;
                     stack.push(WasmVal::GcRef(Some(id)));
                 }
@@ -2361,24 +2484,35 @@ impl WasmInstance {
                     let def = self.module.struct_def(*tidx).ok_or("Invalid struct type")?;
                     let fields = def
                         .iter()
-                        .map(|ft| WasmVal::default_for_storage(ft.storage))
+                        .map(|ft| GcFieldVal::Scalar(WasmVal::default_for_storage(ft.storage)))
                         .collect();
                     let id = self.alloc_gc(GcObject::Struct {
+                        type_defs: Rc::clone(&self.type_defs_rc),
                         type_idx: *tidx,
-                        fields: Rc::new(RefCell::new(fields)),
+                        fields: RefCell::new(fields),
                     })?;
                     stack.push(WasmVal::GcRef(Some(id)));
                 }
-                Instr::StructGet(tidx, fidx) => {
+                Instr::StructGet(_tidx, fidx) => {
                     let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
                         return Err(WasmExecError::Trap("Wasm trap: null struct reference".into()));
                     };
-                    let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Struct { type_idx, fields }) = heap.get(id as usize) else {
-                        return Err(WasmExecError::Trap("Wasm trap: invalid struct reference".into()));
+                    let fv = {
+                        let heap = self.gc_heap.borrow();
+                        let Some(GcObject::Struct { fields, .. }) =
+                            heap.get(id as usize).map(|rc| rc.as_ref())
+                        else {
+                            return Err(WasmExecError::Trap(
+                                "Wasm trap: invalid struct reference".into(),
+                            ));
+                        };
+                        fields
+                            .borrow()
+                            .get(*fidx as usize)
+                            .cloned()
+                            .ok_or("Invalid struct field")?
                     };
-                    let _ = (tidx, type_idx);
-                    stack.push(*fields.borrow().get(*fidx as usize).ok_or("Invalid struct field")?);
+                    stack.push(self.unpack_field_val(&fv)?);
                 }
                 Instr::StructGetS(tidx, fidx) | Instr::StructGetU(tidx, fidx) => {
                     let signed = matches!(ins, Instr::StructGetS(..));
@@ -2387,11 +2521,22 @@ impl WasmInstance {
                     };
                     let def = self.module.struct_def(*tidx).ok_or("Invalid struct type")?;
                     let ft = def.get(*fidx as usize).ok_or("Invalid struct field")?;
-                    let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Struct { fields, .. }) = heap.get(id as usize) else {
-                        return Err(WasmExecError::Trap("Wasm trap: invalid struct reference".into()));
+                    let fv = {
+                        let heap = self.gc_heap.borrow();
+                        let Some(GcObject::Struct { fields, .. }) =
+                            heap.get(id as usize).map(|rc| rc.as_ref())
+                        else {
+                            return Err(WasmExecError::Trap(
+                                "Wasm trap: invalid struct reference".into(),
+                            ));
+                        };
+                        fields
+                            .borrow()
+                            .get(*fidx as usize)
+                            .cloned()
+                            .ok_or("Invalid struct field")?
                     };
-                    let raw = fields.borrow()[*fidx as usize].as_i32()?;
+                    let raw = self.unpack_field_val(&fv)?.as_i32()?;
                     let out = match (ft.storage, signed) {
                         (StorageType::I8, true) => (raw as u8 as i8) as i32,
                         (StorageType::I8, false) => (raw as u8) as i32,
@@ -2408,26 +2553,30 @@ impl WasmInstance {
                     };
                     let def = self.module.struct_def(*tidx).ok_or("Invalid struct type")?;
                     let ft = def.get(*fidx as usize).ok_or("Invalid struct field")?;
-                    let packed = pack_val(ft.storage, val)?;
+                    let packed = self.pack_field_val(pack_val(ft.storage, val)?)?;
                     let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Struct { fields, .. }) = heap.get(id as usize) else {
+                    let Some(GcObject::Struct { fields, .. }) =
+                        heap.get(id as usize).map(|rc| rc.as_ref())
+                    else {
                         return Err(WasmExecError::Trap("Wasm trap: invalid struct reference".into()));
                     };
-                    *fields.borrow_mut().get_mut(*fidx as usize).ok_or("Invalid struct field")? = packed;
+                    *fields.borrow_mut().get_mut(*fidx as usize).ok_or("Invalid struct field")? =
+                        packed;
                 }
                 Instr::ArrayNew(tidx) => {
                     let len = pop_index(&mut stack)?;
                     let init = pop_val(&mut stack)?;
                     bulk_cost(budget, len)?;
                     let ft = self.module.array_def(*tidx).ok_or("Invalid array type")?;
-                    let packed = pack_val(ft.storage, init)?;
+                    let packed = self.pack_field_val(pack_val(ft.storage, init)?)?;
                     if len > MAX_TABLE_SLOTS as usize {
                         return Err(WasmExecError::Trap("Wasm array size limit exceeded".into()));
                     }
                     let id = self.alloc_gc(GcObject::Array {
+                        type_defs: Rc::clone(&self.type_defs_rc),
                         type_idx: *tidx,
                         elem_storage: ft.storage,
-                        elems: Rc::new(RefCell::new(vec![packed; len])),
+                        elems: RefCell::new(vec![packed; len]),
                     })?;
                     stack.push(WasmVal::GcRef(Some(id)));
                 }
@@ -2439,9 +2588,13 @@ impl WasmInstance {
                         return Err(WasmExecError::Trap("Wasm array size limit exceeded".into()));
                     }
                     let id = self.alloc_gc(GcObject::Array {
+                        type_defs: Rc::clone(&self.type_defs_rc),
                         type_idx: *tidx,
                         elem_storage: ft.storage,
-                        elems: Rc::new(RefCell::new(vec![WasmVal::default_for_storage(ft.storage); len])),
+                        elems: RefCell::new(vec![
+                            GcFieldVal::Scalar(WasmVal::default_for_storage(ft.storage));
+                            len
+                        ]),
                     })?;
                     stack.push(WasmVal::GcRef(Some(id)));
                 }
@@ -2449,14 +2602,16 @@ impl WasmInstance {
                     let n = *len as usize;
                     let ft = self.module.array_def(*tidx).ok_or("Invalid array type")?;
                     let base = stack.len().checked_sub(n).ok_or("Stack underflow")?;
-                    let mut elems = stack.split_off(base);
-                    for v in &mut elems {
-                        *v = pack_val(ft.storage, *v)?;
+                    let raw = stack.split_off(base);
+                    let mut elems = Vec::with_capacity(n);
+                    for v in raw {
+                        elems.push(self.pack_field_val(pack_val(ft.storage, v)?)?);
                     }
                     let id = self.alloc_gc(GcObject::Array {
+                        type_defs: Rc::clone(&self.type_defs_rc),
                         type_idx: *tidx,
                         elem_storage: ft.storage,
-                        elems: Rc::new(RefCell::new(elems)),
+                        elems: RefCell::new(elems),
                     })?;
                     stack.push(WasmVal::GcRef(Some(id)));
                 }
@@ -2479,12 +2634,16 @@ impl WasmInstance {
                     let mut elems = Vec::with_capacity(len);
                     for i in 0..len {
                         let start = off + i * w;
-                        elems.push(read_data_elem(ft.storage, &seg[start..start + w])?);
+                        elems.push(GcFieldVal::Scalar(read_data_elem(
+                            ft.storage,
+                            &seg[start..start + w],
+                        )?));
                     }
                     let id = self.alloc_gc(GcObject::Array {
+                        type_defs: Rc::clone(&self.type_defs_rc),
                         type_idx: *tidx,
                         elem_storage: ft.storage,
-                        elems: Rc::new(RefCell::new(elems)),
+                        elems: RefCell::new(elems),
                     })?;
                     stack.push(WasmVal::GcRef(Some(id)));
                 }
@@ -2499,11 +2658,15 @@ impl WasmInstance {
                         &self.evaluated_elements[*eidx as usize][..]
                     };
                     let range = table_span(off, len, seg.len())?;
-                    let elems = seg[range].to_vec();
+                    let mut elems = Vec::with_capacity(len);
+                    for &v in &seg[range] {
+                        elems.push(self.pack_field_val(v)?);
+                    }
                     let id = self.alloc_gc(GcObject::Array {
+                        type_defs: Rc::clone(&self.type_defs_rc),
                         type_idx: *tidx,
                         elem_storage: ft.storage,
-                        elems: Rc::new(RefCell::new(elems)),
+                        elems: RefCell::new(elems),
                     })?;
                     stack.push(WasmVal::GcRef(Some(id)));
                 }
@@ -2512,15 +2675,22 @@ impl WasmInstance {
                     let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
                         return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
                     };
-                    let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Array { elems, .. }) = heap.get(id as usize) else {
-                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    let fv = {
+                        let heap = self.gc_heap.borrow();
+                        let Some(GcObject::Array { elems, .. }) =
+                            heap.get(id as usize).map(|rc| rc.as_ref())
+                        else {
+                            return Err(WasmExecError::Trap(
+                                "Wasm trap: invalid array reference".into(),
+                            ));
+                        };
+                        elems
+                            .borrow()
+                            .get(idx)
+                            .cloned()
+                            .ok_or("Wasm trap: array access out of bounds")?
                     };
-                    let v = *elems
-                        .borrow()
-                        .get(idx)
-                        .ok_or("Wasm trap: array access out of bounds")?;
-                    stack.push(v);
+                    stack.push(self.unpack_field_val(&fv)?);
                 }
                 Instr::ArrayGetS(_tidx) | Instr::ArrayGetU(_tidx) => {
                     let signed = matches!(ins, Instr::ArrayGetS(_));
@@ -2528,21 +2698,29 @@ impl WasmInstance {
                     let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
                         return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
                     };
-                    let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Array {
-                        elem_storage,
-                        elems,
-                        ..
-                    }) = heap.get(id as usize)
-                    else {
-                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    let (storage, fv) = {
+                        let heap = self.gc_heap.borrow();
+                        let Some(GcObject::Array {
+                            elem_storage,
+                            elems,
+                            ..
+                        }) = heap.get(id as usize).map(|rc| rc.as_ref())
+                        else {
+                            return Err(WasmExecError::Trap(
+                                "Wasm trap: invalid array reference".into(),
+                            ));
+                        };
+                        (
+                            *elem_storage,
+                            elems
+                                .borrow()
+                                .get(idx)
+                                .cloned()
+                                .ok_or("Wasm trap: array access out of bounds")?,
+                        )
                     };
-                    let raw = elems
-                        .borrow()
-                        .get(idx)
-                        .ok_or("Wasm trap: array access out of bounds")?
-                        .as_i32()?;
-                    let out = match (*elem_storage, signed) {
+                    let raw = self.unpack_field_val(&fv)?.as_i32()?;
+                    let out = match (storage, signed) {
                         (StorageType::I8, true) => (raw as u8 as i8) as i32,
                         (StorageType::I8, false) => (raw as u8) as i32,
                         (StorageType::I16, true) => (raw as u16 as i16) as i32,
@@ -2557,16 +2735,24 @@ impl WasmInstance {
                     let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
                         return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
                     };
+                    let elem_storage = {
+                        let heap = self.gc_heap.borrow();
+                        let Some(GcObject::Array { elem_storage, .. }) =
+                            heap.get(id as usize).map(|rc| rc.as_ref())
+                        else {
+                            return Err(WasmExecError::Trap(
+                                "Wasm trap: invalid array reference".into(),
+                            ));
+                        };
+                        *elem_storage
+                    };
+                    let packed = self.pack_field_val(pack_val(elem_storage, val)?)?;
                     let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Array {
-                        elem_storage,
-                        elems,
-                        ..
-                    }) = heap.get(id as usize)
+                    let Some(GcObject::Array { elems, .. }) =
+                        heap.get(id as usize).map(|rc| rc.as_ref())
                     else {
                         return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
                     };
-                    let packed = pack_val(*elem_storage, val)?;
                     *elems
                         .borrow_mut()
                         .get_mut(idx)
@@ -2577,7 +2763,9 @@ impl WasmInstance {
                         return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
                     };
                     let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Array { elems, .. }) = heap.get(id as usize) else {
+                    let Some(GcObject::Array { elems, .. }) =
+                        heap.get(id as usize).map(|rc| rc.as_ref())
+                    else {
                         return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
                     };
                     stack.push(WasmVal::I32(elems.borrow().len() as i32));
@@ -2590,18 +2778,26 @@ impl WasmInstance {
                         return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
                     };
                     bulk_cost(budget, len)?;
+                    let elem_storage = {
+                        let heap = self.gc_heap.borrow();
+                        let Some(GcObject::Array { elem_storage, .. }) =
+                            heap.get(id as usize).map(|rc| rc.as_ref())
+                        else {
+                            return Err(WasmExecError::Trap(
+                                "Wasm trap: invalid array reference".into(),
+                            ));
+                        };
+                        *elem_storage
+                    };
+                    let packed = self.pack_field_val(pack_val(elem_storage, val)?)?;
                     let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Array {
-                        elem_storage,
-                        elems,
-                        ..
-                    }) = heap.get(id as usize)
+                    let Some(GcObject::Array { elems, .. }) =
+                        heap.get(id as usize).map(|rc| rc.as_ref())
                     else {
                         return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
                     };
                     let mut elems = elems.borrow_mut();
                     let range = table_span(dst, len, elems.len())?;
-                    let packed = pack_val(*elem_storage, val)?;
                     elems[range].fill(packed);
                 }
                 Instr::ArrayCopy(_dst_t, _src_t) => {
@@ -2616,28 +2812,33 @@ impl WasmInstance {
                     };
                     bulk_cost(budget, len)?;
                     let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Array { elems: src_rc, .. }) = heap.get(src_id as usize)
-                    else {
+                    let Some(src_rc) = heap.get(src_id as usize) else {
                         return Err(WasmExecError::Trap("Wasm trap: invalid src array".into()));
                     };
-                    let Some(GcObject::Array { elems: dst_rc, .. }) = heap.get(dst_id as usize)
-                    else {
+                    let Some(dst_rc) = heap.get(dst_id as usize) else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid dst array".into()));
+                    };
+                    let GcObject::Array { elems: src_elems, .. } = src_rc.as_ref() else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid src array".into()));
+                    };
+                    let GcObject::Array { elems: dst_elems, .. } = dst_rc.as_ref() else {
                         return Err(WasmExecError::Trap("Wasm trap: invalid dst array".into()));
                     };
                     if Rc::ptr_eq(src_rc, dst_rc) {
-                        let mut elems = dst_rc.borrow_mut();
+                        let mut elems = dst_elems.borrow_mut();
                         let src_range = table_span(src_idx, len, elems.len())?;
                         let _ = table_span(dst_idx, len, elems.len())?;
-                        elems.copy_within(src_range, dst_idx);
+                        let snapshot = elems[src_range].to_vec();
+                        elems[dst_idx..dst_idx + len].clone_from_slice(&snapshot);
                     } else {
                         let slice = {
-                            let src = src_rc.borrow();
+                            let src = src_elems.borrow();
                             let range = table_span(src_idx, len, src.len())?;
                             src[range].to_vec()
                         };
-                        let mut dst = dst_rc.borrow_mut();
+                        let mut dst = dst_elems.borrow_mut();
                         let range = table_span(dst_idx, len, dst.len())?;
-                        dst[range].copy_from_slice(&slice);
+                        dst[range].clone_from_slice(&slice);
                     }
                 }
                 Instr::ArrayInitData(_tidx, didx) => {
@@ -2658,7 +2859,7 @@ impl WasmInstance {
                         elem_storage,
                         elems,
                         ..
-                    }) = heap.get(id as usize)
+                    }) = heap.get(id as usize).map(|rc| rc.as_ref())
                     else {
                         return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
                     };
@@ -2672,7 +2873,7 @@ impl WasmInstance {
                     }
                     for (i, slot) in elems[range].iter_mut().enumerate() {
                         let s = src_off + i * w;
-                        *slot = read_data_elem(*elem_storage, &seg[s..s + w])?;
+                        *slot = GcFieldVal::Scalar(read_data_elem(*elem_storage, &seg[s..s + w])?);
                     }
                 }
                 Instr::ArrayInitElem(_tidx, eidx) => {
@@ -2689,13 +2890,19 @@ impl WasmInstance {
                         &self.evaluated_elements[*eidx as usize][..]
                     };
                     let src_range = table_span(src_idx, len, seg.len())?;
+                    let mut packed = Vec::with_capacity(len);
+                    for &v in &seg[src_range] {
+                        packed.push(self.pack_field_val(v)?);
+                    }
                     let heap = self.gc_heap.borrow();
-                    let Some(GcObject::Array { elems, .. }) = heap.get(id as usize) else {
+                    let Some(GcObject::Array { elems, .. }) =
+                        heap.get(id as usize).map(|rc| rc.as_ref())
+                    else {
                         return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
                     };
                     let mut elems = elems.borrow_mut();
                     let dst_range = table_span(dst_idx, len, elems.len())?;
-                    elems[dst_range].copy_from_slice(&seg[src_range]);
+                    elems[dst_range].clone_from_slice(&packed);
                 }
                 Instr::RefTest {
                     heap_type,
@@ -2747,7 +2954,10 @@ impl WasmInstance {
                     let out = match v {
                         WasmVal::Ref(None) | WasmVal::GcRef(None) => WasmVal::GcRef(None),
                         WasmVal::Ref(Some(ext)) => {
-                            let id = self.alloc_gc(GcObject::ExternWrap(Some(ext)))?;
+                            let id = self.alloc_gc(GcObject::ExternWrap {
+                                owner_id: self.owner_id,
+                                slot: Some(ext),
+                            })?;
                             WasmVal::GcRef(Some(id))
                         }
                         other => other,
@@ -2759,8 +2969,18 @@ impl WasmInstance {
                     let out = match v {
                         WasmVal::GcRef(None) | WasmVal::Ref(None) => WasmVal::Ref(None),
                         WasmVal::GcRef(Some(id)) => {
-                            let unwrapped = match self.gc_heap.borrow().get(id as usize) {
-                                Some(GcObject::ExternWrap(ext)) => Some(*ext),
+                            let shared = self.references.is_some();
+                            let unwrapped = match self.gc_heap.borrow().get(id as usize).map(|rc| rc.as_ref()) {
+                                Some(GcObject::ExternWrap { owner_id, slot })
+                                    if *owner_id == self.owner_id || shared =>
+                                {
+                                    Some(*slot)
+                                }
+                                Some(GcObject::ExternWrap { .. }) => {
+                                    return Err(WasmExecError::Trap(String::from(
+                                        "Foreign externref cannot be unwrapped in another standalone instance",
+                                    )));
+                                }
                                 _ => None,
                             };
                             match unwrapped {
@@ -2883,12 +3103,51 @@ fn address(refs: &Option<HashMap<u32, u32>>, f: u32) -> Result<u32, String> {
     }
 }
 
+fn pack_field_val_init(
+    owner_id: u64,
+    val: WasmVal,
+    gc_heap: &[Rc<GcObject>],
+) -> Result<GcFieldVal, String> {
+    match val {
+        WasmVal::GcRef(Some(cid)) => {
+            let rc = gc_heap
+                .get(cid as usize)
+                .cloned()
+                .ok_or("Invalid WebAssembly GC reference in const expr")?;
+            Ok(GcFieldVal::Gc(rc))
+        }
+        WasmVal::Ref(Some(slot)) => Ok(GcFieldVal::Extern { owner_id, slot }),
+        WasmVal::ExnRef(Some(id)) => Ok(GcFieldVal::LocalExn { owner_id, id }),
+        other => Ok(GcFieldVal::Scalar(other)),
+    }
+}
+
+fn push_gc_init(
+    obj: GcObject,
+    gc_heap: &mut Vec<Rc<GcObject>>,
+    gc_intern: &mut HashMap<usize, u32>,
+) -> Result<u32, String> {
+    if gc_heap.len() >= MAX_GC_OBJECTS {
+        return Err("Wasm GC heap limit exceeded".into());
+    }
+    let rc = Rc::new(obj);
+    let ptr = Rc::as_ptr(&rc) as usize;
+    let id = gc_heap.len() as u32;
+    gc_heap.push(rc);
+    gc_intern.insert(ptr, id);
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_const_expr(
     module: &WasmModule,
+    type_defs_rc: &Rc<[SubType]>,
+    owner_id: u64,
     expr: &[Instr],
     globals: &[WasmGlobal],
     refs: &Option<HashMap<u32, u32>>,
-    gc_heap: &mut Vec<GcObject>,
+    gc_heap: &mut Vec<Rc<GcObject>>,
+    gc_intern: &mut HashMap<usize, u32>,
 ) -> Result<WasmVal, String> {
     let mut stack = Vec::new();
     for ins in expr {
@@ -2925,64 +3184,82 @@ fn eval_const_expr(
             Instr::StructNew(tidx) => {
                 let def = module.struct_def(*tidx).ok_or("Invalid struct type in const expr")?;
                 let base = stack.len().checked_sub(def.len()).ok_or("Stack underflow")?;
-                let mut fields = stack.split_off(base);
-                for (val, ft) in fields.iter_mut().zip(def) {
-                    *val = pack_val(ft.storage, *val)?;
+                let raw = stack.split_off(base);
+                let mut fields = Vec::with_capacity(def.len());
+                for (val, ft) in raw.into_iter().zip(def) {
+                    fields.push(pack_field_val_init(
+                        owner_id,
+                        pack_val(ft.storage, val)?,
+                        gc_heap,
+                    )?);
                 }
-                if gc_heap.len() >= MAX_GC_OBJECTS {
-                    return Err("Wasm GC heap limit exceeded".into());
-                }
-                let id = gc_heap.len() as u32;
-                gc_heap.push(GcObject::Struct {
-                    type_idx: *tidx,
-                    fields: Rc::new(RefCell::new(fields)),
-                });
+                let id = push_gc_init(
+                    GcObject::Struct {
+                        type_defs: Rc::clone(type_defs_rc),
+                        type_idx: *tidx,
+                        fields: RefCell::new(fields),
+                    },
+                    gc_heap,
+                    gc_intern,
+                )?;
                 stack.push(WasmVal::GcRef(Some(id)));
             }
             Instr::StructNewDefault(tidx) => {
                 let def = module.struct_def(*tidx).ok_or("Invalid struct type in const expr")?;
                 let fields = def
                     .iter()
-                    .map(|ft| WasmVal::default_for_storage(ft.storage))
+                    .map(|ft| GcFieldVal::Scalar(WasmVal::default_for_storage(ft.storage)))
                     .collect();
-                if gc_heap.len() >= MAX_GC_OBJECTS {
-                    return Err("Wasm GC heap limit exceeded".into());
-                }
-                let id = gc_heap.len() as u32;
-                gc_heap.push(GcObject::Struct {
-                    type_idx: *tidx,
-                    fields: Rc::new(RefCell::new(fields)),
-                });
+                let id = push_gc_init(
+                    GcObject::Struct {
+                        type_defs: Rc::clone(type_defs_rc),
+                        type_idx: *tidx,
+                        fields: RefCell::new(fields),
+                    },
+                    gc_heap,
+                    gc_intern,
+                )?;
                 stack.push(WasmVal::GcRef(Some(id)));
             }
             Instr::ArrayNew(tidx) => {
                 let len = pop_index(&mut stack)?;
                 let init = pop_val(&mut stack)?;
                 let ft = module.array_def(*tidx).ok_or("Invalid array type in const expr")?;
-                if len > MAX_TABLE_SLOTS as usize || gc_heap.len() >= MAX_GC_OBJECTS {
+                if len > MAX_TABLE_SLOTS as usize {
                     return Err("Wasm GC limit exceeded".into());
                 }
-                let packed = pack_val(ft.storage, init)?;
-                let id = gc_heap.len() as u32;
-                gc_heap.push(GcObject::Array {
-                    type_idx: *tidx,
-                    elem_storage: ft.storage,
-                    elems: Rc::new(RefCell::new(vec![packed; len])),
-                });
+                let packed = pack_field_val_init(owner_id, pack_val(ft.storage, init)?, gc_heap)?;
+                let id = push_gc_init(
+                    GcObject::Array {
+                        type_defs: Rc::clone(type_defs_rc),
+                        type_idx: *tidx,
+                        elem_storage: ft.storage,
+                        elems: RefCell::new(vec![packed; len]),
+                    },
+                    gc_heap,
+                    gc_intern,
+                )?;
                 stack.push(WasmVal::GcRef(Some(id)));
             }
             Instr::ArrayNewDefault(tidx) => {
                 let len = pop_index(&mut stack)?;
                 let ft = module.array_def(*tidx).ok_or("Invalid array type in const expr")?;
-                if len > MAX_TABLE_SLOTS as usize || gc_heap.len() >= MAX_GC_OBJECTS {
+                if len > MAX_TABLE_SLOTS as usize {
                     return Err("Wasm GC limit exceeded".into());
                 }
-                let id = gc_heap.len() as u32;
-                gc_heap.push(GcObject::Array {
-                    type_idx: *tidx,
-                    elem_storage: ft.storage,
-                    elems: Rc::new(RefCell::new(vec![WasmVal::default_for_storage(ft.storage); len])),
-                });
+                let id = push_gc_init(
+                    GcObject::Array {
+                        type_defs: Rc::clone(type_defs_rc),
+                        type_idx: *tidx,
+                        elem_storage: ft.storage,
+                        elems: RefCell::new(vec![
+                            GcFieldVal::Scalar(WasmVal::default_for_storage(ft.storage));
+                            len
+                        ]),
+                    },
+                    gc_heap,
+                    gc_intern,
+                )?;
                 stack.push(WasmVal::GcRef(Some(id)));
             }
             Instr::ArrayNewFixed(tidx, len) => {
@@ -2991,19 +3268,21 @@ fn eval_const_expr(
                     .len()
                     .checked_sub(*len as usize)
                     .ok_or("Stack underflow")?;
-                let mut elems = stack.split_off(base);
-                for v in &mut elems {
-                    *v = pack_val(ft.storage, *v)?;
+                let raw = stack.split_off(base);
+                let mut elems = Vec::with_capacity(raw.len());
+                for v in raw {
+                    elems.push(pack_field_val_init(owner_id, pack_val(ft.storage, v)?, gc_heap)?);
                 }
-                if gc_heap.len() >= MAX_GC_OBJECTS {
-                    return Err("Wasm GC heap limit exceeded".into());
-                }
-                let id = gc_heap.len() as u32;
-                gc_heap.push(GcObject::Array {
-                    type_idx: *tidx,
-                    elem_storage: ft.storage,
-                    elems: Rc::new(RefCell::new(elems)),
-                });
+                let id = push_gc_init(
+                    GcObject::Array {
+                        type_defs: Rc::clone(type_defs_rc),
+                        type_idx: *tidx,
+                        elem_storage: ft.storage,
+                        elems: RefCell::new(elems),
+                    },
+                    gc_heap,
+                    gc_intern,
+                )?;
                 stack.push(WasmVal::GcRef(Some(id)));
             }
             Instr::AnyConvertExtern => {
@@ -3011,11 +3290,14 @@ fn eval_const_expr(
                 let out = match v {
                     WasmVal::Ref(None) | WasmVal::GcRef(None) => WasmVal::GcRef(None),
                     WasmVal::Ref(Some(ext)) => {
-                        if gc_heap.len() >= MAX_GC_OBJECTS {
-                            return Err("Wasm GC heap limit exceeded".into());
-                        }
-                        let id = gc_heap.len() as u32;
-                        gc_heap.push(GcObject::ExternWrap(Some(ext)));
+                        let id = push_gc_init(
+                            GcObject::ExternWrap {
+                                owner_id,
+                                slot: Some(ext),
+                            },
+                            gc_heap,
+                            gc_intern,
+                        )?;
                         WasmVal::GcRef(Some(id))
                     }
                     other => other,
@@ -3026,8 +3308,15 @@ fn eval_const_expr(
                 let v = pop_val(&mut stack)?;
                 let out = match v {
                     WasmVal::GcRef(None) | WasmVal::Ref(None) => WasmVal::Ref(None),
-                    WasmVal::GcRef(Some(id)) => match gc_heap.get(id as usize) {
-                        Some(GcObject::ExternWrap(ext)) => WasmVal::Ref(*ext),
+                    WasmVal::GcRef(Some(id)) => match gc_heap.get(id as usize).map(|rc| rc.as_ref()) {
+                        Some(GcObject::ExternWrap { owner_id: oid, slot })
+                            if *oid == owner_id || refs.is_some() =>
+                        {
+                            WasmVal::Ref(*slot)
+                        }
+                        Some(GcObject::ExternWrap { .. }) => {
+                            return Err("Foreign externref in const expr".into());
+                        }
                         _ => v,
                     },
                     other => other,

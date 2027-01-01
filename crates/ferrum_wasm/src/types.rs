@@ -612,17 +612,39 @@ impl From<&str> for WasmExecError {
 }
 
 #[derive(Debug, Clone)]
+pub enum GcFieldVal {
+    Scalar(WasmVal),
+    Gc(Rc<GcObject>),
+    /// `WasmVal::Ref(Some(slot))` tagged with its owning `WasmInstance` id so
+    /// foreign standalone instances never alias local reference slots.
+    Extern {
+        owner_id: u64,
+        slot: u32,
+    },
+    /// Instance-local exception reference (`exnref`) handle.
+    LocalExn {
+        owner_id: u64,
+        id: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum GcObject {
     Struct {
+        type_defs: Rc<[SubType]>,
         type_idx: u32,
-        fields: Rc<RefCell<Vec<WasmVal>>>,
+        fields: RefCell<Vec<GcFieldVal>>,
     },
     Array {
+        type_defs: Rc<[SubType]>,
         type_idx: u32,
         elem_storage: StorageType,
-        elems: Rc<RefCell<Vec<WasmVal>>>,
+        elems: RefCell<Vec<GcFieldVal>>,
     },
-    ExternWrap(Option<u32>),
+    ExternWrap {
+        owner_id: u64,
+        slot: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
