@@ -181,9 +181,10 @@ fn layout_vertical_atoms(
     parent: &mut LayoutNode,
     atoms: Vec<InlineAtom>,
     content: Rect,
+    cursor_x: f32,
     limit: Option<f32>,
     columns: Option<multicol::Columns>,
-) -> f32 {
+) -> (f32, f32) {
     let parent_style = parent.style.clone();
     let inline_rtl = parent_style.direction_rtl
         ^ matches!(parent_style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
@@ -452,23 +453,27 @@ fn layout_vertical_atoms(
         for (line, frag) in lines.iter_mut().zip(&locations) {
             line.y_origin = content.y + frag.x;
             line.x_col = if block_rtl {
-                content.x + content.width - frag.y - line.thickness
+                cursor_x - frag.y - line.thickness
             } else {
-                content.x + frag.y
+                cursor_x + frag.y
             };
         }
         locations
     });
-    if fragmented.is_none() {
-        let mut offset = 0.0f32;
+    let mut used_block = 0.0f32;
+    if let Some(places) = &fragmented {
+        for (frag, line) in places.iter().zip(&lines) {
+            used_block = used_block.max(frag.y + line.thickness);
+        }
+    } else {
         for line in &mut lines {
             line.y_origin = content.y;
             line.x_col = if block_rtl {
-                content.x + content.width - line.thickness - offset
+                cursor_x - line.thickness - used_block
             } else {
-                content.x + offset
+                cursor_x + used_block
             };
-            offset += line.thickness;
+            used_block += line.thickness;
         }
     }
 
@@ -476,7 +481,7 @@ fn layout_vertical_atoms(
     for line in &lines {
         max_len = max_len.max(line.inline_len);
     }
-    let avail_len = columns.map_or(max_len, |c| c.width);
+    let avail_len = columns.map(|c| c.width).or(limit).unwrap_or(max_len);
     let align_offset = |len: f32| match align {
         ferrum_css::TextAlign::Center => ((avail_len - len) * 0.5).max(0.0),
         ferrum_css::TextAlign::Right => (avail_len - len).max(0.0),
@@ -676,11 +681,12 @@ fn layout_vertical_atoms(
             }
         }
     }
-    if let Some(cols) = columns {
+    let used_inline = if let Some(cols) = columns {
         cols.count as f32 * cols.step
     } else {
         max_len
-    }
+    };
+    (used_inline, used_block)
 }
 
 fn layout_vertical_inline_batch(
@@ -688,11 +694,12 @@ fn layout_vertical_inline_batch(
     parent: &mut LayoutNode,
     items: &[FlowItem],
     pos_cb: Rect,
+    cursor_x: f32,
     limit: Option<f32>,
     columns: Option<multicol::Columns>,
-) -> f32 {
+) -> (f32, f32) {
     if items.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let parent_style = parent.style.clone();
     let parent_dom = parent.dom_node.unwrap_or(NodeId(0));
@@ -710,10 +717,10 @@ fn layout_vertical_inline_batch(
         &mut atoms,
     );
     if atoms.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let content = parent.dims.content;
-    layout_vertical_atoms(ctx, parent, atoms, content, limit, columns)
+    layout_vertical_atoms(ctx, parent, atoms, content, cursor_x, limit, columns)
 }
 
 fn collect_dom_ids(node: &LayoutNode, out: &mut HashSet<NodeId>) {
@@ -802,8 +809,14 @@ pub(super) fn layout_vertical_block_children(
                 }
                 if !batch.is_empty() {
                     let items = std::mem::take(&mut batch);
-                    let used = layout_vertical_inline_batch(ctx, ln, &items, pos_cb, limit, columns);
-                    max_inline = max_inline.max(used);
+                    let (used_inline, used_block) =
+                        layout_vertical_inline_batch(ctx, ln, &items, pos_cb, cursor, limit, columns);
+                    max_inline = max_inline.max(used_inline);
+                    if block_rtl {
+                        cursor -= used_block;
+                    } else {
+                        cursor += used_block;
+                    }
                 }
                 if is_out_of_flow(&cst) {
                     ctx.static_positions.entry(id).or_insert(StaticPosition {
@@ -847,8 +860,9 @@ pub(super) fn layout_vertical_block_children(
         }
     }
     if !batch.is_empty() {
-        let used = layout_vertical_inline_batch(ctx, ln, &batch, pos_cb, limit, columns);
-        max_inline = max_inline.max(used);
+        let (used_inline, _used_block) =
+            layout_vertical_inline_batch(ctx, ln, &batch, pos_cb, cursor, limit, columns);
+        max_inline = max_inline.max(used_inline);
     }
     if !old_children.is_empty() {
         let mut new_ids = HashSet::new();

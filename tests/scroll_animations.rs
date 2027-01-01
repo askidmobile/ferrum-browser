@@ -535,3 +535,44 @@ fn reversed_scroll_axis_progress_goes_from_zero_to_one() {
         "vertical-rl scroll(self block) at negative end must reach progress 1, got {end}"
     );
 }
+
+#[test]
+fn reversed_view_timeline_progress_goes_from_zero_to_one() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 100px; overflow: auto;
+            writing-mode: vertical-rl;
+        }
+        #spacer { width: 200px; height: 100px; }
+        #subj {
+            width: 100px; height: 100px;
+            background: rgb(20, 120, 220);
+            animation: fade linear both;
+            animation-timeline: view(block);
+        }
+        #tail { width: 200px; height: 100px; }
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    </style><div id="sc"><div id="spacer"></div><div id="subj"></div><div id="tail"></div></div>"#;
+    let mut h = Harness::open(html);
+    h.render();
+    let start = parse_f32(&h.eval("getComputedStyle(document.getElementById('subj')).opacity"));
+    assert!(
+        start < 0.05,
+        "vertical-rl view(block) subject offscreen left must start at progress 0, got {start}"
+    );
+    h.eval("document.getElementById('sc').scrollLeft = -150; 0");
+    h.render();
+    let mid = parse_f32(&h.eval("getComputedStyle(document.getElementById('subj')).opacity"));
+    assert!(
+        (mid - 0.5).abs() < 0.08,
+        "scrolling left in vertical-rl view(block) must reach ~0.5 at -150, got {mid}"
+    );
+    h.eval("document.getElementById('sc').scrollLeft = -300; 0");
+    h.render();
+    let end = parse_f32(&h.eval("getComputedStyle(document.getElementById('subj')).opacity"));
+    assert!(
+        end > 0.95,
+        "scrolling to negative end must reach progress 1, got {end}"
+    );
+}

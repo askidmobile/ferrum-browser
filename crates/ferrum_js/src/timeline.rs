@@ -310,13 +310,28 @@ fn view_metrics(
         None => root_writing_mode(rt),
     };
     let horizontal = axis.horizontal(scroller_wm);
+    let reverse = if horizontal {
+        scroller.is_some_and(|id| rt.view.scroll_limits(id).0 < 0.0)
+    } else {
+        scroller.is_some_and(|id| rt.view.scroll_limits(id).1 < 0.0)
+    };
     let port_extent = if horizontal { port_w } else { port_h };
     let (inset_start, inset_end) = inset.resolve_px(port_extent);
     let effective = (port_extent - inset_start - inset_end).max(0.0);
     let (subject_rel, subject_extent) = if horizontal {
-        (subject_rect.x - origin_x - inset_start, subject_rect.width)
+        let rel = if reverse {
+            (origin_x + port_w - inset_start) - subject_rect.right()
+        } else {
+            subject_rect.x - origin_x - inset_start
+        };
+        (rel, subject_rect.width)
     } else {
-        (subject_rect.y - origin_y - inset_start, subject_rect.height)
+        let rel = if reverse {
+            (origin_y + port_h - inset_start) - subject_rect.bottom()
+        } else {
+            subject_rect.y - origin_y - inset_start
+        };
+        (rel, subject_rect.height)
     };
     let geometry = ViewRangeGeometry {
         viewport: effective,

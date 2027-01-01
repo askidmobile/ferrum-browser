@@ -2259,23 +2259,22 @@ fn numeric_binary(
     name: &'static str,
     op: u8,
 ) -> Result<JsVal, JsVal> {
-    let left = take_numeric(rt, &this)?;
-    let Some(raw) = args.first() else {
-        return Err(rt.throw_str(format!("TypeError: Failed to execute '{name}': 1 argument required")));
-    };
-    let right = numeric_from_js(rt, raw)?;
-    if op < 2 && !add_sub_compatible(&left, &right) {
-        return Err(rt.throw_str(format!(
-            "TypeError: Failed to execute '{name}' on 'CSSNumericValue': Incompatible types"
-        )));
+    let mut acc = take_numeric(rt, &this)?;
+    for raw in args {
+        let right = numeric_from_js(rt, raw)?;
+        if op < 2 && !add_sub_compatible(&acc, &right) {
+            return Err(rt.throw_str(format!(
+                "TypeError: Failed to execute '{name}' on 'CSSNumericValue': Incompatible types"
+            )));
+        }
+        acc = match op {
+            0 => math_add_value(&acc, &right),
+            1 => math_sub_value(&acc, &right),
+            2 => math_mul_value(&acc, &right),
+            _ => math_div_value(&acc, &right),
+        };
     }
-    let value = match op {
-        0 => math_add_value(&left, &right),
-        1 => math_sub_value(&left, &right),
-        2 => math_mul_value(&left, &right),
-        _ => math_div_value(&left, &right),
-    };
-    Ok(to_js(rt, value))
+    Ok(to_js(rt, acc))
 }
 
 fn take_numeric(rt: &mut JsRuntime, this: &JsVal) -> Result<StyleValue, JsVal> {

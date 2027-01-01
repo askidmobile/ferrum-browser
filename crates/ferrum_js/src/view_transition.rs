@@ -25,6 +25,7 @@ struct Participant {
 
 struct Captured {
     participants: HashMap<String, Participant>,
+    order: Vec<String>,
     duplicate: bool,
 }
 
@@ -32,9 +33,30 @@ impl Captured {
     fn empty() -> Self {
         Self {
             participants: HashMap::new(),
+            order: Vec::new(),
             duplicate: false,
         }
     }
+}
+
+fn ordered_participant_names(old: &Captured, new: &Captured) -> Vec<String> {
+    let mut out = Vec::with_capacity(old.order.len() + new.order.len());
+    let mut seen: HashSet<&str> = HashSet::new();
+    if old.participants.contains_key("root") || new.participants.contains_key("root") {
+        out.push("root".to_owned());
+        seen.insert("root");
+    }
+    for name in &new.order {
+        if name != "root" && seen.insert(name.as_str()) {
+            out.push(name.clone());
+        }
+    }
+    for name in &old.order {
+        if name != "root" && seen.insert(name.as_str()) {
+            out.push(name.clone());
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -278,6 +300,14 @@ fn capture(rt: &mut JsRuntime) -> Captured {
             image: root_image,
         },
     );
+    let paint_orders = tree.paint_order_map(&named_nodes);
+    raw.sort_by(|(na, ida), (nb, idb)| {
+        let oa = if na == "root" { 0 } else { paint_orders.get(ida).copied().unwrap_or(usize::MAX) };
+        let ob = if nb == "root" { 0 } else { paint_orders.get(idb).copied().unwrap_or(usize::MAX) };
+        (na != "root", oa, na.as_str()).cmp(&(nb != "root", ob, nb.as_str()))
+    });
+    let mut order = Vec::with_capacity(raw.len() + 1);
+    order.push("root".to_owned());
     for (name, node) in raw {
         if name == "root" {
             continue;
@@ -336,13 +366,20 @@ fn capture(rt: &mut JsRuntime) -> Captured {
         let Some(image) = image else {
             continue;
         };
-        participants.entry(name.clone()).or_insert(Participant {
-            rect: image.rect,
-            image: image.image,
-        });
+        if !participants.contains_key(&name) {
+            order.push(name.clone());
+            participants.insert(
+                name,
+                Participant {
+                    rect: image.rect,
+                    image: image.image,
+                },
+            );
+        }
     }
     Captured {
         participants,
+        order,
         duplicate,
     }
 }
@@ -590,18 +627,7 @@ fn paint_transition(
             [bg[0], bg[1], bg[2], a],
         );
     }
-    let mut names: Vec<String> = old
-        .participants
-        .keys()
-        .chain(new.participants.keys())
-        .cloned()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    names.sort_by(|a, b| {
-        let rank = |name: &str| if name == "root" { 0u8 } else { 1u8 };
-        (rank(a), a.as_str()).cmp(&(rank(b), b.as_str()))
-    });
+    let names = ordered_participant_names(old, new);
     for name in names {
         let old_p = old.participants.get(&name);
         let new_p = new.participants.get(&name);
@@ -891,18 +917,9 @@ fn post_callback(
         rt.animations.mark_scroll_dirty();
         return;
     }
-    let mut names: Vec<String> = t
-        .old
-        .participants
-        .keys()
-        .chain(new.participants.keys())
-        .cloned()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    names.sort();
+    let mut names = ordered_participant_names(&t.old, &new);
     if !names.iter().any(|n| n == "root") {
-        names.push("root".to_owned());
+        names.insert(0, "root".to_owned());
     }
     let vp = MediaViewport {
         width: t.viewport.0,

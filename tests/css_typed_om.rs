@@ -496,3 +496,23 @@ fn css_math_negate_preserves_type_and_invert_negates() {
     );
     assert_eq!(result, "1|-1|CSSMathSum");
 }
+
+#[test]
+fn numeric_arithmetic_accepts_variadic_operands() {
+    let mut rt = make_rt("<!doctype html><body></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const check = fn => { try { return String(fn()); } catch (e) { return e.name; } };
+        [
+            check(() => CSS.px(1).add()),
+            check(() => CSS.px(1).add(CSS.px(2), CSS.px(3))),
+            check(() => CSS.px(10).sub(CSS.px(2), CSS.px(3))),
+            check(() => CSS.px(2).mul(3, 4)),
+            check(() => CSS.px(24).div(2, 3)),
+            check(() => CSS.px(1).add(CSS.px(2), CSS.deg(3))),
+        ].join('|')
+        "#,
+    );
+    assert_eq!(result, "1px|6px|5px|24px|4px|TypeError");
+}

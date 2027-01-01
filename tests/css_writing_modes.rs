@@ -523,3 +523,43 @@ fn vertical_inline_rtl_grid_scrolls_negative_scroll_top() {
     );
     assert_eq!(result, "0|-40|160");
 }
+
+#[test]
+fn vertical_text_align_center_and_inline_batch_after_block() {
+    let (doc, tree) = layout(
+        r#"<div id="centered">AB</div>
+           <div id="mixed"><div id="blk"></div>AB</div>"#,
+        "body { margin: 0; font: 16px/20px monospace; } \
+         #centered { writing-mode: vertical-rl; height: 200px; width: 60px; text-align: center; } \
+         #mixed { writing-mode: vertical-rl; height: 200px; width: 200px; } \
+         #blk { width: 50px; height: 50px; }",
+        400.0,
+        400.0,
+    );
+    let centered = node_of(&tree, &doc, "centered");
+    let min_y = centered.text_runs.iter().map(|r| r.rect.y).fold(f32::INFINITY, f32::min);
+    let max_y = centered.text_runs.iter().map(|r| r.rect.bottom()).fold(f32::NEG_INFINITY, f32::max);
+    let mid_y = (min_y + max_y) * 0.5;
+    assert!(
+        (mid_y - 100.0).abs() < 4.0,
+        "200px vertical-rl text-align:center should center around y=100, got [{min_y}, {max_y}]"
+    );
+    let mixed = node_of(&tree, &doc, "mixed");
+    let blk = node_of(&tree, &doc, "blk").dims.border_box();
+    let gx = mixed.dims.content.x;
+    assert!(
+        ((blk.x - gx) - 150.0).abs() < 0.5 && ((blk.right() - gx) - 200.0).abs() < 0.5,
+        "50px block in 200px vertical-rl should sit at x=150..200, got {}..{}",
+        blk.x - gx,
+        blk.right() - gx
+    );
+    assert!(!mixed.text_runs.is_empty(), "inline batch AB must lay out text runs");
+    for run in &mixed.text_runs {
+        assert!(
+            run.rect.right() - gx <= 150.5,
+            "inline batch AB must follow block to its left (<=150), got {}..{}",
+            run.rect.x - gx,
+            run.rect.right() - gx
+        );
+    }
+}

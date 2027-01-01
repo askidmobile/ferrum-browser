@@ -1693,6 +1693,27 @@ impl LayoutTree {
         })
     }
 
+    /// Returns the first paint-plan index of each requested DOM node so callers
+    /// such as View Transitions preserve actual stacking/`z-index` paint order.
+    pub fn paint_order_map(
+        &self,
+        ids: &std::collections::HashSet<NodeId>,
+    ) -> std::collections::HashMap<NodeId, usize> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        let mut idx_to_dom = std::collections::HashMap::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(&ni) = self.dom_to_index.get(&id) {
+                idx_to_dom.insert(ni, id);
+            }
+        }
+        for (pos, step) in self.plan.iter().enumerate() {
+            if let Some(&dom) = idx_to_dom.get(&step.index) {
+                out.entry(dom).or_insert(pos);
+            }
+        }
+        out
+    }
+
     /// Exact viewport CSS-pixel border box of `node_id` (no padding expansion,
     /// works even under CSS `filter` and transforms) for control popups and dragging.
     pub fn node_border_box_in_viewport(

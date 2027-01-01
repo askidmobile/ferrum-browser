@@ -445,3 +445,29 @@ fn named_participant_is_excluded_from_root_snapshot() {
         "old root snapshot must exclude named participant #hero, got ({r}, {g}, {b})"
     );
 }
+
+#[test]
+fn view_transition_preserves_participant_paint_order() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #a { position: absolute; left: 20px; top: 20px; width: 80px; height: 80px;
+             background: rgb(220, 30, 30); z-index: 10; view-transition-name: a; }
+        #z { position: absolute; left: 20px; top: 20px; width: 80px; height: 80px;
+             background: rgb(30, 60, 220); z-index: 0; view-transition-name: z; }
+        ::view-transition-group(*), ::view-transition-image-pair(*) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(*), ::view-transition-new(*) { animation-name: none; }
+        ::view-transition-old(root), ::view-transition-new(root) { opacity: 0; }
+        ::view-transition-old(a), ::view-transition-old(z) { opacity: 1; }
+        ::view-transition-new(a), ::view-transition-new(z) { opacity: 0; }
+    </style><div id="a"></div><div id="z"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval("window.__vt = document.startViewTransition(() => {}); 0");
+    h.render();
+    let (r, g, b) = h.rgb_at(60.0, 60.0);
+    assert!(
+        r > 170 && g < 90 && b < 90,
+        "z-index:10 participant 'a' must paint above 'z' despite name order, got ({r}, {g}, {b})"
+    );
+}
