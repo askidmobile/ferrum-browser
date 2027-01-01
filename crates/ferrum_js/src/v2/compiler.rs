@@ -24,7 +24,7 @@
 use super::bytecode::*;
 use crate::ast::{
     ArrayElem, BindingPattern, CallExpr, ForStmt, FunctionAst, JsAssignOp, JsBinOp, JsExpr,
-    JsStmt, JsUnaryOp, NO_POS, PropDef, PropKey, VarKind,
+    JsStmt, JsUnaryOp, MemberIc, NO_POS, PropDef, PropKey, SwitchStmt, VarKind,
 };
 use crate::value::fxhash::{fx_hash_map, FxHashMap};
 use crate::value::JsString;
@@ -65,6 +65,8 @@ pub fn compile(ast: &FunctionAst) -> Build<Arc<V2Function>> {
         src_map: Vec::new(),
         const_words: Vec::new(),
         loops: Vec::new(),
+        ic_count: 0,
+        exc_handlers: Vec::new(),
         strict: ast.strict,
     };
     for param in &ast.params {
@@ -97,11 +99,14 @@ pub fn compile(ast: &FunctionAst) -> Build<Arc<V2Function>> {
     }
     let num_registers = b.regs_used;
     let num_lexical = b.lexical.len() as u8;
+    let member_ics = (0..b.ic_count).map(|_| MemberIc::new()).collect();
     Ok(Arc::new(V2Function {
         name: JsString::from(ast.name.as_deref().unwrap_or("")),
         code: b.code,
         nums: b.nums,
         strs: b.strs,
+        member_ics,
+        exc_handlers: b.exc_handlers,
         num_registers,
         num_params: ast.params.len() as u8,
         num_lexical,
@@ -125,12 +130,14 @@ enum DeclKind {
 }
 
 struct LoopCtx<'a> {
-    /// Labels bound to this loop, outermost first.
+    /// Labels bound to this loop/switch, outermost first.
     labels: Vec<&'a str>,
+    /// True for `switch` frames (targetable by `break`, skipped by `continue`).
+    is_switch: bool,
     /// Fixed continue target (loop head or step); `None` while that spot is
     /// still unknown (for/do-while) — patched by `finish_loop` afterwards.
     continue_at: Option<u16>,
-    /// Jump instructions waiting for the loop exit.
+    /// Jump instructions waiting for the loop/switch exit.
     break_patches: Vec<usize>,
     /// Jump instructions waiting for the continue target.
     continue_patches: Vec<usize>,
@@ -158,6 +165,8 @@ struct Builder<'a> {
     src_map: Vec<(u32, u32)>,
     const_words: Vec<u64>,
     loops: Vec<LoopCtx<'a>>,
+    ic_count: u16,
+    exc_handlers: Vec<ExcHandler>,
     strict: bool,
 }
 
@@ -216,6 +225,26 @@ impl<'a> Builder<'a> {
 
     fn patch_branch(&mut self, at: usize, op: Op, cond: u8, target: u16) {
         self.code[at] = Inst::branch(op, cond, target);
+    }
+
+    fn alloc_ic_u16(&mut self) -> u16 {
+        if self.ic_count < u16::MAX {
+            let id = self.ic_count;
+            self.ic_count += 1;
+            id
+        } else {
+            HINT_EXPR
+        }
+    }
+
+    fn alloc_ic_u8(&mut self) -> u8 {
+        if (self.ic_count as usize) < u8::MAX as usize {
+            let id = self.ic_count as u8;
+            self.ic_count += 1;
+            id
+        } else {
+            u8::MAX
+        }
     }
 
     fn str_idx(&mut self, s: &str) -> Build<u16> {
@@ -372,6 +401,13 @@ impl<'a> Builder<'a> {
                 }
                 if let Some(f) = &t.finally_block {
                     for s in f {
+                        self.declare_vars(s, depth + 1)?;
+                    }
+                }
+            }
+            JsStmt::Switch(sw) => {
+                for (_, body) in &sw.cases {
+                    for s in body {
                         self.declare_vars(s, depth + 1)?;
                     }
                 }
@@ -564,12 +600,65 @@ impl<'a> Builder<'a> {
                         self.finish_loop(exit, Some(cond_at), end);
                     }
                     JsStmt::For(f) => self.for_stmt(f, depth, Some(label.as_str()))?,
+                    JsStmt::Switch(sw) => self.switch_stmt(sw, depth, Some(label.as_str()))?,
                     _ => return Err(Reject::Statement),
                 }
             }
-            JsStmt::Throw(_) => return Err(Reject::Throw),
-            JsStmt::Try(_) => return Err(Reject::Try),
-            JsStmt::Switch(_) => return Err(Reject::Switch),
+            JsStmt::Throw(e) => {
+                let slot = self.expr(e)?;
+                self.emit(NO_POS, Inst::new1(Op::Throw, slot));
+            }
+            JsStmt::Try(t) => {
+                if t.finally_block.is_some() {
+                    return Err(Reject::Try);
+                }
+                let Some(cb) = &t.catch_block else {
+                    return Err(Reject::Try);
+                };
+                let catch_name = match &t.catch_param {
+                    None => None,
+                    Some(pat) => match pat.as_ref() {
+                        BindingPattern::Ident(name) => {
+                            if has_var_named(cb, name) {
+                                return Err(Reject::Try);
+                            }
+                            Some(name.as_str())
+                        }
+                        _ => return Err(Reject::Pattern),
+                    },
+                };
+                let try_start = self.here();
+                self.block(&t.try_block, depth)?;
+                let try_end = self.here();
+                let after_jmp = self.code.len();
+                self.emit(NO_POS, Inst::jump(Op::Jmp, 0));
+                let catch_target = self.here();
+                let mark = self.names.len();
+                let (catch_reg, clear_tdz) = match catch_name {
+                    Some(name) => {
+                        self.next_reg = self.next_reg.max(self.regs_used);
+                        self.temps_base = self.temps_base.max(self.next_reg);
+                        let reg = self.temp()?;
+                        self.temps_base = self.next_reg;
+                        self.names.push((name, reg));
+                        self.lexical.push(reg);
+                        (reg, true)
+                    }
+                    None => (u8::MAX, false),
+                };
+                self.block(cb, depth)?;
+                self.names.truncate(mark);
+                let end = self.here();
+                self.patch_jump(after_jmp, Op::Jmp, end);
+                self.exc_handlers.push(ExcHandler {
+                    start: try_start,
+                    end: try_end,
+                    target: catch_target,
+                    catch_reg,
+                    clear_tdz,
+                });
+            }
+            JsStmt::Switch(sw) => self.switch_stmt(sw, depth, None)?,
             JsStmt::ForInOf(_) => return Err(Reject::ForInOf),
             JsStmt::With(_) => return Err(Reject::DynamicScope),
             JsStmt::FuncDecl(_) | JsStmt::ClassDecl(_) => return Err(Reject::Closure),
@@ -679,6 +768,90 @@ impl<'a> Builder<'a> {
         self.loop_body_labels(&labels, body, depth, head)
     }
 
+    fn switch_stmt(&mut self, sw: &'a SwitchStmt, depth: usize, label: Option<&'a str>) -> Build<()> {
+        if depth >= MAX_DEPTH {
+            return Err(Reject::Limit);
+        }
+        // Discriminant evaluates in the outer lexical environment before the
+        // switch block's shared lexical scope is created (ECMA-262 §14.12.4).
+        self.next_reg = self.next_reg.max(self.regs_used);
+        self.temps_base = self.temps_base.max(self.next_reg);
+        let disc = self.temp()?;
+        self.expr_at(&sw.discriminant, disc)?;
+        self.temps_base = disc + 1;
+        self.next_reg = disc + 1;
+
+        let mark = self.names.len();
+        for (_, body) in &sw.cases {
+            for stmt in body {
+                if let JsStmt::VarDecl {
+                    kind: kind @ (VarKind::Let | VarKind::Const),
+                    decls,
+                } = stmt
+                {
+                    for (pat, _) in decls {
+                        let BindingPattern::Ident(name) = pat else {
+                            return Err(Reject::Pattern);
+                        };
+                        let kind = if *kind == VarKind::Const {
+                            DeclKind::Const
+                        } else {
+                            DeclKind::Let
+                        };
+                        self.declare(name, kind)?;
+                    }
+                }
+            }
+        }
+
+        let mut case_patches: Vec<(usize, u8, usize)> = Vec::new();
+        let mut default_idx: Option<usize> = None;
+        for (i, (test_opt, _)) in sw.cases.iter().enumerate() {
+            if let Some(test) = test_opt {
+                let t = self.expr(test)?;
+                let cmp = self.temp()?;
+                self.emit(NO_POS, Inst::new3(Op::Seq, cmp, disc, t));
+                let patch = self.code.len();
+                self.emit(NO_POS, Inst::branch(Op::JmpIfTrue, cmp, 0));
+                case_patches.push((i, cmp, patch));
+                self.reset_temps();
+            } else {
+                default_idx = Some(i);
+            }
+        }
+        let default_patch = self.code.len();
+        self.emit(NO_POS, Inst::jump(Op::Jmp, 0));
+
+        let labels: Vec<&'a str> = label.into_iter().collect();
+        self.loops.push(LoopCtx {
+            labels,
+            is_switch: true,
+            continue_at: None,
+            break_patches: Vec::new(),
+            continue_patches: Vec::new(),
+        });
+        let mut case_targets = vec![0u16; sw.cases.len()];
+        for (i, (_, body)) in sw.cases.iter().enumerate() {
+            case_targets[i] = self.here();
+            for stmt in body {
+                self.stmt(stmt, depth + 1)?;
+            }
+        }
+        let ctx = self.loops.pop().expect("switch context");
+        let end = self.here();
+
+        for (i, cmp, patch) in case_patches {
+            self.patch_branch(patch, Op::JmpIfTrue, cmp, case_targets[i]);
+        }
+        let def_target = default_idx.map_or(end, |i| case_targets[i]);
+        self.patch_jump(default_patch, Op::Jmp, def_target);
+        for at in ctx.break_patches {
+            self.patch_jump(at, Op::Jmp, end);
+        }
+        self.names.truncate(mark);
+        Ok(())
+    }
+
     fn loop_body_labels(
         &mut self,
         labels: &[&'a str],
@@ -688,6 +861,7 @@ impl<'a> Builder<'a> {
     ) -> Build<LoopCtx<'a>> {
         self.loops.push(LoopCtx {
             labels: labels.to_vec(),
+            is_switch: false,
             continue_at: head,
             break_patches: Vec::new(),
             continue_patches: Vec::new(),
@@ -708,13 +882,13 @@ impl<'a> Builder<'a> {
     }
 
     fn transfer(&mut self, label: Option<&str>, is_continue: bool) -> Build<()> {
-        // An explicit label searches outward; plain break/continue binds to
-        // the innermost loop.
+        // An explicit label searches outward; plain break binds to the
+        // innermost loop or switch, plain continue skips switches.
         let mut found = None;
         for (i, ctx) in self.loops.iter().enumerate().rev() {
             let hit = match label {
                 Some(name) => ctx.labels.iter().any(|l| *l == name),
-                None => i == self.loops.len() - 1,
+                None => !is_continue || !ctx.is_switch,
             };
             if hit {
                 found = Some(i);
@@ -724,6 +898,9 @@ impl<'a> Builder<'a> {
         let Some(i) = found else {
             return Err(Reject::Statement);
         };
+        if is_continue && self.loops[i].is_switch {
+            return Err(Reject::Statement);
+        }
         if is_continue {
             let known = self.loops[i].continue_at;
             match known {
@@ -824,10 +1001,22 @@ impl<'a> Builder<'a> {
                 self.next_reg = slot + 1;
             }
             JsExpr::Binary(op, l, r) => {
-                // Short-circuit operators evaluate the right side lazily;
-                // the bridge would evaluate both sides eagerly (next PR).
-                if matches!(op, JsBinOp::And | JsBinOp::Or | JsBinOp::Nullish) {
-                    return Err(Reject::Logical);
+                let short_op = match op {
+                    JsBinOp::And => Some(Op::JmpIfFalse),
+                    JsBinOp::Or => Some(Op::JmpIfTrue),
+                    JsBinOp::Nullish => Some(Op::JmpIfNotNullish),
+                    _ => None,
+                };
+                if let Some(jmp) = short_op {
+                    self.expr_at(l, slot)?;
+                    let branch = self.code.len();
+                    self.emit(NO_POS, Inst::branch(jmp, slot, 0));
+                    self.next_reg = slot + 1;
+                    self.expr_at(r, slot)?;
+                    let end = self.here();
+                    self.patch_branch(branch, jmp, slot, end);
+                    self.next_reg = slot + 1;
+                    return Ok(());
                 }
                 let la = self.expr(l)?;
                 let lb = self.expr(r)?;
@@ -861,7 +1050,8 @@ impl<'a> Builder<'a> {
                 }
                 let obj = self.expr(&m.object)?;
                 let key = self.str_idx(&m.prop)?;
-                self.emit(m.pos, Inst::new_w(Op::GetProp, slot, key).with_b(obj));
+                let ic = self.alloc_ic_u16();
+                self.emit(m.pos, Inst::new_w(Op::GetProp, slot, key).with_b(obj).with_x(ic));
                 self.next_reg = slot + 1;
             }
             JsExpr::Index {
@@ -913,7 +1103,22 @@ impl<'a> Builder<'a> {
                 self.emit(NO_POS, Inst::new3(Op::NewArr, slot, slot + 1, items.len() as u8));
                 self.next_reg = slot + 1;
             }
-            JsExpr::Ternary(..) => return Err(Reject::Ternary),
+            JsExpr::Ternary(cond, then_e, else_e) => {
+                self.expr_at(cond, slot)?;
+                let branch = self.code.len();
+                self.emit(NO_POS, Inst::branch(Op::JmpIfFalse, slot, 0));
+                self.next_reg = slot + 1;
+                self.expr_at(then_e, slot)?;
+                let jump = self.code.len();
+                self.emit(NO_POS, Inst::jump(Op::Jmp, 0));
+                let else_at = self.here();
+                self.patch_branch(branch, Op::JmpIfFalse, slot, else_at);
+                self.next_reg = slot + 1;
+                self.expr_at(else_e, slot)?;
+                let end = self.here();
+                self.patch_jump(jump, Op::Jmp, end);
+                self.next_reg = slot + 1;
+            }
             JsExpr::BigInt(_) | JsExpr::Regex(_) | JsExpr::Template(_) => {
                 return Err(Reject::Expression)
             }
@@ -966,6 +1171,23 @@ impl<'a> Builder<'a> {
                         self.next_reg = slot + 1;
                         return Ok(());
                     }
+                    if let Some(jmp) = logical_jmp(op) {
+                        self.emit(name.pos, Inst::new_w(Op::NameGet, slot, i));
+                        let branch = self.code.len();
+                        self.emit(NO_POS, Inst::branch(jmp, slot, 0));
+                        self.next_reg = slot + 1;
+                        self.expr_at(value, slot)?;
+                        self.emit(
+                            name.pos,
+                            Inst::new_w(Op::NameSet, slot, i)
+                                .with_b(slot)
+                                .with_strict(self.strict),
+                        );
+                        let end = self.here();
+                        self.patch_branch(branch, jmp, slot, end);
+                        self.next_reg = slot + 1;
+                        return Ok(());
+                    }
                     let bin = op.arithmetic().ok_or(Reject::Logical)?;
                     self.emit(name.pos, Inst::new_w(Op::NameGet, slot, i));
                     self.expr_at(value, slot + 1)?;
@@ -981,8 +1203,20 @@ impl<'a> Builder<'a> {
                     self.store_local(reg, slot, name)?;
                     return Ok(());
                 }
+                if let Some(jmp) = logical_jmp(op) {
+                    self.emit(name.pos, Inst::new2(Op::Move, slot, reg));
+                    let branch = self.code.len();
+                    self.emit(NO_POS, Inst::branch(jmp, slot, 0));
+                    self.next_reg = slot + 1;
+                    self.expr_at(value, slot)?;
+                    self.store_local(reg, slot, name)?;
+                    let end = self.here();
+                    self.patch_branch(branch, jmp, slot, end);
+                    self.next_reg = slot + 1;
+                    return Ok(());
+                }
                 // `x op= v`: read (Move performs the TDZ check), combine,
-                // store. Logical compound operators short-circuit (next PR).
+                // store.
                 let bin = op.arithmetic().ok_or(Reject::Logical)?;
                 self.emit(name.pos, Inst::new2(Op::Move, slot, reg));
                 self.expr_at(value, slot + 1)?;
@@ -999,7 +1233,42 @@ impl<'a> Builder<'a> {
                 let key = self.str_idx(&m.prop)?;
                 if op == JsAssignOp::Assign {
                     let v = self.expr(value)?;
-                    self.emit(pos, Inst::new_w(Op::SetProp, slot, key).with_b(obj).with_c(v).with_strict(self.strict));
+                    let ic = self.alloc_ic_u8();
+                    self.emit(
+                        pos,
+                        Inst::new_w(Op::SetProp, slot, key)
+                            .with_b(obj)
+                            .with_c(v)
+                            .with_f(ic)
+                            .with_strict(self.strict),
+                    );
+                    self.next_reg = slot + 1;
+                    return Ok(());
+                }
+                if let Some(jmp) = logical_jmp(op) {
+                    let old = self.next_reg;
+                    let get_ic = self.alloc_ic_u16();
+                    self.emit(m.pos, Inst::new_w(Op::GetProp, old, key).with_b(obj).with_x(get_ic));
+                    self.use_reg(old);
+                    let branch = self.code.len();
+                    self.emit(NO_POS, Inst::branch(jmp, old, 0));
+                    self.expr_at(value, old)?;
+                    let set_ic = self.alloc_ic_u8();
+                    self.emit(
+                        pos,
+                        Inst::new_w(Op::SetProp, slot, key)
+                            .with_b(obj)
+                            .with_c(old)
+                            .with_f(set_ic)
+                            .with_strict(self.strict),
+                    );
+                    let done = self.code.len();
+                    self.emit(NO_POS, Inst::jump(Op::Jmp, 0));
+                    let short_at = self.here();
+                    self.patch_branch(branch, jmp, old, short_at);
+                    self.emit(NO_POS, Inst::new2(Op::Move, slot, old));
+                    let end = self.here();
+                    self.patch_jump(done, Op::Jmp, end);
                     self.next_reg = slot + 1;
                     return Ok(());
                 }
@@ -1008,12 +1277,21 @@ impl<'a> Builder<'a> {
                 // receiver sits wherever `expr` placed it (not necessarily
                 // `slot + 1`), and fixed offsets would clobber it.
                 let old = self.next_reg;
-                self.emit(m.pos, Inst::new_w(Op::GetProp, old, key).with_b(obj));
+                let get_ic = self.alloc_ic_u16();
+                self.emit(m.pos, Inst::new_w(Op::GetProp, old, key).with_b(obj).with_x(get_ic));
                 self.use_reg(old);
                 let rhs = self.next_reg;
                 self.expr_at(value, rhs)?;
                 self.emit(NO_POS, arith_inst(bin, old, old, rhs));
-                self.emit(pos, Inst::new_w(Op::SetProp, slot, key).with_b(obj).with_c(old).with_strict(self.strict));
+                let set_ic = self.alloc_ic_u8();
+                self.emit(
+                    pos,
+                    Inst::new_w(Op::SetProp, slot, key)
+                        .with_b(obj)
+                        .with_c(old)
+                        .with_f(set_ic)
+                        .with_strict(self.strict),
+                );
                 self.next_reg = slot + 1;
             }
             JsExpr::Index {
@@ -1030,6 +1308,24 @@ impl<'a> Builder<'a> {
                 if op == JsAssignOp::Assign {
                     let v = self.expr(value)?;
                     self.emit(*pos, Inst::new4(Op::SetElem, slot, obj, idx, v).with_strict(self.strict));
+                    self.next_reg = slot + 1;
+                    return Ok(());
+                }
+                if let Some(jmp) = logical_jmp(op) {
+                    let old = self.next_reg;
+                    self.emit(*pos, Inst::new3(Op::GetElem, old, obj, idx));
+                    self.use_reg(old);
+                    let branch = self.code.len();
+                    self.emit(NO_POS, Inst::branch(jmp, old, 0));
+                    self.expr_at(value, old)?;
+                    self.emit(*pos, Inst::new4(Op::SetElem, slot, obj, idx, old).with_strict(self.strict));
+                    let done = self.code.len();
+                    self.emit(NO_POS, Inst::jump(Op::Jmp, 0));
+                    let short_at = self.here();
+                    self.patch_branch(branch, jmp, old, short_at);
+                    self.emit(NO_POS, Inst::new2(Op::Move, slot, old));
+                    let end = self.here();
+                    self.patch_jump(done, Op::Jmp, end);
                     self.next_reg = slot + 1;
                     return Ok(());
                 }
@@ -1112,7 +1408,8 @@ impl<'a> Builder<'a> {
                 Self::reject_private(&m.prop)?;
                 let obj = self.expr(&m.object)?;
                 let key = self.str_idx(&m.prop)?;
-                self.emit(m.pos, Inst::new3_w(Op::UpdProp, slot, obj, flags, key));
+                let ic = self.alloc_ic_u16();
+                self.emit(m.pos, Inst::new3_w(Op::UpdProp, slot, obj, flags, key).with_x(ic));
             }
             JsExpr::Index {
                 object,
@@ -1161,7 +1458,8 @@ impl<'a> Builder<'a> {
                 if callee >= MAX_REGISTERS {
                     return Err(Reject::Limit);
                 }
-                self.emit(m.pos, Inst::new_w(Op::GetProp, callee, key).with_b(obj));
+                let ic = self.alloc_ic_u16();
+                self.emit(m.pos, Inst::new_w(Op::GetProp, callee, key).with_b(obj).with_x(ic));
                 self.use_reg(callee);
                 let base = self.next_reg;
                 (callee, obj, base)
@@ -1225,6 +1523,68 @@ impl<'a> Builder<'a> {
             _ => Ok(HINT_EXPR),
         }
     }
+}
+
+/// Short-circuit branch opcode for logical compound assignment operators.
+fn logical_jmp(op: JsAssignOp) -> Option<Op> {
+    match op {
+        JsAssignOp::And => Some(Op::JmpIfFalse),
+        JsAssignOp::Or => Some(Op::JmpIfTrue),
+        JsAssignOp::Nullish => Some(Op::JmpIfNotNullish),
+        _ => None,
+    }
+}
+
+/// Checks whether `stmts` contains a `var` declaration binding `name`
+/// (used to keep Annex B catch-param/var shadowing on the AST path).
+fn has_var_named(stmts: &[JsStmt], name: &str) -> bool {
+    let mut stack: Vec<&JsStmt> = stmts.iter().collect();
+    while let Some(stmt) = stack.pop() {
+        match stmt {
+            JsStmt::VarDecl {
+                kind: VarKind::Var,
+                decls,
+            } => {
+                for (pat, _) in decls {
+                    if matches!(pat, BindingPattern::Ident(n) if n == name) {
+                        return true;
+                    }
+                }
+            }
+            JsStmt::Block(body) => stack.extend(body.iter()),
+            JsStmt::Labeled(_, inner) => stack.push(inner),
+            JsStmt::If(i) => {
+                stack.push(&i.then_branch);
+                if let Some(e) = &i.else_branch {
+                    stack.push(e);
+                }
+            }
+            JsStmt::While(w) => stack.push(&w.body),
+            JsStmt::DoWhile(d) => stack.push(&d.body),
+            JsStmt::For(f) => {
+                if let Some(init) = &f.init {
+                    stack.push(init);
+                }
+                stack.push(&f.body);
+            }
+            JsStmt::Switch(sw) => {
+                for (_, body) in &sw.cases {
+                    stack.extend(body.iter());
+                }
+            }
+            JsStmt::Try(t) => {
+                stack.extend(t.try_block.iter());
+                if let Some(cb) = &t.catch_block {
+                    stack.extend(cb.iter());
+                }
+                if let Some(fb) = &t.finally_block {
+                    stack.extend(fb.iter());
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// True when the expression sits in a strict tail position as a call

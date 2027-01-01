@@ -22,6 +22,7 @@
 //! see live in interpreter frames (marked as roots in `collect_garbage_inner`)
 //! and in the frame-local string-const cache materialized from this pool.
 
+use crate::ast::MemberIc;
 use crate::value::JsString;
 
 /// One decoded register instruction (fixed 64-bit layout, see module docs).
@@ -125,6 +126,23 @@ pub enum Op {
     /// Pop the reference pushed by `NameRef` and write `regs[b]` to it;
     /// `regs[a]` receives the stored value. Strict flag in `g` bit 0.
     NameSetPop = 47,
+    /// `if regs[a] !== null && regs[a] !== undefined { pc = w }` (`??` short-circuit).
+    JmpIfNotNullish = 48,
+}
+
+/// Range-based exception handler descriptor for `try`/`catch` inside a v2 function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExcHandler {
+    /// Inclusive start pc of the protected `try` body.
+    pub start: u16,
+    /// Exclusive end pc of the protected `try` body.
+    pub end: u16,
+    /// Entry pc of the `catch` handler.
+    pub target: u16,
+    /// Destination register for the caught value, or `u8::MAX` for optional catch binding.
+    pub catch_reg: u8,
+    /// Clear the frame TDZ bit on `catch_reg` before writing the caught value.
+    pub clear_tdz: bool,
 }
 
 /// Compiled v2 function: immutable code plus GC-independent constant pools.
@@ -139,6 +157,10 @@ pub struct V2Function {
     pub nums: Vec<f64>,
     /// String literals, property keys and resolved names (owned clones).
     pub strs: Vec<JsString>,
+    /// Per-site polymorphic inline caches for `GetProp`/`SetProp`/`UpdProp`.
+    pub member_ics: Vec<MemberIc>,
+    /// Innermost-last exception handler ranges covering `try` blocks.
+    pub exc_handlers: Vec<ExcHandler>,
     /// Register file size: params `[0..num_params)`, then locals and temps.
     pub num_registers: u8,
     pub num_params: u8,
@@ -195,7 +217,9 @@ impl std::fmt::Debug for Inst {
             Op::Bin => write!(f, " r{a}, r{b}, r{c}, op{x}")?,
             Op::Un => write!(f, " r{a}, r{b}, op{c}")?,
             Op::Jmp | Op::JmpBack => write!(f, " -> {w}")?,
-            Op::JmpIfFalse | Op::JmpIfTrue => write!(f, " if!r{a} -> {w}")?,
+            Op::JmpIfFalse | Op::JmpIfTrue | Op::JmpIfNotNullish => {
+                write!(f, " if!r{a} -> {w}")?
+            }
             Op::JmpBackIf => write!(f, " if r{a} -> {w}")?,
             Op::Call => write!(f, " r{a} = r{b}(this r{c}, args r{e}..r{}", e + d as u16)?,
             Op::Ret => write!(f, " r{a}")?,
@@ -247,6 +271,11 @@ impl Inst {
     #[inline]
     pub fn e(self) -> u16 {
         ((self.0 >> 40) & 0xFF) as u16
+    }
+    /// Sixth operand byte (byte 6, used for `SetProp` IC slot index).
+    #[inline]
+    pub fn f(self) -> u8 {
+        (self.0 >> 48) as u8
     }
     /// u16 spanning operand bytes 6..8.
     #[inline]
@@ -330,6 +359,11 @@ impl Inst {
     #[inline]
     fn with_w(self, w: u16) -> Self {
         Inst((self.0 & !0xFFFF_0000_0000) | (w as u64) << 32)
+    }
+    /// Overwrite operand byte 6 (`SetProp` IC slot index).
+    #[inline]
+    pub(crate) fn with_f(self, f: u8) -> Self {
+        Inst((self.0 & !0x00FF_0000_0000_0000) | (f as u64) << 48)
     }
     #[inline]
     pub(crate) fn with_x(self, x: u16) -> Self {
@@ -480,7 +514,8 @@ pub(crate) fn op_from_u8(v: u8) -> Op {
         44 => Op::Throw,
         45 => Op::JmpBackIf,
         46 => Op::NameRef,
-        _ => Op::NameSetPop,
+        47 => Op::NameSetPop,
+        _ => Op::JmpIfNotNullish,
     }
 }
 
@@ -623,6 +658,8 @@ mod tests {
             code: vec![Inst::new1(Op::Check, 0)],
             nums: vec![],
             strs: vec![],
+            member_ics: vec![],
+            exc_handlers: vec![],
             num_registers: 1,
             num_params: 0,
             num_lexical: 0,
@@ -648,6 +685,8 @@ mod tests {
             code: vec![],
             nums: vec![],
             strs: vec![],
+            member_ics: vec![],
+            exc_handlers: vec![],
             num_registers: 70,
             num_params: 0,
             num_lexical: 0,
