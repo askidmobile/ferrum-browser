@@ -87,8 +87,8 @@
 | FORM-01 | Ассоциация с form, `form.elements`, disabled fieldset/legend | ✅ есть | `forms.rs`, `tests/shadow_forms_activation.rs` |
 | FORM-02 | FormData (+ событие `formdata`), URLSearchParams | ✅ есть | `pairs.rs`, `tests/url_and_forms.rs` |
 | FORM-03 | input: text/search/email/url/tel/number/range/checkbox/radio/file/hidden/submit/reset/button/image/color | ✅ есть | `control.rs`, `web_apis.rs`, `tests/interactive_controls.rs` |
-| FORM-04 | input: `date`/`time`/`month`/`week`/`datetime-local`, `valueAsDate`, `indeterminate` | ❌ нет | не найдены в `web_apis.rs`/`control.rs` |
-| FORM-05 | `valueAsNumber`, `stepUp`/`stepDown`, санитайз значений | 🟡 частично | `valueAsNumber` есть; `stepUp/stepDown` только для `type=range` |
+| FORM-04 | input: `date`/`time`/`month`/`week`/`datetime-local`, `valueAsDate`, `indeterminate` | ✅ есть | `control.rs`, `web_apis.rs`, `selector.rs`, `src/tab/input.rs`; санитайзеры, `valueAsDate`/`valueAsNumber`, сегментная клавиатура, `validity`, `indeterminate` (Chrome 159, `tests/input_number_datetime.rs`); без календарных/временных popup-пикеров |
+| FORM-05 | `valueAsNumber`, `stepUp`/`stepDown`, санитайз значений | ✅ есть | `control.rs`, `web_apis.rs`; `number`/`range`/`date`/`time`/`datetime-local`/`month`/`week`, десятичная арифметика шага, `step="any"`, `badInput`/`stepMismatch` (Chrome 159, `tests/input_number_datetime.rs`); без spin-кнопок |
 | FORM-06 | select/option/optgroup: `multiple`, `selectedIndex`, `value`, `add`, `remove` | ✅ есть | `forms.rs`, `web_apis.rs`, `tests/interactive_controls.rs` |
 | FORM-07 | textarea: `value`, `selectionStart/End/Direction`, `setSelectionRange`, `select`, `setRangeText` | ✅ есть | `forms.rs`, `web_apis.rs`, `dom.rs` (`sync_textarea_value`/`textarea_raw_value`), `defaultValue` (textarea/input), тесты `url_and_forms::{textarea_raw_value_follows_text_children_like_chrome_159, textarea_default_value_is_the_raw_value_like_chrome_159}` |
 | FORM-08 | button: активация, submit/reset, disabled, value/type | 🟡 частично | `forms.rs`; `formAction`/`formMethod`/`formEnctype` не отражены |

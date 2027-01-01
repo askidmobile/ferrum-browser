@@ -1634,6 +1634,8 @@ fn form_value(doc: &Document, id: NodeId) -> String {
         }),
         "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
         "range" => e.range_value_string(),
+        "number" => e.number_idl_value(),
+        "date" | "time" | "datetime-local" | "month" | "week" if e.bad_input => String::new(),
         _ => e.input_value.clone(),
     }
 }
@@ -2120,6 +2122,13 @@ fn constraint_state_with(
         "file" => required && text.is_empty(),
         _ => required && text.is_empty() && !disabled_here && !has("readonly"),
     };
+    if matches!(
+        kind.as_str(),
+        "number" | "date" | "time" | "datetime-local" | "month" | "week"
+    ) && el.bad_input
+    {
+        flags.bad_input = true;
+    }
     if !text.is_empty() {
         let multiple = has("multiple") && kind == "email";
         flags.type_mismatch = match kind.as_str() {
@@ -2146,7 +2155,19 @@ fn constraint_state_with(
             flags.too_short = limit("minlength").is_some_and(|n| len < n);
         }
         match kind.as_str() {
-            "number" | "range" => {
+            "number" => {
+                let numeric = parse_finite_number;
+                let attr = |name: &str| el.get_attr(name).and_then(numeric);
+                if let Some(n) = numeric(text.as_str()) {
+                    let min = attr("min");
+                    flags.range_underflow = min.is_some_and(|m| n < m);
+                    flags.range_overflow = attr("max").is_some_and(|m| n > m);
+                    flags.step_mismatch = el.numeric_step_mismatch_str(text.as_str());
+                } else {
+                    flags.bad_input = true;
+                }
+            }
+            "range" => {
                 let numeric = parse_finite_number;
                 let attr = |name: &str| el.get_attr(name).and_then(numeric);
                 if let Some(n) = numeric(text.as_str()) {
@@ -3161,6 +3182,53 @@ mod active_tests {
                 element_matches_selector(&doc, t, ":valid").unwrap(),
                 !expect_invalid,
                 "{ty} val={live_val} attr={attr_val:?} min={min:?} max={max:?} step={step:?} :valid"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_input_bad_input_matches_invalid_selector() {
+        for (ty, valid_val) in [("number", "42"), ("date", "2024-01-15")] {
+            let mut doc = parse_html(&format!(
+                r#"<!doctype html><body><form id="f"><input id="i" type="{ty}" value="{valid_val}"></form></body>"#
+            ));
+            let f = doc.get_element_by_id("f").unwrap();
+            let i = doc.get_element_by_id("i").unwrap();
+            assert!(element_matches_selector(&doc, i, ":valid").unwrap());
+            assert!(element_matches_selector(&doc, f, ":valid").unwrap());
+
+            doc.as_element_mut(i).unwrap().bad_input = true;
+            assert!(element_matches_selector(&doc, i, ":invalid").unwrap());
+            assert!(element_matches_selector(&doc, f, ":invalid").unwrap());
+
+            doc.as_element_mut(i).unwrap().bad_input = false;
+            assert!(element_matches_selector(&doc, i, ":valid").unwrap());
+            assert!(element_matches_selector(&doc, f, ":valid").unwrap());
+        }
+    }
+
+    #[test]
+    fn number_step_mismatch_above_2p24_matches_chrome_159() {
+        for (min, step, val, expect_invalid) in [
+            ("0", "1", "16777216.5", true),
+            ("0", "1", "16777216", false),
+            ("0", "1", "4503599627370496.5", true),
+            ("0", "3", "100000000000000000", false),
+        ] {
+            let doc = parse_html(&format!(
+                r#"<!doctype html><body><form id="f"><input id="n" type="number" min="{min}" step="{step}" value="{val}"></form></body>"#
+            ));
+            let f = doc.get_element_by_id("f").unwrap();
+            let n = doc.get_element_by_id("n").unwrap();
+            assert_eq!(
+                element_matches_selector(&doc, n, ":invalid").unwrap(),
+                expect_invalid,
+                "min={min} step={step} val={val} :invalid"
+            );
+            assert_eq!(
+                element_matches_selector(&doc, f, ":invalid").unwrap(),
+                expect_invalid,
+                "min={min} step={step} val={val} form :invalid"
             );
         }
     }

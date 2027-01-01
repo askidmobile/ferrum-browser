@@ -413,6 +413,12 @@ pub struct ElementFields {
     pub input_value: String,
     pub dirty_value: bool,
     pub user_edited: bool,
+    /// True while the user's edit buffer is not a valid value for a typed input.
+    pub bad_input: bool,
+    /// Active keyboard segment and digit buffer for temporal inputs.
+    pub input_segment: u8,
+    pub input_buffer: String,
+    pub segment_fields: [u32; 8],
     pub custom_validity: String,
     /// Anchor and active end in UTF-8 bytes. DOM accessors convert UTF-16 offsets.
     pub selection: Option<(usize, usize)>,
@@ -610,6 +616,10 @@ impl ElementData {
             input_value: String::new(),
             dirty_value: false,
             user_edited: false,
+            bad_input: false,
+            input_segment: 0,
+            input_buffer: String::new(),
+            segment_fields: [u32::MAX; 8],
             custom_validity: String::new(),
             selection: None,
             selection_backward: false,
@@ -625,7 +635,7 @@ impl ElementData {
             cssom_style: None,
             raw_text_unterminated: false,
         }));
-        elem.sync_fast_fields(true);
+        elem.sync_fast_fields(true, false);
         elem
     }
 
@@ -653,6 +663,10 @@ impl ElementData {
             input_value: String::new(),
             dirty_value: false,
             user_edited: false,
+            bad_input: false,
+            input_segment: 0,
+            input_buffer: String::new(),
+            segment_fields: [u32::MAX; 8],
             custom_validity: String::new(),
             selection: None,
             selection_backward: false,
@@ -668,7 +682,7 @@ impl ElementData {
             cssom_style: None,
             raw_text_unterminated: false,
         }));
-        elem.sync_fast_fields(true);
+        elem.sync_fast_fields(true, false);
         elem
     }
 
@@ -762,7 +776,7 @@ impl ElementData {
         self.classes.iter().any(|c| c == class_name)
     }
 
-    pub fn sync_fast_fields(&mut self, update_form_defaults: bool) {
+    pub fn sync_fast_fields(&mut self, update_form_defaults: bool, type_changed: bool) {
         let previous_selection = (update_form_defaults
             && matches!(self.tag_name.as_str(), "input" | "button")
             && !self.dirty_value
@@ -801,6 +815,7 @@ impl ElementData {
         fields.disabled = attr("disabled").is_some();
         fields.default_checked = attr("checked").is_some();
         fields.default_selected = attr("selected").is_some();
+        let mut value_replaced = false;
         if update_form_defaults {
             if matches!(fields.tag_name.as_str(), "input" | "button")
                 && !fields.dirty_value
@@ -818,6 +833,7 @@ impl ElementData {
                     });
                     fields.selection_backward = backward;
                 }
+                value_replaced = true;
             }
             if !fields.dirty_checked {
                 fields.checked = fields.default_checked;
@@ -825,15 +841,30 @@ impl ElementData {
             fields.selected = fields.default_selected;
         }
         self.sanitize_range_value();
+        // Sanitize only when the live value was replaced from the default or
+        // the input type changed. Synchronizing `value`/`defaultValue` on a
+        // dirty control must keep the user's unfinished edit buffer and
+        // `badInput` intact (Chrome 159).
+        if type_changed || (update_form_defaults && value_replaced) {
+            self.sanitize_typed_value();
+        }
     }
 
     fn for_clone(&self) -> Self {
         let mut copy = self.clone();
         // Preserve the form's value/checked state but not editing history,
         // custom validity or the source document's mutation counter.
+        if matches!(copy.input_kind(), crate::InputKind::Number) {
+            // Chrome 159 cloneNode copies the exposed value of a number input,
+            // not an unfinished/unsanitized editing buffer such as `1e` or `5.`.
+            let exposed = copy.number_idl_value();
+            Arc::make_mut(&mut copy.0).input_value = exposed;
+        }
         if self.attribute_generation != 0 || self.user_edited
             || self.selection.is_some() || self.selection_backward
             || self.selection_initialized || !self.custom_validity.is_empty()
+            || self.bad_input || self.input_segment != 0 || !self.input_buffer.is_empty()
+            || self.segment_fields != [u32::MAX; 8]
         {
             let fields = Arc::make_mut(&mut copy.0);
             fields.attribute_generation = 0;
@@ -842,6 +873,10 @@ impl ElementData {
             fields.selection_backward = false;
             fields.selection_initialized = false;
             fields.custom_validity.clear();
+            fields.bad_input = false;
+            fields.input_segment = 0;
+            fields.input_buffer.clear();
+            fields.segment_fields = [u32::MAX; 8];
         }
         if self.tag_name == "output" {
             // Chrome 159: an `<output>` default-value override is not part of
@@ -3061,6 +3096,11 @@ impl Document {
         let id_before = (canonical.eq_ignore_ascii_case("id"))
             .then(|| self.as_element(node).and_then(|el| el.id.clone()))
             .flatten();
+        let old_kind = if canonical.eq_ignore_ascii_case("type") {
+            self.as_element(node).map(|el| el.input_kind())
+        } else {
+            None
+        };
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             let had_cssom =
@@ -3084,9 +3124,16 @@ impl Document {
                 el.attributes.push((canonical.as_ref().to_owned(), value.to_owned()));
             }
             el.attribute_generation = change;
-            let update_val =
-                canonical.eq_ignore_ascii_case("value") || canonical.eq_ignore_ascii_case("checked");
-            el.sync_fast_fields(update_val);
+            let update_val = canonical.eq_ignore_ascii_case("value")
+                || canonical.eq_ignore_ascii_case("checked")
+                || canonical.eq_ignore_ascii_case("type");
+            let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
+            if type_changed {
+                if let Some(old) = old_kind {
+                    el.normalize_type_change(old);
+                }
+            }
+            el.sync_fast_fields(update_val, type_changed);
         }
         self.reset_canvas_attribute(node, &canonical);
         if canonical.eq_ignore_ascii_case("class") || canonical.eq_ignore_ascii_case("style") {
@@ -3117,6 +3164,11 @@ impl Document {
         let id_before = (canonical.eq_ignore_ascii_case("id"))
             .then(|| self.as_element(node).and_then(|el| el.id.clone()))
             .flatten();
+        let old_kind = if canonical.eq_ignore_ascii_case("type") {
+            self.as_element(node).map(|el| el.input_kind())
+        } else {
+            None
+        };
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             let had_cssom =
@@ -3142,7 +3194,13 @@ impl Document {
             {
                 el.input_value.clear();
             }
-            el.sync_fast_fields(false);
+            let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
+            if type_changed {
+                if let Some(old) = old_kind {
+                    el.normalize_type_change(old);
+                }
+            }
+            el.sync_fast_fields(false, type_changed);
         }
         if canonical.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {
             self.modal_dialogs.retain(|&n| n != node);
@@ -3230,6 +3288,11 @@ impl Document {
             .flatten();
         self.component_attribute_ns(node, ns, local, old_value.as_deref(), Some(value));
         self.attribute_ns_record(node, ns, local, old_value.as_deref());
+        let old_kind = if ns.is_none() && local.eq_ignore_ascii_case("type") {
+            self.as_element(node).map(|el| el.input_kind())
+        } else {
+            None
+        };
         let change = self.dirty_generation.wrapping_add(1);
         let mut stored_qname = None;
         if let Some(el) = self.as_element_mut(node) {
@@ -3267,8 +3330,16 @@ impl Document {
             }
             el.attribute_generation = change;
             let update_val = ns.is_none()
-                && (local.eq_ignore_ascii_case("value") || local.eq_ignore_ascii_case("checked"));
-            el.sync_fast_fields(update_val);
+                && (local.eq_ignore_ascii_case("value")
+                    || local.eq_ignore_ascii_case("checked")
+                    || local.eq_ignore_ascii_case("type"));
+            let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
+            if type_changed {
+                if let Some(old) = old_kind {
+                    el.normalize_type_change(old);
+                }
+            }
+            el.sync_fast_fields(update_val, type_changed);
         }
         if ns.is_none() {
             self.reset_canvas_attribute(node, local);
@@ -3309,6 +3380,11 @@ impl Document {
         let id_before = (ns.is_none() && local_name.eq_ignore_ascii_case("id"))
             .then(|| self.as_element(node).and_then(|el| el.id.clone()))
             .flatten();
+        let old_kind = if ns.is_none() && local_name.eq_ignore_ascii_case("type") {
+            self.as_element(node).map(|el| el.input_kind())
+        } else {
+            None
+        };
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             if ns.is_none() && local_name.eq_ignore_ascii_case("style") {
@@ -3329,7 +3405,13 @@ impl Document {
             {
                 el.input_value.clear();
             }
-            el.sync_fast_fields(false);
+            let type_changed = old_kind.is_some_and(|old| old != el.input_kind());
+            if type_changed {
+                if let Some(old) = old_kind {
+                    el.normalize_type_change(old);
+                }
+            }
+            el.sync_fast_fields(false, type_changed);
         }
         if ns.is_none() {
             if local_name.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {

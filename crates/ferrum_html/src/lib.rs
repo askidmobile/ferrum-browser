@@ -3,7 +3,10 @@
 mod component;
 pub use component::{Reaction, ShadowRoot, valid_custom_element_name};
 mod control;
-pub use control::{MeterQuality, MeterSpec, RangeSpec};
+pub use control::{
+    InputKind, MeterQuality, MeterSpec, RangeSpec, SegmentOutcome, StepError, TemporalKind,
+    number_typing_char,
+};
 pub mod dom;
 mod foreign;
 pub mod mutation;
