@@ -1275,11 +1275,11 @@ pub struct StyleData {
     /// Space-separated `view-transition-class` identifiers.
     pub view_transition_class: Vec<String>,
     /// Named scroll/view timelines declared on this scroll container.
-    pub scroll_timeline_name: Option<String>,
-    pub scroll_timeline_axis: crate::timeline::TimelineAxis,
-    pub view_timeline_name: Option<String>,
-    pub view_timeline_axis: crate::timeline::TimelineAxis,
-    pub view_timeline_inset: crate::timeline::ViewTimelineInset,
+    pub scroll_timeline_names: Vec<Option<String>>,
+    pub scroll_timeline_axes: Vec<crate::timeline::TimelineAxis>,
+    pub view_timeline_names: Vec<Option<String>>,
+    pub view_timeline_axes: Vec<crate::timeline::TimelineAxis>,
+    pub view_timeline_insets: Vec<crate::timeline::ViewTimelineInset>,
     pub isolate: bool,
     pub has_backdrop_filter: bool,
     pub has_clip_path: bool,
@@ -1521,11 +1521,11 @@ impl Default for StyleData {
             motion: None,
             view_transition_name: None,
             view_transition_class: Vec::new(),
-            scroll_timeline_name: None,
-            scroll_timeline_axis: crate::timeline::TimelineAxis::Block,
-            view_timeline_name: None,
-            view_timeline_axis: crate::timeline::TimelineAxis::Block,
-            view_timeline_inset: crate::timeline::ViewTimelineInset::default(),
+            scroll_timeline_names: Vec::new(),
+            scroll_timeline_axes: Vec::new(),
+            view_timeline_names: Vec::new(),
+            view_timeline_axes: Vec::new(),
+            view_timeline_insets: Vec::new(),
             isolate: false,
             has_backdrop_filter: false,
             has_clip_path: false,
@@ -5258,48 +5258,42 @@ fn apply_declaration(
             };
         }
         "scroll-timeline-name" | "view-timeline-name" => {
-            let s = val.trim();
-            let parsed = if s.eq_ignore_ascii_case("none") {
-                None
-            } else {
-                s.split(',').next().map(|n| n.trim().to_owned())
-            };
-            if prop == "scroll-timeline-name" {
-                st.scroll_timeline_name = parsed;
-            } else {
-                st.view_timeline_name = parsed;
+            if let Some(names) = crate::timeline::parse_timeline_name_list(val) {
+                if prop == "scroll-timeline-name" {
+                    st.scroll_timeline_names = names;
+                } else {
+                    st.view_timeline_names = names;
+                }
             }
         }
         "scroll-timeline-axis" | "view-timeline-axis" => {
-            let axis = val
-                .split(',')
-                .next()
-                .and_then(crate::timeline::TimelineAxis::parse)
-                .unwrap_or(crate::timeline::TimelineAxis::Block);
-            if prop == "scroll-timeline-axis" {
-                st.scroll_timeline_axis = axis;
-            } else {
-                st.view_timeline_axis = axis;
+            if let Some(axes) = crate::timeline::parse_axis_list(val) {
+                if prop == "scroll-timeline-axis" {
+                    st.scroll_timeline_axes = axes;
+                } else {
+                    st.view_timeline_axes = axes;
+                }
             }
         }
         "view-timeline-inset" => {
-            if let Some(inset) = crate::timeline::parse_inset_value(val, ctx) {
-                st.view_timeline_inset = inset;
+            if let Some(insets) = crate::timeline::parse_inset_list(val, ctx) {
+                st.view_timeline_insets = insets;
             }
         }
         "scroll-timeline" => {
-            if let Some((name, axis)) = crate::timeline::parse_scroll_timeline_shorthand(val) {
-                st.scroll_timeline_name = name;
-                st.scroll_timeline_axis = axis;
+            if let Some((names, axes)) = crate::timeline::parse_scroll_timeline_shorthand_list(val)
+            {
+                st.scroll_timeline_names = names;
+                st.scroll_timeline_axes = axes;
             }
         }
         "view-timeline" => {
-            if let Some((name, axis, inset)) =
-                crate::timeline::parse_view_timeline_shorthand(val, ctx)
+            if let Some((names, axes, insets)) =
+                crate::timeline::parse_view_timeline_shorthand_list(val, ctx)
             {
-                st.view_timeline_name = name;
-                st.view_timeline_axis = axis;
-                st.view_timeline_inset = inset;
+                st.view_timeline_names = names;
+                st.view_timeline_axes = axes;
+                st.view_timeline_insets = insets;
             }
         }
         "container" | "container-type" | "container-name" => crate::container::apply(st, prop, val),

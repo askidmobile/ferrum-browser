@@ -378,6 +378,20 @@ fn proto_name(value: &StyleValue) -> &'static str {
 }
 
 fn to_js(rt: &mut JsRuntime, value: StyleValue) -> JsVal {
+    if let StyleValue::TransformList(items) = value {
+        let mut ids = Vec::with_capacity(items.len());
+        for item in items {
+            if let JsVal::Object(cid) = to_js(rt, item) {
+                ids.push(cid);
+            }
+        }
+        let proto = rt
+            .dom_interfaces
+            .get("CSSTransformValue")
+            .copied()
+            .unwrap_or(rt.object_proto);
+        return JsVal::Object(rt.alloc_obj(Some(proto), ObjectKind::TransformValue(ids)));
+    }
     let proto = rt
         .dom_interfaces
         .get(proto_name(&value))
@@ -386,17 +400,37 @@ fn to_js(rt: &mut JsRuntime, value: StyleValue) -> JsVal {
     JsVal::Object(rt.alloc_obj(Some(proto), ObjectKind::StyleValue(Box::new(value))))
 }
 
-fn value_ref<'a>(rt: &'a JsRuntime, this: &JsVal) -> Option<&'a StyleValue> {
-    if let JsVal::Object(id) = this
-        && let ObjectKind::StyleValue(value) = &rt.heap[id.0].kind
+pub(crate) fn transform_component_id(
+    rt: &mut JsRuntime,
+    value: &JsVal,
+    err: &'static str,
+) -> Result<ObjId, JsVal> {
+    if let JsVal::Object(id) = value
+        && let ObjectKind::StyleValue(sv) = &rt.heap[id.0].kind
+        && transform_component_kind(sv)
     {
-        return Some(&**value);
+        return Ok(*id);
     }
-    None
+    Err(rt.throw_str(err))
 }
 
 fn value_clone(rt: &JsRuntime, this: &JsVal) -> Option<StyleValue> {
-    value_ref(rt, this).cloned()
+    let JsVal::Object(id) = this else {
+        return None;
+    };
+    match &rt.heap[id.0].kind {
+        ObjectKind::StyleValue(value) => Some((**value).clone()),
+        ObjectKind::TransformValue(ids) => {
+            let mut items = Vec::with_capacity(ids.len());
+            for &cid in ids {
+                if let ObjectKind::StyleValue(v) = &rt.heap[cid.0].kind {
+                    items.push((**v).clone());
+                }
+            }
+            Some(StyleValue::TransformList(items))
+        }
+        _ => None,
+    }
 }
 
 fn take_value(rt: &mut JsRuntime, this: &JsVal) -> Result<StyleValue, JsVal> {
@@ -761,9 +795,7 @@ fn parse_num_primary(s: &str, b: &[u8], i: &mut usize) -> Option<StyleValue> {
                         _ => 0.0,
                     };
                     let (a, b, c) = (val(&lo), val(&mid), val(&hi));
-                    let low = a.min(c);
-                    let high = a.max(c);
-                    return Some(unit_value(b.clamp(low, high), unit));
+                    return Some(unit_value(a.max(b.min(c)), unit));
                 }
                 Some(math_minmax_value(
                     MathKind::Max,
@@ -1667,11 +1699,6 @@ pub(crate) fn indexed_get(rt: &mut JsRuntime, value: &StyleValue, index: usize) 
         } else {
             JsVal::Undefined
         }),
-        StyleValue::TransformList(items) => Some(if let Some(item) = items.get(index) {
-            to_js(rt, item.clone())
-        } else {
-            JsVal::Undefined
-        }),
         _ => None,
     }
 }
@@ -1702,20 +1729,6 @@ pub(crate) fn set_index(
             let mut next_items = items.clone();
             next_items[index] = next;
             Ok(Some(StyleValue::Unparsed(next_items)))
-        }
-        StyleValue::TransformList(items) => {
-            if index >= items.len() {
-                return Ok(Some(value.clone()));
-            }
-            let Some(sv) = value_clone(rt, val) else {
-                return Err(rt.throw_str("TypeError: CSS transform component required"));
-            };
-            if !transform_component_kind(&sv) {
-                return Err(rt.throw_str("TypeError: CSS transform component required"));
-            }
-            let mut next_items = items.clone();
-            next_items[index] = sv;
-            Ok(Some(StyleValue::TransformList(next_items)))
         }
         _ => Ok(None),
     }
@@ -2095,19 +2108,19 @@ fn transform_value_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<
     }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(sv) = value_clone(rt, &item) else {
-            return Err(rt.throw_str(
-                "TypeError: Failed to construct 'CSSTransformValue': Failed to convert value to 'CSSTransformComponent'.",
-            ));
-        };
-        if !transform_component_kind(&sv) {
-            return Err(rt.throw_str(
-                "TypeError: Failed to construct 'CSSTransformValue': Failed to convert value to 'CSSTransformComponent'.",
-            ));
-        }
-        out.push(sv);
+        let cid = transform_component_id(
+            rt,
+            &item,
+            "TypeError: Failed to construct 'CSSTransformValue': Failed to convert value to 'CSSTransformComponent'.",
+        )?;
+        out.push(cid);
     }
-    Ok(to_js(rt, StyleValue::TransformList(out)))
+    let proto = rt
+        .dom_interfaces
+        .get("CSSTransformValue")
+        .copied()
+        .unwrap_or(rt.object_proto);
+    Ok(JsVal::Object(rt.alloc_obj(Some(proto), ObjectKind::TransformValue(out))))
 }
 
 // ---------------------------------------------------------------------------
@@ -2502,38 +2515,24 @@ fn unparsed_length(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal
     }
 }
 
-fn transform_length(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    match take_value(rt, &this)? {
-        StyleValue::TransformList(items) => Ok(JsVal::Number(items.len() as f64)),
-        _ => Err(rt.throw_str("TypeError: Illegal invocation")),
+fn transform_ids(rt: &mut JsRuntime, this: &JsVal) -> Result<Vec<ObjId>, JsVal> {
+    if let JsVal::Object(id) = this
+        && let ObjectKind::TransformValue(items) = &rt.heap[id.0].kind
+    {
+        return Ok(items.clone());
     }
+    Err(rt.throw_str("TypeError: Illegal invocation"))
 }
 
-fn sequence_iter(
-    rt: &mut JsRuntime,
-    this: JsVal,
-    kind: &str,
-    unparsed: bool,
-) -> Result<JsVal, JsVal> {
+fn transform_length(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+    let items = transform_ids(rt, &this)?;
+    Ok(JsVal::Number(items.len() as f64))
+}
+
+fn unparsed_iter(rt: &mut JsRuntime, this: JsVal, kind: &str) -> Result<JsVal, JsVal> {
     let value = take_value(rt, &this)?;
-    let items: Vec<StyleValue> = if unparsed {
-        match value {
-            StyleValue::Unparsed(items) => items
-                .into_iter()
-                .map(|item| match item {
-                    UnparsedItem::Str(s) => StyleValue::Unparsed(vec![UnparsedItem::Str(s)]),
-                    UnparsedItem::Var { variable, fallback } => {
-                        StyleValue::Variable { variable, fallback }
-                    }
-                })
-                .collect(),
-            _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
-        }
-    } else {
-        match value {
-            StyleValue::TransformList(items) => items,
-            _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
-        }
+    let StyleValue::Unparsed(items) = value else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
     };
     let mut out = Vec::with_capacity(items.len());
     for (index, item) in items.into_iter().enumerate() {
@@ -2541,25 +2540,21 @@ fn sequence_iter(
         match kind {
             "keys" => out.push(key),
             "entries" => {
-                let value_js = if unparsed && let StyleValue::Unparsed(items) = &item && items.len() == 1 {
-                    match &items[0] {
-                        UnparsedItem::Str(s) => JsVal::str(s),
-                        UnparsedItem::Var { .. } => to_js(rt, item.clone()),
+                let value_js = match item {
+                    UnparsedItem::Str(s) => JsVal::str(s),
+                    UnparsedItem::Var { variable, fallback } => {
+                        to_js(rt, StyleValue::Variable { variable, fallback })
                     }
-                } else {
-                    to_js(rt, item.clone())
                 };
                 let pair = rt.alloc_array(vec![key, value_js]);
                 out.push(JsVal::Object(pair));
             }
             _ => {
-                let value_js = if unparsed && let StyleValue::Unparsed(items) = &item && items.len() == 1 {
-                    match &items[0] {
-                        UnparsedItem::Str(s) => JsVal::str(s),
-                        UnparsedItem::Var { .. } => to_js(rt, item.clone()),
+                let value_js = match item {
+                    UnparsedItem::Str(s) => JsVal::str(s),
+                    UnparsedItem::Var { variable, fallback } => {
+                        to_js(rt, StyleValue::Variable { variable, fallback })
                     }
-                } else {
-                    to_js(rt, item.clone())
                 };
                 out.push(value_js);
             }
@@ -2568,14 +2563,31 @@ fn sequence_iter(
     Ok(JsVal::Object(rt.alloc_iterator(out)))
 }
 
+fn transform_iter(rt: &mut JsRuntime, this: JsVal, kind: &str) -> Result<JsVal, JsVal> {
+    let items = transform_ids(rt, &this)?;
+    let mut out = Vec::with_capacity(items.len());
+    for (index, cid) in items.into_iter().enumerate() {
+        let key = JsVal::Number(index as f64);
+        match kind {
+            "keys" => out.push(key),
+            "entries" => {
+                let pair = rt.alloc_array(vec![key, JsVal::Object(cid)]);
+                out.push(JsVal::Object(pair));
+            }
+            _ => out.push(JsVal::Object(cid)),
+        }
+    }
+    Ok(JsVal::Object(rt.alloc_iterator(out)))
+}
+
 fn unparsed_entries(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    sequence_iter(rt, this, "entries", true)
+    unparsed_iter(rt, this, "entries")
 }
 fn unparsed_keys(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    sequence_iter(rt, this, "keys", true)
+    unparsed_iter(rt, this, "keys")
 }
 fn unparsed_values(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    sequence_iter(rt, this, "values", true)
+    unparsed_iter(rt, this, "values")
 }
 fn unparsed_for_each(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let Some(&JsVal::Object(cb)) = args.first() else {
@@ -2603,29 +2615,25 @@ fn unparsed_for_each(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
 }
 
 fn transform_entries(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    sequence_iter(rt, this, "entries", false)
+    transform_iter(rt, this, "entries")
 }
 fn transform_keys(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    sequence_iter(rt, this, "keys", false)
+    transform_iter(rt, this, "keys")
 }
 fn transform_values(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    sequence_iter(rt, this, "values", false)
+    transform_iter(rt, this, "values")
 }
 fn transform_for_each(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let Some(&JsVal::Object(cb)) = args.first() else {
         return Err(rt.throw_str("TypeError: callback is not a function"));
     };
     let receiver = args.get(1).cloned().unwrap_or(JsVal::Undefined);
-    let value = take_value(rt, &this)?;
-    let StyleValue::TransformList(items) = value else {
-        return Err(rt.throw_str("TypeError: Illegal invocation"));
-    };
-    for (index, item) in items.into_iter().enumerate() {
-        let item_js = to_js(rt, item);
+    let items = transform_ids(rt, &this)?;
+    for (index, cid) in items.into_iter().enumerate() {
         rt.call_function(
             cb,
             receiver.clone(),
-            &[item_js, JsVal::Number(index as f64), this.clone()],
+            &[JsVal::Object(cid), JsVal::Number(index as f64), this.clone()],
         )?;
     }
     Ok(JsVal::Undefined)

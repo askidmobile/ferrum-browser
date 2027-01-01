@@ -490,3 +490,66 @@ fn oversized_mandatory_snap_area_allows_free_scrolling_inside() {
         top(&mut page)
     );
 }
+
+#[test]
+fn layout_snap_solver_flips_start_end_for_reversed_axes() {
+    let css = r#"
+        body { margin: 0; }
+        #vrl {
+            position: absolute; left: 0; top: 0; width: 200px; height: 100px;
+            overflow: auto; writing-mode: vertical-rl; scroll-snap-type: block mandatory;
+        }
+        #s1 { width: 200px; height: 100px; scroll-snap-align: start; }
+        #s2 { width: 100px; height: 100px; scroll-snap-align: start; }
+        #gap { width: 100px; height: 100px; }
+        #s3 { width: 100px; height: 100px; scroll-snap-align: end; }
+        #tail { width: 200px; height: 100px; }
+    "#;
+    let html = format!(
+        r#"<!doctype html><html><head><style>{css}</style></head><body>
+        <div id="vrl">
+            <div id="s1"></div>
+            <div id="s2"></div>
+            <div id="gap"></div>
+            <div id="s3"></div>
+            <div id="tail"></div>
+        </div></body></html>"#
+    );
+    let doc = parse_html(&html);
+    let sheet = parse_stylesheet(css);
+    let styles = compute_styles(
+        &doc,
+        &[sheet],
+        MediaViewport {
+            width: 600.0,
+            height: 400.0,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let images = HashMap::new();
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &images,
+        viewport_w: 600.0,
+        viewport_h: 400.0,
+    });
+    let vrl = doc.get_element_by_id("vrl").unwrap();
+    // In vertical-rl (block flows right-to-left):
+    // #s1 [0..200] start => 0; #s2 [-100..0] start => right edge aligns to 200 (-200);
+    // #s3 [-300..-200] end => left edge aligns to 0 (-300).
+    let s2_snap = tree.snap_scroll_offset(Some(vrl), 0, -180.0, 0.0, -1.0, false);
+    assert!(
+        (s2_snap - (-200.0)).abs() < 0.5,
+        "vertical-rl block start must align right edge (-200), got {s2_snap}"
+    );
+    let s3_snap = tree.snap_scroll_offset(Some(vrl), 0, -320.0, 0.0, -1.0, false);
+    assert!(
+        (s3_snap - (-300.0)).abs() < 0.5,
+        "vertical-rl block end must align left edge (-300), got {s3_snap}"
+    );
+}

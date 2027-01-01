@@ -120,7 +120,7 @@ impl ViewInsetValue {
     pub fn resolve_px(&self, base: f32) -> f32 {
         match self {
             Self::Auto => 0.0,
-            Self::Length(v) => v.resolve_or(base, 0.0).max(0.0),
+            Self::Length(v) => v.resolve_or(base, 0.0),
         }
     }
 }
@@ -514,10 +514,10 @@ impl ViewRangeGeometry {
         match name {
             RangeName::Cover => (0.0, 1.0),
             RangeName::Contain => (s.min(v), s.max(v)),
-            RangeName::Entry => (0.0, s),
-            RangeName::Exit => (v, 1.0),
-            RangeName::EntryCrossing => (0.0, v),
-            RangeName::ExitCrossing => (s, 1.0),
+            RangeName::Entry => (0.0, s.min(v)),
+            RangeName::Exit => (s.max(v), 1.0),
+            RangeName::EntryCrossing => (0.0, s),
+            RangeName::ExitCrossing => (v, 1.0),
         }
     }
 }
@@ -703,35 +703,91 @@ pub fn parse_timeline_name(raw: &str) -> Option<Option<String>> {
     None
 }
 
+pub fn parse_inset_list(raw: &str, ctx: UnitContext) -> Option<Vec<ViewTimelineInset>> {
+    let parts = split_top_level_commas(raw);
+    if parts.is_empty() {
+        return None;
+    }
+    parts
+        .into_iter()
+        .map(|part| parse_inset_value(part, ctx))
+        .collect()
+}
+
+pub fn parse_timeline_name_list(raw: &str) -> Option<Vec<Option<String>>> {
+    let parts = split_top_level_commas(raw);
+    if parts.is_empty() {
+        return None;
+    }
+    parts.into_iter().map(parse_timeline_name).collect()
+}
+
+pub fn parse_axis_list(raw: &str) -> Option<Vec<TimelineAxis>> {
+    let parts = split_top_level_commas(raw);
+    if parts.is_empty() {
+        return None;
+    }
+    parts.into_iter().map(TimelineAxis::parse).collect()
+}
+
+/// Parses a comma-separated `scroll-timeline` shorthand list.
+pub fn parse_scroll_timeline_shorthand_list(
+    raw: &str,
+) -> Option<(Vec<Option<String>>, Vec<TimelineAxis>)> {
+    let parts = split_top_level_commas(raw);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut names = Vec::with_capacity(parts.len());
+    let mut axes = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (name, axis) = parse_scroll_timeline_shorthand(part)?;
+        names.push(name);
+        axes.push(axis);
+    }
+    Some((names, axes))
+}
+
+/// Parses a comma-separated `view-timeline` shorthand list.
+pub fn parse_view_timeline_shorthand_list(
+    raw: &str,
+    ctx: UnitContext,
+) -> Option<(Vec<Option<String>>, Vec<TimelineAxis>, Vec<ViewTimelineInset>)> {
+    let parts = split_top_level_commas(raw);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut names = Vec::with_capacity(parts.len());
+    let mut axes = Vec::with_capacity(parts.len());
+    let mut insets = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (name, axis, inset) = parse_view_timeline_shorthand(part, ctx)?;
+        names.push(name);
+        axes.push(axis);
+        insets.push(inset);
+    }
+    Some((names, axes, insets))
+}
+
 /// Parses a comma-separated timeline name list (`none` or idents). Returns the
 /// canonical serialized text.
 pub fn validate_timeline_names(raw: &str) -> Option<String> {
-    let parts = split_top_level_commas(raw);
-    if parts.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        let s = part.trim();
-        if s.eq_ignore_ascii_case("none") {
-            out.push("none".to_owned());
-        } else if is_dashed_ident(s) || is_css_ident(s) {
-            out.push(s.to_owned());
-        } else {
-            return None;
-        }
-    }
-    Some(out.join(", "))
+    let names = parse_timeline_name_list(raw)?;
+    Some(
+        names
+            .into_iter()
+            .map(|n| n.unwrap_or_else(|| "none".to_owned()))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 pub fn validate_axis_list(raw: &str) -> Option<String> {
-    let parts = split_top_level_commas(raw);
-    if parts.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        out.push(TimelineAxis::parse(part)?.css_text().to_owned());
-    }
-    Some(out.join(", "))
+    let axes = parse_axis_list(raw)?;
+    Some(
+        axes.into_iter()
+            .map(TimelineAxis::css_text)
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }

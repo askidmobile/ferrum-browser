@@ -3165,6 +3165,11 @@ impl JsRuntime {
                     );
                 });
                 match &obj.kind {
+                    ObjectKind::TransformValue(items) => {
+                        for &item in items {
+                            mark_obj(item, &mut obj_marked, &mut obj_work);
+                        }
+                    }
                     ObjectKind::DerivedThis(d)=>{
                         for id in [Some(d.owner),Some(d.target),d.receiver,d.instance].into_iter().flatten(){
                             mark_obj(id,&mut obj_marked,&mut obj_work);
@@ -7304,6 +7309,15 @@ impl JsRuntime {
                             }
                         }
                     }
+                    ObjectKind::TransformValue(items) => {
+                        if let Some(i) = array::index(key) {
+                            return Ok(items
+                                .get(i)
+                                .copied()
+                                .map(JsVal::Object)
+                                .unwrap_or(JsVal::Undefined));
+                        }
+                    }
                     ObjectKind::TreeWalker(idx) => {
                         let tw_idx = *idx;
                         if let Some(res) =
@@ -7481,6 +7495,20 @@ impl JsRuntime {
         if let ObjectKind::Geometry(g) = &mut self.heap[obj_id.0].kind
             && g.set(key, &val) { return Ok(()); }
         if let Some(i) = array::index(key) {
+            if let ObjectKind::TransformValue(items) = &self.heap[obj_id.0].kind {
+                let len = items.len();
+                if i < len {
+                    let cid = crate::typed_om::transform_component_id(
+                        self,
+                        &val,
+                        "TypeError: CSS transform component required",
+                    )?;
+                    if let ObjectKind::TransformValue(items) = &mut self.heap[obj_id.0].kind {
+                        items[i] = cid;
+                    }
+                }
+                return Ok(());
+            }
             let cloned = match &self.heap[obj_id.0].kind {
                 ObjectKind::StyleValue(v) => Some((**v).clone()),
                 _ => None,
@@ -11345,7 +11373,7 @@ impl JsRuntime {
                     ObjectKind::DomStyle(_) | ObjectKind::ResolvedStyle(..) => "CSSStyleDeclaration",
                     ObjectKind::StyleMap { computed: true, .. } => "StylePropertyMapReadOnly",
                     ObjectKind::StyleMap { computed: false, .. } => "StylePropertyMap",
-                    ObjectKind::StyleValue(_) => "CSSStyleValue",
+                    ObjectKind::StyleValue(_) | ObjectKind::TransformValue(_) => "CSSStyleValue",
                     ObjectKind::ValidityState(_) => "ValidityState",
                     ObjectKind::Boxed(JsVal::Str(_)) => "String",
                     ObjectKind::Boxed(JsVal::Bool(_)) => "Boolean",

@@ -67,9 +67,29 @@ fn nearest_scroller(rt: &JsRuntime, from: NodeId) -> Option<NodeId> {
     None
 }
 
-fn name_list_contains(raw: &str, name: &str) -> bool {
-    raw.split(',')
-        .any(|item| item.trim().eq_ignore_ascii_case(name))
+fn find_name_index(names: &[Option<String>], target: &str) -> Option<usize> {
+    names
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, item)| item.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(target)))
+        .map(|(idx, _)| idx)
+}
+
+fn cycle_axis(axes: &[TimelineAxis], idx: usize) -> TimelineAxis {
+    if axes.is_empty() {
+        TimelineAxis::Block
+    } else {
+        axes[idx % axes.len()]
+    }
+}
+
+fn cycle_inset(insets: &[ViewTimelineInset], idx: usize) -> ViewTimelineInset {
+    if insets.is_empty() {
+        ViewTimelineInset::default()
+    } else {
+        insets[idx % insets.len()].clone()
+    }
 }
 
 fn find_named(rt: &JsRuntime, target: NodeId, name: &str) -> ResolvedTimeline {
@@ -77,26 +97,18 @@ fn find_named(rt: &JsRuntime, target: NodeId, name: &str) -> ResolvedTimeline {
     let mut steps = 0usize;
     while let Some(node) = cur {
         if let Some(style) = rt.view.styles.get(&node) {
-            if style
-                .scroll_timeline_name
-                .as_deref()
-                .is_some_and(|raw| name_list_contains(raw, name))
-            {
+            if let Some(idx) = find_name_index(&style.scroll_timeline_names, name) {
                 return ResolvedTimeline::Scroll {
                     scroller: Some(node),
-                    axis: style.scroll_timeline_axis,
+                    axis: cycle_axis(&style.scroll_timeline_axes, idx),
                 };
             }
-            if style
-                .view_timeline_name
-                .as_deref()
-                .is_some_and(|raw| name_list_contains(raw, name))
-            {
+            if let Some(idx) = find_name_index(&style.view_timeline_names, name) {
                 return ResolvedTimeline::View {
                     scroller: nearest_scroller(rt, node),
                     subject: node,
-                    axis: style.view_timeline_axis,
-                    inset: style.view_timeline_inset.clone(),
+                    axis: cycle_axis(&style.view_timeline_axes, idx),
+                    inset: cycle_inset(&style.view_timeline_insets, idx),
                 };
             }
         }
@@ -114,10 +126,7 @@ fn find_named_scroller(rt: &JsRuntime, target: NodeId, name: &str) -> Option<Nod
     let mut steps = 0usize;
     while let Some(node) = cur {
         if let Some(style) = rt.view.styles.get(&node)
-            && style
-                .scroll_timeline_name
-                .as_deref()
-                .is_some_and(|raw| name_list_contains(raw, name))
+            && find_name_index(&style.scroll_timeline_names, name).is_some()
         {
             return Some(node);
         }

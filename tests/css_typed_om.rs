@@ -516,3 +516,48 @@ fn numeric_arithmetic_accepts_variadic_operands() {
     );
     assert_eq!(result, "1px|6px|5px|24px|4px|TypeError");
 }
+
+#[test]
+fn clamp_numeric_parse_preserves_minimum_precedence() {
+    let mut rt = make_rt("<!doctype html><body></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        [
+            String(CSSNumericValue.parse('clamp(100px, 50px, 10px)')),
+            String(CSSNumericValue.parse('clamp(10px, 50px, 100px)')),
+            String(CSSNumericValue.parse('clamp(10px, 200px, 100px)')),
+            String(CSSNumericValue.parse('clamp(10px, 5px, 100px)')),
+        ].join('|')
+        "#,
+    );
+    assert_eq!(result, "100px|50px|100px|10px");
+}
+
+#[test]
+fn transform_value_preserves_live_component_references() {
+    let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const el = document.getElementById('box');
+        const orig = new CSSTranslate(CSS.px(10), CSS.px(0));
+        const tv = new CSSTransformValue([orig]);
+        const sameRef = tv[0] === orig;
+        const sameIter = [...tv][0] === orig;
+        tv[0].x = CSS.px(20);
+        const afterMut = tv.toMatrix().e;
+        orig.x = CSS.px(35);
+        const afterOrigMut = tv.toMatrix().e;
+        el.attributeStyleMap.set('transform', tv);
+        const mapped = el.attributeStyleMap.get('transform').toMatrix().e;
+        const other = new CSSTranslate(CSS.px(50), CSS.px(0));
+        tv[0] = other;
+        const replacedRef = tv[0] === other;
+        other.x = CSS.px(60);
+        const afterOtherMut = tv.toMatrix().e;
+        [sameRef, sameIter, afterMut, afterOrigMut, mapped, replacedRef, afterOtherMut].join('|')
+        "#,
+    );
+    assert_eq!(result, "true|true|20|35|35|true|60");
+}

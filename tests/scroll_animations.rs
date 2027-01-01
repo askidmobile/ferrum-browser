@@ -576,3 +576,80 @@ fn reversed_view_timeline_progress_goes_from_zero_to_one() {
         "scrolling to negative end must reach progress 1, got {end}"
     );
 }
+
+#[test]
+fn named_timeline_lists_and_view_range_edges_and_negative_inset() {
+    use ferrum_css::timeline::{RangeName, ViewRangeGeometry};
+    let approx = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+    let normal = ViewRangeGeometry { viewport: 200.0, subject: 100.0 };
+    assert!(approx(normal.named_fraction(RangeName::Entry), (0.0, 1.0 / 3.0)));
+    assert!(approx(normal.named_fraction(RangeName::Exit), (2.0 / 3.0, 1.0)));
+    assert!(approx(normal.named_fraction(RangeName::EntryCrossing), (0.0, 1.0 / 3.0)));
+    assert!(approx(normal.named_fraction(RangeName::ExitCrossing), (2.0 / 3.0, 1.0)));
+    assert!(approx(normal.named_fraction(RangeName::Contain), (1.0 / 3.0, 2.0 / 3.0)));
+    let oversized = ViewRangeGeometry { viewport: 100.0, subject: 200.0 };
+    assert!(approx(oversized.named_fraction(RangeName::Entry), (0.0, 1.0 / 3.0)));
+    assert!(approx(oversized.named_fraction(RangeName::Exit), (2.0 / 3.0, 1.0)));
+    assert!(approx(oversized.named_fraction(RangeName::EntryCrossing), (0.0, 2.0 / 3.0)));
+    assert!(approx(oversized.named_fraction(RangeName::ExitCrossing), (1.0 / 3.0, 1.0)));
+    assert!(approx(oversized.named_fraction(RangeName::Contain), (1.0 / 3.0, 2.0 / 3.0)));
+
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 200px; overflow: auto;
+            scroll-timeline-name: --first, --second;
+            scroll-timeline-axis: block, inline;
+            view-timeline-name: --va, --vb;
+            view-timeline-axis: block, inline;
+            view-timeline-inset: 10px, -20px;
+        }
+        #wide { width: 600px; height: 200px; }
+        #target {
+            width: 40px; height: 40px;
+            animation: fade linear both;
+            animation-timeline: --second;
+        }
+        #vp {
+            width: 200px; height: 200px; overflow: auto;
+        }
+        #spacer { width: 200px; height: 250px; }
+        #neg {
+            width: 200px; height: 100px;
+            animation: fade linear both;
+            animation-timeline: view(block -50px);
+        }
+        #tail { width: 200px; height: 400px; }
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    </style>
+    <div id="sc"><div id="wide"><div id="target"></div></div></div>
+    <div id="vp"><div id="spacer"></div><div id="neg"></div><div id="tail"></div></div>"#;
+    let mut h = Harness::open(html);
+    h.render();
+    let meta = h.eval(
+        "(() => { const cs = getComputedStyle(document.getElementById('sc')); \
+         return [cs.scrollTimelineName, cs.scrollTimelineAxis, cs.viewTimelineName, cs.viewTimelineAxis, cs.viewTimelineInset].join('|'); })()",
+    );
+    assert_eq!(meta, "--first, --second|block, inline|--va, --vb|block, inline|10px, -20px");
+    h.eval("document.getElementById('sc').scrollLeft = 200; 0");
+    h.render();
+    let second_mid = parse_f32(&h.eval("getComputedStyle(document.getElementById('target')).opacity"));
+    assert!(
+        (second_mid - 0.5).abs() < 0.08,
+        "second declared scroll-timeline (--second inline) at scrollLeft=200 must reach ~0.5, got {second_mid}"
+    );
+    h.eval("document.getElementById('vp').scrollTop = 50; 0");
+    h.render();
+    let neg_early = parse_f32(&h.eval("getComputedStyle(document.getElementById('neg')).opacity"));
+    assert!(
+        (neg_early - 0.125).abs() < 0.05,
+        "negative view-timeline-inset (-50px) must start advancing before port edge (~0.125), got {neg_early}"
+    );
+    h.eval("document.getElementById('vp').scrollTop = 200; 0");
+    h.render();
+    let neg_mid = parse_f32(&h.eval("getComputedStyle(document.getElementById('neg')).opacity"));
+    assert!(
+        (neg_mid - 0.5).abs() < 0.06,
+        "negative view-timeline-inset (-50px) at scrollTop=200 must reach ~0.5, got {neg_mid}"
+    );
+}

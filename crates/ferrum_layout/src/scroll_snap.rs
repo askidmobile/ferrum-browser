@@ -168,6 +168,22 @@ impl LayoutTree {
         let snapport_end = client_end - pad_end;
         let snapport_size = (snapport_end - snapport_start).max(0.0);
         let (min_limit, max_limit) = if axis == 0 { limits.0 } else { limits.1 };
+        // Flip start/end alignment along reversed progression axes: RTL inline
+        // horizontal, vertical-rl/sideways-rl block, and reversed vertical inline.
+        let reversed = if axis == 0 {
+            if style.writing_mode.is_vertical() {
+                matches!(
+                    style.writing_mode,
+                    ferrum_css::WritingMode::VerticalRl | ferrum_css::WritingMode::SidewaysRl
+                )
+            } else {
+                style.direction_rtl
+            }
+        } else {
+            style.writing_mode.is_vertical()
+                && (style.direction_rtl
+                    ^ matches!(style.writing_mode, ferrum_css::WritingMode::SidewaysLr))
+        };
 
         let mut areas = Vec::new();
         collect_snap_areas(container_node, &mut areas);
@@ -198,13 +214,13 @@ impl LayoutTree {
                     cover_hi.clamp(min_limit, max_limit),
                 ));
             }
-            let position = match align {
-                ScrollSnapAlign::Start => cover_lo,
-                ScrollSnapAlign::End => cover_hi,
-                ScrollSnapAlign::Center => {
+            let position = match (align, reversed) {
+                (ScrollSnapAlign::Start, false) | (ScrollSnapAlign::End, true) => cover_lo,
+                (ScrollSnapAlign::End, false) | (ScrollSnapAlign::Start, true) => cover_hi,
+                (ScrollSnapAlign::Center, _) => {
                     (area_start + area_end) * 0.5 - (snapport_start + snapport_end) * 0.5
                 }
-                ScrollSnapAlign::None => continue,
+                (ScrollSnapAlign::None, _) => continue,
             };
             candidates.push((
                 position.clamp(min_limit, max_limit),

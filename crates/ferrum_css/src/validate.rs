@@ -2051,28 +2051,54 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
             crate::timeline::validate_axis_list(val)
         }
         "view-timeline-inset" => {
-            let inset = crate::timeline::parse_inset_value(val, crate::UnitContext::default())?;
-            Some(inset.css_text())
+            let insets = crate::timeline::parse_inset_list(val, crate::UnitContext::default())?;
+            Some(
+                insets
+                    .into_iter()
+                    .map(|inset| inset.css_text())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
         }
         "scroll-timeline" => {
-            let (name, axis) = crate::timeline::parse_scroll_timeline_shorthand(val)?;
-            Some(match name {
-                Some(name) => format!("{name} {}", axis.css_text()),
-                None => "none".into(),
-            })
+            let (names, axes) = crate::timeline::parse_scroll_timeline_shorthand_list(val)?;
+            Some(
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| match name {
+                        Some(name) => format!("{name} {}", axes[i % axes.len()].css_text()),
+                        None => "none".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
         }
         "view-timeline" => {
-            let (name, axis, inset) =
-                crate::timeline::parse_view_timeline_shorthand(val, crate::UnitContext::default())?;
-            let mut out = match name {
-                Some(name) => format!("{name} {}", axis.css_text()),
-                None => "none".into(),
-            };
-            if !inset.is_auto() {
-                out.push(' ');
-                out.push_str(&inset.css_text());
-            }
-            Some(out)
+            let (names, axes, insets) =
+                crate::timeline::parse_view_timeline_shorthand_list(
+                    val,
+                    crate::UnitContext::default(),
+                )?;
+            Some(
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| match name {
+                        Some(name) => {
+                            let mut out = format!("{name} {}", axes[i % axes.len()].css_text());
+                            let inset = &insets[i % insets.len()];
+                            if !inset.is_auto() {
+                                out.push(' ');
+                                out.push_str(&inset.css_text());
+                            }
+                            out
+                        }
+                        None => "none".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
         }
         // Properties whose full grammar isn't yet restricted here pass through unchanged.
         _ => Some(val.to_owned()),

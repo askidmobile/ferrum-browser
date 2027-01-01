@@ -1488,37 +1488,101 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
                 s.view_transition_class.join(" ")
             }
         }
-        "scroll-timeline-name" => s
-            .scroll_timeline_name
-            .clone()
-            .unwrap_or_else(|| "none".into()),
-        "view-timeline-name" => s
-            .view_timeline_name
-            .clone()
-            .unwrap_or_else(|| "none".into()),
-        "scroll-timeline-axis" => s.scroll_timeline_axis.css_text().into(),
-        "view-timeline-axis" => s.view_timeline_axis.css_text().into(),
-        "view-timeline-inset" => s.view_timeline_inset.css_text(),
-        "scroll-timeline" => match &s.scroll_timeline_name {
-            Some(name) => format!("{name} {}", s.scroll_timeline_axis.css_text()),
-            None => "none".into(),
-        },
-        "view-timeline" => match &s.view_timeline_name {
-            Some(name) => {
-                let mut out = format!("{name} {}", s.view_timeline_axis.css_text());
-                if !s.view_timeline_inset.is_auto() {
-                    out.push(' ');
-                    out.push_str(&s.view_timeline_inset.css_text());
-                }
-                out
+        "scroll-timeline-name" => format_timeline_names(&s.scroll_timeline_names),
+        "view-timeline-name" => format_timeline_names(&s.view_timeline_names),
+        "scroll-timeline-axis" => format_timeline_axes(&s.scroll_timeline_axes),
+        "view-timeline-axis" => format_timeline_axes(&s.view_timeline_axes),
+        "view-timeline-inset" => {
+            if s.view_timeline_insets.is_empty() {
+                "auto".into()
+            } else {
+                s.view_timeline_insets
+                    .iter()
+                    .map(|inset| inset.css_text())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             }
-            None => "none".into(),
-        },
+        }
+        "scroll-timeline" => {
+            if s.scroll_timeline_names.is_empty() {
+                "none".into()
+            } else {
+                s.scroll_timeline_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| match name {
+                        Some(name) => {
+                            let axis = if s.scroll_timeline_axes.is_empty() {
+                                ferrum_css::timeline::TimelineAxis::Block
+                            } else {
+                                s.scroll_timeline_axes[i % s.scroll_timeline_axes.len()]
+                            };
+                            format!("{name} {}", axis.css_text())
+                        }
+                        None => "none".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        "view-timeline" => {
+            if s.view_timeline_names.is_empty() {
+                "none".into()
+            } else {
+                s.view_timeline_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| match name {
+                        Some(name) => {
+                            let axis = if s.view_timeline_axes.is_empty() {
+                                ferrum_css::timeline::TimelineAxis::Block
+                            } else {
+                                s.view_timeline_axes[i % s.view_timeline_axes.len()]
+                            };
+                            let mut out = format!("{name} {}", axis.css_text());
+                            if !s.view_timeline_insets.is_empty() {
+                                let inset = &s.view_timeline_insets[i % s.view_timeline_insets.len()];
+                                if !inset.is_auto() {
+                                    out.push(' ');
+                                    out.push_str(&inset.css_text());
+                                }
+                            }
+                            out
+                        }
+                        None => "none".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
         _ => declarations(rt, n)
             .into_iter()
             .find(|d| d.property == k)
             .map(|d| s.custom_props.substitute(&d.value).into_owned())
             .unwrap_or_default(),
+    }
+}
+
+fn format_timeline_names(names: &[Option<String>]) -> String {
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names
+            .iter()
+            .map(|n| n.as_deref().unwrap_or("none"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn format_timeline_axes(axes: &[ferrum_css::timeline::TimelineAxis]) -> String {
+    if axes.is_empty() {
+        "block".into()
+    } else {
+        axes.iter()
+            .map(|a| a.css_text())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 

@@ -219,16 +219,16 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "clear" => fields!(clear),
         "view-transition-name" => fields!(view_transition_name),
         "view-transition-class" => fields!(view_transition_class),
-        "scroll-timeline-name" => fields!(scroll_timeline_name),
-        "scroll-timeline-axis" => fields!(scroll_timeline_axis),
-        "scroll-timeline" => fields!(scroll_timeline_name, scroll_timeline_axis),
-        "view-timeline-name" => fields!(view_timeline_name),
-        "view-timeline-axis" => fields!(view_timeline_axis),
-        "view-timeline-inset" => fields!(view_timeline_inset),
+        "scroll-timeline-name" => fields!(scroll_timeline_names),
+        "scroll-timeline-axis" => fields!(scroll_timeline_axes),
+        "scroll-timeline" => fields!(scroll_timeline_names, scroll_timeline_axes),
+        "view-timeline-name" => fields!(view_timeline_names),
+        "view-timeline-axis" => fields!(view_timeline_axes),
+        "view-timeline-inset" => fields!(view_timeline_insets),
         "view-timeline" => fields!(
-            view_timeline_name,
-            view_timeline_axis,
-            view_timeline_inset
+            view_timeline_names,
+            view_timeline_axes,
+            view_timeline_insets
         ),
         "transform" | "-webkit-transform" | "translate" | "rotate" | "scale" => {
             st.transforms.set(name, from.transforms.get(name).clone());

@@ -627,6 +627,7 @@ pub enum ObjectKind {
     DomStyle(NodeId),
     ResolvedStyle(NodeId,i8),
     StyleValue(Box<crate::typed_om::StyleValue>),
+    TransformValue(Vec<ObjId>),
     StyleMap { node: NodeId, computed: bool },
     DomClassList(NodeId),
     DomForList(NodeId),
