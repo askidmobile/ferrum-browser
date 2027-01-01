@@ -15,7 +15,7 @@ pub enum Expression {
 }
 
 impl Expression {
-    pub(super) fn resolve(&self, base: f32) -> Option<f32> {
+    pub(crate) fn resolve(&self, base: f32) -> Option<f32> {
         let result = match self {
             Self::Sum(items) => items
                 .iter()
