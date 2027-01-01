@@ -185,7 +185,11 @@ impl Mirror {
                                 || a.custom_validity != b.custom_validity
                                 || a.dirty_checked != b.dirty_checked
                                 || a.disabled != b.disabled
-                                || a.default_selected != b.default_selected =>
+                                || a.default_selected != b.default_selected
+                                || a.bad_input != b.bad_input
+                                || a.input_segment != b.input_segment
+                                || a.input_buffer != b.input_buffer
+                                || a.segment_fields != b.segment_fields =>
                         {
                             a.clone_from(b);
                         }
@@ -631,6 +635,7 @@ pub(crate) fn read(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<Result
         "value"
             | "defaultValue"
             | "defaultChecked"
+            | "valueAsNumber"
             | "max"
             | "min"
             | "low"
@@ -698,6 +703,7 @@ pub(crate) fn read(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<Result
             | "parentElement"
             | "isConnected"
             | "validity"
+            | "valueAsDate"
             | "form"
             | "control"
             | "labels"
@@ -720,6 +726,7 @@ pub(crate) fn write(
             "value"
                 | "defaultValue"
                 | "defaultChecked"
+                | "valueAsNumber"
                 | "max"
                 | "min"
                 | "low"
@@ -2620,5 +2627,102 @@ mod tests {
             )
             .unwrap();
         assert_eq!(parent.val_to_string(&parent_out), "true|true|false");
+    }
+
+    #[test]
+    fn typed_input_value_as_number_step_and_bad_input_sync_across_iframe_mirror() {
+        let url = Url::parse("https://example.com/").unwrap();
+        let mut parent = JsRuntime::new(
+            parse_html("<!doctype html><html><body><iframe id='f'></iframe></body></html>"),
+            url.clone(),
+            HttpClient::new(),
+        );
+        let frame = parent.doc.get_element_by_id("f").unwrap();
+        let child = JsRuntime::new(
+            parse_html(
+                "<!doctype html><html><body><form id='cf'>\
+                 <input id='n' type='number' value='10' step='2'>\
+                 <input id='d' type='date' value='2024-01-15'>\
+                 </form></body></html>",
+            ),
+            url.clone(),
+            HttpClient::new(),
+        );
+        let cell = Rc::new(RefCell::new(child));
+        {
+            let child_ref = cell.borrow();
+            crate::frames::set_document_with_base(
+                &mut parent,
+                frame,
+                Some((&child_ref.doc, &url, &url)),
+            );
+        }
+        let handle = Rc::downgrade(&cell);
+        assert!(crate::frames::link_child(&mut parent, frame, &handle));
+
+        let out = parent
+            .eval_script(
+                "(() => { \
+                    var cd = document.getElementById('f').contentDocument; \
+                    var n = cd.getElementById('n'); \
+                    var d = cd.getElementById('d'); \
+                    var r = [n.valueAsNumber]; \
+                    n.valueAsNumber = 14; \
+                    r.push(n.value); \
+                    n.stepUp(); \
+                    r.push(n.value); \
+                    n.stepDown(2); \
+                    r.push(n.value); \
+                    r.push(d.valueAsDate.toISOString()); \
+                    d.valueAsDate = new Date('2024-03-01T00:00:00.000Z'); \
+                    r.push(d.value); \
+                    return r.join('|'); \
+                 })()",
+            )
+            .unwrap();
+        assert_eq!(
+            parent.val_to_string(&out),
+            "10|14|16|12|2024-01-15T00:00:00.000Z|2024-03-01"
+        );
+        {
+            let mut child = cell.borrow_mut();
+            let v = child
+                .eval_script(
+                    "[document.getElementById('n').value, document.getElementById('d').value].join('|')",
+                )
+                .unwrap();
+            assert_eq!(child.val_to_string(&v), "12|2024-03-01");
+            let nid = child.doc.get_element_by_id("n").unwrap();
+            child.doc.as_element_mut(nid).unwrap().bad_input = true;
+            child.doc.mark_tree_mutated(nid);
+        }
+        let bad_out = parent
+            .eval_script(
+                "(() => { \
+                    var cd = document.getElementById('f').contentDocument; \
+                    var n = cd.getElementById('n'); \
+                    var cf = cd.getElementById('cf'); \
+                    return [n.matches(':invalid'), cf.matches(':invalid'), n.validity.badInput, n.value].join('|'); \
+                 })()",
+            )
+            .unwrap();
+        assert_eq!(parent.val_to_string(&bad_out), "true|true|true|");
+        {
+            let mut child = cell.borrow_mut();
+            let nid = child.doc.get_element_by_id("n").unwrap();
+            child.doc.as_element_mut(nid).unwrap().bad_input = false;
+            child.doc.mark_tree_mutated(nid);
+        }
+        let ok_out = parent
+            .eval_script(
+                "(() => { \
+                    var cd = document.getElementById('f').contentDocument; \
+                    var n = cd.getElementById('n'); \
+                    var cf = cd.getElementById('cf'); \
+                    return [n.matches(':invalid'), cf.matches(':invalid'), n.validity.badInput].join('|'); \
+                 })()",
+            )
+            .unwrap();
+        assert_eq!(parent.val_to_string(&ok_out), "false|false|false");
     }
 }

@@ -3731,10 +3731,14 @@ impl Tab {
                         true,
                     )
                 {
-                    let before = el.selection;
-                    el.selection = Some((el.selection_ends().0, pos));
-                    if el.selection != before {
-                        js.queue_select_event(live_node);
+                    if el.select_temporal_segment_at_display_offset(pos, true) {
+                        el.selection = None;
+                    } else {
+                        let before = el.selection;
+                        el.selection = Some((el.selection_ends().0, pos));
+                        if el.selection != before {
+                            js.queue_select_event(live_node);
+                        }
                     }
                     js.doc.mark_tree_mutated(live_node);
                     js.doc.mark_dirty();
@@ -4045,12 +4049,16 @@ impl Tab {
                                     })
                                     .unwrap_or(el.input_value.len());
                                 if let Some(el_mut) = js.doc.as_element_mut(fid) {
-                                    let sel_start = if mods.shift {
-                                        el_mut.selection_ends().0
+                                    if el_mut.select_temporal_segment_at_display_offset(pos, was_focused) {
+                                        el_mut.selection = None;
                                     } else {
-                                        pos
-                                    };
-                                    el_mut.selection = Some((sel_start, pos));
+                                        let sel_start = if mods.shift {
+                                            el_mut.selection_ends().0
+                                        } else {
+                                            pos
+                                        };
+                                        el_mut.selection = Some((sel_start, pos));
+                                    }
                                 }
                                 js.doc.mark_tree_mutated(fid);
                             } else if el.tag_name == "select"

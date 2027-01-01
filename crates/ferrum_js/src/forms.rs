@@ -252,6 +252,10 @@ pub fn value(doc: &Document, id: NodeId) -> String {
         }),
         "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
         "range" => e.range_value_string(),
+        "number" => e.number_idl_value(),
+        "date" | "time" | "datetime-local" | "month" | "week" if e.bad_input => {
+            String::new()
+        }
         "output" => doc.text_content(id),
         _ => e.input_value.clone(),
     }
@@ -937,7 +941,8 @@ fn reset(rt: &mut JsRuntime, form: NodeId) {
             // Chrome 159: reset() keeps the indeterminate flag.
             e.checked = e.default_checked;
             e.dirty_checked = false;
-            e.sanitize_range_value();
+            e.clear_edit_state();
+            e.sanitize_input_value();
         }
         for opt in opts {
             if let Some(e) = rt.doc.as_element_mut(opt) {

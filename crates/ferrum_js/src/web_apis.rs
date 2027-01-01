@@ -95,6 +95,141 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     crate::xpath::install(rt);
 }
 
+/// Shared implementation of `HTMLInputElement.prototype.stepUp/stepDown`.
+fn input_step_method(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+    down: bool,
+) -> Result<JsVal, JsVal> {
+    let method = if down { "stepDown" } else { "stepUp" };
+    let nid = input_idl_receiver(rt, &this)
+        .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+    let n = args.first().map(|v| v.to_i32()).unwrap_or(1);
+    if let Some(result) =
+        crate::frames::live::method(rt, nid, method, &[JsVal::Number(f64::from(n))])
+    {
+        return result;
+    }
+    let kind = rt
+        .doc
+        .as_element(nid)
+        .map(|el| el.input_kind())
+        .unwrap_or(ferrum_html::InputKind::Other);
+    if matches!(kind, ferrum_html::InputKind::Range) {
+        let (spec, cur) = {
+            let el = rt.doc.as_element(nid).unwrap();
+            (el.range_spec(), el.range_value())
+        };
+        let Some(step) = spec.step else {
+            return Err(crate::errors::dom(
+                rt,
+                "InvalidStateError",
+                &format!(
+                    "Failed to execute '{method}' on 'HTMLInputElement': This form element does not have an allowed value step."
+                ),
+                Some(11),
+            ));
+        };
+        let delta = if down { -(f64::from(n)) } else { f64::from(n) };
+        let next = spec.format(spec.step_by(cur, delta * step));
+        if let Some(el) = rt.doc.as_element_mut(nid) {
+            el.assign_value(next);
+        }
+        rt.doc.mark_tree_mutated(nid);
+        rt.dom_mutated = true;
+        return Ok(JsVal::Undefined);
+    }
+    let delta = i64::from(n);
+    let delta = if down { -delta } else { delta };
+    let result = match rt.doc.as_element_mut(nid) {
+        Some(el) => el.step_input_value(delta, false),
+        None => Err(ferrum_html::StepError::NotSteppable),
+    };
+    match result {
+        Ok(_) => {
+            rt.doc.mark_tree_mutated(nid);
+            rt.dom_mutated = true;
+        }
+        Err(ferrum_html::StepError::NotSteppable) => {
+            return Err(crate::errors::dom(
+                rt,
+                "InvalidStateError",
+                &format!(
+                    "Failed to execute '{method}' on 'HTMLInputElement': This form element is not steppable."
+                ),
+                Some(11),
+            ));
+        }
+        Err(ferrum_html::StepError::NoStep) => {
+            return Err(crate::errors::dom(
+                rt,
+                "InvalidStateError",
+                &format!(
+                    "Failed to execute '{method}' on 'HTMLInputElement': This form element does not have an allowed value step."
+                ),
+                Some(11),
+            ));
+        }
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn input_idl_receiver(rt: &JsRuntime, this: &JsVal) -> Option<NodeId> {
+    unwrap_dom_node(rt, this)
+        .filter(|&n| rt.doc.as_element(n).is_some_and(|e| e.tag_name == "input"))
+}
+
+/// `valueAsDate` / `valueAsNumber` accessors and `stepUp` / `stepDown`
+/// operations on `HTMLInputElement.prototype` (Chrome 159 measurements).
+fn install_input_idl(rt: &mut JsRuntime) {
+    let Some(&proto) = rt.dom_interfaces.get("HTMLInputElement") else {
+        return;
+    };
+    let date_get = rt.alloc_native_fn("get valueAsDate", |rt, this, _| {
+        let nid = input_idl_receiver(rt, &this)
+            .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+        get_dom_node_prop(rt, nid, "valueAsDate").unwrap_or(Ok(JsVal::Null))
+    });
+    let date_set = rt.alloc_native_fn("set valueAsDate", |rt, this, args| {
+        let nid = input_idl_receiver(rt, &this)
+            .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+        set_dom_node_prop(
+            rt,
+            nid,
+            "valueAsDate",
+            args.first().cloned().unwrap_or(JsVal::Undefined),
+        )?;
+        Ok(JsVal::Undefined)
+    });
+    rt.heap[proto.0].accessor("valueAsDate", date_get, true, true);
+    rt.heap[proto.0].accessor("valueAsDate", date_set, false, true);
+    let num_get = rt.alloc_native_fn("get valueAsNumber", |rt, this, _| {
+        let nid = input_idl_receiver(rt, &this)
+            .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+        get_dom_node_prop(rt, nid, "valueAsNumber").unwrap_or(Ok(JsVal::Number(f64::NAN)))
+    });
+    let num_set = rt.alloc_native_fn("set valueAsNumber", |rt, this, args| {
+        let nid = input_idl_receiver(rt, &this)
+            .ok_or_else(|| rt.throw_str("TypeError: Illegal invocation"))?;
+        set_dom_node_prop(
+            rt,
+            nid,
+            "valueAsNumber",
+            args.first().cloned().unwrap_or(JsVal::Undefined),
+        )?;
+        Ok(JsVal::Undefined)
+    });
+    rt.heap[proto.0].accessor("valueAsNumber", num_get, true, true);
+    rt.heap[proto.0].accessor("valueAsNumber", num_set, false, true);
+    rt.set_native_method(proto, "stepUp", |rt, this, args| {
+        input_step_method(rt, this, args, false)
+    });
+    rt.set_native_method(proto, "stepDown", |rt, this, args| {
+        input_step_method(rt, this, args, true)
+    });
+}
+
 /// `self.reportError(e)` (WHATWG HTML): runs "report an exception" so the
 /// error reaches `error` listeners and, unless canceled, the console.
 fn report_error(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
@@ -3112,50 +3247,6 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             rt.doc.has_attribute_ns(nid, ns_opt.as_deref(), &local),
         ))
     });
-    rt.set_native_method(dp, "stepUp", |rt, this, args| {
-        let n = args.first().map(|v| v.to_i32()).unwrap_or(1) as f64;
-        if let Some(nid) = unwrap_dom_node(rt, &this) {
-            let range = rt
-                .doc
-                .as_element(nid)
-                .filter(|el| el.is_range_control())
-                .map(|el| (el.range_spec(), el.range_value()));
-            if let Some((spec, cur)) = range {
-                let Some(step) = spec.step else {
-                    return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
-                };
-                let next = spec.format(spec.step_by(cur, n * step));
-                if let Some(el) = rt.doc.as_element_mut(nid) {
-                    el.assign_value(next);
-                }
-                rt.doc.mark_tree_mutated(nid);
-                rt.dom_mutated = true;
-            }
-        }
-        Ok(JsVal::Undefined)
-    });
-    rt.set_native_method(dp, "stepDown", |rt, this, args| {
-        let n = args.first().map(|v| v.to_i32()).unwrap_or(1) as f64;
-        if let Some(nid) = unwrap_dom_node(rt, &this) {
-            let range = rt
-                .doc
-                .as_element(nid)
-                .filter(|el| el.is_range_control())
-                .map(|el| (el.range_spec(), el.range_value()));
-            if let Some((spec, cur)) = range {
-                let Some(step) = spec.step else {
-                    return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
-                };
-                let next = spec.format(spec.step_by(cur, -n * step));
-                if let Some(el) = rt.doc.as_element_mut(nid) {
-                    el.assign_value(next);
-                }
-                rt.doc.mark_tree_mutated(nid);
-                rt.dom_mutated = true;
-            }
-        }
-        Ok(JsVal::Undefined)
-    });
     // HTML Living Standard GlobalEventHandlers (`"oninput" in document === true` for React 19!)
     for ev_prop in [
         "oninput",
@@ -4154,6 +4245,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_global("Node", JsVal::Object(node_global));
 
     crate::interfaces::install(rt, node_global);
+    install_input_idl(rt);
     crate::character_data::install(rt);
     crate::selection::install(rt);
     crate::editing::install(rt);
@@ -7040,7 +7132,7 @@ pub(crate) fn has_dom_node_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> bool 
                     "input" | "textarea" | "select" | "option" | "button" | "li" | "meter" | "progress" | "param" | "data" | "output"
                 ),
                 "defaultValue" => matches!(tag, "input" | "textarea" | "output"),
-                "checked" | "files" | "valueAsNumber" | "defaultChecked" | "indeterminate" => {
+                "checked" | "files" | "valueAsNumber" | "valueAsDate" | "defaultChecked" | "indeterminate" => {
                     tag == "input"
                 }
                 "labels" => matches!(
@@ -8031,15 +8123,18 @@ pub fn get_dom_node_prop(
             Some(Ok(JsVal::Number(value)))
         }
         "valueAsNumber" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
-            let el = rt.doc.as_element(nid).unwrap();
-            let n = if el.is_range_control() {
-                el.range_value()
-            } else if el.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("number")) {
-                el.input_value.trim().parse::<f64>().unwrap_or(f64::NAN)
-            } else {
-                f64::NAN
-            };
+            let n = rt.doc.as_element(nid).map_or(f64::NAN, |el| el.value_as_number());
             Some(Ok(JsVal::Number(n)))
+        }
+        "valueAsDate" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
+            let ms = rt.doc.as_element(nid).and_then(|el| el.value_as_date_ms());
+            Some(Ok(match ms {
+                Some(ms) if ms.is_finite() => {
+                    let proto = rt.dom_interfaces.get("Date").copied();
+                    JsVal::Object(rt.alloc_obj(proto, ObjectKind::Date(ms)))
+                }
+                _ => JsVal::Null,
+            }))
         }
         "checked" => Some(Ok(JsVal::Bool(
             rt.doc.as_element(nid).map(|e| e.checked).unwrap_or(false),
@@ -8803,10 +8898,18 @@ pub fn set_dom_node_prop(
                     let sanitized = spec.format(parsed.unwrap_or_else(|| spec.default_value()));
                     el.assign_value(sanitized);
                 } else {
-                    if el.input_value.is_empty() != s.is_empty() && el.get_attr("placeholder").is_some() {
+                    let sanitized = if matches!(
+                        el.input_kind(),
+                        ferrum_html::InputKind::Number | ferrum_html::InputKind::Temporal(_)
+                    ) {
+                        el.sanitize_proposed_value(&s)
+                    } else {
+                        s
+                    };
+                    if el.input_value.is_empty() != sanitized.is_empty() && el.get_attr("placeholder").is_some() {
                         rt.view.invalidate();
                     }
-                    el.assign_value(s);
+                    el.assign_value(sanitized);
                     el.selection_initialized = true;
                 }
                 rt.doc.mark_tree_mutated(nid);
@@ -8818,18 +8921,113 @@ pub fn set_dom_node_prop(
             let n = val.to_number();
             if n.is_infinite() {
                 return Err(rt.throw_str(
-                    "TypeError: Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The provided double value is non-finite.",
+                    "TypeError: Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite.",
+                ));
+            }
+            let kind = rt
+                .doc
+                .as_element(nid)
+                .map(|el| el.input_kind())
+                .unwrap_or(ferrum_html::InputKind::Other);
+            if !matches!(
+                kind,
+                ferrum_html::InputKind::Range
+                    | ferrum_html::InputKind::Number
+                    | ferrum_html::InputKind::Temporal(_)
+            ) {
+                return Err(crate::errors::dom(
+                    rt,
+                    "InvalidStateError",
+                    "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': This input element does not support Number values.",
+                    Some(11),
                 ));
             }
             if let Some(el) = rt.doc.as_element_mut(nid) {
-                if el.is_range_control() {
+                if matches!(kind, ferrum_html::InputKind::Range) {
                     let spec = el.range_spec();
                     let next = spec.format(if n.is_finite() { n } else { spec.default_value() });
                     el.assign_value(next);
-                } else if el.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("number")) {
-                    let next = if n.is_finite() { format!("{n}") } else { String::new() };
-                    el.assign_value(next);
+                } else {
+                    el.set_value_as_number(n);
                 }
+                rt.doc.mark_tree_mutated(nid);
+                rt.dom_mutated = true;
+            }
+            Ok(true)
+        }
+        "valueAsDate" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
+            let date_ms: Option<f64> = if matches!(val, JsVal::Null | JsVal::Undefined) {
+                None
+            } else if let JsVal::Object(o) = &val {
+                let ms = match &rt.heap[o.0].kind {
+                    ObjectKind::Date(ms) => Some(*ms),
+                    _ => None,
+                };
+                match ms {
+                    Some(ms) => Some(ms),
+                    None => {
+                        return Err(rt.throw_str(
+                            "TypeError: Failed to set the 'valueAsDate' property on 'HTMLInputElement': Failed to convert value to 'object'.",
+                        ));
+                    }
+                }
+            } else {
+                return Err(rt.throw_str(
+                    "TypeError: Failed to set the 'valueAsDate' property on 'HTMLInputElement': Failed to convert value to 'object'.",
+                ));
+            };
+            if rt.doc.nodes[nid.0].owner_doc != rt.doc.root()
+                && let Some(supported) = crate::frames::live::invoke(rt, nid, |inner, id| {
+                    let ok = inner.doc.as_element(id).is_some_and(|el| {
+                        matches!(
+                            el.temporal_type(),
+                            Some(
+                                ferrum_html::TemporalKind::Date
+                                    | ferrum_html::TemporalKind::Time
+                                    | ferrum_html::TemporalKind::Month
+                                    | ferrum_html::TemporalKind::Week
+                            )
+                        )
+                    });
+                    if ok && let Some(el) = inner.doc.as_element_mut(id) {
+                        el.set_value_as_date_ms(date_ms);
+                        inner.doc.mark_tree_mutated(id);
+                        inner.dom_mutated = true;
+                    }
+                    ok
+                })
+            {
+                if !supported {
+                    return Err(crate::errors::dom(
+                        rt,
+                        "InvalidStateError",
+                        "Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.",
+                        Some(11),
+                    ));
+                }
+                return Ok(true);
+            }
+            let supported = rt.doc.as_element(nid).is_some_and(|el| {
+                matches!(
+                    el.temporal_type(),
+                    Some(
+                        ferrum_html::TemporalKind::Date
+                            | ferrum_html::TemporalKind::Time
+                            | ferrum_html::TemporalKind::Month
+                            | ferrum_html::TemporalKind::Week
+                    )
+                )
+            });
+            if !supported {
+                return Err(crate::errors::dom(
+                    rt,
+                    "InvalidStateError",
+                    "Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.",
+                    Some(11),
+                ));
+            }
+            if let Some(el) = rt.doc.as_element_mut(nid) {
+                el.set_value_as_date_ms(date_ms);
                 rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
