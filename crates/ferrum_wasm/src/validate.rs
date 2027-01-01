@@ -1247,12 +1247,13 @@ fn check_code<'a>(
                 s.take(&[ty, F64], td)?;
             }
             Simd(simd_op) => {
-                crate::simd::validate_simd(
+                if let Some(ty) = crate::simd::validate_simd(
                     simd_op,
                     &|ma| c.memarg(ma),
                     &mut |ty| s.expect(ty, td),
-                    &mut |ty| s.push(ty),
-                )?;
+                )? {
+                    s.push(ty);
+                }
             }
             AtomicFence => {}
             MemoryAtomicNotify(ma) => {

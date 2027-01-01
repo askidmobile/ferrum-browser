@@ -144,10 +144,11 @@ pub(crate) fn validate_simd(
     op: &SimdOp,
     check_mem: &impl Fn(MemArg) -> Result<Limits, &'static str>,
     expect: &mut impl FnMut(ValType) -> Result<(), &'static str>,
-    push: &mut impl FnMut(ValType),
-) -> Result<(), &'static str> {
+) -> Result<Option<ValType>, &'static str> {
     use SimdOp::*;
     use ValType::*;
+    let mut pushed = None;
+    let mut push = |ty: ValType| pushed = Some(ty);
     let idx_ty = |m: Limits| if m.memory64 { I64 } else { I32 };
     match *op {
         V128Load(m) | V128Load8x8S(m) | V128Load8x8U(m) | V128Load16x4S(m) | V128Load16x4U(m)
@@ -285,7 +286,7 @@ pub(crate) fn validate_simd(
             push(V128);
         }
     }
-    Ok(())
+    Ok(pushed)
 }
 
 #[inline]

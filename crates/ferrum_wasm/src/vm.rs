@@ -587,7 +587,7 @@ impl WasmInstance {
 
     fn resolve_func_idx_for_ref(&self, addr: u32) -> Option<u32> {
         if self.references.is_none() {
-            (addr as usize < self.funcs.len()).then_some(addr)
+            ((addr as usize) < self.funcs.len()).then_some(addr)
         } else {
             self.indices.get(&addr).copied()
         }
