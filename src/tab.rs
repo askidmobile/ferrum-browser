@@ -9821,6 +9821,34 @@ impl Tab {
                 return;
             }
             self.dom_load_events_fired = true;
+            // Inject matching MV3 content scripts and userscripts (only reads disk if folders exist).
+            let ext_dir = std::path::Path::new("browser_data/extensions");
+            let us_dir = std::path::Path::new("browser_data/userscripts");
+            if ext_dir.is_dir() || us_dir.is_dir() {
+                let page_url = self.url.to_string();
+                let is_subframe = self.frames.context.is_some();
+                if ext_dir.is_dir() {
+                    let mgr = crate::extensions::ExtensionManager::load_from_dir(ext_dir);
+                    for payload in mgr.collect_scripts_for_url(&page_url, crate::extensions::RunAt::DocumentEnd, is_subframe) {
+                        for css in payload.css {
+                            let inject = format!(
+                                "(function(){{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s);}})();",
+                                crate::extensions::js_str(&css)
+                            );
+                            let _ = js.eval_script_with_url(&inject, Some(&format!("ferrum-extension://{}/style.css", payload.extension_id)));
+                        }
+                        for code in payload.js {
+                            let _ = js.eval_script_with_url(&code, Some(&format!("ferrum-extension://{}/content.js", payload.extension_id)));
+                        }
+                    }
+                }
+                if us_dir.is_dir() {
+                    let mgr = crate::extensions::UserscriptManager::load_from_dir(us_dir);
+                    for (id, code) in mgr.collect_for_url(&page_url, crate::extensions::RunAt::DocumentEnd, is_subframe) {
+                        let _ = js.eval_script_with_url(&code, Some(&format!("ferrum-userscript://{id}.user.js")));
+                    }
+                }
+            }
             js.navigation_event("domContentLoadedEventStart");
             let doc_root = js.doc.root();
             let _ = dispatch_dom_event(

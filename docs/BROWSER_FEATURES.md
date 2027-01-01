@@ -334,15 +334,15 @@
 | APP-11 | DevTools (Elements/Console/Network/Performance) | 🟡 частично | `src/ui.rs`; нет Sources/debugger/breakpoints/source maps/Application/A11y/RDP |
 | APP-12 | Профили и изоляция данных | 🟡 частично | один профиль `browser_data/`, site-info/очистка, эфемерные cache-scope; multi-profile/аккаунтов нет |
 | APP-13 | Safe Browsing / фишинг / malware | ❌ нет | не найдено |
-| APP-14 | Автообновление и релиз-каналы | ❌ нет | ручной ZIP, подписи/updater нет |
+| APP-14 | Автообновление и релиз-каналы | 🟡 частично | `src/updater.rs`, `about:updates`: SemVer 2.0, каналы `stable`/`beta`/`nightly`, проверка ECDSA P-256 (SHA-256) подписей манифеста (`ferrum_js::p256_verify`), HTTPS-ограничение, защита от отката (anti-downgrade), проверка размера/SHA-256 и атомарная подготовка пакета; без встроенного удалённого CDN/фонового установщика |
 | APP-15 | Доступность (A11y tree, UIA, screen reader) | ❌ нет | A11y-дерева/UIA нет |
 | APP-16 | Печать / print preview / `window.print` | ❌ нет | не найдено |
 | APP-17 | Поиск по странице, масштаб | ✅ есть | `src/tab.rs`, `Ctrl+F`, `Ctrl+/-/0` |
 | APP-18 | Клавиатурные сокращения | ✅ есть | `src/app.rs`, README |
 | APP-19 | Жесты / touch / pinch | 🟡 частично | колесо/трекпад-скролл; touch/pinch/swipe нет |
 | APP-20 | Менеджер паролей / autofill | ❌ нет | не найдено |
-| APP-21 | Расширения / WebExtensions | ❌ нет | не найдено |
-| APP-22 | Пользовательские скрипты (userscripts) | ❌ нет | не найдено |
+| APP-21 | Расширения / WebExtensions | 🟡 частично | `src/extensions/{mod,manifest}.rs`, `about:extensions`: распакованные MV3-расширения (`manifest_version: 3`, отказ от MV2), `MatchPattern` (`<all_urls>`, `*.host`, `exclude_matches`), защита от path traversal, `content_scripts` JS/CSS (`run_at`/`all_frames`), изолированный мост `chrome`/`browser` (`runtime.id`, `runtime.getManifest`, `storage.local` при праве `storage`); нет CRX3/магазина/background service worker IPC |
+| APP-22 | Пользовательские скрипты (userscripts) | 🟡 частично | `src/extensions/userscripts.rs`, `about:extensions`: разбор `==UserScript==` (`@name`, `@namespace`, `@version`, `@match`, `@include`, `@exclude`, `@exclude-match`, `@run-at`, `@grant`, `@noframes`), изолированное хранилище `GM_getValue`/`GM_setValue`/`GM_deleteValue`/`GM_listValues`/`GM.*`, `GM_addStyle`, `GM_info`, режим `@grant none`; нет автообновления `@updateURL` и загрузки внешних `@require` |
 | APP-23 | Приватный режим / incognito | ❌ нет | нет отдельного профиля/режима |
 | APP-24 | PDF-просмотрщик | ❌ нет | `navigator.pdfViewerEnabled === false` |
 | APP-25 | i18n (36 языков), fullscreen, site-info | ✅ есть | `src/i18n.rs`, `src/app/fullscreen.rs`, `src/ui/site_info.rs` |
@@ -371,7 +371,7 @@
 - [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21).
 - [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04).
 - [ ] **P0-11 Safe Browsing** (APP-13, SEC-17).
-- [ ] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22).
+- [x] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22) — реализованы загрузчик MV3, `MatchPattern`, защита от path traversal, изолированный мост `chrome.runtime`/`chrome.storage.local`, движок `*.user.js` с `==UserScript==` и `GM_*`/`GM_addStyle` (`src/extensions/`, `about:extensions`). Ограничения: без CRX3/магазина/фонового SW-IPC и загрузки внешних `@require`.
 
 ### P1 — пользовательская и платформенная полнота
 

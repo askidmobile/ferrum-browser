@@ -2680,3 +2680,29 @@ fn subtle_unwrap_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result
     wipe(&mut bytes);
     res
 }
+
+/// Verifies an IEEE P1363 raw `r || s` ECDSA P-256 SHA-256 signature against a
+/// SEC1 uncompressed (`04||x||y`) or compressed (`02/03||x`) public key.
+pub fn p256_verify(pubkey_sec1: &[u8], msg: &[u8], sig_raw: &[u8]) -> bool {
+    let Ok(pk) = ec::PublicKey::from_sec1(ec::Curve::P256, pubkey_sec1) else {
+        return false;
+    };
+    ec::ecdsa_verify(&pk, hash::Hash::Sha256, msg, sig_raw)
+}
+
+/// Derives the uncompressed SEC1 public key for a big-endian 32-byte P-256 scalar `d`.
+pub fn p256_public_key_from_d(privkey_d: &[u8]) -> Result<Vec<u8>, String> {
+    let sk = ec::PrivateKey::from_bytes(ec::Curve::P256, privkey_d)
+        .map_err(|_| String::from("Invalid P-256 private scalar"))?;
+    Ok(sk.public_key().to_sec1())
+}
+
+/// Deterministically signs `msg` (RFC 6979 HMAC-SHA256) with a P-256 scalar `d`,
+/// returning `(pubkey_sec1, sig_raw_r_s)`.
+pub fn p256_sign_with_d(privkey_d: &[u8], msg: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let sk = ec::PrivateKey::from_bytes(ec::Curve::P256, privkey_d)
+        .map_err(|_| String::from("Invalid P-256 private scalar"))?;
+    let sig = ec::ecdsa_sign(&sk, hash::Hash::Sha256, msg, &[])
+        .map_err(|_| String::from("P-256 ECDSA signing failed"))?;
+    Ok((sk.public_key().to_sec1(), sig))
+}

@@ -91,6 +91,7 @@ pub use requests::{
     Transfer, TransferKind, TransferState, current_net_request_epoch, current_net_request_id,
     next_net_request_id, seed_net_request_namespace,
 };
+pub use webcrypto::{p256_public_key_from_d, p256_sign_with_d, p256_verify};
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::{
     CompileProfile, FallbackReason, FunctionCost, FunctionProfile, GcStats, HeapMemoryStats,
