@@ -381,7 +381,12 @@ impl LayoutNode {
         let left_pad = if trailing { self.dims.padding.left } else { 0. };
         let right_pad = if trailing { self.dims.padding.right } else { 0. };
         if let Some((x, y)) = self.grid_overflow_end() {
-            right = right.max(x);
+            if self.style.writing_mode.block_rtl() {
+                let [w, _] = self.grid_extent;
+                left = left.min(self.dims.content.right() - w - left_pad);
+            } else {
+                right = right.max(x);
+            }
             bottom = bottom.max(y);
         }
         for run in &self.text_runs {
@@ -420,7 +425,12 @@ impl LayoutNode {
         let client = self.dims.padding_box();
         let reverse = matches!(self.style.display, Display::Flex | Display::InlineFlex)
             && self.style.flex_direction == FlexDirection::RowReverse;
-        if self.style.direction_rtl ^ reverse && extent.left < client.x - 0.01 {
+        let rtl_x = if self.style.writing_mode.is_vertical() {
+            self.style.writing_mode.block_rtl()
+        } else {
+            self.style.direction_rtl
+        };
+        if rtl_x ^ reverse && extent.left < client.x - 0.01 {
             extent.left - client.x
         } else {
             (extent.right - client.right()).max(0.)

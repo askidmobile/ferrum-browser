@@ -1688,15 +1688,59 @@ fn layout_table_model(
         for (node, cell) in tr.children.iter_mut().zip(&row.cells) {
             let height = ys[cell.rows.end] - ys[r] - ygap;
             let extra = (height - node.dims.border_box().height).max(0.);
-            let offset = match node.style.cell_align {
-                CellAlign::Middle => extra / 2.,
-                CellAlign::Bottom => extra,
-                _ => 0.,
+            let offset = if node.style.writing_mode.is_vertical() {
+                let inline_rtl = node.style.direction_rtl
+                    ^ matches!(node.style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
+                match node.style.text_align.physical(inline_rtl) {
+                    ferrum_css::TextAlign::Center => extra / 2.,
+                    ferrum_css::TextAlign::Right => extra,
+                    _ => 0.,
+                }
+            } else {
+                match node.style.cell_align {
+                    CellAlign::Middle => extra / 2.,
+                    CellAlign::Bottom => extra,
+                    _ => 0.,
+                }
             };
             node.translate_subtree(0., ys[r] + offset);
             if node.style.display == Display::TableCell {
                 node.dims.translate(0., -offset);
                 node.dims.content.height += extra;
+                if node.style.writing_mode.is_vertical() {
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    for child in &node.children {
+                        let mb = child.dims.margin_box();
+                        min_x = min_x.min(mb.x);
+                        max_x = max_x.max(mb.right());
+                    }
+                    for run in &node.text_runs {
+                        min_x = min_x.min(run.rect.x);
+                        max_x = max_x.max(run.rect.right());
+                    }
+                    if min_x.is_finite() && max_x >= min_x {
+                        let extra_x = (node.dims.content.width - (max_x - min_x)).max(0.);
+                        let block_shift = match node.style.cell_align {
+                            CellAlign::Middle => extra_x / 2.,
+                            CellAlign::Bottom => extra_x,
+                            _ => 0.,
+                        };
+                        let dx = if node.style.writing_mode.block_rtl() {
+                            -block_shift
+                        } else {
+                            block_shift
+                        };
+                        if dx.abs() > 0.01 {
+                            for child in &mut node.children {
+                                child.translate_subtree(dx, 0.);
+                            }
+                            for run in &mut node.text_runs {
+                                run.rect.x += dx;
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some(group) = row.group {

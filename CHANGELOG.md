@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### CSS-19: вертикальный writing-mode для grid, table, multicol и блочной автоширины (WPT CSS 60/60)
+
+- `crates/ferrum_layout/src/layout.rs`: добавлена `measure_vertical_block_width` (для `measure_intrinsic_width_inner` и `min_width_contribution` вертикальных не-flex/grid/table контейнеров) и выравнивание `block_rtl` статической позиции `position: absolute` в `place_absolute`; у `InlineAnchor` добавлен `#[derive(Clone, Copy)]`.
+- `crates/ferrum_layout/src/layout/table.rs`: для вертикальных ячеек `table-cell` `cell_align` (`Middle`/`Bottom`) сдвигает содержимое по горизонтальной блочной оси (с инверсией для `block_rtl`), а `text_align.physical(inline_rtl)` выравнивает по вертикальной inline-оси.
+- `crates/ferrum_layout/src/layout/grid.rs`, `grid/vertical.rs`, `grid/sizing.rs`, `box_model.rs`: добавлен вертикальный контекст раскладки `grid` (`grid-template-columns`/`column-gap`/`justify-content` по Y, `grid-template-rows`/`row-gap`/`align-content` по X с учётом `block_rtl`), `scroll_content_extent` и `horizontal_scroll_limit` учитывают `block_rtl()` у вертикальных контейнеров (исправляет `css/css-grid/grid-overflow-001.html`).
+- `crates/ferrum_layout/src/layout/multicol.rs`, `layout/vertical.rs`: добавлены `Columns::new_vertical`, `group_widths` (неразрывные слова сквозь `<span>`), `inline_rtl`-выравнивание (`direction: rtl` / `sideways-lr`), распределение вертикальных строк по колонкам и фрагментированные `ctx.inline_pieces` с `lead_gap` для `position: relative` inline (исправляет `css/css-position/position-absolute-in-inline-012.html` и `css/css-flexbox/auto-margins-001.html`).
+- Ожидается повторный прогон полной батареи и `css_reftests.py` (цель: 60/60 exact) от `@pr-shepherd`.
+
 ### CSS-30/CSS-31: same-document View Transitions и scroll-driven animations
 
 - View Transitions: `document.startViewTransition(updateCallback)` возвращает `ViewTransition` с `updateCallbackDone`, `ready`, `finished`, `skipTransition()` и `types` (`ViewTransitionTypeSet`: `add`/`delete`/`has`/`toggle`/`clear`/`values`/`entries`/`forEach`/`size`). Старое и новое состояние снимаются реальными растрами отрисованного viewport и элементов с `view-transition-name` (`auto` разрешается из `id` элемента, `none` исключает, дубликаты имён отклоняют `ready` с `InvalidStateError`); `view-transition-class` сохраняется у участников. Ошибка callback отклоняет `updateCallbackDone`/`ready` и завершает `finished`; промис, возвращённый callback, ожидается до нового снимка; `skipTransition()` до callback всё равно выполняет его и отклоняет `ready` с `AbortError`; при `prefers-reduced-motion: reduce` переход завершается мгновенно без наложения.

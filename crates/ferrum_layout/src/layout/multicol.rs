@@ -59,6 +59,58 @@ impl Columns {
         })
     }
 
+    /// Vertical writing-mode multi-column fragmentation: `width` is the
+    /// column's inline length (physical height), `limit` is the explicit
+    /// block-size cap (physical width), and `rtl` flips column order when
+    /// the inline axis runs bottom-to-top.
+    pub fn new_vertical(parent: &LayoutNode, inline_space: f32, block_space: f32) -> Option<Self> {
+        let style = &parent.style;
+        let rule = style.multicol;
+        if rule.count == 0 && rule.width.is_none()
+            || !matches!(
+                style.display,
+                Display::Block
+                    | Display::FlowRoot
+                    | Display::InlineBlock
+                    | Display::ListItem
+                    | Display::FlowRootListItem
+            )
+            || inline_space <= 0.
+            || !inline_space.is_finite()
+        {
+            return None;
+        }
+        let gap = if rule.explicit_gap {
+            style.column_gap
+        } else {
+            style.font_size
+        };
+        let mut count = usize::from(rule.count);
+        if let Some(col_len) = rule.width {
+            let fit = (((inline_space + gap) / (col_len + gap)).floor() as usize).clamp(1, 1000);
+            count = if count == 0 { fit } else { count.min(fit) };
+        }
+        if count < 2 {
+            return None;
+        }
+        let width = ((inline_space + gap) / count as f32 - gap).max(0.);
+        let limit = if !style.width.is_auto() && block_space.is_finite() && block_space > 0. {
+            Some(block_space.max(1.))
+        } else {
+            None
+        };
+        let inline_rtl = style.direction_rtl
+            ^ matches!(style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
+        Some(Self {
+            width,
+            step: width + gap,
+            count,
+            rtl: inline_rtl,
+            limit,
+            sequential: rule.fill_auto,
+        })
+    }
+
     pub fn left(&self, column: usize) -> f32 {
         if self.rtl {
             (self.count as f32 - 1. - column as f32) * self.step

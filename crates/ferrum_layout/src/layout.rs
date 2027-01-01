@@ -4155,6 +4155,25 @@ fn measure_intrinsic_width_inner(
         }
         return result;
     }
+    if st.writing_mode.is_vertical()
+        && !st.display.is_table()
+        && !matches!(
+            st.display,
+            Display::Grid | Display::InlineGrid | Display::Flex | Display::InlineFlex
+        )
+    {
+        let content_w = measure_vertical_block_width(ctx, node_id, &st);
+        let raw_outer = content_w + extra;
+        let result = if !ignore_self_width && width_applies {
+            apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
+        } else {
+            raw_outer
+        };
+        if !ignore_self_width {
+            ctx.intrinsic_cache.insert(node_id, result);
+        }
+        return result;
+    }
     let raw_outer = measure_unwrapped_flow(ctx, node_id, &st, false) + extra;
     let result = if !ignore_self_width && width_applies {
         apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
@@ -4165,6 +4184,74 @@ fn measure_intrinsic_width_inner(
         ctx.intrinsic_cache.insert(node_id, result);
     }
     result
+}
+
+/// Horizontal block-size contribution of a vertical writing-mode container:
+/// block children stack side-by-side along the block axis, while each inline
+/// batch occupies one line-height column per hard line break.
+fn measure_vertical_block_width(
+    ctx: &mut LayoutSession<'_, '_>,
+    node_id: NodeId,
+    st: &ComputedStyle,
+) -> f32 {
+    ctx.depth += 1;
+    let thickness = if st.line_height.is_finite() && st.line_height > 0.0 {
+        st.line_height
+    } else {
+        (st.font_size * 1.2).max(1.0)
+    };
+    let mut children = Vec::new();
+    collect_flow_items_ex(ctx.doc, ctx.styles, node_id, 0, true, &mut children);
+    let mut total = 0.0f32;
+    let mut in_inline = false;
+    let mut has_inline_content = false;
+    for item in children {
+        match item {
+            FlowItem::Pseudo { .. } => {
+                in_inline = true;
+                has_inline_content = true;
+            }
+            FlowItem::Node(id) => match &ctx.doc.nodes[id.0].kind {
+                NodeKind::Text(t) => {
+                    if !t.chars().all(is_css_collapsible_ws) {
+                        in_inline = true;
+                        has_inline_content = true;
+                    }
+                }
+                NodeKind::Element(el) => {
+                    if el.tag_name == "br" {
+                        total += thickness;
+                        in_inline = false;
+                        has_inline_content = false;
+                        continue;
+                    }
+                    let Some(cst) = ctx.styles.get(&id).cloned() else {
+                        continue;
+                    };
+                    if cst.display == Display::None || is_out_of_flow(&cst) {
+                        continue;
+                    }
+                    if is_inline_level_child(ctx.doc, ctx.styles, id) {
+                        in_inline = true;
+                        has_inline_content = true;
+                    } else {
+                        if in_inline && has_inline_content {
+                            total += thickness;
+                            in_inline = false;
+                            has_inline_content = false;
+                        }
+                        total += measure_intrinsic_width(ctx, id);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    if in_inline && has_inline_content {
+        total += thickness;
+    }
+    ctx.depth -= 1;
+    total
 }
 
 // The parent keeps inline siblings on one line. An atomic inline has its
@@ -4629,6 +4716,25 @@ fn min_width_contribution(
     let (pad, border, margin) = resolve_edges(&style, if nowrap { ctx.viewport_w } else { 0. });
     let horizontal_pb = pad.horizontal() + border.horizontal();
     let edges = horizontal_pb + margin.horizontal();
+    if style.writing_mode.is_vertical()
+        && !style.display.is_table()
+        && !matches!(
+            style.display,
+            Display::Grid | Display::InlineGrid | Display::Flex | Display::InlineFlex
+        )
+    {
+        let raw_min = measure_vertical_block_width(ctx, id, &style);
+        let content = if !ignore_self_width && width_applies {
+            apply_intrinsic_min_constraints(ctx, id, &style, horizontal_pb, raw_min)
+        } else {
+            raw_min
+        };
+        let value = content + edges;
+        if preferred && !ignore_self_width {
+            ctx.min_cache.insert(id, value);
+        }
+        return value;
+    }
     if nowrap || matches!(style.display, Display::Grid | Display::InlineGrid) {
         let raw_min = if nowrap {
             measure_unwrapped_flow(ctx, id, &style, true)
@@ -5723,6 +5829,8 @@ fn place_absolute(
             }
         };
         content_x + off_x + abs_node.dims.margin.left
+    } else if ln.style.writing_mode.block_rtl() {
+        content_x + origin.x - bb.width - abs_node.dims.margin.right
     } else {
         content_x + origin.x + abs_node.dims.margin.left
     };
@@ -7585,6 +7693,7 @@ enum InlineAtom {
     },
 }
 
+#[derive(Clone, Copy)]
 enum InlineAnchor {
     Positioned(NodeId),
     Empty(NodeId),

@@ -183,21 +183,108 @@ fn layout_vertical_atoms(
     atoms: Vec<InlineAtom>,
     content: Rect,
     limit: Option<f32>,
+    columns: Option<multicol::Columns>,
 ) -> f32 {
     let parent_style = parent.style.clone();
+    let inline_rtl = parent_style.direction_rtl
+        ^ matches!(parent_style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
+    let align = parent_style.text_align.physical(inline_rtl);
+    let wrap_limit = columns.map(|c| c.width).or(limit);
     let vatoms = convert_atoms(ctx.fonts, atoms);
-    let mut columns: Vec<Vec<VPlaced>> = Vec::new();
+    let mut group_widths = vec![0.0f32; vatoms.len()];
+    for i in 0..vatoms.len() {
+        let VAtom::Word {
+            advance,
+            break_before: true,
+            ..
+        } = vatoms[i]
+        else {
+            continue;
+        };
+        let mut sum = advance;
+        for next in &vatoms[i + 1..] {
+            match next {
+                VAtom::Anchor(_) => continue,
+                VAtom::Word {
+                    break_before: false,
+                    advance: next_adv,
+                    text,
+                    ..
+                } => {
+                    if !text.is_empty() {
+                        sum += *next_adv;
+                    }
+                }
+                _ => break,
+            }
+        }
+        group_widths[i] = sum;
+    }
+
+    let line_height = parent_style.line_height;
+    let thickness = if line_height.is_finite() && line_height > 0.0 {
+        line_height
+    } else {
+        (parent_style.font_size * 1.2).max(1.0)
+    };
+    struct VLine {
+        items: Vec<VPlaced>,
+        inline_len: f32,
+        thickness: f32,
+        y_origin: f32,
+        x_col: f32,
+    }
+    let mut lines: Vec<VLine> = Vec::new();
     let mut current: Vec<VPlaced> = Vec::new();
     let mut col_len = 0.0f32;
     let mut pending_space = 0.0f32;
-    let mut anchors: Vec<(InlineAnchor, usize, f32, usize)> = Vec::new();
-    for atom in vatoms {
-        match atom {
+    // (anchor, line_idx, item_idx, pen, lead_gap, follows_content)
+    let mut anchors: Vec<(InlineAnchor, usize, usize, f32, f32, bool)> = Vec::new();
+    for i in 0..vatoms.len() {
+        match &vatoms[i] {
             VAtom::Anchor(anchor) => {
-                anchors.push((anchor, columns.len(), col_len, current.len()));
+                let mut lead_gap = 0.0f32;
+                if !current.is_empty() {
+                    for next in &vatoms[i + 1..] {
+                        match next {
+                            VAtom::Anchor(_) => continue,
+                            VAtom::Word {
+                                text,
+                                leading_space,
+                                advance,
+                                break_before,
+                                ..
+                            } if !text.is_empty() => {
+                                let sp = pending_space.max(*leading_space);
+                                let wraps = *break_before
+                                    && wrap_limit
+                                        .is_some_and(|lim| col_len + sp + *advance > lim + 0.5);
+                                if !wraps {
+                                    lead_gap = sp;
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                anchors.push((
+                    *anchor,
+                    lines.len(),
+                    current.len(),
+                    col_len,
+                    lead_gap,
+                    !current.is_empty(),
+                ));
             }
             VAtom::LineBreak => {
-                columns.push(std::mem::take(&mut current));
+                lines.push(VLine {
+                    items: std::mem::take(&mut current),
+                    inline_len: col_len,
+                    thickness,
+                    y_origin: content.y,
+                    x_col: content.x,
+                });
                 col_len = 0.0;
                 pending_space = 0.0;
             }
@@ -214,42 +301,49 @@ fn layout_vertical_atoms(
             } => {
                 if text.is_empty() {
                     if !current.is_empty() {
-                        pending_space = pending_space.max(leading_space);
+                        pending_space = pending_space.max(*leading_space);
                     }
                     continue;
                 }
                 let sp = if current.is_empty() {
                     0.0
                 } else {
-                    pending_space.max(leading_space)
+                    pending_space.max(*leading_space)
                 };
-                if break_before
+                let gw = group_widths[i].max(*advance);
+                if *break_before
                     && !current.is_empty()
-                    && limit.is_some_and(|lim| col_len + sp + advance > lim + 0.5)
+                    && wrap_limit.is_some_and(|lim| col_len + sp + gw > lim + 0.5)
                 {
-                    columns.push(std::mem::take(&mut current));
+                    lines.push(VLine {
+                        items: std::mem::take(&mut current),
+                        inline_len: col_len,
+                        thickness,
+                        y_origin: content.y,
+                        x_col: content.x,
+                    });
                     col_len = 0.0;
                 }
                 let sp = if current.is_empty() {
                     0.0
                 } else {
-                    pending_space.max(leading_space)
+                    pending_space.max(*leading_space)
                 };
                 let y_rel = col_len + sp;
                 current.push(VPlaced {
                     y_rel,
                     kind: VPlacedKind::Word {
-                        text_node,
-                        style_node,
-                        style,
-                        text,
-                        advance,
-                        upright,
-                        inline_bg,
+                        text_node: *text_node,
+                        style_node: *style_node,
+                        style: style.clone(),
+                        text: text.clone(),
+                        advance: *advance,
+                        upright: *upright,
+                        inline_bg: *inline_bg,
                         space_before: sp > 0.0,
                     },
                 });
-                col_len = y_rel + advance;
+                col_len = y_rel + *advance;
                 pending_space = 0.0;
             }
             VAtom::Atomic {
@@ -258,51 +352,83 @@ fn layout_vertical_atoms(
                 advance,
             } => {
                 if !current.is_empty()
-                    && limit.is_some_and(|lim| col_len + advance > lim + 0.5)
+                    && wrap_limit.is_some_and(|lim| col_len + *advance > lim + 0.5)
                 {
-                    columns.push(std::mem::take(&mut current));
+                    lines.push(VLine {
+                        items: std::mem::take(&mut current),
+                        inline_len: col_len,
+                        thickness,
+                        y_origin: content.y,
+                        x_col: content.x,
+                    });
                     col_len = 0.0;
                 }
                 let y_rel = col_len;
                 current.push(VPlaced {
                     y_rel,
                     kind: VPlacedKind::Atomic {
-                        node,
-                        width,
-                        advance,
+                        node: node.clone(),
+                        width: *width,
+                        advance: *advance,
                     },
                 });
-                col_len = y_rel + advance;
+                col_len = y_rel + *advance;
                 pending_space = 0.0;
             }
         }
     }
-    if !current.is_empty() || columns.is_empty() {
-        columns.push(current);
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(VLine {
+            items: current,
+            inline_len: col_len,
+            thickness,
+            y_origin: content.y,
+            x_col: content.x,
+        });
     }
-    let line_height = parent_style.line_height;
-    let thickness = if line_height.is_finite() && line_height > 0.0 {
-        line_height
-    } else {
-        (parent_style.font_size * 1.2).max(1.0)
-    };
+
     let block_rtl = parent_style.writing_mode.block_rtl();
-    let mut col_xs = Vec::with_capacity(columns.len());
-    let mut offset = 0.0f32;
-    for _ in &columns {
-        let x_col = if block_rtl {
-            content.x + content.width - thickness - offset
-        } else {
-            content.x + offset
-        };
-        col_xs.push(x_col);
-        offset += thickness;
+    let fragmented = columns.filter(|_| !lines.is_empty()).map(|cols| {
+        let thicks: Vec<f32> = lines.iter().map(|l| l.thickness).collect();
+        let (locations, _) = cols.distribute(&thicks);
+        for (line, frag) in lines.iter_mut().zip(&locations) {
+            line.y_origin = content.y + frag.x;
+            line.x_col = if block_rtl {
+                content.x + content.width - frag.y - line.thickness
+            } else {
+                content.x + frag.y
+            };
+        }
+        locations
+    });
+    if fragmented.is_none() {
+        let mut offset = 0.0f32;
+        for line in &mut lines {
+            line.y_origin = content.y;
+            line.x_col = if block_rtl {
+                content.x + content.width - line.thickness - offset
+            } else {
+                content.x + offset
+            };
+            offset += line.thickness;
+        }
     }
+
     let mut max_len = 0.0f32;
-    for (column_index, column) in columns.into_iter().enumerate() {
-        let x_col = col_xs[column_index];
-        for placed in column {
-            match placed.kind {
+    for line in &lines {
+        max_len = max_len.max(line.inline_len);
+    }
+    let avail_len = columns.map_or(max_len, |c| c.width);
+    let align_offset = |len: f32| match align {
+        ferrum_css::TextAlign::Center => ((avail_len - len) * 0.5).max(0.0),
+        ferrum_css::TextAlign::Right => (avail_len - len).max(0.0),
+        _ => 0.0,
+    };
+
+    for line in &lines {
+        let y_base = line.y_origin + align_offset(line.inline_len);
+        for placed in &line.items {
+            match &placed.kind {
                 VPlacedKind::Word {
                     text_node,
                     style_node,
@@ -313,48 +439,50 @@ fn layout_vertical_atoms(
                     inline_bg,
                     space_before,
                 } => {
-                    let top = content.y + placed.y_rel;
-                    max_len = max_len.max(placed.y_rel + advance);
+                    let top = y_base + placed.y_rel;
                     parent.text_runs.push(TextRun {
-                        text_node,
-                        style_node,
-                        style,
+                        text_node: *text_node,
+                        style_node: *style_node,
+                        style: style.clone(),
                         rect: Rect {
-                            x: x_col,
+                            x: line.x_col,
                             y: top,
-                            width: thickness,
-                            height: advance,
+                            width: line.thickness,
+                            height: *advance,
                         },
                         baseline_y: top,
-                        text,
+                        text: text.clone(),
                         logical_text: None,
-                        inline_bg,
-                        space_before,
+                        inline_bg: *inline_bg,
+                        space_before: *space_before,
                         has_typographic_pseudo: false,
                         vertical: true,
-                        vertical_rotated: !upright,
+                        vertical_rotated: !*upright,
                     });
                 }
-                VPlacedKind::Atomic {
-                    mut node,
-                    width,
-                    advance,
-                } => {
-                    let mb = node.dims.margin_box();
-                    let target_x = x_col + ((thickness - width) * 0.5).max(0.0);
-                    let target_y = content.y + placed.y_rel;
-                    node.translate_subtree(target_x - mb.x, target_y - mb.y);
-                    parent.children.push(node);
-                    max_len = max_len.max(placed.y_rel + advance);
+                VPlacedKind::Atomic { node, width, .. } => {
+                    let mut cloned = node.clone();
+                    let mb = cloned.dims.margin_box();
+                    let target_x = line.x_col + ((line.thickness - *width) * 0.5).max(0.0);
+                    let target_y = y_base + placed.y_rel;
+                    cloned.translate_subtree(target_x - mb.x, target_y - mb.y);
+                    parent.children.push(cloned);
                 }
             }
         }
     }
 
     let mut bounds_starts: HashMap<NodeId, (f32, f32)> = HashMap::new();
-    for (anchor, col_idx, y_rel, _item_idx) in anchors {
-        let x_col = col_xs.get(col_idx).copied().unwrap_or(content.x);
-        let y_abs = content.y + y_rel;
+    let mut starts: HashMap<NodeId, usize> = HashMap::new();
+    for (anchor, line_idx, _item_idx, pen, lead_gap, follows_content) in anchors {
+        let line = lines.get(line_idx);
+        let x_col = line.map_or(content.x, |l| l.x_col);
+        let y_origin = line.map_or(content.y, |l| l.y_origin);
+        let line_len = line.map_or(0.0, |l| l.inline_len);
+        let line_thick = line.map_or(thickness, |l| l.thickness);
+        let line_top = y_origin + align_offset(line_len) - content.y;
+        let y_rel_abs = line_top + pen + lead_gap;
+        let y_abs = content.y + y_rel_abs;
         match anchor {
             InlineAnchor::Empty(id) => {
                 let mut item = LayoutNode::new(
@@ -364,8 +492,8 @@ fn layout_vertical_atoms(
                 item.dims.content = Rect {
                     x: x_col,
                     y: y_abs,
-                    width: 0.0,
-                    height: thickness,
+                    width: line_thick,
+                    height: 0.0,
                 };
                 parent.children.push(item);
             }
@@ -374,7 +502,7 @@ fn layout_vertical_atoms(
                     id,
                     StaticPosition {
                         x: x_col - content.x,
-                        y: y_rel,
+                        y: y_rel_abs,
                     },
                 );
             }
@@ -386,11 +514,11 @@ fn layout_vertical_atoms(
                     let rect_x = start_x.min(x_col);
                     let rect_y = start_y.min(y_abs);
                     let columns_spanned = (x_col - start_x).abs() > 0.5;
-                    let rect_width = (start_x.max(x_col) - rect_x) + thickness;
+                    let rect_width = (start_x.max(x_col) - rect_x) + line_thick;
                     let rect_height = if columns_spanned {
-                        (content.y + max_len - rect_y).max(thickness)
+                        (content.y + max_len - rect_y).max(line_thick)
                     } else {
-                        (y_abs - start_y).abs().max(thickness)
+                        (y_abs - start_y).abs().max(line_thick)
                     };
                     parent.inline_boxes.push((
                         id,
@@ -404,20 +532,97 @@ fn layout_vertical_atoms(
                 }
             }
             InlineAnchor::Start(id) => {
+                starts.insert(id, line_idx);
                 ctx.inline_containers.insert(
                     id,
                     Rect {
                         x: x_col - content.x,
-                        y: y_abs - content.y,
-                        width: thickness,
-                        height: (max_len - y_rel).max(0.0),
+                        y: y_rel_abs,
+                        width: line_thick,
+                        height: (line_len - pen - lead_gap).max(0.0),
                     },
                 );
             }
-            InlineAnchor::End(_) => {}
+            InlineAnchor::End(id) => {
+                let start_line = starts.remove(&id);
+                if let Some(places) = &fragmented
+                    && let Some(first) = start_line
+                    && first < places.len()
+                {
+                    let trailing_break = !follows_content && line_idx > first;
+                    let last = (line_idx - usize::from(trailing_break)).min(places.len() - 1);
+                    if places[first].column != places[last].column
+                        && places[last].column - places[first].column < 1000
+                        && ctx.fragment_count < 32768
+                    {
+                        let start = ctx.inline_containers[&id];
+                        let end = &lines[last];
+                        let end_top = align_offset(end.inline_len);
+                        let (top, bottom) = if inline_rtl {
+                            (end_top, start.bottom() - places[first].x)
+                        } else {
+                            let end_pen = if trailing_break {
+                                end.inline_len
+                            } else {
+                                pen.min(end.inline_len)
+                            };
+                            (start.y - places[first].x, end_top + end_pen)
+                        };
+                        let mut pieces = Vec::new();
+                        let mut k = first;
+                        while k <= last {
+                            let begin = k;
+                            while k < last && places[k + 1].column == places[begin].column {
+                                k += 1;
+                            }
+                            let mut min_x = f32::INFINITY;
+                            let mut max_x = f32::NEG_INFINITY;
+                            for ln_item in &lines[begin..=k] {
+                                min_x = min_x.min(ln_item.x_col);
+                                max_x = max_x.max(ln_item.x_col + ln_item.thickness);
+                            }
+                            pieces.push(Rect {
+                                x: min_x - content.x,
+                                y: top + places[begin].x,
+                                width: (max_x - min_x).max(0.0),
+                                height: (bottom - top).max(0.0),
+                            });
+                            k += 1;
+                        }
+                        ctx.inline_containers.insert(id, pieces[0]);
+                        ctx.fragment_count += pieces.len();
+                        ctx.inline_pieces.insert(id, pieces);
+                        continue;
+                    }
+                }
+                if let Some(rect) = ctx.inline_containers.get_mut(&id) {
+                    if let Some(first) = start_line
+                        && first == line_idx
+                    {
+                        rect.height = (y_rel_abs - rect.y).max(0.0);
+                    } else if let Some(first) = start_line
+                        && first < lines.len()
+                    {
+                        let mut min_x = f32::INFINITY;
+                        let mut max_x = f32::NEG_INFINITY;
+                        for ln_item in &lines[first..=line_idx.min(lines.len() - 1)] {
+                            min_x = min_x.min(ln_item.x_col);
+                            max_x = max_x.max(ln_item.x_col + ln_item.thickness);
+                        }
+                        rect.x = min_x - content.x;
+                        rect.width = (max_x - min_x).max(0.0);
+                        rect.y = 0.0;
+                        rect.height = max_len;
+                    }
+                }
+            }
         }
     }
-    max_len
+    if let Some(cols) = columns {
+        cols.count as f32 * cols.step
+    } else {
+        max_len
+    }
 }
 
 fn layout_vertical_inline_batch(
@@ -426,6 +631,7 @@ fn layout_vertical_inline_batch(
     items: &[FlowItem],
     pos_cb: Rect,
     limit: Option<f32>,
+    columns: Option<multicol::Columns>,
 ) -> f32 {
     if items.is_empty() {
         return 0.0;
@@ -449,7 +655,7 @@ fn layout_vertical_inline_batch(
         return 0.0;
     }
     let content = parent.dims.content;
-    layout_vertical_atoms(ctx, parent, atoms, content, limit)
+    layout_vertical_atoms(ctx, parent, atoms, content, limit, columns)
 }
 
 fn collect_dom_ids(node: &LayoutNode, out: &mut HashSet<NodeId>) {
@@ -495,7 +701,15 @@ pub(super) fn layout_vertical_block_children(
     let cy = ln.dims.content.y;
     let cw = ln.dims.content.width;
     let block_rtl = ln.style.writing_mode.block_rtl();
-    let limit = if cb_height_definite && pos_cb.height > 0.0 {
+    let avail_inline = if cb_height_definite && pos_cb.height > 0.0 {
+        pos_cb.height
+    } else {
+        0.0
+    };
+    let columns = multicol::Columns::new_vertical(ln, avail_inline, cw);
+    let limit = if let Some(cols) = columns {
+        Some(cols.width)
+    } else if cb_height_definite && pos_cb.height > 0.0 {
         Some(pos_cb.height)
     } else if ln.dom_node == Some(ctx.root_dom) {
         Some(ctx.viewport_h)
@@ -530,7 +744,7 @@ pub(super) fn layout_vertical_block_children(
                 }
                 if !batch.is_empty() {
                     let items = std::mem::take(&mut batch);
-                    let used = layout_vertical_inline_batch(ctx, ln, &items, pos_cb, limit);
+                    let used = layout_vertical_inline_batch(ctx, ln, &items, pos_cb, limit, columns);
                     max_inline = max_inline.max(used);
                 }
                 if is_out_of_flow(&cst) {
@@ -568,7 +782,7 @@ pub(super) fn layout_vertical_block_children(
         }
     }
     if !batch.is_empty() {
-        let used = layout_vertical_inline_batch(ctx, ln, &batch, pos_cb, limit);
+        let used = layout_vertical_inline_batch(ctx, ln, &batch, pos_cb, limit, columns);
         max_inline = max_inline.max(used);
     }
     if !old_children.is_empty() {
