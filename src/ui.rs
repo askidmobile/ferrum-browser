@@ -402,6 +402,20 @@ pub enum ContextMenuAction {
     ConsoleClear,
     ViewSource,
     InspectElement(Option<NodeId>),
+    SpellReplace {
+        node: NodeId,
+        start: usize,
+        end: usize,
+        replacement: String,
+    },
+    SpellAddWord(String),
+    TabPin(usize),
+    TabMute(usize),
+    TabDuplicate(usize),
+    TabNewGroup(usize),
+    TabRemoveFromGroup(usize),
+    TabClose(usize),
+    TabCloseOthers(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -419,7 +433,10 @@ pub struct ContextMenu {
 #[derive(Default)]
 pub struct ChromeLayout {
     pub tab_rects: Vec<(usize, Rect, Rect)>, // (real_tab_idx, tab_rect, close_btn_rect)
+    pub tab_group_pills: Vec<(u64, Rect)>,
     pub new_tab_btn: Rect,
+    pub profile_btn: Rect,
+    pub incognito_badge: Rect,
     pub win_min_btn: Rect,
     pub win_max_btn: Rect,
     pub win_close_btn: Rect,
@@ -754,6 +771,143 @@ impl ChromeLayout {
 
         cl
     }
+
+    /// Refines the tab strip hit regions with pinned compact chips, collapsible
+    /// named/colored tab groups, a profile switcher chip, and an incognito badge.
+    pub fn apply_tab_extras(
+        &mut self,
+        tabs: &[Tab],
+        active_tab: usize,
+        groups: &[crate::tabs_meta::TabGroup],
+        incognito: bool,
+        fonts: &mut FontSystem,
+    ) {
+        self.tab_group_pills.clear();
+        let win_ctrl_x = self.win_min_btn.x;
+        let btn_size = 26.0f32;
+        self.profile_btn = Rect {
+            x: (win_ctrl_x - btn_size - 8.0).max(0.0),
+            y: 6.0,
+            width: btn_size,
+            height: btn_size,
+        };
+        let mut right_edge = self.profile_btn.x - 6.0;
+        if incognito {
+            let label = "Incognito";
+            let w = fonts.measure_text(label, FONT_UI, 11.5, 600, false, 0.0) + 18.0;
+            self.incognito_badge = Rect {
+                x: (right_edge - w).max(0.0),
+                y: 8.0,
+                width: w,
+                height: 22.0,
+            };
+            right_edge = self.incognito_badge.x - 6.0;
+        } else {
+            self.incognito_badge = Rect::default();
+        }
+
+        // Rebuild tab rects only if we actually have pinned tabs, groups, or incognito badge.
+        let has_special = incognito || !groups.is_empty() || tabs.iter().any(|t| t.pinned);
+        if !has_special {
+            self.caption_drag_x1 = self.profile_btn.x - 4.0;
+            return;
+        }
+
+        let area_end = (right_edge - 36.0).max(120.0);
+        let mut pinned_w = 0.0f32;
+        let mut group_pills_w = 0.0f32;
+        let mut normal_count = 0usize;
+        let mut seen_groups: Vec<u64> = Vec::new();
+        for (i, tab) in tabs.iter().enumerate() {
+            if let Some(gid) = tab.group_id
+                && let Some(g) = groups.iter().find(|g| g.id == gid)
+            {
+                if !seen_groups.contains(&gid) {
+                    seen_groups.push(gid);
+                    let lw = fonts.measure_text(&g.title, FONT_UI, 11.5, 600, false, 0.0);
+                    group_pills_w += (lw + 18.0).clamp(28.0, 120.0) + 4.0;
+                }
+                if g.collapsed && i != active_tab {
+                    continue;
+                }
+            }
+            if tab.pinned {
+                pinned_w += 42.0;
+            } else {
+                normal_count += 1;
+            }
+        }
+        let avail_normal = (area_end - 8.0 - pinned_w - group_pills_w).max(60.0);
+        let normal_w = if normal_count > 0 {
+            (avail_normal / normal_count as f32).clamp(64.0, 215.0)
+        } else {
+            0.0
+        };
+
+        self.tab_rects.clear();
+        let mut tx = 8.0f32;
+        let mut placed_groups: Vec<u64> = Vec::new();
+        for (i, tab) in tabs.iter().enumerate() {
+            if let Some(gid) = tab.group_id
+                && let Some(g) = groups.iter().find(|g| g.id == gid)
+            {
+                if !placed_groups.contains(&gid) {
+                    placed_groups.push(gid);
+                    let lw = fonts.measure_text(&g.title, FONT_UI, 11.5, 600, false, 0.0);
+                    let pw = (lw + 18.0).clamp(28.0, 120.0);
+                    self.tab_group_pills.push((
+                        gid,
+                        Rect {
+                            x: tx,
+                            y: 9.0,
+                            width: pw,
+                            height: 20.0,
+                        },
+                    ));
+                    tx += pw + 4.0;
+                }
+                if g.collapsed && i != active_tab {
+                    continue;
+                }
+            }
+            if tx >= area_end {
+                break;
+            }
+            if tab.pinned {
+                let tr = Rect {
+                    x: tx,
+                    y: 5.0,
+                    width: 38.0,
+                    height: TAB_BAR_H - 5.0,
+                };
+                self.tab_rects.push((i, tr, Rect::default()));
+                tx += 42.0;
+            } else {
+                let tr = Rect {
+                    x: tx,
+                    y: 5.0,
+                    width: (normal_w - 4.0).max(40.0),
+                    height: TAB_BAR_H - 5.0,
+                };
+                let cr = Rect {
+                    x: tr.x + tr.width - 24.0,
+                    y: tr.y + 7.0,
+                    width: 18.0,
+                    height: 18.0,
+                };
+                self.tab_rects.push((i, tr, cr));
+                tx += normal_w;
+            }
+        }
+        self.new_tab_btn = Rect {
+            x: tx + 2.0,
+            y: 5.0,
+            width: 28.0,
+            height: 28.0,
+        };
+        self.caption_drag_x0 = self.new_tab_btn.right() + 4.0;
+        self.caption_drag_x1 = right_edge.max(self.caption_drag_x0);
+    }
 }
 
 pub struct ChromeRenderState<'a> {
@@ -771,6 +925,7 @@ pub struct ChromeRenderState<'a> {
     pub show_site_info: bool,
     pub(crate) panel: Option<&'a site_info::Panel>,
     pub context_menu: Option<&'a ContextMenu>,
+    pub tab_groups: &'a [crate::tabs_meta::TabGroup],
     pub devtools_tab: DevToolsTab,
     pub console_view: Option<&'a console::ConsoleViewState>,
     pub network_view: Option<&'a network::NetworkViewState>,
@@ -990,6 +1145,7 @@ mod tests {
                 show_site_info: false,
                 panel: None,
                 context_menu: None,
+                tab_groups: &[],
                 devtools_tab: DevToolsTab::Elements,
                 console_view: None,
                 network_view: None,

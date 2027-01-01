@@ -211,6 +211,7 @@ pub(crate) struct State {
     gpu_video_overlay: bool,
     next_callback: u32,
     activated: bool,
+    tab_muted: bool,
     generation: u64,
     activity_gen: u64,
 }
@@ -306,6 +307,9 @@ fn muted(rt: &JsRuntime, id: NodeId) -> bool {
         .get(&id)
         .and_then(|e| e.muted)
         .unwrap_or_else(|| attr(rt, id, "muted"))
+}
+fn effective_muted(rt: &JsRuntime, id: NodeId) -> bool {
+    rt.media.tab_muted || muted(rt, id)
 }
 fn audible(rt: &JsRuntime, id: NodeId) -> bool {
     !muted(rt, id) && rt.media.items.get(&id).is_none_or(|e| e.volume > 0.)
@@ -927,7 +931,7 @@ pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, value: &JsVal) -> R
             if audible(rt, id) && !rt.media.activated {
                 pause(rt, id, "audible_policy");
             }
-            let is_muted = muted(rt, id);
+            let is_muted = effective_muted(rt, id);
             let activated = rt.media.activated;
             if let Some(e) = rt.media.items.get(&id)
                 && let Some(player) = &e.player
@@ -943,7 +947,7 @@ pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, value: &JsVal) -> R
             if !(0.25..=4.0).contains(&n) {
                 return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
             }
-            let is_muted = muted(rt, id);
+            let is_muted = effective_muted(rt, id);
             let activated = rt.media.activated;
             let e = rt.media.items.entry(id).or_default();
             if key == "playbackRate" {
@@ -1332,7 +1336,7 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
     let has_controls = attr(rt, id, "controls");
     let main_doc_node = rt.doc.nodes[id.0].owner_doc == rt.doc.root();
     player.set_gpu_nv12_mode(rt.media.gpu_video_overlay && !has_controls && main_doc_node);
-    let is_muted = muted(rt, id);
+    let is_muted = effective_muted(rt, id);
     let activated = rt.media.activated;
     let e = rt.media.items.get_mut(&id).unwrap();
     player.configure(if is_muted || !activated { 0. } else { e.volume as f32 }, e.rate);
@@ -1357,6 +1361,7 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
 
 fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
     let is_muted = muted(rt, id);
+    let out_muted = effective_muted(rt, id);
     let looping = attr(rt, id, "loop");
     let has_controls = attr(rt, id, "controls");
     let mut events = Vec::new();
@@ -1371,7 +1376,7 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
     if let Some(player) = &e.player {
         player.set_gpu_nv12_mode(want_gpu_nv12);
         player.configure(
-            if is_muted || !rt.media.activated {
+            if out_muted || !rt.media.activated {
                 0.
             } else {
                 e.volume as f32
@@ -1716,7 +1721,7 @@ impl JsRuntime {
         if newly_activated {
             let ids: Vec<NodeId> = self.media.items.keys().copied().collect();
             for id in ids {
-                let is_muted = muted(self, id);
+                let is_muted = effective_muted(self, id);
                 if let Some(e) = self.media.items.get(&id)
                     && let Some(player) = &e.player
                 {
@@ -1736,6 +1741,31 @@ impl JsRuntime {
     /// granting transient fullscreen capability.
     pub fn restore_media_activation(&mut self) {
         self.activate_media();
+    }
+    /// Browser-level tab audio mute gate. Silences OS audio output without
+    /// altering page-observable `HTMLMediaElement.muted` state.
+    pub fn set_tab_muted(&mut self, tab_muted: bool) {
+        if self.media.tab_muted == tab_muted {
+            return;
+        }
+        self.media.tab_muted = tab_muted;
+        let activated = self.media.activated;
+        let ids: Vec<NodeId> = self.media.items.keys().copied().collect();
+        for id in ids {
+            let is_muted = effective_muted(self, id);
+            if let Some(e) = self.media.items.get(&id)
+                && let Some(player) = &e.player
+            {
+                player.configure(
+                    if is_muted || !activated {
+                        0.
+                    } else {
+                        e.volume as f32
+                    },
+                    e.rate,
+                );
+            }
+        }
     }
     /// Returns and clears the DOM `NodeId`s whose `MediaSurface` updated since
     /// the last call so `Tab` can clip partial repaints to the dirty `<video>`

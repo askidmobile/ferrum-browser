@@ -145,6 +145,13 @@ a.row:hover,a.entry:hover {background:var(--hover)}
 .resources .badge svg {width:18px;height:18px}
 .resources .title {font:500 13px/20px var(--font-mono)}
 .resources .sub {font-size:12px;line-height:18px}
+.folder-heading {
+  padding:10px 28px;background:var(--track);color:var(--text);
+  font:600 13px/20px var(--font-ui);border-bottom:1px solid var(--row-line)
+}
+.folder-heading span {color:var(--muted);font-weight:400}
+.dl-track {height:5px;background:var(--track);border-radius:3px;margin-top:8px;overflow:hidden;max-width:420px}
+.dl-fill {height:5px;background:var(--bar);border-radius:3px}
 @media(max-width:1080px){
   .bar,main {padding-left:24px;padding-right:24px}
 }

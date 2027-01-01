@@ -1226,6 +1226,15 @@ impl Client {
         }
         self.configure(|v| v.preserve_net_log = preserve);
     }
+    pub(super) fn set_audio_muted(&mut self, muted: bool) {
+        let mut state = self.pipe.lock();
+        if state.closed {
+            return;
+        }
+        state.enqueue(Input::Task(Command::SetAudioMuted(muted)));
+        drop(state);
+        self.pipe.wake.notify_one();
+    }
     pub(super) fn clear_perf_log(&mut self) {
         if let Some(perf) = &mut self.inspector.perf {
             perf.long_tasks.clear();

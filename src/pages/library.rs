@@ -283,6 +283,15 @@ fn preferences(storage: &BrowserStorage, dark: bool, lang: Language) -> String {
     ] {
         result.push_str(&value(label, &display, ltr));
     }
+    result.push_str(&value(
+        "Profile",
+        if storage.incognito {
+            "Incognito (ephemeral)"
+        } else {
+            storage.profile_id.as_str()
+        },
+        true,
+    ));
     let _ = write!(
         result,
         "</section><h2>{}</h2><section class=\"panel\">",
@@ -632,8 +641,74 @@ fn entry(
     out.push_str(if link.is_some() { "</a>" } else { "</div>" });
 }
 
+fn format_speed(lang: Language, bps: u64) -> String {
+    if bps == 0 {
+        String::new()
+    } else {
+        format!("{}/s", format_download_size(lang, bps))
+    }
+}
+
+fn render_download_task_row(out: &mut String, task: &crate::downloads::DownloadTask, lang: Language) {
+    let title = middle_shorten(&text(&task.filename, 220), 60);
+    let sub = source_label(&task.url, lang);
+    let pct = task.progress_fraction().map(|f| (f * 100.0).clamp(0.0, 100.0));
+    let received_lbl = format_download_size(lang, task.received_bytes);
+    let size_lbl = if let Some(total) = task.total_bytes {
+        format!("{received_lbl} / {}", format_download_size(lang, total))
+    } else {
+        received_lbl
+    };
+    let mut meta = vec![task.state.as_str().to_owned()];
+    let speed = format_speed(lang, task.speed_bps);
+    if !speed.is_empty() {
+        meta.push(speed);
+    }
+    if let Some(eta) = task.eta_display()
+        && task.state == crate::downloads::DownloadState::Downloading
+    {
+        meta.push(format!("ETA {eta}"));
+    }
+    if let Some(err) = &task.error {
+        meta.push(text(err, 80));
+    }
+    let meta_str = meta.join(" · ");
+    let bar_html = if let Some(p) = pct {
+        format!(r#"<div class="dl-track"><div class="dl-fill" style="width:{p:.1}%"></div></div>"#)
+    } else if task.state == crate::downloads::DownloadState::Downloading {
+        String::from(r#"<div class="dl-track"><div class="dl-fill" style="width:35%"></div></div>"#)
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        out,
+        r#"<div class="entry dl-task"><div class="badge">{}</div><div class="info"><div class="title">{}</div>
+       <div class="sub" dir="ltr">{} · {}</div>{bar_html}</div><div class="minor" dir="ltr">{}</div></div>"#,
+        icon_svg(file_icon(&title), 22),
+        esc(&title),
+        esc(&sub),
+        esc(&meta_str),
+        esc(&size_lbl),
+    );
+}
+
 fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
     let t = lang.strings();
+    let active_tasks: Vec<&crate::downloads::DownloadTask> = if name == "downloads" {
+        storage
+            .download_tasks
+            .iter()
+            .filter(|dt| {
+                dt.state != crate::downloads::DownloadState::Completed
+                    || !storage
+                        .downloads
+                        .iter()
+                        .any(|d| d.url == dt.url && d.filename == dt.filename)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (count, desc, empty) = match name {
         "bookmarks" => (
             storage.bookmarks.len(),
@@ -646,7 +721,7 @@ fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
             t.history_empty,
         ),
         _ => (
-            storage.downloads.len(),
+            storage.downloads.len() + active_tasks.len(),
             format!(
                 r#"{} <span class="mono" dir="ltr">browser_data/downloads</span>"#,
                 esc(t.downloads_folder_label)
@@ -684,9 +759,43 @@ fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
     };
     match name {
         "bookmarks" => {
-            for b in &storage.bookmarks {
-                if !add(&b.url, &b.title, None, "bookmarks") {
-                    break;
+            let has_folders = storage
+                .bookmarks
+                .iter()
+                .any(|b| !storage.bookmark_folder(&b.url).is_empty())
+                || !storage.explicit_folders.is_empty();
+            if has_folders {
+                let mut grouped: std::collections::BTreeMap<&str, Vec<&crate::storage::Bookmark>> =
+                    std::collections::BTreeMap::new();
+                for f in &storage.explicit_folders {
+                    if !f.is_empty() {
+                        grouped.entry(f.as_str()).or_default();
+                    }
+                }
+                for b in &storage.bookmarks {
+                    let folder = storage.bookmark_folder(&b.url);
+                    grouped.entry(folder).or_default().push(b);
+                }
+                for (folder, items) in grouped {
+                    if !folder.is_empty() {
+                        let _ = write!(
+                            out,
+                            r#"<div class="folder-heading">{} <span>({})</span></div>"#,
+                            esc(folder),
+                            items.len()
+                        );
+                    }
+                    for b in items {
+                        if !add(&b.url, &b.title, None, "bookmarks") {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for b in &storage.bookmarks {
+                    if !add(&b.url, &b.title, None, "bookmarks") {
+                        break;
+                    }
                 }
             }
         }
@@ -698,6 +807,13 @@ fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
             }
         }
         _ => {
+            for task in active_tasks.into_iter().rev() {
+                if out.len() > 4 * 1024 * 1024 || n >= 1000 {
+                    break;
+                }
+                render_download_task_row(&mut out, task, lang);
+                n += 1;
+            }
             for d in storage.downloads.iter().rev() {
                 if !add(&d.url, &d.filename, Some(d.size_bytes), "downloads") {
                     break;

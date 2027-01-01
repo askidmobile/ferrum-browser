@@ -1003,6 +1003,7 @@ struct Win32State {
     pending_bounds: Option<RECT>,
     /// Draggable custom titlebar strip `(x0, x1, height)` in client pixels (empty space in tab bar).
     caption_drag: (f32, f32, f32),
+    uia_tree: Option<Arc<crate::uia::UiaSnapshot>>,
     fullscreen: bool,
     minimized: bool,
 }
@@ -1130,6 +1131,7 @@ impl Win32Window {
                 pending_bounds: None,
                 fullscreen: false,
                 minimized: false,
+                uia_tree: None,
                 caption_drag: (0.0, (width as f32 - 140.0).max(0.0), 38.0),
             });
 
@@ -1482,6 +1484,10 @@ impl Win32Window {
     pub fn is_maximized(&self) -> bool {
         unsafe { IsZoomed(self.hwnd) != 0 }
     }
+
+    pub fn set_accessibility_tree(&mut self, snapshot: crate::uia::UiaSnapshot) {
+        self.state.uia_tree = Some(Arc::new(snapshot));
+    }
 }
 
 impl Drop for Win32Window {
@@ -1771,6 +1777,18 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_ERASEBKGND => 1,
+        crate::uia::win32::WM_GETOBJECT => {
+            if let Some(lres) = crate::uia::win32::handle_wm_getobject(
+                hwnd,
+                wparam,
+                lparam,
+                state.uia_tree.as_ref().map(Arc::clone),
+            ) {
+                lres
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_APP_WAKE => {
             state.wake.pending.store(false, Ordering::Release);
             0

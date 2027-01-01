@@ -13,8 +13,14 @@ fn main() {
     ferrum_browser::tab::initialize_desktop();
     #[cfg(target_os = "windows")]
     ferrum_platform::d3d11::prewarm();
-    let initial_arg = std::env::args().nth(1);
-    let mut app = BrowserApp::new_desktop(1320, 860, initial_arg.as_deref());
+    let opts = ferrum_browser::profile::LaunchOptions::parse(std::env::args().skip(1));
+    let mut app = if opts.incognito {
+        BrowserApp::new_incognito_desktop(1320, 860, opts.url.as_deref())
+    } else if let Some(profile_name) = opts.profile.as_deref() {
+        BrowserApp::new_profile_desktop(1320, 860, profile_name, opts.url.as_deref())
+    } else {
+        BrowserApp::new_desktop(1320, 860, opts.url.as_deref())
+    };
 
     let config = WindowConfig {
         title: app.window_title(),

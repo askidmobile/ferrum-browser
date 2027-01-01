@@ -1,5 +1,6 @@
 //! Scratch-built CSS Layout Engine, Display Painter, and Hit-Tester for Ferrum Browser.
 
+pub mod a11y;
 pub mod box_model;
 mod content_editable;
 mod controls;
@@ -11,6 +12,7 @@ pub use media::MediaAction;
 mod responsive;
 mod replaced;
 pub use responsive::select_image_source;
+pub mod spellcheck;
 mod stacking;
 pub use stacking::ClientBox;
 mod find;

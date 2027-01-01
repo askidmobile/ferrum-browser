@@ -1098,6 +1098,31 @@ fn paint_node_pass(
                     col,
                 );
             }
+            if !run.text.is_empty()
+                && let Some(ce_el) = params.doc.as_element(run.style_node)
+                && crate::spellcheck::is_inside_content_editable(params.doc, run.style_node)
+                && crate::spellcheck::should_spellcheck(params.doc, run.style_node, ce_el)
+            {
+                let misspelled = crate::spellcheck::global_find_misspelled(&run.text);
+                if !misspelled.is_empty() {
+                    let xs = fonts.styled_positions(&run.text, &run.style, z);
+                    let wave_y = base_y + (run.style.font_size * z * 0.14).max(1.8);
+                    for span in misspelled {
+                        let c0 = run.text[..span.start].chars().count();
+                        let c1 = run.text[..span.end].chars().count();
+                        let x0 = rx + xs.get(c0).copied().unwrap_or(0.0);
+                        let x1 = rx + xs.get(c1).copied().unwrap_or(drawn_w.max(rw));
+                        crate::spellcheck::draw_wavy_underline(
+                            painter,
+                            x0,
+                            wave_y,
+                            (x1 - x0).max(2.0),
+                            z,
+                            [220, 38, 38, 220],
+                        );
+                    }
+                }
+            }
         }
     }
 

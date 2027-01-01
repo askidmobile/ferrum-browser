@@ -13,12 +13,17 @@ pub enum MenuPage {
     Language,
     ReducedMotion,
     Zoom,
+    Profiles,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserCommand {
     Show(MenuPage),
     NewTab,
+    NewIncognitoWindow,
+    SwitchProfile(usize),
+    CreateProfile,
+    ExportBookmarks,
     Library(&'static str),
     Find,
     DeveloperTools,
@@ -124,6 +129,43 @@ impl ContextMenu {
                 add(s.menu_zoom, &pct, false, Act::Show(Page::Zoom));
                 add(s.site_data, "", false, Act::Library("about:cache"));
                 add(s.menu_settings_page, "", false, Act::Library("about:settings"));
+                add(
+                    if profile.incognito {
+                        "Incognito (active)"
+                    } else {
+                        "New Incognito Window"
+                    },
+                    "Ctrl+Shift+N",
+                    profile.incognito,
+                    Act::NewIncognitoWindow,
+                );
+                add(
+                    "Profiles",
+                    if profile.incognito {
+                        "Incognito"
+                    } else {
+                        profile.profile_id.as_str()
+                    },
+                    false,
+                    Act::Show(Page::Profiles),
+                );
+                add("Export Bookmarks (HTML)", "", false, Act::ExportBookmarks);
+            }
+            Page::Profiles => {
+                add(s.menu_main, "", false, Act::Show(Page::Main));
+                add(
+                    &format!("Active: {}", profile.profile_id.as_str()),
+                    if profile.incognito { "Incognito" } else { s.menu_selected },
+                    !profile.incognito,
+                    Act::SwitchProfile(0),
+                );
+                add("New Profile (+)", "", false, Act::CreateProfile);
+                add(
+                    "New Incognito Window",
+                    "Ctrl+Shift+N",
+                    profile.incognito,
+                    Act::NewIncognitoWindow,
+                );
             }
             Page::Provider => {
                 add(s.settings, "", false, Act::Show(Page::Preferences));
@@ -204,6 +246,51 @@ impl ContextMenu {
                 );
             }
         }
+        menu
+    }
+
+    pub(crate) fn profiles(
+        profiles: &[crate::profile::ProfileInfo],
+        active_id: &crate::profile::ProfileId,
+        incognito: bool,
+        selected: Option<usize>,
+    ) -> Self {
+        use BrowserCommand as Act;
+        let mut menu = Self {
+            x: 0.,
+            y: 0.,
+            items: Vec::new(),
+            page: Some(MenuPage::Profiles),
+            selected,
+            hints: Vec::new(),
+            scroll: 0,
+        };
+        menu.items.push((
+            String::from("Preferences"),
+            ContextMenuAction::Browser(Act::Show(MenuPage::Preferences)),
+        ));
+        menu.hints.push((String::new(), false));
+        for (i, p) in profiles.iter().enumerate() {
+            let active = !incognito && p.id == *active_id;
+            menu.items.push((
+                p.display_name.clone(),
+                ContextMenuAction::Browser(Act::SwitchProfile(i)),
+            ));
+            menu.hints.push((
+                if active { String::from("●") } else { String::new() },
+                active,
+            ));
+        }
+        menu.items.push((
+            String::from("New Profile (+)"),
+            ContextMenuAction::Browser(Act::CreateProfile),
+        ));
+        menu.hints.push((String::new(), false));
+        menu.items.push((
+            String::from("New Incognito Window"),
+            ContextMenuAction::Browser(Act::NewIncognitoWindow),
+        ));
+        menu.hints.push((String::from("Ctrl+Shift+N"), incognito));
         menu
     }
 
