@@ -684,7 +684,7 @@ pub(crate) fn trace_gc_graph(
     mut mark: impl FnMut(u32),
 ) {
     let mut visited = std::collections::HashSet::<usize>::new();
-    let mut visit_field = |v: &GcFieldVal, work: &mut Vec<Rc<GcObject>>, mark: &mut dyn FnMut(u32)| {
+    let visit_field = |v: &GcFieldVal, work: &mut Vec<Rc<GcObject>>, mark: &mut dyn FnMut(u32)| {
         match v {
             GcFieldVal::Extern { owner_id, slot } => {
                 if owner_filter.is_none_or(|o| *owner_id == o) {
