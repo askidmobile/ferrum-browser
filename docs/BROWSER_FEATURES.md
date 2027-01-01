@@ -36,9 +36,9 @@
 | JS-13 | `Error.cause`, AggregateError, SuppressedError, `Error.isError`, JSON, `structuredClone` | ✅ есть | `tests/js_promises.rs`, `crates/ferrum_js/src/errors.rs` |
 | JS-14 | Iterator helpers, `Array.fromAsync`, resource management | ✅ есть | `tests/js_iterators.rs`, `js_resources.rs` |
 | JS-15 | AST → quick bytecode → numeric-loop VM; v2 register bytecode за `FERRUM_V2=on` | ✅ есть | `docs/ARCHITECTURE.md`, `crates/ferrum_js/src/vm/` |
-| JS-16 | JIT / оптимизирующий компилятор | ❌ нет | только план `docs/JS_ENGINE_V2_PLAN.md` |
+| JS-16 | JIT / оптимизирующий компилятор | 🟡 частично | `ferrum_platform::jit_mem::JitCode` (W^X RW→RX, обработка ACG `ERROR_DYNAMIC_CODE_BLOCKED`), `vm/jit.rs` (чистый Rust x86-64 baseline-эмиттер для числового байткода `BcInst`, leaf Win64 ABI, без `asm!` в `ferrum_js`, fallback на `exec_bytecode_portable`); в `v2` добавлены `Ternary`, `&&`/`||`/`??` (+ `&&=`/`||=`/`??=`), `throw`, `try`/`catch`, `switch` и постоянные `MemberIc`-слоты на `GetProp`/`SetProp`/`UpdProp`. Остаются: `finally`, замыкания/классы в `v2`, автоподключение baseline JIT по горячим функциям и оптимизирующий tier (`docs/JS_ENGINE_V2_PLAN.md`) |
 | JS-17 | GC: mark-and-sweep, paged heap, weak/finalization, deferred reclaim | ✅ есть | `vm/reclaim.rs`, `docs/ARCHITECTURE.md`; stop-the-world, не собирает при `call_depth > 0` |
-| JS-18 | Поколенческий/инкрементальный GC, точные stack maps | ❌ нет | план `docs/JS_ENGINE_V2_PLAN.md` |
+| JS-18 | Поколенческий/инкрементальный GC, точные stack maps | 🟡 частично | `vm/reclaim/generational.rs`: поколения `Young`/`Old` с возрастом и промоушеном, `CardTable` (1 Б / 64 слота) + remembered set, `ExactRootStack` + `StackMapEntry`, трёхцветный `IncrementalMarker` с барьерами Dijkstra и SATB, `collect_minor` (для куч с полным покрытием барьерами) и `JsRuntime::{begin,step,finish}_incremental_gc`. Автоматический `maybe_collect_garbage` пока оставляет полный mark-and-sweep и сборку только при `call_depth == 0` до покрытия барьерами всех прямых мутаций `Array`/`Map`/`Set`/`Env` и стековых кадров AST/quick |
 | JS-19 | Бюджет памяти, AST-бюджет, step budget, дедлайны, прерывания | ✅ есть | `src/tab.rs`, `crates/ferrum_js/src/vm.rs`, `interrupt.rs` |
 | JS-20 | Test262 (официальный прогон) | 🟡 частично | `docs/BENCHMARKS.md`: 65 484 / 65 951 (99,29%), 20 базовых разделов; 311 файлов с `$262.*` и `staging/` не прогонялись |
 | JS-21 | WPT-наборы JS/Web API (`tools/wpt.py`) | 🟡 частично | 15 наборов: 10 на 100%, частичные xhr/fetch/streams; TLS/workers-варианты вне охвата |
@@ -360,8 +360,8 @@
 
 ### P0 — фундамент полноценного браузера
 
-- [ ] **P0-01 JIT и оптимизирующие tiers** (JS-16) — план `docs/JS_ENGINE_V2_PLAN.md`; сейчас только AST/quick bytecode/numeric VM.
-- [ ] **P0-02 Поколенческий/инкрементальный GC и точные stack maps** (JS-18).
+- [ ] **P0-01 JIT и оптимизирующие tiers** (JS-16) — частично: есть W^X `JitCode` (`ferrum_platform/src/jit_mem.rs`), x86-64 baseline-эмиттер для `BcInst` (`vm/jit.rs`), расширение байткода `v2` (`Ternary`, `&&`/`||`/`??`, `throw`, `try`/`catch`, `switch`) и постоянные `MemberIc`; остаются `finally`/замыкания в `v2`, автоподключение JIT и оптимизирующий tier (`docs/JS_ENGINE_V2_PLAN.md`).
+- [ ] **P0-02 Поколенческий/инкрементальный GC и точные stack maps** (JS-18) — частично: реализованы `GenerationalState`, `CardTable`, remembered set, `ExactRootStack`/`StackMapEntry`, `IncrementalMarker` (Dijkstra/SATB) и `collect_minor` в `vm/reclaim/generational.rs`; остаются барьеры для всех прямых мутаций контейнеров, автоматический minor-only GC и сборка при `call_depth > 0`.
 - [ ] **P0-03 Service Worker + Push + Background Sync** (NET-21, DEV-03) — есть CacheStorage/IndexedDB/OPFS; без ServiceWorker нет PWA/offline.
 - [ ] **P0-04 OOPIF/site isolation и bfcache в production-пути Windows** (APP-09, APP-10).
 - [ ] **P0-05 Полноценный DevTools debugger** (APP-11).
