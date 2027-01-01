@@ -469,3 +469,40 @@ fn logical_timeline_axes_follow_scroller_writing_mode() {
     assert!(TimelineAxis::X.horizontal(WritingMode::VerticalRl));
     assert!(!TimelineAxis::Y.horizontal(WritingMode::VerticalRl));
 }
+
+#[test]
+fn paused_scroll_driven_animation_holds_progress_while_scrolling() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        body { height: 2000px; }
+        #held, #api {
+            position: fixed; left: 0; top: 0; width: 40px; height: 40px;
+            animation: fade linear both;
+            animation-timeline: scroll(root);
+        }
+        #held { animation-play-state: paused; }
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    </style><div id="held"></div><div id="api"></div>"#;
+    let mut h = Harness::open(html);
+    h.render();
+    h.eval("document.getElementById('api').getAnimations()[0].pause(); 0");
+    h.eval(
+        "window.scrollTo(0, (document.documentElement.scrollHeight - document.documentElement.clientHeight) * 0.5); 0",
+    );
+    h.render();
+    let held = h.eval(
+        "[getComputedStyle(document.getElementById('held')).opacity, \
+          getComputedStyle(document.getElementById('api')).opacity].join('|')",
+    );
+    let p: Vec<&str> = held.split('|').collect();
+    assert!(parse_f32(p[0]) < 0.05, "CSS paused scroll animation must hold 0: {held}");
+    assert!(parse_f32(p[1]) < 0.05, "JS paused scroll animation must hold 0: {held}");
+
+    h.eval("document.getElementById('api').getAnimations()[0].play(); 0");
+    h.render();
+    let resumed = parse_f32(&h.eval("getComputedStyle(document.getElementById('api')).opacity"));
+    assert!(
+        (resumed - 0.5).abs() < 0.08,
+        "resumed scroll animation must jump to current scroll progress (~0.5), got {resumed}"
+    );
+}

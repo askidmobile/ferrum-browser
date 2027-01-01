@@ -1146,6 +1146,63 @@ impl StyleCache {
         self.index.registered.get(name).cloned()
     }
 
+    /// Recomputes one element's style with animated custom-property values
+    /// pinned so dependent declarations (`width: var(--x)`, `calc(...)`, etc.)
+    /// reflect the sampled custom properties.
+    pub fn recompute_with_custom_props(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        parent_style: &ComputedStyle,
+        root_font_size: f32,
+        viewport: MediaViewport,
+        overrides: &[(String, String)],
+    ) -> ComputedStyle {
+        let sheets: Vec<_> = std::iter::once(ua_stylesheet())
+            .chain(self.sheets.iter().map(Rc::as_ref))
+            .collect();
+        let mut rfs = root_font_size.max(1.0);
+        let is_root_html = doc.document_element() == Some(node);
+        let compat_mode = self.last_compat_mode.unwrap_or_else(|| {
+            doc.compat_mode(doc.root(), doc.doc_content_type(doc.root()))
+        });
+        let default_interaction = InteractionState::default();
+        let interaction = self.last_interaction.as_ref().unwrap_or(&default_interaction);
+        let containers = crate::container::Context::new(&self.sizes, viewport);
+        let mut cand_buf = Vec::with_capacity(64);
+        let mut style = super::compute_node_ex(
+            doc,
+            node,
+            parent_style,
+            &mut rfs,
+            is_root_html,
+            &self.index,
+            viewport,
+            interaction,
+            Filter::unrestricted(),
+            &mut cand_buf,
+            &sheets,
+            &containers,
+            compat_mode,
+            (!overrides.is_empty()).then_some(overrides),
+        );
+        let parent_is_flex_or_grid = matches!(
+            parent_style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        );
+        let parent_is_ruby = parent_style.display.is_ruby_container();
+        adjust_box(
+            doc,
+            node,
+            is_root_html,
+            parent_is_flex_or_grid,
+            parent_is_ruby,
+            viewport,
+            &mut style,
+        );
+        style
+    }
+
     /// Drops cached cascade entries after `CSS.registerProperty` changed the
     /// document-wide registration table.
     pub fn invalidate_property_registry(&mut self) {

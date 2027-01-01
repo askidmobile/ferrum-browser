@@ -3149,6 +3149,41 @@ fn compute_node<'a, 'b>(
     containers: &crate::container::Context<'_>,
     compat_mode: CompatMode,
 ) -> ComputedStyle {
+    compute_node_ex(
+        doc,
+        node,
+        parent_style,
+        root_font_size,
+        is_root_html,
+        rule_index,
+        viewport,
+        interaction,
+        filter,
+        cand_buf,
+        sheets,
+        containers,
+        compat_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_node_ex<'a, 'b>(
+    doc: &Document,
+    node: NodeId,
+    parent_style: &ComputedStyle,
+    root_font_size: &mut f32,
+    is_root_html: bool,
+    rule_index: &'b RuleIndex,
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+    filter: Filter,
+    cand_buf: &mut Vec<&'b IndexedRule>,
+    sheets: &[&'a Stylesheet],
+    containers: &crate::container::Context<'_>,
+    compat_mode: CompatMode,
+    custom_overrides: Option<&[(String, String)]>,
+) -> ComputedStyle {
     let Some(el) = doc.as_element(node) else {
         return ComputedStyle::inherit_from(parent_style);
     };
@@ -3319,6 +3354,9 @@ fn compute_node<'a, 'b>(
         &parent_style.custom_props,
         parent_unit_ctx,
     );
+    if let Some(ov) = custom_overrides {
+        style.custom_props.apply_overrides(ov);
+    }
 
     // Pass B: Resolve `color-scheme` and `font-size` (including `font` shorthand) early so
     // `em`/`rem` units and `light-dark(...)` colors use this element's resolved context.
@@ -3360,6 +3398,7 @@ fn compute_node<'a, 'b>(
     }
     let mut ua_b: Option<(f32, bool, bool, ColorScheme)> = None;
     let mut sheet_b = layers::Rollback::new(&rollback_levels);
+    let mut font_size_vars: Vec<String> = Vec::new();
     for m in &matched {
         if m.pseudo_el.is_some() {
             continue;
@@ -3469,20 +3508,32 @@ fn compute_node<'a, 'b>(
             let trimmed = val.trim();
             if let Some((fs, _, _, _)) = revert_target(trimmed) {
                 style.font_size = fs;
+                font_size_vars.clear();
             } else if let Some(fs) = resolve_font_size(trimmed, parent_unit_ctx) {
                 style.font_size = fs.clamp(0.0, 400.0);
+                font_size_vars.clear();
+                if !registered.is_empty() && contains_ascii_ci_var(&m.decl.value) {
+                    crate::variables::collect_var_refs(&m.decl.value, &mut font_size_vars);
+                }
             }
         } else if m.decl.property == "font" {
             let val = style.custom_props.substitute(&m.decl.value);
             let trimmed = val.trim();
             if let Some((fs, _, _, _)) = revert_target(trimmed) {
                 style.font_size = fs;
+                font_size_vars.clear();
             } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
                 style.font_size = parent_style.font_size;
+                font_size_vars.clear();
             } else if trimmed.eq_ignore_ascii_case("initial") {
                 style.font_size = 16.0;
+                font_size_vars.clear();
             } else if let Some(parsed) = parse_font_shorthand(trimmed, parent_style.font_weight, parent_unit_ctx) {
                 style.font_size = parsed.font_size.clamp(0.0, 400.0);
+                font_size_vars.clear();
+                if !registered.is_empty() && contains_ascii_ci_var(&m.decl.value) {
+                    crate::variables::collect_var_refs(&m.decl.value, &mut font_size_vars);
+                }
             }
         }
     }
@@ -3497,6 +3548,44 @@ fn compute_node<'a, 'b>(
         viewport_h: viewport.height,
         container: Some(containers.units()),
     };
+
+    // Re-resolve font-dependent registered custom properties (e.g. `2em`, `2rem`)
+    // against this element's own computed font context, preserving any custom
+    // properties already referenced by `font-size`/`font` to avoid cycles.
+    if !registered.is_empty()
+        && ((style.font_size - parent_style.font_size).abs() > f32::EPSILON || is_root_html)
+    {
+        let pass_a_props = style.custom_props.clone();
+        let mut recomputed = parent_style.custom_props.clone();
+        prepare_registered_vars(&mut recomputed, &registered, unit_ctx);
+        cascade_vars(
+            &mut recomputed,
+            matched
+                .iter()
+                .filter(|m| m.pseudo_el.is_none() && m.decl.property.starts_with("--"))
+                .map(|m| (m.decl.property.as_str(), m.decl.value.as_str())),
+            &registered,
+            &parent_style.custom_props,
+            unit_ctx,
+        );
+        if !font_size_vars.is_empty() {
+            let keep: Vec<(String, String)> = font_size_vars
+                .iter()
+                .filter_map(|name| {
+                    pass_a_props
+                        .get(name)
+                        .map(|val| (name.clone(), val.to_owned()))
+                })
+                .collect();
+            if !keep.is_empty() {
+                recomputed.apply_overrides(&keep);
+            }
+        }
+        if let Some(ov) = custom_overrides {
+            recomputed.apply_overrides(ov);
+        }
+        style.custom_props = recomputed;
+    }
 
     // Resolve currentColor after custom properties and color-scheme, before
     // parsing dependent paint values in physical, logical or shorthand form.

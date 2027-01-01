@@ -14,7 +14,18 @@ thread_local! {
     static VAR_TRACK: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn name_hash(name: &str) -> u64 {
+pub(crate) fn collect_var_refs(raw: &str, out: &mut Vec<String>) {
+    let mut rest = raw;
+    while let Some((_, tail, is_env)) = next_substitution(rest) {
+        let name = tail.split([',', ')']).next().unwrap_or_default().trim();
+        if !is_env && name.starts_with("--") && !out.iter().any(|existing| existing == name) {
+            out.push(name.to_owned());
+        }
+        rest = tail;
+    }
+}
+
+pub fn name_hash(name: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in name.bytes() {
         h ^= u64::from(b);
@@ -135,6 +146,20 @@ impl CustomProperties {
     pub fn set(&mut self, key: &str, value: &str) {
         let mut values = HashMap::with_capacity(1);
         values.insert(key.to_owned(), Some(value.to_owned()));
+        self.0 = Some(Arc::new(Scope {
+            inherited: self.clone(),
+            values,
+        }));
+    }
+
+    pub fn apply_overrides(&mut self, overrides: &[(String, String)]) {
+        if overrides.is_empty() {
+            return;
+        }
+        let mut values = HashMap::with_capacity(overrides.len());
+        for (k, v) in overrides {
+            values.insert(k.clone(), Some(v.clone()));
+        }
         self.0 = Some(Arc::new(Scope {
             inherited: self.clone(),
             values,

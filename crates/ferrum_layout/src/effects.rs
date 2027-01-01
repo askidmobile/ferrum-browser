@@ -21,10 +21,21 @@ pub(crate) struct Layers {
     pixels: usize,
     work: usize,
 }
+struct DeferredBackdrop {
+    sx: f32,
+    sy: f32,
+    sw: f32,
+    sh: f32,
+    radii: [f32; 4],
+    filters: Filters,
+    dest_clip: ClipRect,
+    area: ClipRect,
+}
 struct Layer {
     end: usize,
     owner: usize,
     backdrop_applied: bool,
+    deferred_backdrop: Option<DeferredBackdrop>,
     dest: ClipRect,
     parent: Painter,
     inverse: Affine,
@@ -315,6 +326,7 @@ impl Layers {
         // own. Apply the element's backdrop-filter to the parent surface
         // before its content is composited over it.
         let mut backdrop_applied = false;
+        let mut deferred_backdrop = None;
         if !p.node.style.visibility_hidden
             && let Some(filters) = &p.node.style.backdrop_filters
         {
@@ -337,14 +349,49 @@ impl Layers {
                 .map(|r| r * z);
             let clip = rect(p.clip, z, vp, 0.).intersect(painter.current_clip());
             if !clip.is_empty() {
-                painter.push_clip(
-                    clip.x0 as f32,
-                    clip.y0 as f32,
-                    (clip.x1 - clip.x0) as f32,
-                    (clip.y1 - clip.y0) as f32,
-                );
-                backdrop::apply(painter, sx, sy, sw, sh, radii, filters, z);
-                painter.pop_clip();
+                if !transformed && effects.is_none() {
+                    if painter.is_recording() {
+                        deferred_backdrop = Some(DeferredBackdrop {
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            radii,
+                            filters: std::sync::Arc::clone(filters),
+                            dest_clip: clip,
+                            area,
+                        });
+                    } else {
+                        painter.push_clip(
+                            clip.x0 as f32,
+                            clip.y0 as f32,
+                            (clip.x1 - clip.x0) as f32,
+                            (clip.y1 - clip.y0) as f32,
+                        );
+                        backdrop::apply_region(
+                            painter,
+                            &mut surface,
+                            (-area.x0, -area.y0),
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            radii,
+                            filters,
+                            z,
+                        );
+                        painter.pop_clip();
+                    }
+                } else {
+                    painter.push_clip(
+                        clip.x0 as f32,
+                        clip.y0 as f32,
+                        (clip.x1 - clip.x0) as f32,
+                        (clip.y1 - clip.y0) as f32,
+                    );
+                    backdrop::apply(painter, sx, sy, sw, sh, radii, filters, z);
+                    painter.pop_clip();
+                }
             }
             backdrop_applied = true;
         }
@@ -354,6 +401,7 @@ impl Layers {
             end,
             owner: step.index,
             backdrop_applied,
+            deferred_backdrop,
             dest,
             inverse,
             curves,
@@ -395,17 +443,91 @@ impl Layers {
                 let dest_rect = group.dest;
                 let inverse = group.inverse;
                 let curves = group.curves;
-                painter.record_custom(dest_rect.y0, dest_rect.y1, move |band, band_y0, band_y1| {
-                    let sub = ClipRect {
-                        x0: dest_rect.x0,
-                        x1: dest_rect.x1,
-                        y0: dest_rect.y0.max(band_y0),
-                        y1: dest_rect.y1.min(band_y1),
-                    };
-                    if !sub.is_empty() {
-                        surface::composite(band, &src, sub, inverse, alpha_u32, &curves);
-                    }
-                });
+                if let Some(db) = group.deferred_backdrop {
+                    let pad = backdrop::pad_px(&db.filters, z);
+                    painter.record_custom_with_halo(
+                        dest_rect.y0,
+                        dest_rect.y1,
+                        pad,
+                        move |band, band_y0, band_y1| {
+                            let sub = ClipRect {
+                                x0: dest_rect.x0,
+                                x1: dest_rect.x1,
+                                y0: dest_rect.y0.max(band_y0),
+                                y1: dest_rect.y1.min(band_y1),
+                            };
+                            if sub.is_empty() {
+                                return;
+                            }
+                            let bw = (sub.x1 - sub.x0) as u32;
+                            let bh = (sub.y1 - sub.y0) as u32;
+                            let Some(mut scratch) = Painter::transparent(bw, bh) else {
+                                surface::composite(band, &src, sub, inverse, alpha_u32, &curves);
+                                return;
+                            };
+                            let c = db.dest_clip.intersect(band.current_clip());
+                            if !c.is_empty() {
+                                band.push_clip(
+                                    c.x0 as f32,
+                                    c.y0 as f32,
+                                    (c.x1 - c.x0) as f32,
+                                    (c.y1 - c.y0) as f32,
+                                );
+                                backdrop::apply_region(
+                                    band,
+                                    &mut scratch,
+                                    (-sub.x0, -sub.y0),
+                                    db.sx,
+                                    db.sy,
+                                    db.sw,
+                                    db.sh,
+                                    db.radii,
+                                    &db.filters,
+                                    z,
+                                );
+                                band.pop_clip();
+                            }
+                            let scratch_inv = Affine {
+                                e: -sub.x0 as f32,
+                                f: -sub.y0 as f32,
+                                ..Affine::IDENTITY
+                            };
+                            for py in sub.y0..sub.y1 {
+                                let sy = py - db.area.y0;
+                                if sy < 0 || sy >= src.height as i32 {
+                                    continue;
+                                }
+                                let dy = (py - sub.y0) as usize * bw as usize;
+                                let srow = sy as usize * src.width as usize;
+                                for px in sub.x0..sub.x1 {
+                                    let sx = px - db.area.x0;
+                                    if sx < 0 || sx >= src.width as i32 {
+                                        continue;
+                                    }
+                                    let fg = src.pixels[srow + sx as usize];
+                                    if fg == 0 {
+                                        continue;
+                                    }
+                                    let idx = dy + (px - sub.x0) as usize;
+                                    scratch.pixels[idx] = over(fg, scratch.pixels[idx]);
+                                }
+                            }
+                            surface::composite(band, &scratch, sub, scratch_inv, alpha_u32, &curves);
+                        },
+                    );
+                } else {
+                    painter.record_custom(dest_rect.y0, dest_rect.y1, move |band, band_y0, band_y1| {
+                        let sub = ClipRect {
+                            x0: dest_rect.x0,
+                            x1: dest_rect.x1,
+                            y0: dest_rect.y0.max(band_y0),
+                            y1: dest_rect.y1.min(band_y1),
+                        };
+                        if !sub.is_empty() {
+                            surface::composite(band, &src, sub, inverse, alpha_u32, &curves);
+                        }
+                    });
+                }
             } else {
                 surface::composite(
                     painter,

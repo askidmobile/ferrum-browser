@@ -350,3 +350,80 @@ fn backdrop_filter_banded_replay_has_no_horizontal_seam() {
         );
     }
 }
+
+#[test]
+fn backdrop_filter_respects_group_opacity() {
+    let html = r#"<!doctype html><html><body style="margin:0;background:rgb(255,255,255)">
+        <div style="position:absolute;left:20px;top:10px;width:60px;height:40px;opacity:0.5;backdrop-filter:brightness(0)"></div>
+    </body></html>"#;
+    let direct = render(html).painter;
+    let inside = rgb(&direct, 50, 30);
+    for (ch, v) in inside.iter().enumerate() {
+        assert!(
+            (*v as i32 - 127).abs() <= 4,
+            "channel {ch}: brightness(0) + opacity:0.5 over white must be gray (~127), got {inside:?}"
+        );
+    }
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 120.,
+            height: 80.,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let images = HashMap::new();
+    let layout = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &images,
+        viewport_w: 120.,
+        viewport_h: 80.,
+    });
+    let mut svg_cache = HashMap::new();
+    let list = Painter::record_display_list(120, 80, |painter| {
+        paint_webpage(
+            painter,
+            &mut fonts,
+            PaintWebpageParams {
+                doc: &doc,
+                layout: &layout,
+                styles: &styles,
+                images: &images,
+                svg_cache: &mut svg_cache,
+                frame_surfaces: None,
+                viewport_rect: Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 120.,
+                    height: 80.,
+                },
+                scroll_x: 0.,
+                scroll_y: 0.,
+                zoom: 1.,
+                animation_time_ms: 0.0,
+                focused_node: None,
+                caret_visible: false,
+                caret_rect: None,
+                search_matches: &[],
+                active_match_idx: None,
+                selection_rects: &[],
+                inspected_node: None,
+                elem_scroll_y: None,
+            },
+        );
+    })
+    .expect("display list");
+    let mut replayed = vec![0u32; 120 * 80];
+    let split = 30 * 120;
+    list.replay_band(0, &mut replayed[..split], 120, false);
+    list.replay_band(30, &mut replayed[split..], 120, false);
+    let idx = 30 * 120 + 50;
+    assert_eq!(replayed[idx], direct.pixels[idx], "banded replay must match opacity+backdrop");
+}

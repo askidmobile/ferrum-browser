@@ -465,3 +465,19 @@ fn attribute_and_computed_style_maps_change_real_styles_and_layout() {
         )
     );
 }
+
+#[test]
+fn to_matrix_rejects_unresolved_percentages() {
+    let mut rt = make_rt("<!doctype html><body></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const check = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };
+        const tr = new CSSTranslate(CSS.percent(50), CSS.px(0));
+        const try_ = new CSSTranslate(CSS.px(0), CSS.percent(50));
+        const list = new CSSTransformValue([tr]);
+        [check(() => tr.toMatrix()), check(() => try_.toMatrix()), check(() => list.toMatrix())].join('|')
+        "#,
+    );
+    assert_eq!(result, "TypeError|TypeError|TypeError");
+}

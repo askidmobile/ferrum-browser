@@ -1025,8 +1025,20 @@ fn insert_frame_property<'a>(
     raw: &str,
     style: &ComputedStyle,
     ctx: UnitContext,
+    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<String>>,
 ) {
     let resolved = style.custom_props.substitute(raw);
+    if name.starts_with("--") {
+        let computed = match resolve_custom {
+            Some(resolve) => match resolve(name, &resolved, ctx) {
+                Some(v) => v,
+                None => return,
+            },
+            None => resolved,
+        };
+        frame_vals.insert(name, Value::Custom(computed));
+        return;
+    }
     match name {
         "margin" | "padding" | "inset" => {
             if let Some(parts) = box_lengths(&resolved, ctx, 4, name == "padding")
@@ -1095,6 +1107,19 @@ pub fn sample(
     ctx: UnitContext,
     default_easing: Option<&str>,
 ) -> Vec<(String, Value)> {
+    sample_with_registry(frames, progress, style, ctx, default_easing, None)
+}
+
+/// Like [`sample`], but resolves registered custom-property keyframe values
+/// against `resolve_custom` before constructing and interpolating them.
+pub fn sample_with_registry(
+    frames: &[Frame],
+    progress: f64,
+    style: &ComputedStyle,
+    ctx: UnitContext,
+    default_easing: Option<&str>,
+    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<String>>,
+) -> Vec<(String, Value)> {
     let mut tracks = std::collections::BTreeMap::<&str, Vec<(f64, Value, &str)>>::new();
     for f in frames {
         let easing = if f.easing == "linear" {
@@ -1104,7 +1129,7 @@ pub fn sample(
         };
         let mut frame_vals = std::collections::BTreeMap::<&str, Value>::new();
         for (name, raw) in &f.values {
-            insert_frame_property(&mut frame_vals, name, raw, style, ctx);
+            insert_frame_property(&mut frame_vals, name, raw, style, ctx, resolve_custom);
         }
         for (k, v) in frame_vals {
             tracks.entry(k).or_default().push((f.offset, v, easing));

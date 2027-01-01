@@ -281,3 +281,58 @@ fn registered_custom_properties_animate_and_keep_existing_custom_properties() {
         "2px|5px|10px|2px|3px|4px|4px|CSSUnparsedValue"
     );
 }
+
+#[test]
+fn registered_lengths_resolve_against_element_font_size() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --size { syntax: "<length>"; inherits: false; initial-value: 10px; }
+          @property --fs { syntax: "<length>"; inherits: false; initial-value: 16px; }
+          #el { font-size: 32px; --size: 2em; width: var(--size); }
+          #viafs { font-size: var(--fs); --fs: 2em; --size: 2em; width: var(--size); }
+        </style></head><body><div id="el"></div><div id="viafs"></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const el = getComputedStyle(document.getElementById('el'));
+        const via = getComputedStyle(document.getElementById('viafs'));
+        [
+            el.getPropertyValue('--size'), el.width,
+            via.getPropertyValue('--fs'), via.getPropertyValue('--size'), via.width
+        ].join('|')
+        "#,
+    );
+    assert_eq!(result, "64px|64px|32px|64px|64px");
+}
+
+#[test]
+fn animated_registered_custom_property_updates_dependents_and_resolves_keyframes() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --size { syntax: "<length>"; inherits: true; initial-value: 0px; }
+          #parent { font-size: 32px; width: var(--size); }
+          #child { width: var(--size); }
+          #bad { width: var(--size); --size: 12px; }
+        </style></head><body><div id="parent"><div id="child"></div></div><div id="bad"></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const parent = document.getElementById('parent');
+        const child = document.getElementById('child');
+        const a = parent.animate([{'--size': '0px'}, {'--size': '2em'}], {duration: 1000, fill: 'both'});
+        a.pause();
+        a.currentTime = 500;
+        const p = getComputedStyle(parent);
+        const c = getComputedStyle(child);
+        const bad = document.getElementById('bad');
+        const b = bad.animate([{'--size': 'bogus'}, {'--size': '20px'}], {duration: 1000, fill: 'both'});
+        b.pause();
+        b.currentTime = 0;
+        const bs = getComputedStyle(bad);
+        [p.getPropertyValue('--size'), p.width, c.width, bs.getPropertyValue('--size')].join('|')
+        "#,
+    );
+    assert_eq!(result, "32px|32px|32px|12px");
+}

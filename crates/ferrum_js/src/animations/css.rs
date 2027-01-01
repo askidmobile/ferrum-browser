@@ -267,10 +267,15 @@ impl Tracks {
         };
         rt.heap[id.0].set_proto(Some(rt.dom_interfaces[interface]));
         rt.set_prop_raw(id, attribute, JsVal::str(&key.name));
-        if spec.paused
-            && let ObjectKind::Animation(a) = &mut rt.heap[id.0].kind
-        {
-            a.status = Status::Paused;
+        if spec.paused {
+            let held_q = timeline
+                .as_ref()
+                .and_then(|spec| crate::timeline::scroll_sample(rt, key.node, spec))
+                .map(|sample| sample.q);
+            if let ObjectKind::Animation(a) = &mut rt.heap[id.0].kind {
+                a.status = Status::Paused;
+                a.paused_q = held_q;
+            }
         }
         if key.transition {
             self.notify(
@@ -1165,7 +1170,7 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
                 let Some(e) = effect(rt, a.effect) else {
                     continue;
                 };
-                let Some(state) = super::scroll_effect_state(rt, e) else {
+                let Some(state) = super::scroll_effect_state(rt, a, e) else {
                     continue;
                 };
                 let q = state.q;

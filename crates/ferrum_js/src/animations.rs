@@ -98,6 +98,7 @@ pub struct Playback {
     start: f64,
     anchor: f64,
     rate: f64,
+    paused_q: Option<f64>,
     finished: ObjId,
     ready: ObjId,
 }
@@ -324,9 +325,17 @@ pub(super) fn effect_progress(
     now: f64,
 ) -> Option<(f64, f64)> {
     if let Some(spec) = &e.timeline {
-        let target = e.target?;
-        let sample = crate::timeline::scroll_sample(rt, target, spec)?;
-        e.timing.sample_range(sample.q)
+        let q = if a.status == Status::Paused {
+            a.paused_q.or_else(|| {
+                e.target
+                    .and_then(|target| crate::timeline::scroll_sample(rt, target, spec))
+                    .map(|sample| sample.q)
+            })?
+        } else {
+            let target = e.target?;
+            crate::timeline::scroll_sample(rt, target, spec)?.q
+        };
+        e.timing.sample_range(q)
     } else {
         e.timing.sample(a.time(now))
     }
@@ -338,13 +347,25 @@ pub(crate) struct ScrollEffectState {
     pub sampled: Option<(f64, f64)>,
 }
 
-pub(crate) fn scroll_effect_state(rt: &JsRuntime, e: &Effect) -> Option<ScrollEffectState> {
+pub(crate) fn scroll_effect_state(
+    rt: &JsRuntime,
+    a: &Playback,
+    e: &Effect,
+) -> Option<ScrollEffectState> {
     let spec = e.timeline.as_ref()?;
-    let target = e.target?;
-    let sample = crate::timeline::scroll_sample(rt, target, spec)?;
+    let q = if a.status == Status::Paused {
+        a.paused_q.or_else(|| {
+            e.target
+                .and_then(|target| crate::timeline::scroll_sample(rt, target, spec))
+                .map(|sample| sample.q)
+        })?
+    } else {
+        let target = e.target?;
+        crate::timeline::scroll_sample(rt, target, spec)?.q
+    };
     Some(ScrollEffectState {
-        q: sample.q,
-        sampled: e.timing.sample_range(sample.q),
+        q,
+        sampled: e.timing.sample_range(q),
     })
 }
 fn effect_id(rt: &mut JsRuntime, t: JsVal) -> Result<ObjId, JsVal> {
@@ -1309,6 +1330,7 @@ fn make_animation(rt: &mut JsRuntime, e: ObjId, id: &str, play: bool) -> Result<
         start: rt.now_ms(),
         anchor: 0.,
         rate: 1.,
+        paused_q: None,
     };
     let o = rt.alloc_obj(
         Some(rt.dom_interfaces["Animation"]),
@@ -1499,11 +1521,19 @@ fn control(rt: &mut JsRuntime, t: JsVal, action: &str) -> V {
                 a.finished = rt.create_promise(PromiseState::Pending);
                 a.status = Status::Idle;
                 a.anchor = 0.;
+                a.paused_q = None;
                 set(rt, id, a);
                 rt.animations.notices.push_back((id, "cancel"));
             }
         }
         "pause" => {
+            if a.status != Status::Paused {
+                a.paused_q = e.timeline.as_ref().and_then(|spec| {
+                    e.target
+                        .and_then(|target| crate::timeline::scroll_sample(rt, target, spec))
+                        .map(|sample| sample.q)
+                });
+            }
             a.anchor = time;
             if a.status == Status::Finished {
                 a.finished = rt.create_promise(PromiseState::Pending);
@@ -1529,6 +1559,7 @@ fn control(rt: &mut JsRuntime, t: JsVal, action: &str) -> V {
                 return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
             }
             a.start = now;
+            a.paused_q = None;
             a.status = Status::Playing;
             set(rt, id, a);
         }
@@ -2642,24 +2673,74 @@ impl JsRuntime {
             let Some(dst) = want_pseudo.style_mut(&mut style) else {
                 continue;
             };
+            let root_fs = self
+                .doc
+                .document_element()
+                .and_then(|id| self.view.styles.get(&id))
+                .map_or(16.0, |s| s.font_size.max(1.0));
             let ctx = UnitContext {
                 font_size: dst.font_size,
+                root_font_size: root_fs,
                 viewport_w: self.viewport_size.0,
                 viewport_h: self.viewport_size.1,
                 ..Default::default()
+            };
+            let resolver = |name: &str, raw: &str, uctx: UnitContext| {
+                self.resolve_registered_custom(name, raw, uctx)
             };
             if let Some((key, from, to)) = &e.transition {
                 from.clone()
                     .interpolate(to.clone(), progress as f32)
                     .apply(key, dst);
             } else {
-                for (key, val) in ferrum_css::motion::sample(
+                let sampled = ferrum_css::motion::sample_with_registry(
                     &e.frames,
                     progress,
                     dst,
                     ctx,
                     e.interval_easing.as_deref(),
-                ) {
+                    Some(&resolver),
+                );
+                let mut custom_ov = Vec::new();
+                let mut non_custom = Vec::new();
+                for (key, val) in sampled {
+                    if key.starts_with("--") {
+                        if let ferrum_css::motion::Value::Custom(ref text) = val {
+                            custom_ov.push((key.clone(), text.clone()));
+                        }
+                        val.apply(&key, dst);
+                    } else {
+                        non_custom.push((key, val));
+                    }
+                }
+                if want_pseudo == PseudoTarget::None
+                    && !custom_ov.is_empty()
+                    && Self::custom_deps_hit(dst, &custom_ov)
+                {
+                    let parent_style = self
+                        .doc
+                        .nodes
+                        .get(node.0)
+                        .and_then(|n| n.parent)
+                        .and_then(|p| self.view.styles.get(&p))
+                        .cloned()
+                        .unwrap_or_default();
+                    let vp = ferrum_css::MediaViewport {
+                        width: self.viewport_size.0,
+                        height: self.viewport_size.1,
+                        dark_mode: self.dark_mode,
+                        reduced_motion: self.reduced_motion,
+                    };
+                    *dst = self.view.cascade.recompute_with_custom_props(
+                        &self.doc,
+                        node,
+                        &parent_style,
+                        root_fs,
+                        vp,
+                        &custom_ov,
+                    );
+                }
+                for (key, val) in non_custom {
                     val.apply(&key, dst);
                 }
             }
@@ -2686,9 +2767,76 @@ impl JsRuntime {
         Some(style)
     }
 
+    fn resolve_registered_custom(
+        &self,
+        name: &str,
+        raw: &str,
+        ctx: UnitContext,
+    ) -> Option<String> {
+        let reg = self
+            .doc
+            .css_property_registry
+            .get(name)
+            .cloned()
+            .or_else(|| self.view.cascade.registered_property(name));
+        match reg {
+            Some(reg) => ferrum_css::registered::compute_value(&reg.syntax, raw, ctx),
+            None => Some(raw.to_owned()),
+        }
+    }
+
+    fn custom_prop_inherits(&self, name: &str) -> bool {
+        let reg = self
+            .doc
+            .css_property_registry
+            .get(name)
+            .cloned()
+            .or_else(|| self.view.cascade.registered_property(name));
+        reg.is_none_or(|reg| reg.inherits)
+    }
+
+    fn custom_deps_hit(style: &ComputedStyle, overrides: &[(String, String)]) -> bool {
+        let Some(deps) = style.var_deps.as_deref() else {
+            return false;
+        };
+        overrides.iter().any(|(name, _)| {
+            let h = ferrum_css::variables::name_hash(name);
+            deps.binary_search(&h).is_ok()
+        })
+    }
+
+    fn node_depth(&self, node: NodeId) -> usize {
+        let mut depth = 0usize;
+        let mut cur = self.doc.nodes.get(node.0).and_then(|n| n.parent);
+        while let Some(p) = cur {
+            depth += 1;
+            if depth >= 512 {
+                break;
+            }
+            cur = self.doc.nodes.get(p.0).and_then(|n| n.parent);
+        }
+        depth
+    }
+
     fn apply_effects_for_node(&self, target: NodeId, styles: &mut HashMap<NodeId, ComputedStyle>) {
         let time = self.now_ms();
         self.animations.sample_time_ms.set(Some(time));
+        let root_fs = self
+            .doc
+            .document_element()
+            .and_then(|id| styles.get(&id))
+            .map_or(16.0, |s| s.font_size.max(1.0));
+        let vp = ferrum_css::MediaViewport {
+            width: self.viewport_size.0,
+            height: self.viewport_size.1,
+            dark_mode: self.dark_mode,
+            reduced_motion: self.reduced_motion,
+        };
+        let resolver = |name: &str, raw: &str, uctx: UnitContext| {
+            self.resolve_registered_custom(name, raw, uctx)
+        };
+        let mut custom_ov: Vec<(String, String)> = Vec::new();
+        let mut deferred_non_custom: Vec<(PseudoTarget, String, ferrum_css::motion::Value)> = Vec::new();
         for &id in &self.animations.active {
             let Some(anim) = animation(self, id) else {
                 continue;
@@ -2710,22 +2858,65 @@ impl JsRuntime {
             };
             let ctx = UnitContext {
                 font_size: style.font_size,
+                root_font_size: root_fs,
                 viewport_w: self.viewport_size.0,
                 viewport_h: self.viewport_size.1,
                 ..Default::default()
             };
             if let Some((key, from, to)) = &e.transition {
-                from.clone()
-                    .interpolate(to.clone(), progress as f32)
-                    .apply(key, style);
+                deferred_non_custom.push((
+                    e.pseudo,
+                    key.clone(),
+                    from.clone().interpolate(to.clone(), progress as f32),
+                ));
             } else {
-                for (key, val) in ferrum_css::motion::sample(
+                for (key, val) in ferrum_css::motion::sample_with_registry(
                     &e.frames,
                     progress,
                     style,
                     ctx,
                     e.interval_easing.as_deref(),
+                    Some(&resolver),
                 ) {
+                    if key.starts_with("--") {
+                        if e.pseudo == PseudoTarget::None
+                            && let ferrum_css::motion::Value::Custom(ref text) = val
+                        {
+                            custom_ov.push((key.clone(), text.clone()));
+                        }
+                        val.apply(&key, style);
+                    } else {
+                        deferred_non_custom.push((e.pseudo, key, val));
+                    }
+                }
+            }
+        }
+        if !custom_ov.is_empty()
+            && styles
+                .get(&target)
+                .is_some_and(|st| Self::custom_deps_hit(st, &custom_ov))
+        {
+            let parent_style = self
+                .doc
+                .nodes
+                .get(target.0)
+                .and_then(|n| n.parent)
+                .and_then(|p| styles.get(&p))
+                .cloned()
+                .unwrap_or_default();
+            let recomputed = self.view.cascade.recompute_with_custom_props(
+                &self.doc,
+                target,
+                &parent_style,
+                root_fs,
+                vp,
+                &custom_ov,
+            );
+            styles.insert(target, recomputed);
+        }
+        if let Some(host_style) = styles.get_mut(&target) {
+            for (pseudo, key, val) in deferred_non_custom {
+                if let Some(style) = pseudo.style_mut(host_style) {
                     val.apply(&key, style);
                 }
             }
@@ -2740,6 +2931,26 @@ impl JsRuntime {
         let mut layers = true;
         let time = self.now_ms();
         self.animations.sample_time_ms.set(Some(time));
+        let root_fs = self
+            .doc
+            .document_element()
+            .and_then(|id| styles.get(&id))
+            .map_or(16.0, |s| s.font_size.max(1.0));
+        let vp = ferrum_css::MediaViewport {
+            width: self.viewport_size.0,
+            height: self.viewport_size.1,
+            dark_mode: self.dark_mode,
+            reduced_motion: self.reduced_motion,
+        };
+        let resolver = |name: &str, raw: &str, uctx: UnitContext| {
+            self.resolve_registered_custom(name, raw, uctx)
+        };
+        // Pass 1: sample custom properties (resolving registered syntax values
+        // against each element's font context) and record own overrides.
+        let mut node_overrides: HashMap<NodeId, Vec<(String, String)>> = HashMap::new();
+        let mut old_prop_values: HashMap<(NodeId, String), Option<String>> = HashMap::new();
+        let mut non_custom: Vec<(NodeId, PseudoTarget, String, ferrum_css::motion::Value)> =
+            Vec::new();
         for &id in &self.animations.active {
             if !include_culled && self.animations.culled.contains(&id) {
                 continue;
@@ -2753,7 +2964,10 @@ impl JsRuntime {
             let Some((progress, _)) = effect_progress(self, anim, e, time) else {
                 continue;
             };
-            let Some(host_style) = e.target.and_then(|n| styles.get_mut(&n)) else {
+            let Some(target) = e.target else {
+                continue;
+            };
+            let Some(host_style) = styles.get_mut(&target) else {
                 // Detached and non-rendered targets have no layout to invalidate.
                 continue;
             };
@@ -2765,24 +2979,152 @@ impl JsRuntime {
             };
             let ctx = UnitContext {
                 font_size: style.font_size,
+                root_font_size: root_fs,
                 viewport_w: self.viewport_size.0,
                 viewport_h: self.viewport_size.1,
                 ..Default::default()
             };
             if let Some((key, from, to)) = &e.transition {
                 layers &= is_paint_only_property(key);
-                from.clone().interpolate(to.clone(), progress as f32).apply(key, style);
+                non_custom.push((
+                    target,
+                    e.pseudo,
+                    key.clone(),
+                    from.clone().interpolate(to.clone(), progress as f32),
+                ));
             } else {
-                for (key, val) in ferrum_css::motion::sample(
+                for (key, val) in ferrum_css::motion::sample_with_registry(
                     &e.frames,
                     progress,
                     style,
                     ctx,
                     e.interval_easing.as_deref(),
+                    Some(&resolver),
                 ) {
-                    layers &= is_paint_only_property(&key);
-                    val.apply(&key, style);
+                    if key.starts_with("--") {
+                        if e.pseudo == PseudoTarget::None
+                            && let ferrum_css::motion::Value::Custom(ref text) = val
+                        {
+                            old_prop_values
+                                .entry((target, key.clone()))
+                                .or_insert_with(|| style.custom_props.get(&key).map(str::to_owned));
+                            let entry = node_overrides.entry(target).or_default();
+                            if let Some(slot) = entry.iter_mut().find(|(k, _)| k == &key) {
+                                slot.1 = text.clone();
+                            } else {
+                                entry.push((key.clone(), text.clone()));
+                            }
+                        }
+                        layers = false;
+                        val.apply(&key, style);
+                    } else {
+                        layers &= is_paint_only_property(&key);
+                        non_custom.push((target, e.pseudo, key, val));
+                    }
                 }
+            }
+        }
+        // Recompute dependent declarations on animated nodes and descendants
+        // inheriting animated custom properties (shallowest ancestors first).
+        if !node_overrides.is_empty() {
+            let mut roots: Vec<NodeId> = node_overrides.keys().copied().collect();
+            roots.sort_by_key(|&n| (self.node_depth(n), n.0));
+            for node in roots {
+                let own_ov = node_overrides[&node].clone();
+                if styles
+                    .get(&node)
+                    .is_some_and(|st| Self::custom_deps_hit(st, &own_ov))
+                {
+                    let parent_style = self
+                        .doc
+                        .nodes
+                        .get(node.0)
+                        .and_then(|n| n.parent)
+                        .and_then(|p| styles.get(&p))
+                        .cloned()
+                        .unwrap_or_default();
+                    let recomputed = self.view.cascade.recompute_with_custom_props(
+                        &self.doc,
+                        node,
+                        &parent_style,
+                        root_fs,
+                        vp,
+                        &own_ov,
+                    );
+                    styles.insert(node, recomputed);
+                    layers = false;
+                }
+                let inheritable: Vec<(String, String)> = own_ov
+                    .iter()
+                    .filter(|(k, _)| self.custom_prop_inherits(k))
+                    .cloned()
+                    .collect();
+                if inheritable.is_empty() {
+                    continue;
+                }
+                for desc in self.doc.descendants(node) {
+                    if desc == node || !styles.contains_key(&desc) {
+                        continue;
+                    }
+                    let desc_own = node_overrides
+                        .get(&desc)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let unshadowed: Vec<(String, String)> = inheritable
+                        .iter()
+                        .filter(|(k, _)| {
+                            if desc_own.iter().any(|(dk, _)| dk == k) {
+                                return false;
+                            }
+                            let old_parent = old_prop_values
+                                .get(&(node, k.clone()))
+                                .and_then(Option::as_deref);
+                            let desc_parent = self.doc.nodes.get(desc.0).and_then(|n| n.parent);
+                            let cur_parent_val = desc_parent
+                                .and_then(|p| styles.get(&p))
+                                .and_then(|st| st.custom_props.get(k));
+                            cur_parent_val == old_parent
+                                || inheritable
+                                    .iter()
+                                    .any(|(ik, iv)| ik == k && cur_parent_val == Some(iv.as_str()))
+                        })
+                        .cloned()
+                        .collect();
+                    if unshadowed.is_empty() {
+                        continue;
+                    }
+                    if let Some(desc_st) = styles.get(&desc)
+                        && Self::custom_deps_hit(desc_st, &unshadowed)
+                    {
+                        let mut parent_style = self
+                            .doc
+                            .nodes
+                            .get(desc.0)
+                            .and_then(|n| n.parent)
+                            .and_then(|p| styles.get(&p))
+                            .cloned()
+                            .unwrap_or_default();
+                        parent_style.custom_props.apply_overrides(&unshadowed);
+                        let recomputed = self.view.cascade.recompute_with_custom_props(
+                            &self.doc,
+                            desc,
+                            &parent_style,
+                            root_fs,
+                            vp,
+                            desc_own,
+                        );
+                        styles.insert(desc, recomputed);
+                        layers = false;
+                    }
+                }
+            }
+        }
+        // Pass 2: apply non-custom animated properties on top of updated styles.
+        for (target, pseudo, key, val) in non_custom {
+            if let Some(host_style) = styles.get_mut(&target)
+                && let Some(style) = pseudo.style_mut(host_style)
+            {
+                val.apply(&key, style);
             }
         }
         layers

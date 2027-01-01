@@ -1078,7 +1078,7 @@ fn numeric_angle_deg(value: &StyleValue) -> Option<f64> {
 fn numeric_length_px(value: &StyleValue) -> Option<f64> {
     if let StyleValue::Unit { value: v, unit } = value {
         if unit == "percent" {
-            return Some(*v);
+            return None;
         }
         return resolve_length_px(*v, unit);
     }
