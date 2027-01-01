@@ -28,6 +28,7 @@ pub mod schannel;
 pub mod shm;
 pub mod socket_wait;
 pub mod system;
+pub mod uia;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -646,6 +647,17 @@ impl PlatformWindow {
             #[cfg(target_os = "windows")]
             PlatformWindow::Win32(w) => w.is_maximized(),
             PlatformWindow::Headless(w) => w.is_maximized(),
+        }
+    }
+
+    /// Publishes the active document's accessibility tree snapshot for OS screen readers (UIA).
+    pub fn set_accessibility_tree(&mut self, snapshot: uia::UiaSnapshot) {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.set_accessibility_tree(snapshot),
+            PlatformWindow::Headless(_) => {
+                let _ = snapshot;
+            }
         }
     }
 }

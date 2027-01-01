@@ -258,6 +258,26 @@ pub(crate) fn paint(
                 params.zoom,
                 col,
             );
+            if el.can_edit() && crate::spellcheck::should_spellcheck(params.doc, id, el) {
+                let misspelled = crate::spellcheck::global_find_misspelled(&line.text);
+                if !misspelled.is_empty() {
+                    let wave_y = y + pad + metrics.ascent + (2.0 * params.zoom).max(1.5);
+                    for span in misspelled {
+                        let c0 = line.text[..span.start].chars().count();
+                        let c1 = line.text[..span.end].chars().count();
+                        let x0 = x + line.xs.get(c0).copied().unwrap_or(0.0);
+                        let x1 = x + line.xs.get(c1).copied().unwrap_or(width);
+                        crate::spellcheck::draw_wavy_underline(
+                            painter,
+                            x0,
+                            wave_y,
+                            (x1 - x0).max(2.0),
+                            params.zoom,
+                            [220, 38, 38, 220],
+                        );
+                    }
+                }
+            }
         }
         if focused
             && row == metrics.caret_row

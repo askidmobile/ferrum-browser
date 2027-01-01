@@ -2,11 +2,14 @@
 
 mod assets;
 pub mod app;
+pub mod downloads;
 pub mod i18n;
 pub mod pages;
+pub mod profile;
 pub mod resource_cache;
 pub mod resource_cache_artifact;
 pub mod resource_cache_host;
 pub mod storage;
 pub mod tab;
+pub mod tabs_meta;
 pub mod ui;

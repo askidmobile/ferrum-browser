@@ -41,6 +41,7 @@ pub(crate) struct Download {
     started: Arc<AtomicBool>,
     uploaded: Arc<AtomicUsize>,
     credentials: Credentials,
+    browser_stream: bool,
     stream: Arc<Mutex<StreamState>>,
 }
 impl std::fmt::Debug for Download {
@@ -172,6 +173,7 @@ impl HttpClient {
             started: Arc::new(AtomicBool::new(false)),
             uploaded: Arc::new(AtomicUsize::new(0)),
             credentials,
+            browser_stream: false,
             stream: Arc::new(Mutex::new(StreamState::default())),
         };
         req.progress = Some(progress.clone());
@@ -179,6 +181,33 @@ impl HttpClient {
         if progress.started() {
             // Drop the private validation/cache copy before encoding the
             // completion. No second body crosses the process boundary.
+            response.body = Vec::new();
+        }
+        Ok(response)
+    }
+
+    /// Streams a browser-initiated download (such as `DownloadManager` with
+    /// `Range` / `If-Range` resume) without requiring a script initiator origin
+    /// or CORS response filtering.
+    pub fn send_streaming(
+        &self,
+        mut req: HttpRequest,
+        receive: Receiver,
+    ) -> Result<HttpResponse, String> {
+        if req.method == "HEAD" {
+            return self.send(req);
+        }
+        let progress = Download {
+            receive,
+            started: Arc::new(AtomicBool::new(false)),
+            uploaded: Arc::new(AtomicUsize::new(0)),
+            credentials: Credentials::Include,
+            browser_stream: true,
+            stream: Arc::new(Mutex::new(StreamState::default())),
+        };
+        req.progress = Some(progress.clone());
+        let mut response = self.send(req)?;
+        if progress.started() {
             response.body = Vec::new();
         }
         Ok(response)
@@ -210,13 +239,6 @@ impl HttpClient {
             state.cache_buf = keep_cache.then(Vec::new);
             state.skip_cache = !keep_cache;
         }
-        let origin = req.initiator_url.as_ref().ok_or("Missing script origin")?;
-        let policy = Policy {
-            origin,
-            csp: None,
-            credentials: download.credentials,
-            destination: Destination::Connect,
-        };
         let mut response = self.finish_response_decoded(
             req,
             head.clone(),
@@ -225,10 +247,19 @@ impl HttpClient {
             tls.map(str::to_owned),
             start,
         )?;
-        // Apply the identical credentials and CORS header filter before
-        // either the renderer or an in-process caller sees anything.
-        req.clock.authorize_response(Some(origin), &mut response);
-        policy.filter_response(&mut response)?;
+        if !download.browser_stream {
+            let origin = req.initiator_url.as_ref().ok_or("Missing script origin")?;
+            let policy = Policy {
+                origin,
+                csp: None,
+                credentials: download.credentials,
+                destination: Destination::Connect,
+            };
+            // Apply the identical credentials and CORS header filter before
+            // either the renderer or an in-process caller sees anything.
+            req.clock.authorize_response(Some(origin), &mut response);
+            policy.filter_response(&mut response)?;
+        }
         if download.started.swap(true, Ordering::AcqRel) {
             return Err("Duplicate response headers".into());
         }

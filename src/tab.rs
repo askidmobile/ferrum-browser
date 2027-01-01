@@ -1140,6 +1140,9 @@ pub struct Tab {
     pub elem_scroll_x: HashMap<NodeId, f32>,
     pub elem_scroll_y: HashMap<NodeId, f32>,
     pub zoom: f32,
+    pub pinned: bool,
+    pub muted: bool,
+    pub group_id: Option<u64>,
     pub viewport_w: f32,
     pub viewport_h: f32,
     pub dark_mode: bool,
@@ -1859,6 +1862,9 @@ impl Tab {
             elem_scroll_x: HashMap::new(),
             elem_scroll_y: HashMap::new(),
             zoom,
+            pinned: false,
+            muted: false,
+            group_id: None,
             viewport_w: viewport_w.max(200.0),
             viewport_h: viewport_h.max(200.0),
             dark_mode,
@@ -2445,6 +2451,84 @@ impl Tab {
 
     pub fn doc(&self) -> Option<&Document> {
         self.js.as_ref().map(|j| &j.doc)
+    }
+
+    /// Silences or restores audio output for this tab without mutating JS `el.muted`.
+    pub fn set_audio_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(worker) = &mut self.worker {
+            worker.set_audio_muted(muted);
+            return;
+        }
+        if let Some(js) = &mut self.js {
+            js.set_tab_muted(muted);
+        }
+    }
+
+    /// Computes the live accessibility snapshot for OS screen readers (Windows UIA).
+    pub fn a11y_snapshot(
+        &self,
+        viewport_origin: (f32, f32),
+    ) -> Option<ferrum_platform::uia::UiaSnapshot> {
+        let doc = self.doc()?;
+        let layout = self.layout.as_deref()?;
+        let tree = ferrum_layout::a11y::build_a11y_tree(doc, layout, self.interaction.focused);
+        Some(tree.to_uia_snapshot(
+            viewport_origin,
+            (self.scroll_x, self.scroll_y),
+            self.zoom,
+            self.nav_generation,
+        ))
+    }
+
+    /// Returns misspelled word metadata and up to 5 replacement suggestions at the
+    /// caret of the given or focused editable control (`<input>`/`<textarea>`).
+    pub fn spellcheck_context_at(
+        &self,
+        node: Option<NodeId>,
+    ) -> Option<(NodeId, usize, usize, String, Vec<String>)> {
+        let doc = self.doc()?;
+        let nid = node.or(self.interaction.focused)?;
+        let el = doc.as_element(nid)?;
+        if !el.can_edit() || !ferrum_layout::spellcheck::should_spellcheck(doc, nid, el) {
+            return None;
+        }
+        let caret = el.selection_ends().1;
+        let span = ferrum_layout::spellcheck::global_misspelled_at(&el.input_value, caret)?;
+        let suggestions = ferrum_layout::spellcheck::global_suggest(&span.word, 5);
+        Some((nid, span.start, span.end, span.word, suggestions))
+    }
+
+    /// Replaces a misspelled UTF-8 byte range inside an editable control's value.
+    pub fn apply_spell_replacement(
+        &mut self,
+        node: NodeId,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let Some(el) = js.doc.as_element_mut(node) else {
+            return false;
+        };
+        if !el.can_edit()
+            || start > end
+            || end > el.input_value.len()
+            || !el.input_value.is_char_boundary(start)
+            || !el.input_value.is_char_boundary(end)
+        {
+            return false;
+        }
+        el.input_value.replace_range(start..end, replacement);
+        let new_caret = start + replacement.len();
+        el.selection = Some((new_caret, new_caret));
+        el.dirty_value = true;
+        el.user_edited = true;
+        self.needs_style_and_layout = true;
+        self.needs_repaint = true;
+        true
     }
 
     #[inline]

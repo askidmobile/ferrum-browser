@@ -102,12 +102,21 @@ impl BrowserApp {
         self.show_site_info = false;
         self.suggestions.clear();
         self.selected_suggestion = None;
-        let mut menu = ContextMenu::browser(
-            page,
-            &self.storage,
-            self.cur_tab().zoom,
-            selected,
-        );
+        let mut menu = if page == Page::Profiles {
+            ContextMenu::profiles(
+                self.profile_manager.list(),
+                &self.storage.profile_id,
+                self.storage.incognito,
+                selected,
+            )
+        } else {
+            ContextMenu::browser(
+                page,
+                &self.storage,
+                self.cur_tab().zoom,
+                selected,
+            )
+        };
         if page == Page::Language {
             let active_idx = crate::i18n::Language::ALL
                 .iter()
@@ -168,6 +177,32 @@ impl BrowserApp {
                 self.open_menu(page, keyboard.map(|_| target));
             }
             Command::NewTab => self.open_home_tab(),
+            Command::NewIncognitoWindow => {
+                self.launch_incognito_window();
+            }
+            Command::SwitchProfile(idx) => {
+                if let Some(info) = self.profile_manager.list().get(idx).cloned() {
+                    self.switch_profile(&info.id);
+                    window.set_title(&self.window_title());
+                }
+            }
+            Command::CreateProfile => {
+                let n = self.profile_manager.list().len() + 1;
+                if let Ok(info) = self.profile_manager.create_profile(&format!("Profile {n}")) {
+                    self.switch_profile(&info.id);
+                    window.set_title(&self.window_title());
+                }
+            }
+            Command::ExportBookmarks => {
+                if !self.storage.incognito {
+                    let html = self.storage.export_bookmarks_netscape_html();
+                    let _ = std::fs::create_dir_all(self.storage.downloads_dir());
+                    let _ = std::fs::write(
+                        self.storage.downloads_dir().join("bookmarks.html"),
+                        html.as_bytes(),
+                    );
+                }
+            }
             Command::Library(url) => {
                 if let Ok(url) = Url::parse(url) {
                     self.open_new_tab(url, true);

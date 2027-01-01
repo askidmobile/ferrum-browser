@@ -2,9 +2,11 @@
 //! bookmarks, history, settings, per-origin `localStorage`, and safe downloads.
 //! Strictly confined inside the project directory.
 
+pub(crate) mod bookmarks;
 pub(crate) mod links;
 mod preferences;
 mod shared;
+pub use bookmarks::BookmarkFolderNode;
 pub(crate) use preferences::{ENGINES, engine_display_name};
 use crate::i18n::Language;
 use ferrum_net::sanitize_filename;
@@ -144,10 +146,17 @@ fn next_resource_cache_scope() -> u64 {
 pub struct BrowserStorage {
     pub channels: ferrum_js::channels::Bus,
     pub bookmarks: Vec<Bookmark>,
+    pub bookmark_folders: HashMap<String, String>,
+    pub explicit_folders: Vec<String>,
     pub history: Vec<HistoryItem>,
     pub downloads: Vec<DownloadItem>,
+    pub download_tasks: Vec<crate::downloads::DownloadTask>,
+    pub spell_user_words: std::collections::HashSet<String>,
     pub settings: BrowserSettings,
     pub origin_storage: ferrum_js::StorageNamespace,
+    pub profile_id: crate::profile::ProfileId,
+    pub profile_dir: PathBuf,
+    pub incognito: bool,
     next_visit: u64,
     persistent: bool,
     replica: bool,
@@ -180,16 +189,48 @@ impl BrowserStorage {
         self.resource_cache_scope
     }
 
+    pub fn is_incognito(&self) -> bool {
+        self.incognito
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.persistent && !self.incognito
+    }
+
+    pub fn downloads_dir(&self) -> PathBuf {
+        if self.is_persistent() {
+            self.profile_dir.join("downloads")
+        } else {
+            std::env::temp_dir().join("ferrum-test-downloads")
+        }
+    }
+
+    /// Strictly ephemeral incognito storage: zero reads or writes to disk for
+    /// cookies, HTTP cache, localStorage, IndexedDB, OPFS, history, bookmarks,
+    /// downloads, session snapshots, or spellcheck user dictionary.
+    pub fn incognito() -> Self {
+        let mut st = Self::in_memory();
+        st.incognito = true;
+        st
+    }
+
     /// No profile reads or writes. Explicit file downloads still use create_new
     /// in the temporary directory, never the user's downloads directory.
     pub fn in_memory() -> Self {
         let settings = BrowserSettings::default();
         Self {
             bookmarks: default_bookmarks(settings.language),
+            bookmark_folders: HashMap::new(),
+            explicit_folders: Vec::new(),
             history: Vec::new(),
             downloads: Vec::new(),
+            download_tasks: Vec::new(),
+            spell_user_words: std::collections::HashSet::new(),
             settings,
             origin_storage: Default::default(),
+            profile_id: crate::profile::ProfileId::default_profile(),
+            profile_dir: PathBuf::from(DATA_DIR),
+            incognito: false,
             next_visit: 1,
             channels: Default::default(),
             persistent: false,
@@ -202,20 +243,50 @@ impl BrowserStorage {
     }
 
     pub fn load() -> Self {
-        let _ = fs::create_dir_all(DATA_DIR);
+        Self::load_for_profile(
+            crate::profile::ProfileId::default_profile(),
+            PathBuf::from(DATA_DIR),
+        )
+    }
+
+    pub fn load_for_profile(
+        profile_id: crate::profile::ProfileId,
+        profile_dir: PathBuf,
+    ) -> Self {
+        let _ = fs::create_dir_all(&profile_dir);
 
         let (settings, persist_detected_language) = preferences::resolve_initial_settings(
-            load_tsv_lines("settings.tsv"),
+            load_tsv_lines_in(&profile_dir, "settings.tsv"),
             &ferrum_platform::locale::preferred_languages(),
         );
 
-        let bookmarks = load_tsv_lines("bookmarks.tsv")
+        let mut bookmark_folders: HashMap<String, String> = HashMap::new();
+        let mut explicit_folders: Vec<String> = Vec::new();
+        let bookmarks = load_tsv_lines_in(&profile_dir, "bookmarks.tsv")
             .map(|rows| {
                 rows.into_iter()
                     .filter_map(|mut parts| {
+                        if parts.len() >= 2 && parts[0] == "__FOLDER__" {
+                            let folder = bookmarks::normalize_folder_path(&parts[1]);
+                            if !folder.is_empty() && !explicit_folders.contains(&folder) {
+                                explicit_folders.push(folder);
+                            }
+                            return None;
+                        }
                         if parts.len() >= 2 {
+                            let folder = if parts.len() >= 3 {
+                                bookmarks::normalize_folder_path(&parts.remove(2))
+                            } else {
+                                String::new()
+                            };
                             let url = parts.remove(1);
                             let title = parts.remove(0);
+                            if !folder.is_empty() {
+                                if !explicit_folders.contains(&folder) {
+                                    explicit_folders.push(folder.clone());
+                                }
+                                bookmark_folders.insert(url.clone(), folder);
+                            }
                             Some(Bookmark { title, url })
                         } else {
                             None
@@ -226,7 +297,7 @@ impl BrowserStorage {
             .unwrap_or_else(|| default_bookmarks(settings.language));
 
         let mut next_visit = 1u64;
-        let history = load_tsv_lines("history.tsv")
+        let history = load_tsv_lines_in(&profile_dir, "history.tsv")
             .map(|rows| {
                 rows.into_iter()
                     .filter_map(|mut parts| {
@@ -248,16 +319,52 @@ impl BrowserStorage {
             })
             .unwrap_or_default();
 
-        let downloads = load_tsv_lines("downloads.tsv")
+        let mut download_tasks = Vec::new();
+        let mut next_dl_id = 1u64;
+        let downloads = load_tsv_lines_in(&profile_dir, "downloads.tsv")
             .map(|rows| {
                 rows.into_iter()
                     .filter_map(|parts| {
                         if parts.len() >= 4 {
+                            let filename = parts[0].clone();
+                            let url = parts[1].clone();
+                            let size_bytes = parts[2].parse().unwrap_or(0);
+                            let saved_rel_path = parts[3].clone();
+                            if parts.len() >= 6 {
+                                let state = crate::downloads::DownloadState::from_str(&parts[4]);
+                                let total_bytes = parts[5].parse::<u64>().ok();
+                                let received_bytes = parts
+                                    .get(6)
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    .unwrap_or(size_bytes as u64);
+                                let etag = parts.get(7).filter(|s| !s.is_empty()).cloned();
+                                let last_modified = parts.get(8).filter(|s| !s.is_empty()).cloned();
+                                let part_rel_path = parts.get(9).cloned().unwrap_or_default();
+                                download_tasks.push(crate::downloads::DownloadTask {
+                                    id: next_dl_id,
+                                    filename: filename.clone(),
+                                    url: url.clone(),
+                                    saved_rel_path: saved_rel_path.clone(),
+                                    part_rel_path,
+                                    received_bytes,
+                                    total_bytes,
+                                    speed_bps: 0,
+                                    eta_secs: None,
+                                    etag,
+                                    last_modified,
+                                    accept_ranges: false,
+                                    state,
+                                    error: None,
+                                    started_at_ms: 0,
+                                    completed_at_ms: None,
+                                });
+                                next_dl_id += 1;
+                            }
                             Some(DownloadItem {
-                                filename: parts[0].clone(),
-                                url: parts[1].clone(),
-                                size_bytes: parts[2].parse().unwrap_or(0),
-                                saved_rel_path: parts[3].clone(),
+                                filename,
+                                url,
+                                size_bytes,
+                                saved_rel_path,
                             })
                         } else {
                             None
@@ -267,8 +374,20 @@ impl BrowserStorage {
             })
             .unwrap_or_default();
 
+        let spell_user_words: std::collections::HashSet<String> =
+            load_tsv_lines_in(&profile_dir, "spell_dict.tsv")
+                .map(|rows| {
+                    rows.into_iter()
+                        .filter_map(|parts| parts.into_iter().next())
+                        .map(|w| w.trim().to_lowercase())
+                        .filter(|w| !w.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+        ferrum_layout::spellcheck::set_global_user_words(spell_user_words.clone());
+
         let mut origin_storage: HashMap<String, HashMap<String, String>> = HashMap::new();
-        if let Some(rows) = load_tsv_lines("local_storage.tsv") {
+        if let Some(rows) = load_tsv_lines_in(&profile_dir, "local_storage.tsv") {
             for parts in rows {
                 if let Some((origin, key, value)) = parse_storage_row(parts) {
                     origin_storage.entry(origin).or_default().insert(key, value);
@@ -276,6 +395,7 @@ impl BrowserStorage {
             }
         }
 
+        let indexed_dir = profile_dir.join("indexeddb");
         let storage = Self {
             channels: Default::default(),
             persistent: true,
@@ -285,11 +405,18 @@ impl BrowserStorage {
             ephemeral_scope_base: 0,
             ephemeral_owner: 0,
             bookmarks,
+            bookmark_folders,
+            explicit_folders,
             history,
             downloads,
+            download_tasks,
+            spell_user_words,
             settings,
-            origin_storage:ferrum_js::StorageNamespace::from_serialized(origin_storage)
-                .with_indexed_db(Self::data_dir().join("indexeddb")),
+            origin_storage: ferrum_js::StorageNamespace::from_serialized(origin_storage)
+                .with_indexed_db(indexed_dir),
+            profile_id,
+            profile_dir,
+            incognito: false,
             next_visit,
         };
         if persist_detected_language {
@@ -308,20 +435,21 @@ impl BrowserStorage {
     }
 
     pub fn flush_local_storage(&self) {
-        let _=Self::flush_namespace(&self.origin_storage,self.persistent);
+        let _ = Self::flush_namespace(&self.origin_storage, self.is_persistent(), &self.profile_dir);
     }
 
     /// The background task needs only this shared namespace. Never copy
     /// history, bookmarks or the active tab into the disk worker.
     pub(crate) fn local_data_cleanup(&self)->impl FnOnce(&ferrum_net::SiteDataScope)->bool + Send + 'static {
         let data=self.origin_storage.clone();
-        let persistent=self.persistent;
+        let persistent=self.is_persistent();
+        let dir=self.profile_dir.clone();
         move |scope|{
             let cleared=data.clear_persistent_scope(scope);
-            Self::flush_namespace(&data,persistent) && cleared
+            Self::flush_namespace(&data,persistent,&dir) && cleared
         }
     }
-    fn flush_namespace(data:&ferrum_js::StorageNamespace,persistent:bool)->bool {
+    fn flush_namespace(data:&ferrum_js::StorageNamespace,persistent:bool,dir:&std::path::Path)->bool {
         data.flush(|namespace| {
             if !persistent {return true;}
             let mut out = String::new();
@@ -342,18 +470,14 @@ impl BrowserStorage {
                     out.push('\n');
                 }
             });
-            replace_profile_file("local_storage.tsv", out.as_bytes()).is_ok()
+            replace_profile_file_in(dir, "local_storage.tsv", out.as_bytes()).is_ok()
         })
     }
 
-    /// Saves a downloaded attachment safely inside `./browser_data/downloads/` with path sanitization.
+    /// Saves a downloaded attachment safely inside the profile downloads directory with path sanitization.
     pub fn save_download(&mut self, raw_filename: &str, url: &str, bytes: &[u8]) -> Option<DownloadItem> {
         let safe_name = sanitize_filename(raw_filename);
-        let dl_dir = if self.persistent {
-            Self::data_dir().join("downloads")
-        } else {
-            std::env::temp_dir().join("ferrum-test-downloads")
-        };
+        let dl_dir = self.downloads_dir();
         fs::create_dir_all(&dl_dir).ok()?;
         for index in 0..1000 {
             let final_name = if index == 0 {
@@ -374,7 +498,7 @@ impl BrowserStorage {
                 let _ = fs::remove_file(&target);
                 return None;
             }
-            let rel = if self.persistent {
+            let rel = if self.is_persistent() {
                 format!("browser_data/downloads/{final_name}")
             } else {
                 target.to_string_lossy().into_owned()
@@ -417,14 +541,14 @@ impl BrowserStorage {
     }
 
     pub fn record_visit(&mut self, title: &str, url: &str) {
-        if url.starts_with("view-source:") {
+        if self.incognito || url.starts_with("view-source:") {
             return;
         }
         if self.replica {
-            self.update_owner(shared::Update::Visit(title.to_owned(),url.to_owned()));
+            self.update_owner(shared::Update::Visit(title.to_owned(), url.to_owned()));
             return;
         }
-        self.add_visit(title,url);
+        self.add_visit(title, url);
         self.save_history();
     }
 
@@ -460,31 +584,89 @@ impl BrowserStorage {
     }
 
     pub fn save_all(&self) {
+        if !self.is_persistent() {
+            return;
+        }
         self.flush_local_storage();
         self.save_bookmarks();
         self.save_history();
         self.save_downloads();
         self.save_settings();
+        self.save_spell_dict();
+    }
+
+    pub fn add_spell_word(&mut self, word: &str) {
+        let norm = word.trim().to_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        self.spell_user_words.insert(norm.clone());
+        ferrum_layout::spellcheck::add_global_user_word(&norm);
+        self.save_spell_dict();
+    }
+
+    pub fn save_spell_dict(&self) {
+        if !self.is_persistent() {
+            return;
+        }
+        let mut words: Vec<&String> = self.spell_user_words.iter().collect();
+        words.sort();
+        let mut out = String::new();
+        for w in words {
+            out.push_str(&sanitize_tsv(w));
+            out.push('\n');
+        }
+        let _ = replace_profile_file_in(&self.profile_dir, "spell_dict.tsv", out.as_bytes());
+    }
+
+    pub fn save_session(&self, snap: &crate::tabs_meta::SessionSnapshot) {
+        if !self.is_persistent() {
+            return;
+        }
+        let _ = replace_profile_file_in(&self.profile_dir, "session.tsv", snap.serialize().as_bytes());
+    }
+
+    pub fn load_session(&self) -> crate::tabs_meta::SessionSnapshot {
+        if !self.is_persistent() {
+            return crate::tabs_meta::SessionSnapshot::default();
+        }
+        fs::read_to_string(self.profile_dir.join("session.tsv"))
+            .map(|raw| crate::tabs_meta::SessionSnapshot::deserialize(&raw))
+            .unwrap_or_default()
     }
 
     pub fn save_bookmarks(&self) {
         self.publish(false);
-        if !self.persistent {
+        if !self.is_persistent() {
             return;
         }
         let mut out = String::new();
+        for f in &self.explicit_folders {
+            let clean = bookmarks::normalize_folder_path(f);
+            if !clean.is_empty() {
+                out.push_str("__FOLDER__\t");
+                out.push_str(&sanitize_tsv(&clean));
+                out.push('\n');
+            }
+        }
         for b in &self.bookmarks {
             out.push_str(&sanitize_tsv(&b.title));
             out.push('\t');
             out.push_str(&sanitize_tsv(&b.url));
+            if let Some(folder) = self.bookmark_folders.get(&b.url)
+                && !folder.is_empty()
+            {
+                out.push('\t');
+                out.push_str(&sanitize_tsv(folder));
+            }
             out.push('\n');
         }
-        let _ = replace_profile_file("bookmarks.tsv", out.as_bytes());
+        let _ = replace_profile_file_in(&self.profile_dir, "bookmarks.tsv", out.as_bytes());
     }
 
     pub fn save_history(&self) {
         self.publish(false);
-        if !self.persistent {
+        if !self.is_persistent() {
             return;
         }
         let mut out = String::new();
@@ -494,12 +676,12 @@ impl BrowserStorage {
             out.push_str(&sanitize_tsv(&h.url));
             out.push('\n');
         }
-        let _ = replace_profile_file("history.tsv", out.as_bytes());
+        let _ = replace_profile_file_in(&self.profile_dir, "history.tsv", out.as_bytes());
     }
 
     pub fn save_downloads(&self) {
         self.publish(false);
-        if !self.persistent {
+        if !self.is_persistent() {
             return;
         }
         let mut out = String::new();
@@ -512,12 +694,38 @@ impl BrowserStorage {
                 sanitize_tsv(&d.saved_rel_path)
             ));
         }
-        let _ = replace_profile_file("downloads.tsv", out.as_bytes());
+        for t in &self.download_tasks {
+            if t.state == crate::downloads::DownloadState::Completed
+                && self.downloads.iter().any(|d| d.url == t.url && d.filename == t.filename)
+            {
+                continue;
+            }
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize_tsv(&t.filename),
+                sanitize_tsv(&t.url),
+                t.received_bytes,
+                sanitize_tsv(&t.saved_rel_path),
+                t.state.as_str(),
+                t.total_bytes.map(|v| v.to_string()).unwrap_or_default(),
+                t.received_bytes,
+                sanitize_tsv(t.etag.as_deref().unwrap_or("")),
+                sanitize_tsv(t.last_modified.as_deref().unwrap_or("")),
+                sanitize_tsv(&t.part_rel_path),
+            ));
+        }
+        let _ = replace_profile_file_in(&self.profile_dir, "downloads.tsv", out.as_bytes());
     }
 
     pub fn save_settings(&self) -> bool {
         self.publish(false);
-        !self.persistent || replace_profile_file("settings.tsv", self.settings.serialize().as_bytes()).is_ok()
+        !self.is_persistent()
+            || replace_profile_file_in(
+                &self.profile_dir,
+                "settings.tsv",
+                self.settings.serialize().as_bytes(),
+            )
+            .is_ok()
     }
 }
 
@@ -554,12 +762,6 @@ fn default_bookmarks(lang: Language) -> Vec<Bookmark> {
     ]
 }
 
-fn data_file(name: &str) -> PathBuf {
-    let mut p = PathBuf::from(DATA_DIR);
-    p.push(name);
-    p
-}
-
 // Preserve ordinary legacy rows. A fourth field is unambiguous because
 // the previous writer replaced tabs and line endings with spaces.
 fn parse_storage_row(mut parts: Vec<String>) -> Option<(String, String, String)> {
@@ -579,15 +781,18 @@ fn parse_storage_row(mut parts: Vec<String>) -> Option<(String, String, String)>
     }
 }
 
-fn replace_profile_file(name: &'static str, bytes: &[u8]) -> std::io::Result<()> {
+fn replace_profile_file_in(dir: &std::path::Path, name: &'static str, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = fs::create_dir_all(dir);
     // An interrupted write must not truncate the last complete profile.
-    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_nanos();
-    let tmp = data_file(&format!(".{name}.{}.{unique}.tmp", std::process::id()));
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = dir.join(format!(".{name}.{}.{unique}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&tmp)?;
     let result = file.write_all(bytes).and_then(|_| file.flush());
     drop(file);
-    let result = result.and_then(|_| fs::rename(&tmp, data_file(name)));
+    let result = result.and_then(|_| fs::rename(&tmp, dir.join(name)));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
@@ -598,8 +803,8 @@ fn sanitize_tsv(s: &str) -> String {
     s.replace(['\t', '\r', '\n'], " ")
 }
 
-fn load_tsv_lines(name: &str) -> Option<Vec<Vec<String>>> {
-    let content = fs::read_to_string(data_file(name)).ok()?;
+fn load_tsv_lines_in(dir: &std::path::Path, name: &str) -> Option<Vec<Vec<String>>> {
+    let content = fs::read_to_string(dir.join(name)).ok()?;
     Some(
         content
             .lines()
