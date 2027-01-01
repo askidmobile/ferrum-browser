@@ -3,8 +3,8 @@
 //! No method on a page-provided object is used as the byte source.
 use super::*;
 use ferrum_wasm::{
-    ExportKind, FuncType, ImportKind, ValType, WasmGlobal, WasmMemory, WasmModule, WasmTable,
-    WasmVal, decode_module, validate_wasm,
+    ExportKind, FuncType, ImportKind, ValType, WasmException, WasmExecError, WasmGlobal,
+    WasmMemory, WasmModule, WasmTable, WasmTag, WasmVal, decode_module, validate_wasm,
 };
 mod link;
 mod objects;
@@ -141,6 +141,7 @@ fn members<const IMPORTS: bool>(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) ->
                 ImportKind::Memory(_) => "memory",
                 ImportKind::Table(_) => "table",
                 ImportKind::Global(_) => "global",
+                ImportKind::Tag(_) => "tag",
             };
             rows.push(member(rt, Some(&i.module), &i.name, kind));
         }
@@ -151,6 +152,7 @@ fn members<const IMPORTS: bool>(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) ->
                 ExportKind::Memory(_) => "memory",
                 ExportKind::Table(_) => "table",
                 ExportKind::Global(_) => "global",
+                ExportKind::Tag(_) => "tag",
             };
             rows.push(member(rt, None, &e.name, kind));
         }

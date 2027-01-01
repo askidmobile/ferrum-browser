@@ -941,6 +941,24 @@ impl JsRuntime {
         );
         let meta = self.alloc_obj(None, ObjectKind::Ordinary);
         self.set_prop_raw(meta, "url", JsVal::str(url.to_string()));
+        let resolve_target = self.alloc_native_fn("resolve", import_meta_resolve);
+        self.heap[resolve_target.0].constructible = false;
+        let resolve = self.alloc_obj(
+            Some(self.function_proto),
+            ObjectKind::Function(JsFunction::bound(resolve_target, base.clone(), Vec::new())),
+        );
+        self.heap[resolve.0].native_length = 1;
+        let mut len_slot = PropSlot::data(JsVal::Number(1.0));
+        len_slot.writable = false;
+        len_slot.enumerable = false;
+        len_slot.configurable = true;
+        self.heap[resolve.0].put("length", len_slot);
+        let mut name_slot = PropSlot::data(JsVal::str("resolve"));
+        name_slot.writable = false;
+        name_slot.enumerable = false;
+        name_slot.configurable = true;
+        self.heap[resolve.0].put("name", name_slot);
+        self.set_prop_raw(meta, "resolve", JsVal::Object(resolve));
         self.set_prop_raw(f, "meta", JsVal::Object(meta));
         for (name, handler) in [
             ("source", dynamic_source as NativeFn),
@@ -1439,6 +1457,27 @@ impl JsRuntime {
         }
         changed
     }
+}
+
+fn import_meta_resolve(rt: &mut JsRuntime, base: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let value = args.first().unwrap_or(&JsVal::Undefined);
+    let spec = strings::as_text(rt, value)?;
+    let (realm, url) = match base {
+        JsVal::Number(i) if i >= 0.0 && (i as usize) < rt.modules.entries.len() => {
+            let record = &rt.modules.entries[i as usize];
+            (record.realm, record.base.clone())
+        }
+        JsVal::Str(s) => (
+            rt.realms.current,
+            Url::parse(&s).map_err(|e| rt.throw_str(format!("TypeError: {e}")))?,
+        ),
+        _ => (rt.realms.current, rt.document_base_url.clone()),
+    };
+    let resolved = rt
+        .modules
+        .resolve(realm, &url, &spec)
+        .map_err(|e| rt.throw_str(format!("TypeError: {e}")))?;
+    Ok(JsVal::str(resolved.to_string()))
 }
 
 fn dynamic_import(rt: &mut JsRuntime, base: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {

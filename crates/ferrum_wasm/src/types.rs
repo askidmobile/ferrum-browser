@@ -1,14 +1,36 @@
-//! WebAssembly 1.0 + extensions core value, type, memory, table, and instruction definitions.
+//! WebAssembly 1.0 + 2.0/3.0 extensions core value, type, memory, table,
+//! tag, exception, GC, SIMD, and instruction definitions.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::shared::SharedBlock;
 
 pub const WASM_PAGE_SIZE: usize = 65_536;
 pub const MAX_MEMORY_PAGES: u32 = 4096;
+pub const MAX_MEMORY64_PAGES: u64 = 1u64 << 48;
 pub const MAX_TABLE_SLOTS: u32 = 1_048_576;
+pub const MAX_GC_OBJECTS: usize = 1_048_576;
+pub const MAX_EXN_OBJECTS: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeapType {
+    Func,
+    NoFunc,
+    Extern,
+    NoExtern,
+    Any,
+    Eq,
+    I31,
+    Struct,
+    Array,
+    None,
+    Exn,
+    NoExn,
+    TypeIdx(u32),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValType {
@@ -16,8 +38,187 @@ pub enum ValType {
     I64,
     F32,
     F64,
+    V128,
     FuncRef,
     ExternRef,
+    /// General reference type `(ref null ht)` (nullable = true) or `(ref ht)` (nullable = false).
+    Ref(HeapType, bool),
+}
+
+impl ValType {
+    #[inline]
+    pub fn canonical_ref(ht: HeapType, nullable: bool) -> Self {
+        match (ht, nullable) {
+            (HeapType::Func, true) => Self::FuncRef,
+            (HeapType::Extern, true) => Self::ExternRef,
+            _ => Self::Ref(ht, nullable),
+        }
+    }
+
+    #[inline]
+    pub fn as_ref_type(self) -> Option<(HeapType, bool)> {
+        match self {
+            Self::FuncRef => Some((HeapType::Func, true)),
+            Self::ExternRef => Some((HeapType::Extern, true)),
+            Self::Ref(ht, nullable) => Some((ht, nullable)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_ref(self) -> bool {
+        self.as_ref_type().is_some()
+    }
+
+    #[inline]
+    pub fn is_defaultable(self) -> bool {
+        match self {
+            Self::Ref(_, nullable) => nullable,
+            _ => true,
+        }
+    }
+
+    #[inline]
+    pub fn is_subtype_of(self, expected: Self, type_defs: &[SubType]) -> bool {
+        if self == expected {
+            return true;
+        }
+        match (self.as_ref_type(), expected.as_ref_type()) {
+            (Some((sub_ht, sub_null)), Some((sup_ht, sup_null))) => {
+                (!sub_null || sup_null) && is_heap_subtype(sub_ht, sup_ht, type_defs)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn is_heap_subtype(sub: HeapType, sup: HeapType, type_defs: &[SubType]) -> bool {
+    if sub == sup {
+        return true;
+    }
+    use HeapType::*;
+    match (sub, sup) {
+        (NoFunc, Func) | (NoExtern, Extern) | (NoExn, Exn) => true,
+        (NoFunc, TypeIdx(t)) => matches!(
+            type_defs.get(t as usize).map(|d| &d.composite),
+            Some(CompositeType::Func(_))
+        ),
+        (None, Any | Eq | I31 | Struct | Array) => true,
+        (None, TypeIdx(t)) => matches!(
+            type_defs.get(t as usize).map(|d| &d.composite),
+            Some(CompositeType::Struct(_) | CompositeType::Array(_))
+        ),
+        (I31 | Struct | Array, Eq | Any) => true,
+        (Eq, Any) => true,
+        (TypeIdx(t), Func) => matches!(
+            type_defs.get(t as usize).map(|d| &d.composite),
+            Some(CompositeType::Func(_))
+        ),
+        (TypeIdx(t), Struct | Eq | Any)
+            if matches!(
+                type_defs.get(t as usize).map(|d| &d.composite),
+                Some(CompositeType::Struct(_))
+            ) =>
+        {
+            true
+        }
+        (TypeIdx(t), Array | Eq | Any)
+            if matches!(
+                type_defs.get(t as usize).map(|d| &d.composite),
+                Some(CompositeType::Array(_))
+            ) =>
+        {
+            true
+        }
+        (TypeIdx(a), TypeIdx(b)) => {
+            if a == b {
+                return true;
+            }
+            let mut stack = vec![a];
+            let mut steps = 0usize;
+            while let Some(cur) = stack.pop() {
+                if steps >= 256 {
+                    break;
+                }
+                steps += 1;
+                let Some(def) = type_defs.get(cur as usize) else {
+                    continue;
+                };
+                for &s in &def.supers {
+                    if s == b {
+                        return true;
+                    }
+                    stack.push(s);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageType {
+    Val(ValType),
+    I8,
+    I16,
+}
+
+impl StorageType {
+    #[inline]
+    pub fn val_type(self) -> ValType {
+        match self {
+            Self::Val(v) => v,
+            Self::I8 | Self::I16 => ValType::I32,
+        }
+    }
+
+    #[inline]
+    pub fn is_defaultable(self) -> bool {
+        match self {
+            Self::Val(v) => v.is_defaultable(),
+            Self::I8 | Self::I16 => true,
+        }
+    }
+
+    #[inline]
+    pub fn byte_width(self) -> Option<usize> {
+        match self {
+            Self::I8 => Some(1),
+            Self::I16 => Some(2),
+            Self::Val(ValType::I32 | ValType::F32) => Some(4),
+            Self::Val(ValType::I64 | ValType::F64) => Some(8),
+            Self::Val(ValType::V128) => Some(16),
+            Self::Val(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_packed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldType {
+    pub storage: StorageType,
+    pub mutable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompositeType {
+    Func(FuncType),
+    Struct(Vec<FieldType>),
+    Array(FieldType),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubType {
+    pub is_final: bool,
+    pub supers: Vec<u32>,
+    pub composite: CompositeType,
+    pub rec_group: u32,
+    pub rec_index: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,7 +227,11 @@ pub enum WasmVal {
     I64(i64),
     F32(f32),
     F64(f64),
+    V128(u128),
     Ref(Option<u32>),
+    I31(i32),
+    GcRef(Option<u32>),
+    ExnRef(Option<u32>),
 }
 
 impl WasmVal {
@@ -36,8 +241,26 @@ impl WasmVal {
             ValType::I64 => Self::I64(0),
             ValType::F32 => Self::F32(0.0),
             ValType::F64 => Self::F64(0.0),
+            ValType::V128 => Self::V128(0),
             ValType::FuncRef | ValType::ExternRef => Self::Ref(None),
+            ValType::Ref(HeapType::Func | HeapType::NoFunc | HeapType::Extern | HeapType::NoExtern, _) => {
+                Self::Ref(None)
+            }
+            ValType::Ref(HeapType::Exn | HeapType::NoExn, _) => Self::ExnRef(None),
+            ValType::Ref(..) => Self::GcRef(None),
         }
+    }
+
+    pub fn default_for_storage(ty: StorageType) -> Self {
+        match ty {
+            StorageType::Val(v) => Self::default_for(v),
+            StorageType::I8 | StorageType::I16 => Self::I32(0),
+        }
+    }
+
+    #[inline]
+    pub fn is_null_ref(self) -> bool {
+        matches!(self, Self::Ref(None) | Self::GcRef(None) | Self::ExnRef(None))
     }
 
     #[inline]
@@ -72,14 +295,24 @@ impl WasmVal {
         }
     }
 
+    #[inline]
+    pub fn as_v128(self) -> Result<u128, String> {
+        match self {
+            Self::V128(v) => Ok(v),
+            other => Err(format!("Expected v128 on Wasm stack, got {other:?}")),
+        }
+    }
+
     pub fn to_f64_lossy(self) -> f64 {
         match self {
             Self::I32(v) => v as f64,
             Self::I64(v) => v as f64,
             Self::F32(v) => v as f64,
             Self::F64(v) => v,
-            Self::Ref(Some(idx)) => idx as f64,
-            Self::Ref(None) => 0.0,
+            Self::V128(_) => 0.0,
+            Self::I31(v) => v as f64,
+            Self::Ref(Some(idx)) | Self::GcRef(Some(idx)) | Self::ExnRef(Some(idx)) => idx as f64,
+            Self::Ref(None) | Self::GcRef(None) | Self::ExnRef(None) => 0.0,
         }
     }
 }
@@ -90,11 +323,102 @@ pub struct FuncType {
     pub results: Vec<ValType>,
 }
 
+static NEXT_TAG_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct WasmTag {
+    pub identity: u64,
+    pub func_type: FuncType,
+}
+
+impl WasmTag {
+    pub const JS_EXCEPTION_IDENTITY: u64 = 0;
+
+    pub fn new(func_type: FuncType) -> Self {
+        let identity = NEXT_TAG_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            identity,
+            func_type,
+        }
+    }
+
+    pub fn js_sentinel() -> Self {
+        Self {
+            identity: Self::JS_EXCEPTION_IDENTITY,
+            func_type: FuncType {
+                params: Vec::new(),
+                results: Vec::new(),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn is_js_exception(&self) -> bool {
+        self.identity == Self::JS_EXCEPTION_IDENTITY
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WasmException {
+    pub tag: Rc<WasmTag>,
+    pub payload: Vec<WasmVal>,
+    /// Index into embedder JS exception slot list when wrapping a non-Wasm JS exception.
+    pub js_handle: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub enum WasmExecError {
+    Trap(String),
+    Exception(Rc<WasmException>),
+}
+
+impl std::fmt::Display for WasmExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Trap(msg) => f.write_str(msg),
+            Self::Exception(exn) => {
+                if exn.tag.is_js_exception() {
+                    write!(f, "uncaught JavaScript exception")
+                } else {
+                    write!(f, "uncaught WebAssembly.Exception")
+                }
+            }
+        }
+    }
+}
+
+impl From<String> for WasmExecError {
+    fn from(msg: String) -> Self {
+        Self::Trap(msg)
+    }
+}
+
+impl From<&str> for WasmExecError {
+    fn from(msg: &str) -> Self {
+        Self::Trap(msg.to_owned())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum GcObject {
+    Struct {
+        type_idx: u32,
+        fields: Vec<WasmVal>,
+    },
+    Array {
+        type_idx: u32,
+        elem_storage: StorageType,
+        elems: Vec<WasmVal>,
+    },
+    ExternWrap(Option<u32>),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    pub min: u32,
-    pub max: Option<u32>,
+    pub min: u64,
+    pub max: Option<u64>,
     pub shared: bool,
+    pub memory64: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,6 +439,7 @@ pub enum ImportKind {
     Table(TableType),
     Memory(Limits),
     Global(GlobalType),
+    Tag(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +455,7 @@ pub enum ExportKind {
     Table(u32),
     Memory(u32),
     Global(u32),
+    Tag(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -149,37 +475,69 @@ enum MemoryInner {
 #[derive(Debug, Clone)]
 pub struct WasmMemory {
     inner: MemoryInner,
-    pub max_pages: Option<u32>,
+    pub max_pages: Option<u64>,
+    pub memory64: bool,
 }
 
 impl WasmMemory {
-    pub fn new(min_pages: u32, max_pages: Option<u32>) -> Result<Self, String> {
-        if max_pages.is_some_and(|max| max < min_pages || max > 65_536) {
+    pub fn new(min_pages: u64, max_pages: Option<u64>) -> Result<Self, String> {
+        Self::new_with_limits(Limits {
+            min: min_pages,
+            max: max_pages,
+            shared: false,
+            memory64: false,
+        })
+    }
+
+    pub fn new_with_limits(lim: Limits) -> Result<Self, String> {
+        let spec_max = if lim.memory64 {
+            MAX_MEMORY64_PAGES
+        } else {
+            65_536
+        };
+        if lim.min > spec_max || lim.max.is_some_and(|max| max < lim.min || max > spec_max) {
             return Err(String::from("Invalid WebAssembly memory limits"));
         }
-        if min_pages > MAX_MEMORY_PAGES {
+        if lim.shared {
+            let max = lim
+                .max
+                .ok_or_else(|| String::from("Shared memory requires a maximum limit"))?;
+            return Self::new_shared_with_addr(lim.min, max, lim.memory64);
+        }
+        if lim.min > MAX_MEMORY_PAGES as u64 {
             return Err(String::from(
                 "WebAssembly memory exceeds 256 MiB sandbox limit",
             ));
         }
-        let bytes = min_pages as usize * WASM_PAGE_SIZE;
+        let bytes = lim.min as usize * WASM_PAGE_SIZE;
         let mut data = Vec::new();
         data.try_reserve_exact(bytes)
             .map_err(|_| "Unable to reserve Wasm memory")?;
         data.resize(bytes, 0);
-        Ok(Self::from_shared(Rc::new(RefCell::new(data)), max_pages))
+        let mut mem = Self::from_shared(Rc::new(RefCell::new(data)), lim.max);
+        mem.memory64 = lim.memory64;
+        Ok(mem)
     }
 
-    pub fn new_shared(min_pages: u32, max_pages: u32) -> Result<Self, String> {
-        if max_pages < min_pages || max_pages > 65_536 {
+    pub fn new_shared(min_pages: u64, max_pages: u64) -> Result<Self, String> {
+        Self::new_shared_with_addr(min_pages, max_pages, false)
+    }
+
+    pub fn new_shared_with_addr(
+        min_pages: u64,
+        max_pages: u64,
+        memory64: bool,
+    ) -> Result<Self, String> {
+        let spec_max = if memory64 { MAX_MEMORY64_PAGES } else { 65_536 };
+        if max_pages < min_pages || max_pages > spec_max {
             return Err(String::from("Invalid shared WebAssembly memory limits"));
         }
-        if min_pages > MAX_MEMORY_PAGES {
+        if min_pages > MAX_MEMORY_PAGES as u64 {
             return Err(String::from(
                 "WebAssembly memory exceeds 256 MiB sandbox limit",
             ));
         }
-        let cap_pages = max_pages.min(MAX_MEMORY_PAGES);
+        let cap_pages = max_pages.min(MAX_MEMORY_PAGES as u64);
         let initial = min_pages as usize * WASM_PAGE_SIZE;
         let maximum = cap_pages as usize * WASM_PAGE_SIZE;
         let block = SharedBlock::allocate(initial, maximum)
@@ -187,20 +545,23 @@ impl WasmMemory {
         Ok(Self {
             inner: MemoryInner::Shared(Arc::new(block)),
             max_pages: Some(max_pages),
+            memory64,
         })
     }
 
-    pub fn from_shared_block(block: Arc<SharedBlock>, max_pages: u32) -> Self {
+    pub fn from_shared_block(block: Arc<SharedBlock>, max_pages: u64) -> Self {
         Self {
             inner: MemoryInner::Shared(block),
             max_pages: Some(max_pages),
+            memory64: false,
         }
     }
 
-    pub fn from_shared(data: Rc<RefCell<Vec<u8>>>, max_pages: Option<u32>) -> Self {
+    pub fn from_shared(data: Rc<RefCell<Vec<u8>>>, max_pages: Option<u64>) -> Self {
         Self {
             inner: MemoryInner::Local(Rc::new(RefCell::new((data, Rc::new(Cell::new(false)))))),
             max_pages,
+            memory64: false,
         }
     }
 
@@ -244,14 +605,14 @@ impl WasmMemory {
         }
     }
 
-    pub fn pages(&self) -> u32 {
-        (self.byte_len() / WASM_PAGE_SIZE) as u32
+    pub fn pages(&self) -> u64 {
+        (self.byte_len() / WASM_PAGE_SIZE) as u64
     }
 
-    pub fn grow(&self, delta_pages: u32) -> i32 {
+    pub fn grow(&self, delta_pages: u64) -> i64 {
         match &self.inner {
             MemoryInner::Shared(block) => {
-                let max = self.max_pages.unwrap_or(MAX_MEMORY_PAGES);
+                let max = self.max_pages.unwrap_or(MAX_MEMORY_PAGES as u64);
                 block.grow_pages(delta_pages, max)
             }
             MemoryInner::Local(storage) => {
@@ -259,7 +620,7 @@ impl WasmMemory {
                 let Some(new_pages) = cur.checked_add(delta_pages) else {
                     return -1;
                 };
-                if new_pages > MAX_MEMORY_PAGES {
+                if new_pages > MAX_MEMORY_PAGES as u64 {
                     return -1;
                 }
                 if let Some(max) = self.max_pages {
@@ -286,7 +647,7 @@ impl WasmMemory {
                         Rc::new(Cell::new(false)),
                     );
                 }
-                cur as i32
+                cur as i64
             }
         }
     }
@@ -476,10 +837,12 @@ pub struct WasmTable {
 
 impl WasmTable {
     pub fn new(tt: TableType) -> Result<Self, String> {
-        if tt.limits.min > MAX_TABLE_SLOTS || tt.limits.max.is_some_and(|n| n < tt.limits.min) {
+        if tt.limits.min > MAX_TABLE_SLOTS as u64
+            || tt.limits.max.is_some_and(|n| n < tt.limits.min || n > u32::MAX as u64)
+        {
             return Err("Invalid table size or sandbox table limit exceeded".into());
         }
-        if !matches!(tt.elem_type, ValType::FuncRef | ValType::ExternRef) {
+        if !tt.elem_type.is_ref() {
             return Err("Invalid table element type".into());
         }
         let mut elements = Vec::new();
@@ -490,7 +853,7 @@ impl WasmTable {
         elements.resize(n, None);
         Ok(Self {
             elem_type: tt.elem_type,
-            max: tt.limits.max,
+            max: tt.limits.max.map(|m| m as u32),
             elements: Rc::new(RefCell::new(elements)),
         })
     }
@@ -528,6 +891,26 @@ pub struct BlockArity {
     pub results: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemArg {
+    pub mem_idx: u32,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchClause {
+    Catch { tag_idx: u32, label_idx: u32 },
+    CatchRef { tag_idx: u32, label_idx: u32 },
+    CatchAll { label_idx: u32 },
+    CatchAllRef { label_idx: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyCatch {
+    pub tag_idx: Option<u32>,
+    pub handler_pc: usize,
+}
+
 /// Pre-decoded Wasm instruction with resolved branch jump targets.
 #[derive(Debug, Clone)]
 pub enum Instr {
@@ -550,16 +933,48 @@ pub enum Instr {
     Else {
         end_pc: usize,
     },
+    Try {
+        arity: BlockArity,
+        catches: Vec<LegacyCatch>,
+        delegate_depth: Option<u32>,
+        end_pc: usize,
+    },
+    Catch {
+        tag_idx: u32,
+        end_pc: usize,
+    },
+    CatchAll {
+        end_pc: usize,
+    },
+    Delegate {
+        depth: u32,
+        end_pc: usize,
+    },
+    TryTable {
+        arity: BlockArity,
+        clauses: Vec<CatchClause>,
+        end_pc: usize,
+    },
     End,
     Br(u32),
     BrIf(u32),
     BrTable(Vec<u32>, u32),
     Return,
+    Throw(u32),
+    Rethrow(u32),
+    ThrowRef,
     Call(u32),
     CallIndirect {
         type_idx: u32,
         table_idx: u32,
     },
+    ReturnCall(u32),
+    ReturnCallIndirect {
+        type_idx: u32,
+        table_idx: u32,
+    },
+    CallRef(u32),
+    ReturnCallRef(u32),
 
     Drop,
     Select(Option<ValType>),
@@ -579,35 +994,35 @@ pub enum Instr {
     TableSize(u32),
     TableFill(u32),
 
-    // Memory Loads & Stores (offset)
-    I32Load(u32),
-    I64Load(u32),
-    F32Load(u32),
-    F64Load(u32),
-    I32Load8S(u32),
-    I32Load8U(u32),
-    I32Load16S(u32),
-    I32Load16U(u32),
-    I64Load8S(u32),
-    I64Load8U(u32),
-    I64Load16S(u32),
-    I64Load16U(u32),
-    I64Load32S(u32),
-    I64Load32U(u32),
-    I32Store(u32),
-    I64Store(u32),
-    F32Store(u32),
-    F64Store(u32),
-    I32Store8(u32),
-    I32Store16(u32),
-    I64Store8(u32),
-    I64Store16(u32),
-    I64Store32(u32),
-    MemorySize,
-    MemoryGrow,
-    MemoryCopy,
-    MemoryFill,
-    MemoryInit(u32),
+    // Memory Loads & Stores (multi-memory + memory64)
+    I32Load(MemArg),
+    I64Load(MemArg),
+    F32Load(MemArg),
+    F64Load(MemArg),
+    I32Load8S(MemArg),
+    I32Load8U(MemArg),
+    I32Load16S(MemArg),
+    I32Load16U(MemArg),
+    I64Load8S(MemArg),
+    I64Load8U(MemArg),
+    I64Load16S(MemArg),
+    I64Load16U(MemArg),
+    I64Load32S(MemArg),
+    I64Load32U(MemArg),
+    I32Store(MemArg),
+    I64Store(MemArg),
+    F32Store(MemArg),
+    F64Store(MemArg),
+    I32Store8(MemArg),
+    I32Store16(MemArg),
+    I64Store8(MemArg),
+    I64Store16(MemArg),
+    I64Store32(MemArg),
+    MemorySize(u32),
+    MemoryGrow(u32),
+    MemoryCopy { dst_mem: u32, src_mem: u32 },
+    MemoryFill(u32),
+    MemoryInit { data_idx: u32, mem_idx: u32 },
     DataDrop(u32),
 
     I32Const(i32),
@@ -762,19 +1177,195 @@ pub enum Instr {
     I64TruncSatF64S,
     I64TruncSatF64U,
 
-    RefNull(ValType),
+    // Reference types & GC
+    RefNull(HeapType),
     RefIsNull,
     RefFunc(u32),
+    RefEq,
+    RefAsNonNull,
+    BrOnNull(u32),
+    BrOnNonNull(u32),
+    StructNew(u32),
+    StructNewDefault(u32),
+    StructGet(u32, u32),
+    StructGetS(u32, u32),
+    StructGetU(u32, u32),
+    StructSet(u32, u32),
+    ArrayNew(u32),
+    ArrayNewDefault(u32),
+    ArrayNewFixed(u32, u32),
+    ArrayNewData(u32, u32),
+    ArrayNewElem(u32, u32),
+    ArrayGet(u32),
+    ArrayGetS(u32),
+    ArrayGetU(u32),
+    ArraySet(u32),
+    ArrayLen,
+    ArrayFill(u32),
+    ArrayCopy(u32, u32),
+    ArrayInitData(u32, u32),
+    ArrayInitElem(u32, u32),
+    RefTest {
+        heap_type: HeapType,
+        nullable: bool,
+    },
+    RefCast {
+        heap_type: HeapType,
+        nullable: bool,
+    },
+    BrOnCast {
+        flags: u8,
+        label_idx: u32,
+        src_ht: HeapType,
+        dst_ht: HeapType,
+    },
+    BrOnCastFail {
+        flags: u8,
+        label_idx: u32,
+        src_ht: HeapType,
+        dst_ht: HeapType,
+    },
+    AnyConvertExtern,
+    ExternConvertAny,
+    RefI31,
+    I31GetS,
+    I31GetU,
+
+    // WebAssembly SIMD (0xFD prefix)
+    Simd(Box<SimdOp>),
 
     // WebAssembly Threads / Atomics (0xFE prefix)
     AtomicFence,
-    MemoryAtomicNotify(u32),
-    MemoryAtomicWait32(u32),
-    MemoryAtomicWait64(u32),
-    AtomicLoad { width: u8, i64: bool, offset: u32 },
-    AtomicStore { width: u8, i64: bool, offset: u32 },
-    AtomicRmw { op: AtomicRmwOp, width: u8, i64: bool, offset: u32 },
-    AtomicCmpxchg { width: u8, i64: bool, offset: u32 },
+    MemoryAtomicNotify(MemArg),
+    MemoryAtomicWait32(MemArg),
+    MemoryAtomicWait64(MemArg),
+    AtomicLoad {
+        width: u8,
+        i64: bool,
+        memarg: MemArg,
+    },
+    AtomicStore {
+        width: u8,
+        i64: bool,
+        memarg: MemArg,
+    },
+    AtomicRmw {
+        op: AtomicRmwOp,
+        width: u8,
+        i64: bool,
+        memarg: MemArg,
+    },
+    AtomicCmpxchg {
+        width: u8,
+        i64: bool,
+        memarg: MemArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimdOp {
+    V128Load(MemArg),
+    V128Load8x8S(MemArg),
+    V128Load8x8U(MemArg),
+    V128Load16x4S(MemArg),
+    V128Load16x4U(MemArg),
+    V128Load32x2S(MemArg),
+    V128Load32x2U(MemArg),
+    V128Load8Splat(MemArg),
+    V128Load16Splat(MemArg),
+    V128Load32Splat(MemArg),
+    V128Load64Splat(MemArg),
+    V128Load32Zero(MemArg),
+    V128Load64Zero(MemArg),
+    V128Store(MemArg),
+    V128Load8Lane(MemArg, u8),
+    V128Load16Lane(MemArg, u8),
+    V128Load32Lane(MemArg, u8),
+    V128Load64Lane(MemArg, u8),
+    V128Store8Lane(MemArg, u8),
+    V128Store16Lane(MemArg, u8),
+    V128Store32Lane(MemArg, u8),
+    V128Store64Lane(MemArg, u8),
+    V128Const([u8; 16]),
+    I8x16Shuffle([u8; 16]),
+    I8x16Swizzle,
+    I8x16Splat,
+    I16x8Splat,
+    I32x4Splat,
+    I64x2Splat,
+    F32x4Splat,
+    F64x2Splat,
+    I8x16ExtractLaneS(u8),
+    I8x16ExtractLaneU(u8),
+    I8x16ReplaceLane(u8),
+    I16x8ExtractLaneS(u8),
+    I16x8ExtractLaneU(u8),
+    I16x8ReplaceLane(u8),
+    I32x4ExtractLane(u8),
+    I32x4ReplaceLane(u8),
+    I64x2ExtractLane(u8),
+    I64x2ReplaceLane(u8),
+    F32x4ExtractLane(u8),
+    F32x4ReplaceLane(u8),
+    F64x2ExtractLane(u8),
+    F64x2ReplaceLane(u8),
+    // Comparisons
+    I8x16Eq, I8x16Ne, I8x16LtS, I8x16LtU, I8x16GtS, I8x16GtU, I8x16LeS, I8x16LeU, I8x16GeS, I8x16GeU,
+    I16x8Eq, I16x8Ne, I16x8LtS, I16x8LtU, I16x8GtS, I16x8GtU, I16x8LeS, I16x8LeU, I16x8GeS, I16x8GeU,
+    I32x4Eq, I32x4Ne, I32x4LtS, I32x4LtU, I32x4GtS, I32x4GtU, I32x4LeS, I32x4LeU, I32x4GeS, I32x4GeU,
+    I64x2Eq, I64x2Ne, I64x2LtS, I64x2GtS, I64x2LeS, I64x2GeS,
+    F32x4Eq, F32x4Ne, F32x4Lt, F32x4Gt, F32x4Le, F32x4Ge,
+    F64x2Eq, F64x2Ne, F64x2Lt, F64x2Gt, F64x2Le, F64x2Ge,
+    // Bitwise & predicates
+    V128Not, V128And, V128AndNot, V128Or, V128Xor, V128Bitselect, V128AnyTrue,
+    // i8x16
+    I8x16Abs, I8x16Neg, I8x16Popcnt, I8x16AllTrue, I8x16Bitmask,
+    I8x16NarrowI16x8S, I8x16NarrowI16x8U,
+    I8x16Shl, I8x16ShrS, I8x16ShrU,
+    I8x16Add, I8x16AddSatS, I8x16AddSatU,
+    I8x16Sub, I8x16SubSatS, I8x16SubSatU,
+    I8x16MinS, I8x16MinU, I8x16MaxS, I8x16MaxU, I8x16AvgrU,
+    // i16x8
+    I16x8ExtaddPairwiseI8x16S, I16x8ExtaddPairwiseI8x16U,
+    I16x8Abs, I16x8Neg, I16x8Q15mulrSatS, I16x8AllTrue, I16x8Bitmask,
+    I16x8NarrowI32x4S, I16x8NarrowI32x4U,
+    I16x8ExtendLowI8x16S, I16x8ExtendHighI8x16S, I16x8ExtendLowI8x16U, I16x8ExtendHighI8x16U,
+    I16x8Shl, I16x8ShrS, I16x8ShrU,
+    I16x8Add, I16x8AddSatS, I16x8AddSatU,
+    I16x8Sub, I16x8SubSatS, I16x8SubSatU,
+    I16x8Mul, I16x8MinS, I16x8MinU, I16x8MaxS, I16x8MaxU, I16x8AvgrU,
+    I16x8ExtmulLowI8x16S, I16x8ExtmulHighI8x16S, I16x8ExtmulLowI8x16U, I16x8ExtmulHighI8x16U,
+    // i32x4
+    I32x4ExtaddPairwiseI16x8S, I32x4ExtaddPairwiseI16x8U,
+    I32x4Abs, I32x4Neg, I32x4AllTrue, I32x4Bitmask,
+    I32x4ExtendLowI16x8S, I32x4ExtendHighI16x8S, I32x4ExtendLowI16x8U, I32x4ExtendHighI16x8U,
+    I32x4Shl, I32x4ShrS, I32x4ShrU,
+    I32x4Add, I32x4Sub, I32x4Mul,
+    I32x4MinS, I32x4MinU, I32x4MaxS, I32x4MaxU,
+    I32x4DotI16x8S,
+    I32x4ExtmulLowI16x8S, I32x4ExtmulHighI16x8S, I32x4ExtmulLowI16x8U, I32x4ExtmulHighI16x8U,
+    // i64x2
+    I64x2Abs, I64x2Neg, I64x2AllTrue, I64x2Bitmask,
+    I64x2ExtendLowI32x4S, I64x2ExtendHighI32x4S, I64x2ExtendLowI32x4U, I64x2ExtendHighI32x4U,
+    I64x2Shl, I64x2ShrS, I64x2ShrU,
+    I64x2Add, I64x2Sub, I64x2Mul,
+    I64x2ExtmulLowI32x4S, I64x2ExtmulHighI32x4S, I64x2ExtmulLowI32x4U, I64x2ExtmulHighI32x4U,
+    // f32x4
+    F32x4Ceil, F32x4Floor, F32x4Trunc, F32x4Nearest,
+    F32x4Abs, F32x4Neg, F32x4Sqrt,
+    F32x4Add, F32x4Sub, F32x4Mul, F32x4Div,
+    F32x4Min, F32x4Max, F32x4Pmin, F32x4Pmax,
+    // f64x2
+    F64x2Ceil, F64x2Floor, F64x2Trunc, F64x2Nearest,
+    F64x2Abs, F64x2Neg, F64x2Sqrt,
+    F64x2Add, F64x2Sub, F64x2Mul, F64x2Div,
+    F64x2Min, F64x2Max, F64x2Pmin, F64x2Pmax,
+    // Conversions
+    I32x4TruncSatF32x4S, I32x4TruncSatF32x4U,
+    F32x4ConvertI32x4S, F32x4ConvertI32x4U,
+    I32x4TruncSatF64x2SZero, I32x4TruncSatF64x2UZero,
+    F64x2ConvertLowI32x4S, F64x2ConvertLowI32x4U,
+    F32x4DemoteF64x2Zero, F64x2PromoteLowF32x4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,6 +1390,8 @@ pub struct ElementSegment {
     pub declarative: bool,
     pub active_table: Option<(u32, Vec<Instr>)>,
     pub func_indices: Vec<Option<u32>>,
+    /// Full constant element expressions when using flags bit 2 (`elemexpr`).
+    pub exprs: Option<Vec<Vec<Instr>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -812,14 +1405,39 @@ pub struct WasmModule {
     pub custom_sections: Vec<(String, Vec<u8>)>,
     pub data_count: Option<u32>,
     pub types: Vec<FuncType>,
+    pub type_defs: Vec<SubType>,
     pub imports: Vec<ImportEntry>,
     pub func_types: Vec<u32>,
     pub tables: Vec<TableType>,
     pub memories: Vec<Limits>,
+    pub tags: Vec<u32>,
     pub globals: Vec<(GlobalType, Vec<Instr>)>,
     pub exports: Vec<ExportEntry>,
     pub start: Option<u32>,
     pub elements: Vec<ElementSegment>,
     pub codes: Vec<WasmCodeBody>,
     pub datas: Vec<DataSegment>,
+}
+
+impl WasmModule {
+    pub fn func_sig(&self, idx: u32) -> Option<&FuncType> {
+        match &self.type_defs.get(idx as usize)?.composite {
+            CompositeType::Func(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    pub fn struct_def(&self, idx: u32) -> Option<&[FieldType]> {
+        match &self.type_defs.get(idx as usize)?.composite {
+            CompositeType::Struct(fields) => Some(fields.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn array_def(&self, idx: u32) -> Option<FieldType> {
+        match &self.type_defs.get(idx as usize)?.composite {
+            CompositeType::Array(field) => Some(*field),
+            _ => None,
+        }
+    }
 }

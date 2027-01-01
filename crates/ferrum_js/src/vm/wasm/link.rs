@@ -24,6 +24,7 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
         ObjectKind::WasmInstance(i) => {
             mark(i.exports);
             i.roots.iter().copied().for_each(mark);
+            i.vm.trace_extern_refs(|slot| reference(Some(slot)));
         }
         ObjectKind::WasmTable(t) => {
             for &v in t.elements.borrow().iter() {
@@ -33,6 +34,13 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
         ObjectKind::WasmGlobal(g) => {
             if let WasmVal::Ref(v) = *g.value.borrow() {
                 reference(v)
+            }
+        }
+        ObjectKind::WasmException(exn) => {
+            for v in &exn.payload {
+                if let WasmVal::Ref(r) = *v {
+                    reference(r);
+                }
             }
         }
         ObjectKind::WasmExtern(JsVal::Object(o)) => mark(*o),
@@ -73,7 +81,7 @@ fn imported_global(
             (ty.val_type, v),
             (ValType::I32 | ValType::F32 | ValType::F64, JsVal::Number(_))
                 | (ValType::I64, JsVal::BigInt(_))
-                | (ValType::ExternRef | ValType::FuncRef, _)
+                | (ValType::ExternRef | ValType::FuncRef | ValType::Ref(..), _)
         )
     {
         return Err(rt.throw_str("LinkError: incompatible WebAssembly global import"));
@@ -97,6 +105,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
     let mut tables = Vec::new();
     let mut memories = Vec::new();
     let mut globals = Vec::new();
+    let mut tags = Vec::new();
     let mut functions = HashMap::<u32, ObjId>::new();
     let mut types = Vec::new();
     for (i, e) in m.imports.iter().enumerate() {
@@ -111,8 +120,11 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         let key = (e.module.clone(), e.name.clone());
         match (e.kind.clone(), v) {
             (ImportKind::Func(t), JsVal::Object(o)) if rt.is_callable(o) => {
+                let expected = m
+                    .func_sig(t)
+                    .ok_or_else(|| rt.throw_str("LinkError: invalid function import type"))?;
                 if let Some(sig) = wasm_signature(rt, o) {
-                    if sig != &m.types[t as usize] {
+                    if sig != expected {
                         return Err(rt.throw_str("LinkError: incompatible function signature"));
                     }
                     functions.insert(types.len() as u32, o);
@@ -121,10 +133,13 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
                 roots.push(o);
                 inputs.external.insert(i, o.0);
             }
-            (ImportKind::Memory(_), JsVal::Object(o)) => {
+            (ImportKind::Memory(lim), JsVal::Object(o)) => {
                 let ObjectKind::WasmMemory(mem) = &rt.heap[o.0].kind else {
                     return Err(rt.throw_str("LinkError: expected a WebAssembly.Memory"));
                 };
+                if lim.memory64 != mem.memory64 {
+                    return Err(rt.throw_str("LinkError: memory address type mismatch"));
+                }
                 inputs.memories.insert(key, mem.clone());
                 memories.push(o);
             }
@@ -140,6 +155,19 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
                 inputs.globals.insert(key, g);
                 globals.push(id);
             }
+            (ImportKind::Tag(t), JsVal::Object(o)) => {
+                let ObjectKind::WasmTag(tag) = &rt.heap[o.0].kind else {
+                    return Err(rt.throw_str("LinkError: expected a WebAssembly.Tag"));
+                };
+                let expected = m
+                    .func_sig(t)
+                    .ok_or_else(|| rt.throw_str("LinkError: invalid tag import type"))?;
+                if &tag.func_type != expected {
+                    return Err(rt.throw_str("LinkError: incompatible tag signature"));
+                }
+                inputs.tags.insert(key, tag.clone());
+                tags.push(o);
+            }
             _ => return Err(rt.throw_str("LinkError: missing or incompatible WebAssembly import")),
         }
     }
@@ -153,7 +181,9 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
                 Some(rt.function_proto),
                 ObjectKind::Function(JsFunction::wasm_export(instance, index, index.to_string())),
             );
-            let length = m.types[types[index as usize] as usize].params.len();
+            let length = m
+                .func_sig(types[index as usize])
+                .map_or(0, |f| f.params.len());
             rt.heap[id.0].native_length = length.min(255) as u8;
             if length > 255 {
                 rt.set_hidden(id, "length", JsVal::Number(length as f64));
@@ -171,9 +201,25 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         for &i in elem.func_indices.iter().flatten() {
             expose(i)
         }
+        if let Some(exprs) = &elem.exprs {
+            for expr in exprs {
+                for ins in expr {
+                    if let ferrum_wasm::types::Instr::RefFunc(i) = ins {
+                        expose(*i)
+                    }
+                }
+            }
+        }
     }
     for (_, code) in &m.globals {
         for ins in code {
+            if let ferrum_wasm::types::Instr::RefFunc(i) = ins {
+                expose(*i)
+            }
+        }
+    }
+    for body in &m.codes {
+        for ins in &body.code {
             if let ferrum_wasm::types::Instr::RefFunc(i) = ins {
                 expose(*i)
             }
@@ -206,6 +252,12 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
             ObjectKind::WasmGlobal(global.clone()),
         ));
     }
+    for tag in &vm.tags[tags.len()..] {
+        tags.push(rt.alloc_obj(
+            Some(rt.dom_interfaces[objects::TAG]),
+            ObjectKind::WasmTag(tag.clone()),
+        ));
+    }
     let exports = rt.alloc_obj(None, ObjectKind::Ordinary);
     for e in &m.exports {
         let o = match e.kind {
@@ -213,6 +265,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
             ExportKind::Table(i) => tables[i as usize],
             ExportKind::Memory(i) => memories[i as usize],
             ExportKind::Global(i) => globals[i as usize],
+            ExportKind::Tag(i) => tags[i as usize],
         };
         rt.set_prop_raw(exports, &symbols::escape(&e.name), JsVal::Object(o));
     }
@@ -225,6 +278,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
     roots.extend(memories);
     roots.extend(tables);
     roots.extend(globals);
+    roots.extend(tags);
     rt.heap[instance.0].kind = ObjectKind::WasmInstance(Rc::new(Instance { vm, exports, roots }));
     if let Some(i) = m.start {
         invoke(rt, instance, i, &[])?;
@@ -283,10 +337,9 @@ pub(in crate::vm) fn invoke(
     let can_block = rt.workers.dedicated();
     #[cfg(feature = "conformance")]
     let can_block = can_block || rt.test_agent.as_ref().is_some_and(|a| a.can_block);
-    // Re-entrant host calls borrow the runtime only for the callback.
-    // Preserve the actual thrown JS value, including object identity.
-    let mut exception = None;
-    let result = store.vm.call_with_options(
+    // Preserve exact thrown JS values (including WebAssembly.Exception tags & JS object identity).
+    let mut js_exceptions: Vec<JsVal> = Vec::new();
+    let result = store.vm.call_with_eh(
         index,
         &input,
         50_000_000,
@@ -294,15 +347,35 @@ pub(in crate::vm) fn invoke(
         crate::interrupt::requested,
         |slot, ty, vals| {
             host(rt, ObjId::new(slot), ty, vals).map_err(|e| {
-                exception = Some(e);
-                String::from("WebAssembly host exception")
+                if let JsVal::Object(oid) = &e
+                    && let ObjectKind::WasmException(exn) = &rt.heap[oid.0].kind
+                {
+                    return WasmExecError::Exception(exn.clone());
+                }
+                let handle = js_exceptions.len() as u32;
+                js_exceptions.push(e);
+                WasmExecError::Exception(Rc::new(WasmException {
+                    tag: Rc::new(WasmTag::js_sentinel()),
+                    payload: Vec::new(),
+                    js_handle: Some(handle),
+                }))
             })
         },
     );
-    if let Some(e) = exception {
-        return Err(e);
-    }
-    let results = result.map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
+    let results = match result {
+        Ok(vals) => vals,
+        Err(WasmExecError::Trap(e)) => {
+            return Err(rt.throw_str(format!("RuntimeError: {e}")));
+        }
+        Err(WasmExecError::Exception(exn)) => {
+            if let Some(handle) = exn.js_handle
+                && let Some(orig) = js_exceptions.get(handle as usize)
+            {
+                return Err(orig.clone());
+            }
+            return Err(JsVal::Object(objects::alloc_exception(rt, exn, None)));
+        }
+    };
     Ok(match results.as_slice() {
         [] => JsVal::Undefined,
         [v] => from_wasm(rt, *v),
