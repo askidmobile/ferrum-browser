@@ -15,6 +15,7 @@ pub use types::{
     MAX_EXN_OBJECTS, MAX_GC_OBJECTS, MAX_MEMORY64_PAGES, MAX_MEMORY_PAGES, MAX_TABLE_SLOTS,
     SimdOp, StorageType, SubType, TableRefKind, TableType, ValType, WASM_PAGE_SIZE,
     WasmException, WasmExecError, WasmGlobal, WasmMemory, WasmModule, WasmTable, WasmTag, WasmVal,
+    canonical_type_eq_across, func_type_eq_across,
 };
 pub use vm::{ExportValue, HostFunc, WasmImports, WasmInstance};
 

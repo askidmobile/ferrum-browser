@@ -1081,6 +1081,9 @@ fn step(
         Op::CheckConst => {
             let reg_i = inst.a();
             if rt.v2.frames[fi].code.is_const_reg(reg_i) {
+                if rt.v2.frames[fi].code.needs_tdz() && tdz_is_set(&rt.v2.frames[fi], reg_i) {
+                    return Err(rt.throw_str(TDZ_ERROR));
+                }
                 let name = rt.v2.frames[fi]
                     .code
                     .strs

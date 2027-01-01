@@ -325,6 +325,15 @@ pub(super) fn to_wasm_in(
                 }
                 return Ok(candidate);
             }
+            if matches!(ht, HeapType::Any | HeapType::Eq)
+                && let JsVal::Number(n) = v
+                && n.is_finite()
+                && n.fract() == 0.0
+                && !(*n == 0.0 && n.is_sign_negative())
+                && (-1_073_741_824.0..=1_073_741_823.0).contains(n)
+            {
+                return Ok(WasmVal::I31((*n as i32) & 0x7FFF_FFFF));
+            }
             if matches!(ht, HeapType::Any) {
                 let ext = reference(rt, ValType::ExternRef, Some(v))?;
                 if let Some(inst) = instance {

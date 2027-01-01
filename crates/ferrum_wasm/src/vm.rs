@@ -525,6 +525,19 @@ impl WasmInstance {
         self.module.func_sig(tidx)
     }
 
+    pub fn type_defs(&self) -> &[SubType] {
+        &self.module.type_defs
+    }
+
+    /// Returns all embedder JS exception handles still retained by live `exn_heap` entries.
+    pub fn retained_js_handles(&self) -> Vec<u32> {
+        self.exn_heap
+            .borrow()
+            .iter()
+            .filter_map(|e| e.js_handle)
+            .collect()
+    }
+
     /// Trace any JS externref handles retained inside this instance's GC or exception heaps.
     pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
         for obj in self.gc_heap.borrow().iter() {
@@ -1319,9 +1332,17 @@ impl WasmInstance {
                             }
                         }
                     };
-                    let actual = self.func_type(callee).ok_or("Invalid indirect function")?;
-                    if actual != exp_sig {
-                        return Err(WasmExecError::Trap("Wasm trap: indirect call signature mismatch".into()));
+                    let actual_tidx = self
+                        .func_type_idx(callee)
+                        .ok_or("Invalid indirect function")?;
+                    if !is_heap_subtype(
+                        HeapType::TypeIdx(actual_tidx),
+                        HeapType::TypeIdx(*exp_tidx),
+                        &self.module.type_defs,
+                    ) {
+                        return Err(WasmExecError::Trap(
+                            "Wasm trap: indirect call signature mismatch".into(),
+                        ));
                     }
                     next = Some(callee);
                 }

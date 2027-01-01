@@ -4,6 +4,7 @@
 use super::objects::{self, from_wasm_in, to_wasm, to_wasm_in};
 use super::*;
 use ferrum_wasm::{TableRefKind, WasmImports, WasmInstance};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 pub struct Instance {
@@ -11,6 +12,10 @@ pub struct Instance {
     exports: ObjId,
     roots: Vec<ObjId>,
     pub(super) gc_wrappers: RefCell<HashMap<u32, ObjId>>,
+    /// Retained JS exception values referenced by live `exn_heap` handles.
+    pub(super) js_exceptions: RefCell<HashMap<u32, JsVal>>,
+    next_js_exn: Cell<u32>,
+    invoke_depth: Cell<u32>,
 }
 
 pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
@@ -29,6 +34,11 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
             }
             for &wrapper in i.gc_wrappers.borrow().values() {
                 mark(wrapper);
+            }
+            for val in i.js_exceptions.borrow().values() {
+                if let JsVal::Object(oid) = *val {
+                    mark(oid);
+                }
             }
             i.vm.trace_extern_refs(|slot| reference(Some(slot), &mut mark));
         }
@@ -72,11 +82,12 @@ pub(super) fn exports(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     Err(rt.throw_str("TypeError: expected a WebAssembly.Instance"))
 }
 
-fn wasm_signature(rt: &JsRuntime, func: ObjId) -> Option<&FuncType> {
+fn wasm_signature(rt: &JsRuntime, func: ObjId) -> Option<(&FuncType, &[ferrum_wasm::SubType])> {
     if let ObjectKind::Function(JsFunction::WasmExport(w)) = &rt.heap[func.0].kind
         && let ObjectKind::WasmInstance(store) = &rt.heap[w.instance.0].kind
     {
-        return store.vm.func_type(w.index);
+        let sig = store.vm.func_type(w.index)?;
+        return Some((sig, store.vm.type_defs()));
     }
     None
 }
@@ -138,8 +149,8 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
                 let expected = m
                     .func_sig(t)
                     .ok_or_else(|| rt.throw_str("LinkError: invalid function import type"))?;
-                if let Some(sig) = wasm_signature(rt, o) {
-                    if sig != expected {
+                if let Some((sig, sig_defs)) = wasm_signature(rt, o) {
+                    if !ferrum_wasm::func_type_eq_across(sig, sig_defs, expected, &m.type_defs) {
                         return Err(rt.throw_str("LinkError: incompatible function signature"));
                     }
                     functions.insert(types.len() as u32, o);
@@ -303,6 +314,9 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         exports,
         roots,
         gc_wrappers: RefCell::new(HashMap::new()),
+        js_exceptions: RefCell::new(HashMap::new()),
+        next_js_exn: Cell::new(0),
+        invoke_depth: Cell::new(0),
     }));
     if let Some(i) = m.start {
         invoke(rt, instance, i, &[])?;
@@ -317,10 +331,14 @@ fn host(
     sig: &FuncType,
     args: &[WasmVal],
 ) -> Result<Vec<WasmVal>, JsVal> {
-    if let Some(actual) = wasm_signature(rt, func)
-        && actual != sig
-    {
-        return Err(rt.throw_str("RuntimeError: WebAssembly indirect call signature mismatch"));
+    if let Some((actual, actual_defs)) = wasm_signature(rt, func) {
+        let expected_defs = match &rt.heap[instance.0].kind {
+            ObjectKind::WasmInstance(store) => store.vm.type_defs(),
+            _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+        };
+        if !ferrum_wasm::func_type_eq_across(actual, actual_defs, sig, expected_defs) {
+            return Err(rt.throw_str("RuntimeError: WebAssembly indirect call signature mismatch"));
+        }
     }
     let mut js_args = Vec::with_capacity(args.len());
     for &v in args {
@@ -370,8 +388,10 @@ pub(in crate::vm) fn invoke(
     let can_block = rt.workers.dedicated();
     #[cfg(feature = "conformance")]
     let can_block = can_block || rt.test_agent.as_ref().is_some_and(|a| a.can_block);
-    // Preserve exact thrown JS values (including WebAssembly.Exception tags & JS object identity).
-    let mut js_exceptions: Vec<JsVal> = Vec::new();
+    // Retain exact thrown JS values (including WebAssembly.Exception tags & JS object identity)
+    // on the owning Instance so `exnref` globals survive across invocations and GC cycles.
+    let prev_depth = store.invoke_depth.get();
+    store.invoke_depth.set(prev_depth.saturating_add(1));
     let result = store.vm.call_with_eh(
         index,
         &input,
@@ -380,16 +400,24 @@ pub(in crate::vm) fn invoke(
         crate::interrupt::requested,
         |slot, ty, vals| {
             host(rt, instance, ObjId::new(slot), ty, vals).map_err(|e| {
-                let handle = js_exceptions.len() as u32;
+                let handle = {
+                    let h = store.next_js_exn.get();
+                    let Some(next) = h.checked_add(1) else {
+                        return WasmExecError::Trap(String::from(
+                            "JS exception handle space exhausted",
+                        ));
+                    };
+                    store.next_js_exn.set(next);
+                    store.js_exceptions.borrow_mut().insert(h, e.clone());
+                    h
+                };
                 if let JsVal::Object(oid) = &e
                     && let ObjectKind::WasmException(exn) = &rt.heap[oid.0].kind
                 {
                     let mut wrapped = (**exn).clone();
                     wrapped.js_handle = Some(handle);
-                    js_exceptions.push(e);
                     return WasmExecError::Exception(Rc::new(wrapped));
                 }
-                js_exceptions.push(e);
                 WasmExecError::Exception(Rc::new(WasmException {
                     tag: Rc::new(WasmTag::js_sentinel()),
                     payload: Vec::new(),
@@ -398,20 +426,44 @@ pub(in crate::vm) fn invoke(
             })
         },
     );
+    store.invoke_depth.set(prev_depth);
     let results = match result {
         Ok(vals) => vals,
         Err(WasmExecError::Trap(e)) => {
+            if prev_depth == 0 {
+                let live = store.vm.retained_js_handles();
+                store
+                    .js_exceptions
+                    .borrow_mut()
+                    .retain(|h, _| live.contains(h));
+            }
             return Err(rt.throw_str(format!("RuntimeError: {e}")));
         }
         Err(WasmExecError::Exception(exn)) => {
-            if let Some(handle) = exn.js_handle
-                && let Some(orig) = js_exceptions.get(handle as usize)
+            let out_err = if let Some(handle) = exn.js_handle
+                && let Some(orig) = store.js_exceptions.borrow().get(&handle).cloned()
             {
-                return Err(orig.clone());
+                orig
+            } else {
+                JsVal::Object(objects::alloc_exception(rt, exn, None))
+            };
+            if prev_depth == 0 {
+                let live = store.vm.retained_js_handles();
+                store
+                    .js_exceptions
+                    .borrow_mut()
+                    .retain(|h, _| live.contains(h));
             }
-            return Err(JsVal::Object(objects::alloc_exception(rt, exn, None)));
+            return Err(out_err);
         }
     };
+    if prev_depth == 0 {
+        let live = store.vm.retained_js_handles();
+        store
+            .js_exceptions
+            .borrow_mut()
+            .retain(|h, _| live.contains(h));
+    }
     Ok(match results.as_slice() {
         [] => JsVal::Undefined,
         [v] => from_wasm_in(rt, Some(instance), *v)?,

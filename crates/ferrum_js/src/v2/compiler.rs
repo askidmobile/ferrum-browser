@@ -1348,14 +1348,14 @@ impl<'a> Builder<'a> {
     }
 
     fn store_local(&mut self, reg: u8, value: u8, name: &str) -> Build<()> {
-        // Move first on purpose: writing into a still-uninitialized lexical
-        // binding throws the TDZ ReferenceError, which must win over the
-        // const-write TypeError (`Move` performs that check).
-        self.emit(NO_POS, Inst::new2(Op::Move, reg, value));
+        // Check TDZ and const before committing the write so a rejected
+        // assignment caught by `try`/`catch` leaves the original binding intact.
+        // `CheckConst` checks TDZ first so ReferenceError still beats TypeError.
         if self.is_const_reg(reg) {
             let i = self.str_idx(name)?;
             self.emit(NO_POS, Inst::new_w(Op::CheckConst, reg, i));
         }
+        self.emit(NO_POS, Inst::new2(Op::Move, reg, value));
         Ok(())
     }
 

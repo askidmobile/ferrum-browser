@@ -173,14 +173,15 @@ fn rec_group_bounds(type_defs: &[SubType], idx: u32) -> Option<(usize, usize)> {
 fn val_type_eq_in_rec(
     a: ValType,
     g1: (usize, usize),
+    types_a: &[SubType],
     b: ValType,
     g2: (usize, usize),
-    type_defs: &[SubType],
+    types_b: &[SubType],
     depth: usize,
 ) -> bool {
     match (a, b) {
         (ValType::Ref(h1, n1), ValType::Ref(h2, n2)) => {
-            n1 == n2 && heap_type_eq_in_rec(h1, g1, h2, g2, type_defs, depth)
+            n1 == n2 && heap_type_eq_in_rec(h1, g1, types_a, h2, g2, types_b, depth)
         }
         _ => a == b,
     }
@@ -189,14 +190,15 @@ fn val_type_eq_in_rec(
 fn storage_type_eq_in_rec(
     a: StorageType,
     g1: (usize, usize),
+    types_a: &[SubType],
     b: StorageType,
     g2: (usize, usize),
-    type_defs: &[SubType],
+    types_b: &[SubType],
     depth: usize,
 ) -> bool {
     match (a, b) {
         (StorageType::Val(va), StorageType::Val(vb)) => {
-            val_type_eq_in_rec(va, g1, vb, g2, type_defs, depth)
+            val_type_eq_in_rec(va, g1, types_a, vb, g2, types_b, depth)
         }
         _ => a == b,
     }
@@ -205,9 +207,10 @@ fn storage_type_eq_in_rec(
 fn heap_type_eq_in_rec(
     a: HeapType,
     g1: (usize, usize),
+    types_a: &[SubType],
     b: HeapType,
     g2: (usize, usize),
-    type_defs: &[SubType],
+    types_b: &[SubType],
     depth: usize,
 ) -> bool {
     if depth > 64 {
@@ -221,27 +224,33 @@ fn heap_type_eq_in_rec(
             if in1 || in2 {
                 in1 && in2 && (xu - g1.0) == (yu - g2.0)
             } else {
-                canonical_type_eq_depth(x, y, type_defs, depth + 1)
+                canonical_type_eq_across_depth(x, types_a, y, types_b, depth + 1)
             }
         }
         _ => a == b,
     }
 }
 
-fn canonical_type_eq_depth(a: u32, b: u32, type_defs: &[SubType], depth: usize) -> bool {
-    if a == b {
+fn canonical_type_eq_across_depth(
+    a: u32,
+    types_a: &[SubType],
+    b: u32,
+    types_b: &[SubType],
+    depth: usize,
+) -> bool {
+    if a == b && std::ptr::eq(types_a, types_b) {
         return true;
     }
     if depth > 64 {
         return false;
     }
-    let (Some(da), Some(db)) = (type_defs.get(a as usize), type_defs.get(b as usize)) else {
+    let (Some(da), Some(db)) = (types_a.get(a as usize), types_b.get(b as usize)) else {
         return false;
     };
     if da.rec_index != db.rec_index {
         return false;
     }
-    let (Some(g1), Some(g2)) = (rec_group_bounds(type_defs, a), rec_group_bounds(type_defs, b))
+    let (Some(g1), Some(g2)) = (rec_group_bounds(types_a, a), rec_group_bounds(types_b, b))
     else {
         return false;
     };
@@ -249,7 +258,7 @@ fn canonical_type_eq_depth(a: u32, b: u32, type_defs: &[SubType], depth: usize) 
         return false;
     }
     for k in 0..g1.1 {
-        let (s1, s2) = (&type_defs[g1.0 + k], &type_defs[g2.0 + k]);
+        let (s1, s2) = (&types_a[g1.0 + k], &types_b[g2.0 + k]);
         if s1.is_final != s2.is_final || s1.supers.len() != s2.supers.len() {
             return false;
         }
@@ -257,9 +266,10 @@ fn canonical_type_eq_depth(a: u32, b: u32, type_defs: &[SubType], depth: usize) 
             if !heap_type_eq_in_rec(
                 HeapType::TypeIdx(sup1),
                 g1,
+                types_a,
                 HeapType::TypeIdx(sup2),
                 g2,
-                type_defs,
+                types_b,
                 depth,
             ) {
                 return false;
@@ -273,23 +283,27 @@ fn canonical_type_eq_depth(a: u32, b: u32, type_defs: &[SubType], depth: usize) 
                         .params
                         .iter()
                         .zip(&f2.params)
-                        .all(|(&x, &y)| val_type_eq_in_rec(x, g1, y, g2, type_defs, depth))
+                        .all(|(&x, &y)| val_type_eq_in_rec(x, g1, types_a, y, g2, types_b, depth))
                     && f1
                         .results
                         .iter()
                         .zip(&f2.results)
-                        .all(|(&x, &y)| val_type_eq_in_rec(x, g1, y, g2, type_defs, depth))
+                        .all(|(&x, &y)| val_type_eq_in_rec(x, g1, types_a, y, g2, types_b, depth))
             }
             (CompositeType::Struct(fs1), CompositeType::Struct(fs2)) => {
                 fs1.len() == fs2.len()
                     && fs1.iter().zip(fs2).all(|(x, y)| {
                         x.mutable == y.mutable
-                            && storage_type_eq_in_rec(x.storage, g1, y.storage, g2, type_defs, depth)
+                            && storage_type_eq_in_rec(
+                                x.storage, g1, types_a, y.storage, g2, types_b, depth,
+                            )
                     })
             }
             (CompositeType::Array(f1), CompositeType::Array(f2)) => {
                 f1.mutable == f2.mutable
-                    && storage_type_eq_in_rec(f1.storage, g1, f2.storage, g2, type_defs, depth)
+                    && storage_type_eq_in_rec(
+                        f1.storage, g1, types_a, f2.storage, g2, types_b, depth,
+                    )
             }
             _ => false,
         };
@@ -300,8 +314,59 @@ fn canonical_type_eq_depth(a: u32, b: u32, type_defs: &[SubType], depth: usize) 
     true
 }
 
+fn val_type_eq_across(
+    a: ValType,
+    types_a: &[SubType],
+    b: ValType,
+    types_b: &[SubType],
+    depth: usize,
+) -> bool {
+    match (a, b) {
+        (ValType::Ref(h1, n1), ValType::Ref(h2, n2)) => {
+            n1 == n2
+                && match (h1, h2) {
+                    (HeapType::TypeIdx(x), HeapType::TypeIdx(y)) => {
+                        canonical_type_eq_across_depth(x, types_a, y, types_b, depth)
+                    }
+                    _ => h1 == h2,
+                }
+        }
+        _ => a == b,
+    }
+}
+
 pub fn canonical_type_eq(a: u32, b: u32, type_defs: &[SubType]) -> bool {
-    canonical_type_eq_depth(a, b, type_defs, 0)
+    canonical_type_eq_across_depth(a, type_defs, b, type_defs, 0)
+}
+
+/// Structural equality of two type indices drawn from potentially distinct modules.
+pub fn canonical_type_eq_across(
+    a: u32,
+    types_a: &[SubType],
+    b: u32,
+    types_b: &[SubType],
+) -> bool {
+    canonical_type_eq_across_depth(a, types_a, b, types_b, 0)
+}
+
+/// Structural equality of two function signatures across distinct modules,
+/// resolving concrete `TypeIdx` references against each module's `type_defs`.
+pub fn func_type_eq_across(
+    a: &FuncType,
+    types_a: &[SubType],
+    b: &FuncType,
+    types_b: &[SubType],
+) -> bool {
+    a.params.len() == b.params.len()
+        && a.results.len() == b.results.len()
+        && a.params
+            .iter()
+            .zip(&b.params)
+            .all(|(&x, &y)| val_type_eq_across(x, types_a, y, types_b, 0))
+        && a.results
+            .iter()
+            .zip(&b.results)
+            .all(|(&x, &y)| val_type_eq_across(x, types_a, y, types_b, 0))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

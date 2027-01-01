@@ -630,6 +630,8 @@ fn expanded_syntax_runs_on_v2_and_matches_ast() {
         "function sw(v){let out='';switch(v){case 1:out+='a';case '1':out+='b';break;default:out+='d';break;case 2:out+='c';}return out} [sw(1),sw('1'),sw(2),sw(9)].join('|')",
         "function swloop(n){let s=0;for(let i=0;i<n;i++){switch(i){case 1:continue;case 3:break;default:s+=i;}s+=10}return s} swloop(5)",
         "function swlabel(){let s=0;outer:switch(2){case 2:s=1;break outer;s=9}return s} swlabel()",
+        // Codex r4-5: rejected const writes (incl. ||=) leave original binding intact; TDZ ReferenceError beats TypeError
+        "function ckeep(){const x=0;try{x||=2}catch{} return x} function cassign(){const x=0;try{x=5}catch{} return x} function ctdz(){let k='';try{x=1}catch(e){k=e.name} const x=2; return k+':'+x} [ckeep(),cassign(),ctdz()].join('|')",
     ];
     for src in cases {
         run_both_on_v2(src);
