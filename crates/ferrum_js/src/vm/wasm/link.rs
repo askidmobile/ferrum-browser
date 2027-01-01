@@ -13,7 +13,7 @@ pub struct Instance {
 }
 
 pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
-    let mut reference = |value: Option<u32>| {
+    let mut reference = |value: Option<u32>, mark: &mut dyn FnMut(ObjId)| {
         if let Some(slot) = value
             && slot != objects::UNDEFINED
         {
@@ -23,23 +23,25 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
     match kind {
         ObjectKind::WasmInstance(i) => {
             mark(i.exports);
-            i.roots.iter().copied().for_each(mark);
-            i.vm.trace_extern_refs(|slot| reference(Some(slot)));
+            for &root in &i.roots {
+                mark(root);
+            }
+            i.vm.trace_extern_refs(|slot| reference(Some(slot), &mut mark));
         }
         ObjectKind::WasmTable(t) => {
             for &v in t.elements.borrow().iter() {
-                reference(v);
+                reference(v, &mut mark);
             }
         }
         ObjectKind::WasmGlobal(g) => {
             if let WasmVal::Ref(v) = *g.value.borrow() {
-                reference(v)
+                reference(v, &mut mark)
             }
         }
         ObjectKind::WasmException(exn) => {
             for v in &exn.payload {
                 if let WasmVal::Ref(r) = *v {
-                    reference(r);
+                    reference(r, &mut mark);
                 }
             }
         }
@@ -156,12 +158,12 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
                 globals.push(id);
             }
             (ImportKind::Tag(t), JsVal::Object(o)) => {
-                let ObjectKind::WasmTag(tag) = &rt.heap[o.0].kind else {
-                    return Err(rt.throw_str("LinkError: expected a WebAssembly.Tag"));
-                };
                 let expected = m
                     .func_sig(t)
                     .ok_or_else(|| rt.throw_str("LinkError: invalid tag import type"))?;
+                let ObjectKind::WasmTag(tag) = &rt.heap[o.0].kind else {
+                    return Err(rt.throw_str("LinkError: expected a WebAssembly.Tag"));
+                };
                 if &tag.func_type != expected {
                     return Err(rt.throw_str("LinkError: incompatible tag signature"));
                 }

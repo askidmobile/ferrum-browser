@@ -2065,11 +2065,19 @@ impl JsRuntime {
                 }
             }
         }
+        let mut root_objs = Vec::new();
+        let mut root_envs = Vec::new();
         self.gc_gen.roots.trace(
-            |obj| self.gc_gen.marker.mark_obj_gray(obj),
-            |env| self.gc_gen.marker.mark_env_gray(env),
+            |obj| root_objs.push(obj),
+            |env| root_envs.push(env),
             |_| {},
         );
+        for obj in root_objs {
+            self.gc_gen.marker.mark_obj_gray(obj);
+        }
+        for env in root_envs {
+            self.gc_gen.marker.mark_env_gray(env);
+        }
         true
     }
 

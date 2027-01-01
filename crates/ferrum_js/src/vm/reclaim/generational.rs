@@ -50,8 +50,9 @@ pub enum Color {
 }
 
 /// Incremental collector lifecycle phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum IncrementalPhase {
+    #[default]
     Idle,
     Marking,
     ReadyToSweep,
@@ -825,15 +826,21 @@ impl GenerationalState {
         }
 
         // 2. Seed from exact root stack.
+        let mut stacked_objs = Vec::new();
+        let mut stacked_envs = Vec::new();
         self.roots.trace(
-            |obj| enqueue_if_young(obj, &self.young, &mut young_marked, &mut work),
-            |env| {
-                trace_env_edges(env, &mut |obj| {
-                    enqueue_if_young(obj, &self.young, &mut young_marked, &mut work);
-                });
-            },
+            |obj| stacked_objs.push(obj),
+            |env| stacked_envs.push(env),
             |_| {},
         );
+        for obj in stacked_objs {
+            enqueue_if_young(obj, &self.young, &mut young_marked, &mut work);
+        }
+        for env in stacked_envs {
+            trace_env_edges(env, &mut |obj| {
+                enqueue_if_young(obj, &self.young, &mut young_marked, &mut work);
+            });
+        }
 
         // 3. Seed from remembered old objects & dirty cards.
         let remembered_objs = std::mem::take(&mut self.remembered_objs);

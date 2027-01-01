@@ -166,8 +166,8 @@ fn generational_minor_gc_reclaims_dead_young_retains_remembered_and_promotes() {
     use super::generational::{GenerationalState, Generation, TENURE_THRESHOLD};
     use std::collections::HashMap;
 
-    let mut gen = GenerationalState::new();
-    gen.set_tenure_threshold(TENURE_THRESHOLD);
+    let mut gc = GenerationalState::new();
+    gc.set_tenure_threshold(TENURE_THRESHOLD);
 
     // Allocate 4 objects: old (0), kept_by_old (1), dead_young (2), child_of_kept (3).
     let old = ObjId::new(0);
@@ -175,26 +175,26 @@ fn generational_minor_gc_reclaims_dead_young_retains_remembered_and_promotes() {
     let dead = ObjId::new(2);
     let child = ObjId::new(3);
     for id in [old, kept, dead, child] {
-        gen.record_alloc(id);
+        gc.record_alloc(id);
     }
     // Promote `old` into the old generation via two surviving major passes.
-    gen.finish_major(&[true, false, false, false], 4);
-    gen.finish_major(&[true], 4);
-    assert_eq!(gen.generation_of(old), Generation::Old);
+    gc.finish_major(&[true, false, false, false], 4);
+    gc.finish_major(&[true], 4);
+    assert_eq!(gc.generation_of(old), Generation::Old);
 
     // Re-allocate young objects 1..=3 with edge graph: old -> kept -> child; dead unreachable.
     for id in [kept, dead, child] {
-        gen.record_alloc(id);
+        gc.record_alloc(id);
     }
     let mut edges: HashMap<usize, Vec<ObjId>> = HashMap::new();
     edges.insert(old.0, vec![kept]);
     edges.insert(kept.0, vec![child]);
-    gen.record_obj_edge(old, kept);
-    gen.record_obj_edge(kept, child);
-    assert_eq!(gen.stats().remembered_objs, 1);
+    gc.record_obj_edge(old, kept);
+    gc.record_obj_edge(kept, child);
+    assert_eq!(gc.stats().remembered_objs, 1);
 
     let mut reclaimed = Vec::new();
-    let stats1 = gen.collect_minor(
+    let stats1 = gc.collect_minor(
         4,
         &[old],
         |oid, push| {
@@ -210,13 +210,13 @@ fn generational_minor_gc_reclaims_dead_young_retains_remembered_and_promotes() {
     assert_eq!(reclaimed, vec![dead]);
     assert_eq!(stats1.reclaimed_young, 1);
     assert_eq!(stats1.traced_young, 2);
-    assert_eq!(gen.generation_of(kept), Generation::Young);
-    assert_eq!(gen.age_of(kept), 1);
+    assert_eq!(gc.generation_of(kept), Generation::Young);
+    assert_eq!(gc.age_of(kept), 1);
 
     // Second minor cycle promotes `kept` and `child` (age reaches TENURE_THRESHOLD).
     // Even if `child` were still young, newly promoted `kept` would stay remembered.
     let mut reclaimed2 = Vec::new();
-    let stats2 = gen.collect_minor(
+    let stats2 = gc.collect_minor(
         4,
         &[old],
         |oid, push| {
@@ -231,26 +231,26 @@ fn generational_minor_gc_reclaims_dead_young_retains_remembered_and_promotes() {
     );
     assert!(reclaimed2.is_empty());
     assert_eq!(stats2.promoted, 2);
-    assert_eq!(gen.generation_of(kept), Generation::Old);
-    assert_eq!(gen.generation_of(child), Generation::Old);
-    assert_eq!(gen.stats().promotions, 3);
+    assert_eq!(gc.generation_of(kept), Generation::Old);
+    assert_eq!(gc.generation_of(child), Generation::Old);
+    assert_eq!(gc.stats().promotions, 3);
 }
 
 #[test]
 fn incremental_tricolor_marker_preserves_dijkstra_and_satb_barriers() {
     use super::generational::{Color, GenerationalState};
 
-    let mut gen = GenerationalState::new();
+    let mut gc = GenerationalState::new();
     let root = ObjId::new(0);
     let mid = ObjId::new(1);
     let late_child = ObjId::new(2);
     let overwritten = ObjId::new(3);
     let dead = ObjId::new(4);
 
-    gen.marker.begin(5, 0);
-    gen.marker.mark_obj_gray(root);
+    gc.marker.begin(5, 0);
+    gc.marker.mark_obj_gray(root);
     // Step 1: pop `root` -> turns Black, queues `mid` as Gray.
-    let done = gen.marker.step(
+    let done = gc.marker.step(
         1,
         |oid, mark_o, _| {
             if oid == root {
@@ -260,20 +260,20 @@ fn incremental_tricolor_marker_preserves_dijkstra_and_satb_barriers() {
         |_, _, _| {},
     );
     assert!(!done);
-    assert_eq!(gen.marker.obj_color(root), Color::Black);
-    assert_eq!(gen.marker.obj_color(mid), Color::Gray);
-    assert_eq!(gen.marker.obj_color(late_child), Color::White);
+    assert_eq!(gc.marker.obj_color(root), Color::Black);
+    assert_eq!(gc.marker.obj_color(mid), Color::Gray);
+    assert_eq!(gc.marker.obj_color(late_child), Color::White);
 
     // Mutator attaches `late_child` into already-Black `root` -> Dijkstra barrier grays it.
-    gen.record_obj_edge(root, late_child);
-    assert_eq!(gen.marker.obj_color(late_child), Color::Gray);
+    gc.record_obj_edge(root, late_child);
+    assert_eq!(gc.marker.obj_color(late_child), Color::Gray);
 
     // Mutator overwrites a White reference -> SATB barrier preserves it for this cycle.
-    gen.record_overwrite(&JsVal::Object(overwritten));
+    gc.record_overwrite(&JsVal::Object(overwritten));
 
     // Finish remaining slices.
-    assert!(gen.marker.step(16, |_, _, _| {}, |_, _, _| {}));
-    let (marked, _) = gen.marker.finish(5, 0);
+    assert!(gc.marker.step(16, |_, _, _| {}, |_, _, _| {}));
+    let (marked, _) = gc.marker.finish(5, 0);
     assert!(marked[root.0]);
     assert!(marked[mid.0]);
     assert!(marked[late_child.0]);
