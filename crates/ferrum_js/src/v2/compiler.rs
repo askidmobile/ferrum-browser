@@ -1588,11 +1588,17 @@ fn has_var_named(stmts: &[JsStmt], name: &str) -> bool {
 }
 
 /// True when the expression sits in a strict tail position as a call
-/// (parenthesized sequences included). The AST/quick tiers route these
-/// through the tail trampoline; v2 declines until it grows one.
+/// (parenthesized sequences, conditional branches, and logical right operands
+/// included), matching `vm::calls::return_expr`. The AST/quick tiers route
+/// these through the tail trampoline; v2 declines until it grows one.
 fn tail_call_shape(e: &JsExpr) -> bool {
     match e {
         JsExpr::Call(_) | JsExpr::TaggedTemplate(_) => true,
+        JsExpr::OptionalChain(chain) => matches!(&**chain, JsExpr::Call(_)),
+        JsExpr::Ternary(_, yes, no) => tail_call_shape(yes) || tail_call_shape(no),
+        JsExpr::Binary(JsBinOp::Or | JsBinOp::And | JsBinOp::Nullish, _, right) => {
+            tail_call_shape(right)
+        }
         JsExpr::Sequence(list) => list.last().is_some_and(tail_call_shape),
         _ => false,
     }

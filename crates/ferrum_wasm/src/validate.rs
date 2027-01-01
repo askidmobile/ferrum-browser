@@ -449,6 +449,18 @@ impl<'a> Stacks<'a> {
                 .ok_or("Expected reference type"),
         }
     }
+    fn ref_hierarchy(ht: HeapType, types: &[SubType]) -> Option<u8> {
+        Some(match ht {
+            HeapType::Func | HeapType::NoFunc => 0,
+            HeapType::Extern | HeapType::NoExtern => 1,
+            HeapType::Exn | HeapType::NoExn => 3,
+            HeapType::Any | HeapType::Eq | HeapType::I31 | HeapType::Struct | HeapType::Array | HeapType::None => 2,
+            HeapType::TypeIdx(t) => match types.get(t as usize)?.composite {
+                CompositeType::Func(_) => 0,
+                CompositeType::Struct(_) | CompositeType::Array(_) => 2,
+            },
+        })
+    }
     fn take(&mut self, expected: &[ValType], types: &[SubType]) -> Check {
         for &t in expected.iter().rev() {
             self.expect(t, types)?;
@@ -1079,7 +1091,11 @@ fn check_code<'a>(
             }
             RefTest { heap_type, .. } => {
                 c.valid_heap_type(*heap_type)?;
-                s.expect_ref()?;
+                if let Some((src_ht, _)) = s.expect_ref()?
+                    && Stacks::ref_hierarchy(src_ht, td) != Stacks::ref_hierarchy(*heap_type, td)
+                {
+                    return Err("WebAssembly ref.test across unrelated reference hierarchies");
+                }
                 s.push(I32);
             }
             RefCast {
@@ -1087,7 +1103,11 @@ fn check_code<'a>(
                 nullable,
             } => {
                 c.valid_heap_type(*heap_type)?;
-                s.expect_ref()?;
+                if let Some((src_ht, _)) = s.expect_ref()?
+                    && Stacks::ref_hierarchy(src_ht, td) != Stacks::ref_hierarchy(*heap_type, td)
+                {
+                    return Err("WebAssembly ref.cast across unrelated reference hierarchies");
+                }
                 s.push(ValType::canonical_ref(*heap_type, *nullable));
             }
             BrOnCast {

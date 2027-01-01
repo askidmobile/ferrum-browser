@@ -172,13 +172,6 @@ fn pop_mem_index(stack: &mut Vec<WasmVal>, mem: &WasmMemory) -> Result<usize, St
     }
 }
 
-fn pop_ref(stack: &mut Vec<WasmVal>) -> Result<Option<u32>, String> {
-    match pop_val(stack)? {
-        WasmVal::Ref(v) | WasmVal::GcRef(v) | WasmVal::ExnRef(v) => Ok(v),
-        _ => Err("Expected reference".into()),
-    }
-}
-
 fn pack_val(storage: StorageType, v: WasmVal) -> Result<WasmVal, String> {
     match storage {
         StorageType::I8 => Ok(WasmVal::I32((v.as_i32()? as u8) as i32)),
@@ -374,17 +367,18 @@ impl WasmInstance {
                     return Err(String::from("Element segment out of table bounds"));
                 }
                 if let Some(exprs) = &seg.exprs {
+                    let mut kinds = tbl.kinds.borrow_mut();
                     for (i, expr) in exprs.iter().enumerate() {
                         let v = eval_const_expr(&module, expr, &globals, &references, &mut gc_heap)?;
-                        elems[offset + i] = match v {
-                            WasmVal::Ref(r) | WasmVal::GcRef(r) | WasmVal::ExnRef(r) => r,
-                            WasmVal::I31(x) => Some(x as u32),
-                            _ => return Err("Invalid element expression value".into()),
-                        };
+                        let (r, k) = TableRefKind::from_val(v)?;
+                        elems[offset + i] = r;
+                        kinds[offset + i] = k;
                     }
                 } else {
+                    let mut kinds = tbl.kinds.borrow_mut();
                     for (i, &fidx) in seg.func_indices.iter().enumerate() {
                         elems[offset + i] = fidx.map(|f| address(&references, f)).transpose()?;
+                        kinds[offset + i] = TableRefKind::Ref;
                     }
                 }
             }
@@ -479,6 +473,10 @@ impl WasmInstance {
             | RuntimeFunc::Host { type_idx, .. }
             | RuntimeFunc::Defined { type_idx, .. } => Some(*type_idx),
         }
+    }
+
+    pub fn is_func_type(&self, tidx: u32) -> bool {
+        self.module.func_sig(tidx).is_some()
     }
 
     pub fn func_type(&self, func_idx: u32) -> Option<&FuncType> {
@@ -593,7 +591,7 @@ impl WasmInstance {
         }
     }
 
-    fn matches_heap_type(&self, val: WasmVal, ht: HeapType, nullable: bool) -> bool {
+    pub fn matches_heap_type(&self, val: WasmVal, ht: HeapType, nullable: bool) -> bool {
         match val {
             WasmVal::Ref(None) | WasmVal::GcRef(None) | WasmVal::ExnRef(None) => nullable,
             WasmVal::I31(_) => matches!(ht, HeapType::Any | HeapType::Eq | HeapType::I31),
@@ -616,8 +614,8 @@ impl WasmInstance {
             }
             WasmVal::ExnRef(Some(_)) => matches!(ht, HeapType::Exn),
             WasmVal::Ref(Some(addr)) => match ht {
-                HeapType::Extern => true,
-                HeapType::Func => true,
+                HeapType::Extern => self.resolve_func_idx_for_ref(addr).is_none(),
+                HeapType::Func => self.resolve_func_idx_for_ref(addr).is_some(),
                 HeapType::TypeIdx(sup) => {
                     if let Some(fidx) = self.resolve_func_idx_for_ref(addr) {
                         if let Some(actual_tidx) = self.func_type_idx(fidx) {
@@ -1401,42 +1399,16 @@ impl WasmInstance {
                 Instr::TableGet(tidx) => {
                     let i = pop_val(&mut stack)?.as_i32()? as u32 as usize;
                     let tbl = self.tables.get(*tidx as usize).ok_or("Invalid table")?;
-                    let v = *tbl
-                        .elements
-                        .borrow()
-                        .get(i)
+                    let v = tbl
+                        .get_val(i)
                         .ok_or("Table access out of bounds")?;
-                    stack.push(match tbl.elem_type {
-                        ValType::Ref(HeapType::Exn | HeapType::NoExn, _) => WasmVal::ExnRef(v),
-                        ValType::Ref(HeapType::I31, _) => {
-                            v.map_or(WasmVal::GcRef(None), |x| WasmVal::I31(x as i32))
-                        }
-                        ValType::Ref(
-                            HeapType::Any
-                            | HeapType::Eq
-                            | HeapType::Struct
-                            | HeapType::Array
-                            | HeapType::None,
-                            _,
-                        ) => WasmVal::GcRef(v),
-                        ValType::Ref(HeapType::TypeIdx(t), _)
-                            if self.module.func_sig(t).is_none() =>
-                        {
-                            WasmVal::GcRef(v)
-                        }
-                        _ => WasmVal::Ref(v),
-                    });
+                    stack.push(v);
                 }
                 Instr::TableSet(tidx) => {
-                    let r = match pop_val(&mut stack)? {
-                        WasmVal::Ref(v) | WasmVal::GcRef(v) | WasmVal::ExnRef(v) => v,
-                        WasmVal::I31(x) => Some(x as u32),
-                        _ => return Err(WasmExecError::Trap("Expected reference".into())),
-                    };
+                    let v = pop_val(&mut stack)?;
                     let i = pop_val(&mut stack)?.as_i32()? as u32 as usize;
                     let tbl = self.tables.get(*tidx as usize).ok_or("Invalid table")?;
-                    let mut elems = tbl.elements.borrow_mut();
-                    *elems.get_mut(i).ok_or("Table set out of bounds")? = r;
+                    tbl.set_val(i, v)?;
                 }
 
                 Instr::TableInit(segment, i) => {
@@ -1449,11 +1421,17 @@ impl WasmInstance {
                     } else {
                         &self.module.elements[*segment as usize].func_indices[..]
                     };
-                    let mut tbl = self.tables[*i as usize].elements.borrow_mut();
+                    let mut tbl_elems = self.tables[*i as usize].elements.borrow_mut();
+                    let mut tbl_kinds = self.tables[*i as usize].kinds.borrow_mut();
                     let from = table_span(src, n, seg.len())?;
-                    let to = table_span(dst, n, tbl.len())?;
-                    for (slot, fidx) in tbl[to].iter_mut().zip(&seg[from]) {
+                    let to = table_span(dst, n, tbl_elems.len())?;
+                    for ((slot, kind), fidx) in tbl_elems[to.clone()]
+                        .iter_mut()
+                        .zip(&mut tbl_kinds[to])
+                        .zip(&seg[from])
+                    {
                         *slot = fidx.map(|f| address(&self.references, f)).transpose()?;
+                        *kind = TableRefKind::Ref;
                     }
                 }
                 Instr::ElemDrop(i) => self.dropped_elements.borrow_mut()[*i as usize] = true,
@@ -1462,19 +1440,23 @@ impl WasmInstance {
                     let src = pop_index(&mut stack)?;
                     let dst = pop_index(&mut stack)?;
                     bulk_cost(budget, n)?;
-                    let a = &self.tables[*from as usize].elements;
-                    let b = &self.tables[*to as usize].elements;
-                    let range = table_span(src, n, a.borrow().len())?;
-                    let dest = table_span(dst, n, b.borrow().len())?;
-                    if Rc::ptr_eq(a, b) {
-                        b.borrow_mut().copy_within(range, dst)
+                    let a = &self.tables[*from as usize];
+                    let b = &self.tables[*to as usize];
+                    let range = table_span(src, n, a.elements.borrow().len())?;
+                    let dest = table_span(dst, n, b.elements.borrow().len())?;
+                    if Rc::ptr_eq(&a.elements, &b.elements) {
+                        b.elements.borrow_mut().copy_within(range.clone(), dst);
+                        b.kinds.borrow_mut().copy_within(range, dst);
                     } else {
-                        b.borrow_mut()[dest].copy_from_slice(&a.borrow()[range]);
+                        b.elements.borrow_mut()[dest.clone()]
+                            .copy_from_slice(&a.elements.borrow()[range.clone()]);
+                        b.kinds.borrow_mut()[dest].copy_from_slice(&a.kinds.borrow()[range]);
                     }
                 }
                 Instr::TableGrow(i) => {
                     let delta = pop_index(&mut stack)? as u32;
-                    let v = pop_ref(&mut stack)?;
+                    let v = pop_val(&mut stack)?;
+                    let _ = TableRefKind::from_val(v)?;
                     let size = self
                         .tables
                         .iter()
@@ -1484,7 +1466,7 @@ impl WasmInstance {
                         None
                     } else {
                         bulk_cost(budget, delta as usize)?;
-                        self.tables[*i as usize].grow(delta, v)
+                        self.tables[*i as usize].grow_val(delta, v)
                     };
                     stack.push(WasmVal::I32(prev.map_or(-1, |n| n as i32)));
                 }
@@ -1493,12 +1475,12 @@ impl WasmInstance {
                 )),
                 Instr::TableFill(i) => {
                     let n = pop_index(&mut stack)?;
-                    let v = pop_ref(&mut stack)?;
+                    let v = pop_val(&mut stack)?;
                     let start = pop_index(&mut stack)?;
                     bulk_cost(budget, n)?;
-                    let mut table = self.tables[*i as usize].elements.borrow_mut();
-                    let range = table_span(start, n, table.len())?;
-                    table[range].fill(v);
+                    let table = &self.tables[*i as usize];
+                    let range = table_span(start, n, table.elements.borrow().len())?;
+                    table.fill_val(range, v)?;
                 }
                 // Memory loads (multi-memory + memory64)
                 Instr::I32Load(ma) => {

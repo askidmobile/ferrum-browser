@@ -13,8 +13,8 @@ pub use types::{
     AtomicRmwOp, CatchClause, CompositeType, ExportEntry, ExportKind, FieldType, FuncType,
     GcObject, GlobalType, HeapType, ImportEntry, ImportKind, LegacyCatch, Limits, MemArg,
     MAX_EXN_OBJECTS, MAX_GC_OBJECTS, MAX_MEMORY64_PAGES, MAX_MEMORY_PAGES, MAX_TABLE_SLOTS,
-    SimdOp, StorageType, SubType, TableType, ValType, WASM_PAGE_SIZE, WasmException,
-    WasmExecError, WasmGlobal, WasmMemory, WasmModule, WasmTable, WasmTag, WasmVal,
+    SimdOp, StorageType, SubType, TableRefKind, TableType, ValType, WASM_PAGE_SIZE,
+    WasmException, WasmExecError, WasmGlobal, WasmMemory, WasmModule, WasmTable, WasmTag, WasmVal,
 };
 pub use vm::{ExportValue, HostFunc, WasmImports, WasmInstance};
 
@@ -500,5 +500,34 @@ mod tests {
                 .unwrap(),
             vec![WasmVal::I32(111)]
         );
+    }
+
+    #[test]
+    fn test_wasm_table_preserves_i31_and_rejects_cross_hierarchy_casts() {
+        let type_sec = section(1, &[0x01, 0x60, 0x00, 0x01, 0x7F]);
+        let func_sec = section(3, &[0x01, 0x00]);
+        let table_sec = section(4, &[0x01, 0x6D, 0x00, 0x01]); // eqref table, min 1
+        let export_sec = section(7, &[0x01, 0x01, b'f', 0x00, 0x00]);
+        let mut code_payload = vec![0x01];
+        code_payload.extend(fn_body(
+            &[],
+            &[
+                0x41, 0x00, 0x41, 0x07, 0xFB, 0x1C, 0x26, 0x00, // table.set 0 (0, ref.i31 7)
+                0x41, 0x00, 0x25, 0x00, 0xFB, 0x16, 0x6C, 0xFB, 0x1E, // table.get 0 -> ref.cast i31 -> i31.get_u
+            ],
+        ));
+        let wasm = wasm_mod(&[type_sec, func_sec.clone(), table_sec, export_sec, section(10, &code_payload)]);
+        let module = Rc::new(decode_module(&wasm).expect("i31 eqref table decode"));
+        let inst = WasmInstance::instantiate(module, WasmImports::new()).expect("instantiate");
+        assert_eq!(
+            inst.call_export("f", &[], 100_000).unwrap(),
+            vec![WasmVal::I32(7)]
+        );
+
+        let bad_cast_type = section(1, &[0x01, 0x60, 0x01, 0x6F, 0x01, 0x70]); // (externref)->funcref
+        let mut bad_code = vec![0x01];
+        bad_code.extend(fn_body(&[], &[0x20, 0x00, 0xFB, 0x17, 0x70])); // ref.cast null func
+        let bad_cast = wasm_mod(&[bad_cast_type, func_sec, section(10, &bad_code)]);
+        assert!(decode_module(&bad_cast).is_err(), "externref -> func cast must fail validation");
     }
 }

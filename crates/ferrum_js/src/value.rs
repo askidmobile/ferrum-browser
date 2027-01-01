@@ -656,6 +656,7 @@ pub enum ObjectKind {
     WasmModule(Rc<WasmModule>),
     WasmInstance(Rc<crate::vm::wasm::Instance>),
     WasmExtern(JsVal),
+    WasmGcRef { instance: ObjId, id: u32 },
     WasmMemory(WasmMemory),
     WasmGlobal(WasmGlobal),
     WasmTable(WasmTable),

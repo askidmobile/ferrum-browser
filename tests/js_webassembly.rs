@@ -436,3 +436,56 @@ fn wasm_tag_exception_memory64_tail_calls_simd_and_gc_via_js_api() {
         "42"
     );
 }
+
+#[test]
+fn codex_gc_wrappers_and_exception_identity_match_chrome_159() {
+    let mut rt = runtime();
+    let gc_mod: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x11, 0x03,
+        0x5F, 0x01, 0x7F, 0x00,
+        0x60, 0x01, 0x7F, 0x01, 0x63, 0x00,
+        0x60, 0x01, 0x63, 0x00, 0x01, 0x7F,
+        0x03, 0x03, 0x02, 0x01, 0x02,
+        0x07, 0x09, 0x02, 0x01, b'm', 0x00, 0x00, 0x01, b'g', 0x00, 0x01,
+        0x0A, 0x12, 0x02,
+        0x07, 0x00, 0x20, 0x00, 0xFB, 0x00, 0x00, 0x0B,
+        0x08, 0x00, 0x20, 0x00, 0xFB, 0x02, 0x00, 0x00, 0x0B,
+    ];
+    let exn_mod: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x02, 0x07, 0x01, 0x01, b'e', 0x01, b't', 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x01,
+        0x0A, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0B,
+    ];
+    let gc_js = gc_mod.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    let exn_js = exn_mod.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+        const gm = new W.Module(new Uint8Array([{gc_js}]));
+        const a = new W.Instance(gm).exports;
+        const b = new W.Instance(gm).exports;
+        const s1 = a.m(42);
+        const s2 = b.m(42);
+        log.push(typeof s1, Object.getPrototypeOf(s1) === null, a.g(s1), s1 !== s2);
+        try {{ a.g(0); log.push('bad-num') }} catch(e) {{ log.push(e.name) }}
+        try {{ b.g(s1); log.push('bad-inst') }} catch(e) {{ log.push(e.name) }}
+
+        const tag = new W.Tag({{parameters:['i32']}});
+        const orig = new W.Exception(tag, [99]);
+        orig.customProp = 'keep';
+        const em = new W.Module(new Uint8Array([{exn_js}]));
+        const ei = new W.Instance(em, {{e:{{t(){{ throw orig; }}}}}});
+        try {{ ei.exports.f(); }} catch(e) {{ log.push(e === orig, e.customProp); }}
+    "#
+        ),
+    );
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "object/true/42/true/TypeError/TypeError/true/keep"
+    );
+}

@@ -1,15 +1,16 @@
 //! Module linkage and host calls. An instance is traced from each exported
 //! function. References stored by WebAssembly are handles into the same
 //! managed heap, never raw Rust pointers.
-use super::objects::{self, from_wasm, to_wasm};
+use super::objects::{self, from_wasm_in, to_wasm, to_wasm_in};
 use super::*;
-use ferrum_wasm::{WasmImports, WasmInstance};
+use ferrum_wasm::{TableRefKind, WasmImports, WasmInstance};
 use std::collections::HashMap;
 
 pub struct Instance {
-    vm: WasmInstance,
+    pub(super) vm: WasmInstance,
     exports: ObjId,
     roots: Vec<ObjId>,
+    pub(super) gc_wrappers: RefCell<HashMap<u32, ObjId>>,
 }
 
 pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
@@ -26,11 +27,22 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
             for &root in &i.roots {
                 mark(root);
             }
+            for &wrapper in i.gc_wrappers.borrow().values() {
+                mark(wrapper);
+            }
             i.vm.trace_extern_refs(|slot| reference(Some(slot), &mut mark));
         }
         ObjectKind::WasmTable(t) => {
-            for &v in t.elements.borrow().iter() {
-                reference(v, &mut mark);
+            let elems = t.elements.borrow();
+            let kinds = t.kinds.borrow();
+            for (idx, &v) in elems.iter().enumerate() {
+                let kind = kinds
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_else(|| TableRefKind::default_for(t.elem_type));
+                if kind == TableRefKind::Ref {
+                    reference(v, &mut mark);
+                }
             }
         }
         ObjectKind::WasmGlobal(g) => {
@@ -46,6 +58,7 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
             }
         }
         ObjectKind::WasmExtern(JsVal::Object(o)) => mark(*o),
+        ObjectKind::WasmGcRef { instance, .. } => mark(*instance),
         _ => {}
     }
 }
@@ -281,7 +294,12 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
     roots.extend(tables);
     roots.extend(globals);
     roots.extend(tags);
-    rt.heap[instance.0].kind = ObjectKind::WasmInstance(Rc::new(Instance { vm, exports, roots }));
+    rt.heap[instance.0].kind = ObjectKind::WasmInstance(Rc::new(Instance {
+        vm,
+        exports,
+        roots,
+        gc_wrappers: RefCell::new(HashMap::new()),
+    }));
     if let Some(i) = m.start {
         invoke(rt, instance, i, &[])?;
     }
@@ -290,6 +308,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
 
 fn host(
     rt: &mut JsRuntime,
+    instance: ObjId,
     func: ObjId,
     sig: &FuncType,
     args: &[WasmVal],
@@ -299,11 +318,14 @@ fn host(
     {
         return Err(rt.throw_str("RuntimeError: WebAssembly indirect call signature mismatch"));
     }
-    let js_args: Vec<_> = args.iter().map(|&v| from_wasm(rt, v)).collect();
+    let mut js_args = Vec::with_capacity(args.len());
+    for &v in args {
+        js_args.push(from_wasm_in(rt, Some(instance), v)?);
+    }
     let ret = rt.call_function(func, JsVal::Undefined, &js_args)?;
     match sig.results.as_slice() {
         [] => Ok(Vec::new()),
-        [ty] => Ok(vec![to_wasm(rt, *ty, &ret)?]),
+        [ty] => Ok(vec![to_wasm_in(rt, Some(instance), *ty, &ret)?]),
         types => {
             let items = rt.iterable_to_vec(&ret)?;
             if items.len() != types.len() {
@@ -312,7 +334,7 @@ fn host(
             types
                 .iter()
                 .zip(&items)
-                .map(|(&ty, v)| to_wasm(rt, ty, v))
+                .map(|(&ty, v)| to_wasm_in(rt, Some(instance), ty, v))
                 .collect()
         }
     }
@@ -334,7 +356,12 @@ pub(in crate::vm) fn invoke(
         .ok_or_else(|| rt.throw_str("RuntimeError: invalid function"))?;
     let mut input = Vec::with_capacity(sig.params.len());
     for (n, &ty) in sig.params.iter().enumerate() {
-        input.push(to_wasm(rt, ty, args.get(n).unwrap_or(&JsVal::Undefined))?);
+        input.push(to_wasm_in(
+            rt,
+            Some(instance),
+            ty,
+            args.get(n).unwrap_or(&JsVal::Undefined),
+        )?);
     }
     let can_block = rt.workers.dedicated();
     #[cfg(feature = "conformance")]
@@ -348,13 +375,16 @@ pub(in crate::vm) fn invoke(
         can_block,
         crate::interrupt::requested,
         |slot, ty, vals| {
-            host(rt, ObjId::new(slot), ty, vals).map_err(|e| {
+            host(rt, instance, ObjId::new(slot), ty, vals).map_err(|e| {
+                let handle = js_exceptions.len() as u32;
                 if let JsVal::Object(oid) = &e
                     && let ObjectKind::WasmException(exn) = &rt.heap[oid.0].kind
                 {
-                    return WasmExecError::Exception(exn.clone());
+                    let mut wrapped = (**exn).clone();
+                    wrapped.js_handle = Some(handle);
+                    js_exceptions.push(e);
+                    return WasmExecError::Exception(Rc::new(wrapped));
                 }
-                let handle = js_exceptions.len() as u32;
                 js_exceptions.push(e);
                 WasmExecError::Exception(Rc::new(WasmException {
                     tag: Rc::new(WasmTag::js_sentinel()),
@@ -380,9 +410,12 @@ pub(in crate::vm) fn invoke(
     };
     Ok(match results.as_slice() {
         [] => JsVal::Undefined,
-        [v] => from_wasm(rt, *v),
+        [v] => from_wasm_in(rt, Some(instance), *v)?,
         many => {
-            let values = many.iter().map(|&v| from_wasm(rt, v)).collect();
+            let mut values = Vec::with_capacity(many.len());
+            for &v in many {
+                values.push(from_wasm_in(rt, Some(instance), v)?);
+            }
             JsVal::Object(rt.alloc_array(values))
         }
     })

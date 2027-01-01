@@ -224,6 +224,15 @@ fn type_name(rt: &mut JsRuntime, desc: &JsVal, table: bool) -> Result<ValType, J
 }
 
 pub(super) fn to_wasm(rt: &mut JsRuntime, ty: ValType, v: &JsVal) -> Result<WasmVal, JsVal> {
+    to_wasm_in(rt, None, ty, v)
+}
+
+pub(super) fn to_wasm_in(
+    rt: &mut JsRuntime,
+    instance: Option<ObjId>,
+    ty: ValType,
+    v: &JsVal,
+) -> Result<WasmVal, JsVal> {
     Ok(match ty {
         ValType::I32 => WasmVal::I32(JsVal::Number(rt.number_checked(v)?).to_i32()),
         ValType::I64 => WasmVal::I64(rt.to_bigint(v, false)?.modulo64() as i64),
@@ -250,22 +259,77 @@ pub(super) fn to_wasm(rt: &mut JsRuntime, ty: ValType, v: &JsVal) -> Result<Wasm
         }
         ValType::Ref(ht, nullable) => {
             if matches!(v, JsVal::Null) && nullable {
-                if matches!(ht, HeapType::Func | HeapType::NoFunc | HeapType::Extern | HeapType::NoExtern) {
-                    WasmVal::Ref(None)
-                } else {
-                    WasmVal::GcRef(None)
+                return Ok(match ht {
+                    HeapType::Func | HeapType::NoFunc | HeapType::Extern | HeapType::NoExtern => {
+                        WasmVal::Ref(None)
+                    }
+                    HeapType::Exn | HeapType::NoExn => WasmVal::ExnRef(None),
+                    _ => WasmVal::GcRef(None),
+                });
+            }
+            let is_func = match ht {
+                HeapType::Func => true,
+                HeapType::NoFunc => {
+                    return Err(rt.throw_str("TypeError: expected null for nofunc"));
                 }
-            } else if matches!(ht, HeapType::Func | HeapType::TypeIdx(_)) {
-                WasmVal::Ref(reference(rt, ValType::FuncRef, Some(v))?)
-            } else {
+                HeapType::TypeIdx(t) => instance.is_some_and(|inst| {
+                    matches!(
+                        &rt.heap[inst.0].kind,
+                        ObjectKind::WasmInstance(store) if store.vm.is_func_type(t)
+                    )
+                }),
+                _ => false,
+            };
+            if is_func {
+                return Ok(WasmVal::Ref(reference(rt, ValType::FuncRef, Some(v))?));
+            }
+            if matches!(ht, HeapType::Extern) {
+                return Ok(WasmVal::Ref(reference(rt, ValType::ExternRef, Some(v))?));
+            }
+            if matches!(ht, HeapType::NoExtern | HeapType::None) {
+                return Err(rt.throw_str("TypeError: expected null reference"));
+            }
+            if let JsVal::Object(oid) = v
+                && let ObjectKind::WasmGcRef { instance: owner, id } = rt.heap[oid.0].kind
+            {
+                let Some(inst) = instance else {
+                    return Err(rt.throw_str(
+                        "TypeError: WebAssembly GC reference cannot be used without owning instance",
+                    ));
+                };
+                if owner != inst {
+                    return Err(rt.throw_str(
+                        "TypeError: WebAssembly GC reference belongs to a different instance",
+                    ));
+                }
+                let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind else {
+                    return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
+                };
+                let candidate = WasmVal::GcRef(Some(id));
+                if !store.vm.matches_heap_type(candidate, ht, nullable) {
+                    return Err(rt.throw_str(
+                        "TypeError: WebAssembly GC reference type mismatch",
+                    ));
+                }
+                return Ok(candidate);
+            }
+            if matches!(ht, HeapType::Any) {
                 WasmVal::Ref(reference(rt, ValType::ExternRef, Some(v))?)
+            } else {
+                return Err(rt.throw_str(
+                    "TypeError: expected a matching WebAssembly GC reference",
+                ));
             }
         }
     })
 }
 
-pub(super) fn from_wasm(rt: &JsRuntime, v: WasmVal) -> JsVal {
-    match v {
+pub(super) fn from_wasm_in(
+    rt: &mut JsRuntime,
+    instance: Option<ObjId>,
+    v: WasmVal,
+) -> Result<JsVal, JsVal> {
+    Ok(match v {
         WasmVal::I64(i) => JsVal::BigInt(BigInt::signed(i)),
         WasmVal::I31(i) => JsVal::Number(((i << 1) >> 1) as f64),
         WasmVal::V128(_) => JsVal::Undefined,
@@ -274,13 +338,39 @@ pub(super) fn from_wasm(rt: &JsRuntime, v: WasmVal) -> JsVal {
         WasmVal::Ref(Some(index)) => {
             let o = ObjId::new(index as usize);
             if let ObjectKind::WasmExtern(v) = &rt.heap[o.0].kind {
-                return v.clone();
+                return Ok(v.clone());
             }
             JsVal::Object(o)
         }
-        WasmVal::GcRef(Some(id)) | WasmVal::ExnRef(Some(id)) => JsVal::Number(id as f64),
+        WasmVal::GcRef(Some(id)) => {
+            let Some(inst) = instance else {
+                return Err(rt.throw_str(
+                    "TypeError: cannot expose unowned WebAssembly GC reference to JavaScript",
+                ));
+            };
+            let existing = match &rt.heap[inst.0].kind {
+                ObjectKind::WasmInstance(store) => store.gc_wrappers.borrow().get(&id).copied(),
+                _ => {
+                    return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
+                }
+            };
+            if let Some(oid) = existing {
+                return Ok(JsVal::Object(oid));
+            }
+            let oid = rt.alloc_obj(None, ObjectKind::WasmGcRef { instance: inst, id });
+            rt.heap[oid.0].extensible = false;
+            if let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind {
+                store.gc_wrappers.borrow_mut().insert(id, oid);
+            }
+            JsVal::Object(oid)
+        }
+        WasmVal::ExnRef(Some(_)) => {
+            return Err(rt.throw_str(
+                "TypeError: cannot expose raw WebAssembly exnref handle to JavaScript",
+            ));
+        }
         _ => JsVal::Number(v.to_f64_lossy()),
-    }
+    })
 }
 
 fn reference(rt: &mut JsRuntime, ty: ValType, val: Option<&JsVal>) -> Result<Option<u32>, JsVal> {
@@ -344,7 +434,8 @@ fn global(rt: &mut JsRuntime, t: JsVal) -> Result<WasmGlobal, JsVal> {
 
 fn global_value(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     let g = global(rt, t)?;
-    Ok(from_wasm(rt, *g.value.borrow()))
+    let v = *g.value.borrow();
+    from_wasm_in(rt, None, v)
 }
 
 fn set_global(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
@@ -361,11 +452,23 @@ fn make_table(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let desc = descriptor(rt, args)?;
     let elem_type = type_name(rt, &desc, true)?;
     let limits = limits(rt, &desc, false)?;
-    let value = reference(rt, elem_type, args.get(1))?;
     let table = WasmTable::new(TableType { elem_type, limits })
         .map_err(|e| rt.throw_str(format!("RangeError: {e}")))?;
-    if value.is_some() {
-        table.elements.borrow_mut().fill(value)
+    let init = match args.get(1) {
+        Some(v) => to_wasm_in(rt, None, elem_type, v)?,
+        None => {
+            if elem_type == ValType::ExternRef {
+                WasmVal::Ref(Some(UNDEFINED))
+            } else {
+                WasmVal::default_for(elem_type)
+            }
+        }
+    };
+    let len = table.elements.borrow().len();
+    if len > 0 {
+        table
+            .fill_val(0..len, init)
+            .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
     }
     Ok(JsVal::Object(rt.alloc_obj(
         Some(rt.dom_interfaces[TABLE]),
@@ -391,12 +494,9 @@ fn table_get(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let tb = table(rt, t)?;
     let idx = u32_index(rt, args.first())?;
     let value = tb
-        .elements
-        .borrow()
-        .get(idx as usize)
-        .copied()
+        .get_val(idx as usize)
         .ok_or_else(|| rt.throw_str("RangeError: table index out of bounds"))?;
-    Ok(from_wasm(rt, WasmVal::Ref(value)))
+    from_wasm_in(rt, None, value)
 }
 
 fn table_set(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
@@ -405,17 +505,32 @@ fn table_set(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     if idx as usize >= tb.elements.borrow().len() {
         return Err(rt.throw_str("RangeError: table index out of bounds"));
     }
-    let value = reference(rt, tb.elem_type, args.get(1))?;
-    tb.elements.borrow_mut()[idx as usize] = value;
+    let value = to_wasm_in(
+        rt,
+        None,
+        tb.elem_type,
+        args.get(1).unwrap_or(&JsVal::Undefined),
+    )?;
+    tb.set_val(idx as usize, value)
+        .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
     Ok(JsVal::Undefined)
 }
 
 fn table_grow(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let tb = table(rt, t)?;
     let delta = u32_index(rt, args.first())?;
-    let value = reference(rt, tb.elem_type, args.get(1))?;
+    let value = match args.get(1) {
+        Some(v) => to_wasm_in(rt, None, tb.elem_type, v)?,
+        None => {
+            if tb.elem_type == ValType::ExternRef {
+                WasmVal::Ref(Some(UNDEFINED))
+            } else {
+                WasmVal::default_for(tb.elem_type)
+            }
+        }
+    };
     let old = tb
-        .grow(delta, value)
+        .grow_val(delta, value)
         .ok_or_else(|| rt.throw_str("RangeError: table limit exceeded"))?;
     Ok(JsVal::Number(old as f64))
 }
@@ -535,7 +650,7 @@ fn exn_get_arg(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let Some(&val) = exn.payload.get(idx) else {
         return Err(rt.throw_str("RangeError: WebAssembly.Exception argument index out of range"));
     };
-    Ok(from_wasm(rt, val))
+    from_wasm_in(rt, None, val)
 }
 
 fn exn_stack(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {

@@ -669,3 +669,20 @@ fn member_ic_slots_populate_on_v2_property_access() {
         "at least one MemberIc slot must populate after repeated shaped accesses"
     );
 }
+
+#[test]
+fn strict_tail_calls_in_conditional_and_logical_positions_decline_v2() {
+    for src in [
+        "function f(n){'use strict';return n===0?0:f(n-1)} f(10000)",
+        "function f(n){'use strict';return n>0&&f(n-1)} f(10000)",
+        "function f(n){'use strict';return n===0||f(n-1)} f(10000)",
+        "function f(n){'use strict';return (n===0?0:null)??f(n-1)} f(10000)",
+    ] {
+        let mut rt = runtime_with(true);
+        let val = rt.eval_script(src).expect("strict tail call must not overflow");
+        assert!(
+            matches!(val, JsVal::Number(0.0) | JsVal::Bool(false) | JsVal::Bool(true)),
+            "unexpected result for {src}: {val:?}"
+        );
+    }
+}

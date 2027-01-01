@@ -3551,6 +3551,7 @@ impl JsRuntime {
                         mark_obj(w.instance, &mut obj_marked, &mut obj_work),
                     ObjectKind::WasmInstance(_) | ObjectKind::WasmTable(_) |
                     ObjectKind::WasmGlobal(_) | ObjectKind::WasmExtern(_) |
+                    ObjectKind::WasmGcRef { .. } |
                     ObjectKind::WasmTag(_) | ObjectKind::WasmException(_) => {
                         wasm::trace(&obj.kind,|id|mark_obj(id,&mut obj_marked,&mut obj_work));
                     }

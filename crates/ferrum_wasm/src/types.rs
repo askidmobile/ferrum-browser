@@ -549,11 +549,11 @@ impl WasmMemory {
         })
     }
 
-    pub fn from_shared_block(block: Arc<SharedBlock>, max_pages: u64) -> Self {
+    pub fn from_shared_block(block: Arc<SharedBlock>, max_pages: u64, memory64: bool) -> Self {
         Self {
             inner: MemoryInner::Shared(block),
             max_pages: Some(max_pages),
-            memory64: false,
+            memory64,
         }
     }
 
@@ -828,11 +828,58 @@ impl WasmMemory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableRefKind {
+    Ref,
+    GcRef,
+    I31,
+    ExnRef,
+}
+
+impl TableRefKind {
+    pub fn default_for(ty: ValType) -> Self {
+        match ty {
+            ValType::Ref(HeapType::Exn | HeapType::NoExn, _) => Self::ExnRef,
+            ValType::Ref(HeapType::I31, _) => Self::I31,
+            ValType::Ref(
+                HeapType::Any
+                | HeapType::Eq
+                | HeapType::Struct
+                | HeapType::Array
+                | HeapType::None,
+                _,
+            ) => Self::GcRef,
+            _ => Self::Ref,
+        }
+    }
+
+    pub fn from_val(v: WasmVal) -> Result<(Option<u32>, Self), String> {
+        match v {
+            WasmVal::Ref(r) => Ok((r, Self::Ref)),
+            WasmVal::GcRef(r) => Ok((r, Self::GcRef)),
+            WasmVal::I31(x) => Ok((Some(x as u32), Self::I31)),
+            WasmVal::ExnRef(r) => Ok((r, Self::ExnRef)),
+            _ => Err("Expected reference".into()),
+        }
+    }
+
+    pub fn into_val(self, payload: Option<u32>, elem_type: ValType) -> WasmVal {
+        match (self, payload) {
+            (_, None) => WasmVal::default_for(elem_type),
+            (Self::Ref, r) => WasmVal::Ref(r),
+            (Self::GcRef, r) => WasmVal::GcRef(r),
+            (Self::I31, Some(x)) => WasmVal::I31(x as i32),
+            (Self::ExnRef, r) => WasmVal::ExnRef(r),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WasmTable {
     pub elem_type: ValType,
     pub max: Option<u32>,
     pub elements: Rc<RefCell<Vec<Option<u32>>>>,
+    pub kinds: Rc<RefCell<Vec<TableRefKind>>>,
 }
 
 impl WasmTable {
@@ -846,27 +893,86 @@ impl WasmTable {
             return Err("Invalid table element type".into());
         }
         let mut elements = Vec::new();
+        let mut kinds = Vec::new();
         let n = tt.limits.min as usize;
         elements
             .try_reserve_exact(n)
             .map_err(|_| "Unable to reserve Wasm table")?;
+        kinds
+            .try_reserve_exact(n)
+            .map_err(|_| "Unable to reserve Wasm table kinds")?;
         elements.resize(n, None);
+        kinds.resize(n, TableRefKind::default_for(tt.elem_type));
         Ok(Self {
             elem_type: tt.elem_type,
             max: tt.limits.max.map(|m| m as u32),
             elements: Rc::new(RefCell::new(elements)),
+            kinds: Rc::new(RefCell::new(kinds)),
         })
     }
 
-    pub fn grow(&self, delta: u32, value: Option<u32>) -> Option<u32> {
+    pub fn get_val(&self, idx: usize) -> Option<WasmVal> {
+        let elems = self.elements.borrow();
+        let raw = *elems.get(idx)?;
+        let kind = self
+            .kinds
+            .borrow()
+            .get(idx)
+            .copied()
+            .unwrap_or_else(|| TableRefKind::default_for(self.elem_type));
+        Some(kind.into_val(raw, self.elem_type))
+    }
+
+    pub fn set_val(&self, idx: usize, val: WasmVal) -> Result<(), String> {
+        let (raw, kind) = TableRefKind::from_val(val)?;
         let mut elems = self.elements.borrow_mut();
+        let mut kinds = self.kinds.borrow_mut();
+        if idx >= elems.len() {
+            return Err("Table set out of bounds".into());
+        }
+        elems[idx] = raw;
+        if let Some(k) = kinds.get_mut(idx) {
+            *k = kind;
+        }
+        Ok(())
+    }
+
+    pub fn fill_val(&self, range: std::ops::Range<usize>, val: WasmVal) -> Result<(), String> {
+        let (raw, kind) = TableRefKind::from_val(val)?;
+        let mut elems = self.elements.borrow_mut();
+        let mut kinds = self.kinds.borrow_mut();
+        if range.end > elems.len() {
+            return Err("Table access out of bounds".into());
+        }
+        elems[range.clone()].fill(raw);
+        if range.end <= kinds.len() {
+            kinds[range].fill(kind);
+        }
+        Ok(())
+    }
+
+    pub fn grow(&self, delta: u32, value: Option<u32>) -> Option<u32> {
+        let kind = TableRefKind::default_for(self.elem_type);
+        self.grow_raw(delta, value, kind)
+    }
+
+    pub fn grow_val(&self, delta: u32, value: WasmVal) -> Option<u32> {
+        let (raw, kind) = TableRefKind::from_val(value).ok()?;
+        self.grow_raw(delta, raw, kind)
+    }
+
+    fn grow_raw(&self, delta: u32, value: Option<u32>, kind: TableRefKind) -> Option<u32> {
+        let mut elems = self.elements.borrow_mut();
+        let mut kinds = self.kinds.borrow_mut();
         let old = elems.len() as u32;
         let n = old.checked_add(delta)?;
         if n > MAX_TABLE_SLOTS || self.max.is_some_and(|max| n > max) {
             return None;
         }
         elems.try_reserve_exact(delta as usize).ok()?;
+        kinds.try_reserve_exact(delta as usize).ok()?;
         elems.resize(n as usize, value);
+        kinds.resize(n as usize, kind);
         Some(old)
     }
 }
