@@ -9,11 +9,20 @@ use ferrum_browser::updater::{
     ReleaseChannel, SemVer, UpdateCheckResult, UpdateManifest, UpdaterConfig, evaluate_manifest,
     load_channel, save_channel, stage_verified_update, verify_package_bytes,
 };
+use ferrum_html::parse_html;
 use ferrum_js::{JsRuntime, p256_public_key_from_d, p256_sign_with_d};
-use ferrum_net::{Sha2, base64};
+use ferrum_net::{HttpClient, Sha2, Url, base64};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn make_rt() -> JsRuntime {
+    JsRuntime::new(
+        parse_html("<!doctype html><html><head></head><body></body></html>"),
+        Url::parse("https://example.test/").unwrap(),
+        HttpClient::new(),
+    )
+}
 
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -137,7 +146,7 @@ fn mv3_extension_manager_loads_persists_and_executes_isolated_bridge() {
     assert!(mgr2.collect_scripts_for_url("https://example.org/skip-me", RunAt::DocumentEnd, false).is_empty());
     assert!(mgr2.collect_scripts_for_url("https://example.org/home", RunAt::DocumentEnd, true).is_empty());
 
-    let mut rt = JsRuntime::new();
+    let mut rt = make_rt();
     let _ = rt.eval_script(&hits[0].js[0]).unwrap();
     let info = rt.eval_script("window.__extInfo").unwrap();
     assert_eq!(rt.format_console_val(&info, 0), "sample-ext|2.0.0");
@@ -208,7 +217,7 @@ window.__plainHasGm = typeof GM_getValue;
     let top_hits = mgr2.collect_for_url("https://site.test/page", RunAt::DocumentEnd, false);
     assert_eq!(top_hits.len(), 2);
 
-    let mut rt = JsRuntime::new();
+    let mut rt = make_rt();
     let _ = rt.eval_script(
         "if (!document.documentElement) { const h = document.createElement('html'); h.appendChild(document.createElement('head')); document.appendChild(h); }",
     );
@@ -301,6 +310,12 @@ fn updater_verifies_ecdsa_p256_signatures_sha256_and_stages_atomically() {
     // Tampered manifest rejected.
     let tampered = json.replace("0.4.0", "0.4.1");
     assert!(matches!(evaluate_manifest(&cfg, &tampered), UpdateCheckResult::Rejected { .. }));
+
+    // Tampered/stripped min_current_version rejected (must be covered by signature).
+    let lowered_min = json.replace("\"min_current_version\":\"0.3.0\"", "\"min_current_version\":\"0.1.0\"");
+    assert!(matches!(evaluate_manifest(&cfg, &lowered_min), UpdateCheckResult::Rejected { .. }));
+    let stripped_min = json.replace(",\"min_current_version\":\"0.3.0\"", "");
+    assert!(matches!(evaluate_manifest(&cfg, &stripped_min), UpdateCheckResult::Rejected { .. }));
 
     // Plain HTTP rejected.
     let http_json = json.replace("https://", "http://");

@@ -169,12 +169,16 @@ impl UpdateManifest {
     /// Canonical domain-separated message signed by the release authority.
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
         format!(
-            "ferrum-update-v1\n{}\n{}\n{}\n{}\n{}",
+            "ferrum-update-v1\n{}\n{}\n{}\n{}\n{}\n{}",
             self.channel.as_str(),
             self.version.to_version_string(),
             self.url,
             self.sha256_hex.to_ascii_lowercase(),
-            self.size_bytes
+            self.size_bytes,
+            self.min_current_version
+                .as_ref()
+                .map(SemVer::to_version_string)
+                .unwrap_or_default()
         )
         .into_bytes()
     }
