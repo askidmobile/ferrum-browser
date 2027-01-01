@@ -3,6 +3,7 @@
 //! Strictly confined inside the project directory.
 
 pub(crate) mod links;
+pub mod passwords;
 mod preferences;
 mod shared;
 pub(crate) use preferences::{ENGINES, engine_display_name};
@@ -148,6 +149,7 @@ pub struct BrowserStorage {
     pub downloads: Vec<DownloadItem>,
     pub settings: BrowserSettings,
     pub origin_storage: ferrum_js::StorageNamespace,
+    pub passwords: passwords::PasswordStore,
     next_visit: u64,
     persistent: bool,
     replica: bool,
@@ -190,6 +192,7 @@ impl BrowserStorage {
             downloads: Vec::new(),
             settings,
             origin_storage: Default::default(),
+            passwords: passwords::PasswordStore::in_memory(),
             next_visit: 1,
             channels: Default::default(),
             persistent: false,
@@ -290,6 +293,9 @@ impl BrowserStorage {
             settings,
             origin_storage:ferrum_js::StorageNamespace::from_serialized(origin_storage)
                 .with_indexed_db(Self::data_dir().join("indexeddb")),
+            passwords: passwords::PasswordStore::load_from_or_empty(
+                Self::data_dir().join("passwords.tsv"),
+            ),
             next_visit,
         };
         if persist_detected_language {
@@ -518,6 +524,13 @@ impl BrowserStorage {
     pub fn save_settings(&self) -> bool {
         self.publish(false);
         !self.persistent || replace_profile_file("settings.tsv", self.settings.serialize().as_bytes()).is_ok()
+    }
+
+    pub fn save_passwords(&self) -> Result<(), String> {
+        if !self.persistent {
+            return Ok(());
+        }
+        self.passwords.save()
     }
 }
 

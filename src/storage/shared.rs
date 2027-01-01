@@ -34,6 +34,7 @@ impl BrowserStorage {
             settings: self.settings.clone(),
             channels: self.channels.clone(),
             origin_storage: self.origin_storage.clone(),
+            passwords: self.passwords.clone(),
             shared: self.shared.clone(),
             persistent: self.persistent,
             replica: true,
