@@ -55,6 +55,7 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
                     reference(v, &mut mark);
                 }
             }
+            t.trace_extern_refs(|slot| reference(Some(slot), &mut mark));
         }
         ObjectKind::WasmGlobal(g) => {
             if let WasmVal::Ref(v) = *g.value.borrow() {
@@ -83,12 +84,12 @@ pub(super) fn exports(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     Err(rt.throw_str("TypeError: expected a WebAssembly.Instance"))
 }
 
-fn wasm_signature(rt: &JsRuntime, func: ObjId) -> Option<(&FuncType, &[ferrum_wasm::SubType])> {
+fn wasm_signature(rt: &JsRuntime, func: ObjId) -> Option<(u32, &[ferrum_wasm::SubType])> {
     if let ObjectKind::Function(JsFunction::WasmExport(w)) = &rt.heap[func.0].kind
         && let ObjectKind::WasmInstance(store) = &rt.heap[w.instance.0].kind
     {
-        let sig = store.vm.func_type(w.index)?;
-        return Some((sig, store.vm.type_defs()));
+        let tidx = store.vm.func_type_idx(w.index)?;
+        return Some((tidx, store.vm.type_defs()));
     }
     None
 }
@@ -147,11 +148,16 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         let key = (e.module.clone(), e.name.clone());
         match (e.kind.clone(), v) {
             (ImportKind::Func(t), JsVal::Object(o)) if rt.is_callable(o) => {
-                let expected = m
-                    .func_sig(t)
-                    .ok_or_else(|| rt.throw_str("LinkError: invalid function import type"))?;
-                if let Some((sig, sig_defs)) = wasm_signature(rt, o) {
-                    if !ferrum_wasm::func_type_eq_across(sig, sig_defs, expected, &m.type_defs) {
+                if m.func_sig(t).is_none() {
+                    return Err(rt.throw_str("LinkError: invalid function import type"));
+                }
+                if let Some((actual_tidx, actual_defs)) = wasm_signature(rt, o) {
+                    if !ferrum_wasm::is_type_subtype_across(
+                        actual_tidx,
+                        actual_defs,
+                        t,
+                        &m.type_defs,
+                    ) {
                         return Err(rt.throw_str("LinkError: incompatible function signature"));
                     }
                     functions.insert(types.len() as u32, o);
@@ -330,15 +336,17 @@ fn host(
     rt: &mut JsRuntime,
     instance: ObjId,
     func: ObjId,
+    exp_tidx: u32,
     sig: &FuncType,
     args: &[WasmVal],
 ) -> Result<Vec<WasmVal>, JsVal> {
-    if let Some((actual, actual_defs)) = wasm_signature(rt, func) {
+    if let Some((actual_tidx, actual_defs)) = wasm_signature(rt, func) {
         let expected_defs = match &rt.heap[instance.0].kind {
             ObjectKind::WasmInstance(store) => store.vm.type_defs(),
             _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
         };
-        if !ferrum_wasm::func_type_eq_across(actual, actual_defs, sig, expected_defs) {
+        if !ferrum_wasm::is_type_subtype_across(actual_tidx, actual_defs, exp_tidx, expected_defs)
+        {
             return Err(rt.throw_str("RuntimeError: WebAssembly indirect call signature mismatch"));
         }
     }
@@ -400,8 +408,8 @@ pub(in crate::vm) fn invoke(
         50_000_000,
         can_block,
         crate::interrupt::requested,
-        |slot, ty, vals| {
-            host(rt, instance, ObjId::new(slot), ty, vals).map_err(|e| {
+        |slot, exp_tidx, ty, vals| {
+            host(rt, instance, ObjId::new(slot), exp_tidx, ty, vals).map_err(|e| {
                 let handle = {
                     let h = store.next_js_exn.get();
                     let Some(next) = h.checked_add(1) else {

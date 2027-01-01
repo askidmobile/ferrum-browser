@@ -369,6 +369,31 @@ pub fn func_type_eq_across(
             .all(|(&x, &y)| val_type_eq_across(x, types_a, y, types_b, 0))
 }
 
+/// Returns `true` if `src_tidx` in `src_defs` equals `target_tidx` in
+/// `target_defs` or declares it (directly or transitively) as a supertype.
+pub fn is_type_subtype_across(
+    src_tidx: u32,
+    src_defs: &[SubType],
+    target_tidx: u32,
+    target_defs: &[SubType],
+) -> bool {
+    let mut stack = vec![src_tidx];
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        if steps >= 256 {
+            break;
+        }
+        steps += 1;
+        if canonical_type_eq_across(cur, src_defs, target_tidx, target_defs) {
+            return true;
+        }
+        if let Some(def) = src_defs.get(cur as usize) {
+            stack.extend(def.supers.iter().copied());
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageType {
     Val(ValType),
@@ -645,6 +670,59 @@ pub enum GcObject {
         owner_id: u64,
         slot: Option<u32>,
     },
+    /// Externalized view of a Wasm `anyref` (`struct`, `array`, or `i31`)
+    /// created by `extern.convert_any`. Matches only `extern` and unwraps
+    /// back to the exact original value on `any.convert_extern`.
+    ExternOfAny {
+        val: GcFieldVal,
+    },
+}
+
+pub(crate) fn trace_gc_graph(
+    mut work: Vec<Rc<GcObject>>,
+    owner_filter: Option<u64>,
+    mut mark: impl FnMut(u32),
+) {
+    let mut visited = std::collections::HashSet::<usize>::new();
+    let mut visit_field = |v: &GcFieldVal, work: &mut Vec<Rc<GcObject>>, mark: &mut dyn FnMut(u32)| {
+        match v {
+            GcFieldVal::Extern { owner_id, slot } => {
+                if owner_filter.is_none_or(|o| *owner_id == o) {
+                    mark(*slot);
+                }
+            }
+            GcFieldVal::Gc(child) => work.push(Rc::clone(child)),
+            GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
+        }
+    };
+    while let Some(obj) = work.pop() {
+        let ptr = Rc::as_ptr(&obj) as usize;
+        if !visited.insert(ptr) {
+            continue;
+        }
+        match obj.as_ref() {
+            GcObject::ExternWrap {
+                owner_id,
+                slot: Some(slot),
+            } => {
+                if owner_filter.is_none_or(|o| *owner_id == o) {
+                    mark(*slot);
+                }
+            }
+            GcObject::ExternWrap { slot: None, .. } => {}
+            GcObject::ExternOfAny { val } => visit_field(val, &mut work, &mut mark),
+            GcObject::Struct { fields, .. } => {
+                for v in fields.borrow().iter() {
+                    visit_field(v, &mut work, &mut mark);
+                }
+            }
+            GcObject::Array { elems, .. } => {
+                for v in elems.borrow().iter() {
+                    visit_field(v, &mut work, &mut mark);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1114,6 +1192,9 @@ pub struct WasmTable {
     pub max: Option<u32>,
     pub elements: Rc<RefCell<Vec<Option<u32>>>>,
     pub kinds: Rc<RefCell<Vec<TableRefKind>>>,
+    /// Ownership-aware backing entries for GC objects, tagged extern/func refs,
+    /// and instance-local `exnref` handles stored in shared tables.
+    pub gc_entries: Rc<RefCell<Vec<Option<GcFieldVal>>>>,
 }
 
 impl WasmTable {
@@ -1128,6 +1209,7 @@ impl WasmTable {
         }
         let mut elements = Vec::new();
         let mut kinds = Vec::new();
+        let mut gc_entries = Vec::new();
         let n = tt.limits.min as usize;
         elements
             .try_reserve_exact(n)
@@ -1135,13 +1217,18 @@ impl WasmTable {
         kinds
             .try_reserve_exact(n)
             .map_err(|_| "Unable to reserve Wasm table kinds")?;
+        gc_entries
+            .try_reserve_exact(n)
+            .map_err(|_| "Unable to reserve Wasm table ownership entries")?;
         elements.resize(n, None);
         kinds.resize(n, TableRefKind::default_for(tt.elem_type));
+        gc_entries.resize(n, None);
         Ok(Self {
             elem_type: tt.elem_type,
             max: tt.limits.max.map(|m| m as u32),
             elements: Rc::new(RefCell::new(elements)),
             kinds: Rc::new(RefCell::new(kinds)),
+            gc_entries: Rc::new(RefCell::new(gc_entries)),
         })
     }
 
@@ -1157,10 +1244,33 @@ impl WasmTable {
         Some(kind.into_val(raw, self.elem_type))
     }
 
+    pub fn get_field(&self, idx: usize) -> Option<(Option<u32>, TableRefKind, Option<GcFieldVal>)> {
+        let elems = self.elements.borrow();
+        let raw = *elems.get(idx)?;
+        let kind = self
+            .kinds
+            .borrow()
+            .get(idx)
+            .copied()
+            .unwrap_or_else(|| TableRefKind::default_for(self.elem_type));
+        let entry = self.gc_entries.borrow().get(idx).cloned().flatten();
+        Some((raw, kind, entry))
+    }
+
     pub fn set_val(&self, idx: usize, val: WasmVal) -> Result<(), String> {
+        self.set_field(idx, val, None)
+    }
+
+    pub fn set_field(
+        &self,
+        idx: usize,
+        val: WasmVal,
+        entry: Option<GcFieldVal>,
+    ) -> Result<(), String> {
         let (raw, kind) = TableRefKind::from_val(val)?;
         let mut elems = self.elements.borrow_mut();
         let mut kinds = self.kinds.borrow_mut();
+        let mut gc = self.gc_entries.borrow_mut();
         if idx >= elems.len() {
             return Err("Table set out of bounds".into());
         }
@@ -1168,36 +1278,68 @@ impl WasmTable {
         if let Some(k) = kinds.get_mut(idx) {
             *k = kind;
         }
+        if let Some(g) = gc.get_mut(idx) {
+            *g = entry;
+        }
         Ok(())
     }
 
     pub fn fill_val(&self, range: std::ops::Range<usize>, val: WasmVal) -> Result<(), String> {
+        self.fill_field(range, val, None)
+    }
+
+    pub fn fill_field(
+        &self,
+        range: std::ops::Range<usize>,
+        val: WasmVal,
+        entry: Option<GcFieldVal>,
+    ) -> Result<(), String> {
         let (raw, kind) = TableRefKind::from_val(val)?;
         let mut elems = self.elements.borrow_mut();
         let mut kinds = self.kinds.borrow_mut();
+        let mut gc = self.gc_entries.borrow_mut();
         if range.end > elems.len() {
             return Err("Table access out of bounds".into());
         }
         elems[range.clone()].fill(raw);
         if range.end <= kinds.len() {
-            kinds[range].fill(kind);
+            kinds[range.clone()].fill(kind);
+        }
+        if range.end <= gc.len() {
+            gc[range].fill(entry);
         }
         Ok(())
     }
 
     pub fn grow(&self, delta: u32, value: Option<u32>) -> Option<u32> {
         let kind = TableRefKind::default_for(self.elem_type);
-        self.grow_raw(delta, value, kind)
+        self.grow_raw(delta, value, kind, None)
     }
 
     pub fn grow_val(&self, delta: u32, value: WasmVal) -> Option<u32> {
-        let (raw, kind) = TableRefKind::from_val(value).ok()?;
-        self.grow_raw(delta, raw, kind)
+        self.grow_field(delta, value, None)
     }
 
-    fn grow_raw(&self, delta: u32, value: Option<u32>, kind: TableRefKind) -> Option<u32> {
+    pub fn grow_field(
+        &self,
+        delta: u32,
+        value: WasmVal,
+        entry: Option<GcFieldVal>,
+    ) -> Option<u32> {
+        let (raw, kind) = TableRefKind::from_val(value).ok()?;
+        self.grow_raw(delta, raw, kind, entry)
+    }
+
+    fn grow_raw(
+        &self,
+        delta: u32,
+        value: Option<u32>,
+        kind: TableRefKind,
+        entry: Option<GcFieldVal>,
+    ) -> Option<u32> {
         let mut elems = self.elements.borrow_mut();
         let mut kinds = self.kinds.borrow_mut();
+        let mut gc = self.gc_entries.borrow_mut();
         let old = elems.len() as u32;
         let n = old.checked_add(delta)?;
         if n > MAX_TABLE_SLOTS || self.max.is_some_and(|max| n > max) {
@@ -1205,9 +1347,27 @@ impl WasmTable {
         }
         elems.try_reserve_exact(delta as usize).ok()?;
         kinds.try_reserve_exact(delta as usize).ok()?;
+        gc.try_reserve_exact(delta as usize).ok()?;
         elems.resize(n as usize, value);
         kinds.resize(n as usize, kind);
+        gc.resize(n as usize, entry);
         Some(old)
+    }
+
+    /// Trace any embedder externref handles retained inside ownership-aware
+    /// GC objects stored in this table.
+    pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
+        let mut work = Vec::new();
+        for entry in self.gc_entries.borrow().iter().flatten() {
+            match entry {
+                GcFieldVal::Extern { slot, .. } => mark(*slot),
+                GcFieldVal::Gc(rc) => work.push(Rc::clone(rc)),
+                GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
+            }
+        }
+        if !work.is_empty() {
+            trace_gc_graph(work, None, mark);
+        }
     }
 }
 

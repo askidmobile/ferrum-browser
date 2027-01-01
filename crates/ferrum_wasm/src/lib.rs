@@ -16,7 +16,7 @@ pub use types::{
     MAX_EXN_OBJECTS, MAX_GC_OBJECTS, MAX_MEMORY64_PAGES, MAX_MEMORY_PAGES, MAX_TABLE_SLOTS,
     SimdOp, StorageType, SubType, TableRefKind, TableType, ValType, WASM_PAGE_SIZE,
     WasmException, WasmExecError, WasmGlobal, WasmMemory, WasmModule, WasmTable, WasmTag, WasmVal,
-    canonical_type_eq_across, func_type_eq_across,
+    canonical_type_eq_across, func_type_eq_across, is_type_subtype_across,
 };
 pub use vm::{ExportValue, HostFunc, WasmImports, WasmInstance};
 
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(inst.call_export("legacy", &[WasmVal::I32(-7)], 100_000).unwrap(), vec![WasmVal::I32(35)]);
         assert_eq!(inst.call_export("legacy", &[WasmVal::I32(5)], 100_000).unwrap(), vec![WasmVal::I32(5)]);
         let Err(WasmExecError::Exception(exn)) =
-            inst.call_with_eh(2, &[WasmVal::I32(77)], 100_000, true, || false, |_, _, _| unreachable!())
+            inst.call_with_eh(2, &[WasmVal::I32(77)], 100_000, true, || false, |_, _, _, _| unreachable!())
         else {
             panic!("expected rethrown exception");
         };
@@ -568,5 +568,37 @@ mod tests {
         )
         .expect("array.new_elem instantiate");
         assert_eq!(ae_inst.call_export("f", &[], 100_000).unwrap(), vec![WasmVal::I32(7)]);
+    }
+
+    #[test]
+    fn codex_r6_extern_convert_any_and_const_expr() {
+        let u_mod: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x11, 0x04, 0x5F, 0x01, 0x7F, 0x00, 0x60,
+            0x00, 0x01, 0x6F, 0x60, 0x00, 0x01, 0x6E, 0x60, 0x00, 0x01, 0x7F, 0x03, 0x06, 0x05, 0x01, 0x01,
+            0x03, 0x03, 0x03, 0x06, 0x28, 0x05, 0x63, 0x00, 0x00, 0x41, 0x2A, 0xFB, 0x00, 0x00, 0x0B, 0x6F,
+            0x00, 0x23, 0x00, 0xFB, 0x1B, 0x0B, 0x6E, 0x00, 0x23, 0x01, 0xFB, 0x1A, 0x0B, 0x6F, 0x00, 0x41,
+            0x07, 0xFB, 0x1C, 0xFB, 0x1B, 0x0B, 0x6E, 0x00, 0x23, 0x03, 0xFB, 0x1A, 0x0B, 0x07, 0x1A, 0x05,
+            0x02, 0x65, 0x73, 0x00, 0x00, 0x02, 0x65, 0x69, 0x00, 0x01, 0x02, 0x65, 0x71, 0x00, 0x02, 0x02,
+            0x67, 0x69, 0x00, 0x03, 0x02, 0x72, 0x74, 0x00, 0x04, 0x0A, 0x2D, 0x05, 0x04, 0x00, 0x23, 0x01,
+            0x0B, 0x04, 0x00, 0x23, 0x03, 0x0B, 0x0A, 0x00, 0x23, 0x00, 0x23, 0x02, 0xFB, 0x17, 0x6D, 0xD3,
+            0x0B, 0x09, 0x00, 0x23, 0x04, 0xFB, 0x16, 0x6C, 0xFB, 0x1D, 0x0B, 0x0C, 0x00, 0x41, 0x2A, 0xFB,
+            0x00, 0x00, 0xFB, 0x1B, 0xFB, 0x14, 0x6F, 0x0B,
+        ];
+        let inst = WasmInstance::instantiate(
+            Rc::new(decode_module(u_mod).expect("r6 extern.convert_any decode")),
+            WasmImports::new(),
+        )
+        .expect("r6 extern.convert_any instantiate");
+        let ext_struct = inst.call_export("es", &[], 100_000).unwrap()[0];
+        let ext_i31 = inst.call_export("ei", &[], 100_000).unwrap()[0];
+        assert!(inst.matches_heap_type(ext_struct, HeapType::Extern, false));
+        assert!(!inst.matches_heap_type(ext_struct, HeapType::Any, false));
+        assert!(!inst.matches_heap_type(ext_struct, HeapType::Struct, false));
+        assert!(inst.matches_heap_type(ext_i31, HeapType::Extern, false));
+        assert!(!inst.matches_heap_type(ext_i31, HeapType::Any, false));
+        assert!(!inst.matches_heap_type(ext_i31, HeapType::I31, false));
+        assert_eq!(inst.call_export("eq", &[], 100_000).unwrap(), vec![WasmVal::I32(1)]);
+        assert_eq!(inst.call_export("gi", &[], 100_000).unwrap(), vec![WasmVal::I32(7)]);
+        assert_eq!(inst.call_export("rt", &[], 100_000).unwrap(), vec![WasmVal::I32(1)]);
     }
 }
