@@ -8,7 +8,7 @@ use ferrum_html::{NodeId, RegisteredProperty};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum MathKind {
+pub enum MathKind {
     Sum,
     Product,
     Min,
@@ -31,7 +31,7 @@ impl MathKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum UnparsedItem {
+pub enum UnparsedItem {
     Str(String),
     Var {
         variable: String,
@@ -40,7 +40,7 @@ pub(crate) enum UnparsedItem {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum StyleValue {
+pub enum StyleValue {
     Plain(String),
     Keyword(String),
     Unit { value: f64, unit: String },
@@ -1566,7 +1566,7 @@ fn is_appendable_property(prop: &str) -> bool {
     is_list_property(prop) || matches!(prop, "transform" | "-webkit-transform")
 }
 
-fn split_list_values(prop: &str, text: &str) -> Vec<&str> {
+fn split_list_values<'a>(prop: &str, text: &'a str) -> Vec<&'a str> {
     if !is_list_property(prop) {
         return vec![text];
     }
@@ -1766,7 +1766,7 @@ fn map_entries(rt: &mut JsRuntime, node: NodeId, computed: bool) -> Vec<(String,
 
 fn map_entry_values(
     rt: &mut JsRuntime,
-    node: NodeId,
+    _node: NodeId,
     prop: &str,
     text: &str,
     computed: bool,
@@ -2713,19 +2713,19 @@ fn component_property_set(
         numeric_from_js(rt, raw)?
     };
     let next = match (current, key) {
-        (StyleValue::Translate { x, y, z }, "x") => StyleValue::Translate { x: Box::new(value), y, z },
-        (StyleValue::Translate { x, y, z }, "y") => StyleValue::Translate { x, y: Box::new(value), z },
-        (StyleValue::Translate { x, y, z }, "z") => StyleValue::Translate { x, y, z: Box::new(value) },
-        (StyleValue::Rotate { x, y, z, angle }, "x") => StyleValue::Rotate { x: Box::new(value), y, z, angle },
-        (StyleValue::Rotate { x, y, z, angle }, "y") => StyleValue::Rotate { x, y: Box::new(value), z, angle },
-        (StyleValue::Rotate { x, y, z, angle }, "z") => StyleValue::Rotate { x, y, z: Box::new(value), angle },
-        (StyleValue::Rotate { x, y, z, angle }, "angle") => StyleValue::Rotate { x, y, z, angle: Box::new(value) },
-        (StyleValue::Scale { x, y, z }, "x") => StyleValue::Scale { x: Box::new(value), y, z },
-        (StyleValue::Scale { x, y, z }, "y") => StyleValue::Scale { x, y: Box::new(value), z },
-        (StyleValue::Scale { x, y, z }, "z") => StyleValue::Scale { x, y, z: Box::new(value) },
-        (StyleValue::Skew { ax, ay }, "ax") => StyleValue::Skew { ax: Box::new(value), ay },
-        (StyleValue::Skew { ax, ay }, "ay") => StyleValue::Skew { ax, ay: Box::new(value) },
-        (StyleValue::Perspective { length }, "length") => StyleValue::Perspective { length: Box::new(value) },
+        (StyleValue::Translate { y, z, .. }, "x") => StyleValue::Translate { x: Box::new(value), y, z },
+        (StyleValue::Translate { x, z, .. }, "y") => StyleValue::Translate { x, y: Box::new(value), z },
+        (StyleValue::Translate { x, y, .. }, "z") => StyleValue::Translate { x, y, z: Box::new(value) },
+        (StyleValue::Rotate { y, z, angle, .. }, "x") => StyleValue::Rotate { x: Box::new(value), y, z, angle },
+        (StyleValue::Rotate { x, z, angle, .. }, "y") => StyleValue::Rotate { x, y: Box::new(value), z, angle },
+        (StyleValue::Rotate { x, y, angle, .. }, "z") => StyleValue::Rotate { x, y, z: Box::new(value), angle },
+        (StyleValue::Rotate { x, y, z, .. }, "angle") => StyleValue::Rotate { x, y, z, angle: Box::new(value) },
+        (StyleValue::Scale { y, z, .. }, "x") => StyleValue::Scale { x: Box::new(value), y, z },
+        (StyleValue::Scale { x, z, .. }, "y") => StyleValue::Scale { x, y: Box::new(value), z },
+        (StyleValue::Scale { x, y, .. }, "z") => StyleValue::Scale { x, y, z: Box::new(value) },
+        (StyleValue::Skew { ay, .. }, "ax") => StyleValue::Skew { ax: Box::new(value), ay },
+        (StyleValue::Skew { ax, .. }, "ay") => StyleValue::Skew { ax, ay: Box::new(value) },
+        (StyleValue::Perspective { .. }, "length") => StyleValue::Perspective { length: Box::new(value) },
         _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
     };
     set_value_slot(rt, &this, next)?;
@@ -2782,7 +2782,7 @@ fn matrix_set_matrix(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<
     component_property_set(rt, this, args, "matrix")
 }
 
-fn component_is_2d(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+fn component_is_2d_get(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
     let value = take_value(rt, &this)?;
     Ok(JsVal::Bool(component_is_2d(&value)))
 }
@@ -2920,13 +2920,15 @@ fn map_sequence(rt: &mut JsRuntime, this: JsVal, kind: &str) -> Result<JsVal, Js
             "keys" => out.push(JsVal::str(key)),
             "entries" => {
                 let values = map_entry_values(rt, node, &key, &text, computed);
-                let pair = rt.alloc_array(vec![JsVal::str(key), JsVal::Object(rt.alloc_array(values))]);
+                let arr = rt.alloc_array(values);
+                let pair = rt.alloc_array(vec![JsVal::str(key), JsVal::Object(arr)]);
                 out.push(JsVal::Object(pair));
             }
             "values" => {
                 let values = map_entry_values(rt, node, &key, &text, computed);
                 out.push(JsVal::Object(rt.alloc_array(values)));
             }
+            _ => unreachable!("unsupported StylePropertyMap sequence kind: {kind}"),
         }
     }
     Ok(JsVal::Object(rt.alloc_iterator(out)))
@@ -3377,7 +3379,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     accessor_set(rt, position, "y", "set y", position_set_y);
 
     // CSSTransformComponent
-    accessor_get(rt, transform_component, "is2D", "is2D", component_is_2d);
+    accessor_get(rt, transform_component, "is2D", "is2D", component_is_2d_get);
     rt.set_native_method(transform_component, "toMatrix", component_to_matrix);
     rt.set_native_method(transform_component, "toString", style_value_to_string);
 

@@ -13,7 +13,6 @@ use std::collections::HashMap;
 struct Rendered {
     doc: Document,
     styles: HashMap<NodeId, ComputedStyle>,
-    layout: LayoutTree,
     painter: Painter,
 }
 
@@ -83,7 +82,6 @@ fn render_at(html: &str, width: f32, height: f32) -> Rendered {
     Rendered {
         doc,
         styles,
-        layout,
         painter,
     }
 }

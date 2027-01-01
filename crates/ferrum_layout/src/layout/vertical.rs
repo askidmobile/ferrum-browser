@@ -229,7 +229,6 @@ fn layout_vertical_atoms(
                 {
                     columns.push(std::mem::take(&mut current));
                     col_len = 0.0;
-                    pending_space = 0.0;
                 }
                 let sp = if current.is_empty() {
                     0.0
@@ -263,7 +262,6 @@ fn layout_vertical_atoms(
                 {
                     columns.push(std::mem::take(&mut current));
                     col_len = 0.0;
-                    pending_space = 0.0;
                 }
                 let y_rel = col_len;
                 current.push(VPlaced {

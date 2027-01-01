@@ -19,8 +19,6 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 struct Participant {
-    name: String,
-    classes: Vec<String>,
     rect: Rect,
     image: Arc<RgbaImage>,
 }
@@ -250,8 +248,6 @@ fn capture(rt: &mut JsRuntime) -> Captured {
     participants.insert(
         "root".to_owned(),
         Participant {
-            name: "root".to_owned(),
-            classes: Vec::new(),
             rect: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -262,10 +258,10 @@ fn capture(rt: &mut JsRuntime) -> Captured {
         },
     );
     let document_element = rt.doc.document_element();
-    let mut raw: Vec<(String, Vec<String>, NodeId)> = Vec::new();
+    let mut raw: Vec<(String, NodeId)> = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
     counts.insert("root".to_owned(), 1);
-    let mut styles: Vec<(NodeId, String, Vec<String>)> = Vec::new();
+    let mut styles: Vec<(NodeId, String)> = Vec::new();
     for (&node, style) in rt.view.styles.iter() {
         if matches!(style.display, Display::None | Display::Contents) {
             continue;
@@ -280,13 +276,13 @@ fn capture(rt: &mut JsRuntime) -> Captured {
             continue;
         }
         *counts.entry(name.clone()).or_insert(0) += 1;
-        styles.push((node, name, style.view_transition_class.clone()));
+        styles.push((node, name));
     }
     let duplicate = counts.values().any(|&count| count > 1);
-    for (node, name, classes) in styles {
-        raw.push((name, classes, node));
+    for (node, name) in styles {
+        raw.push((name, node));
     }
-    for (name, classes, node) in raw {
+    for (name, node) in raw {
         if name == "root" {
             continue;
         }
@@ -302,8 +298,6 @@ fn capture(rt: &mut JsRuntime) -> Captured {
             continue;
         };
         participants.entry(name.clone()).or_insert(Participant {
-            name,
-            classes,
             rect: image.rect,
             image: image.image,
         });
@@ -580,7 +574,7 @@ fn paint_transition(
         let base_rect = match (old_rect, new_rect) {
             (Some(o), Some(n)) => {
                 let progress = group_progress(&pseudo.group, elapsed);
-                lerp_rect(o, n, progress)
+                lerp_rect(o, n, progress as f32)
             }
             (Some(o), None) => o,
             (None, Some(n)) => n,
@@ -1213,14 +1207,15 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             }
         }
     }
+    let had_finished = !finished.is_empty();
     for id in finished {
         if let Some(t) = rt.view_transition.transitions.remove(&id) {
             rt.view_transition.full_paint_pending = true;
             rt.settle_promise(t.finished, JsVal::Undefined, false);
         }
     }
-    if animating || !finished.is_empty() {
+    if animating || had_finished {
         rt.animations.mark_scroll_dirty();
     }
-    animating || !finished.is_empty()
+    animating || had_finished
 }

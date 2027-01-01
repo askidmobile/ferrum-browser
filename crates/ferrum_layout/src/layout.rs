@@ -8183,6 +8183,7 @@ fn is_nonbreaking_glue(ch: char) -> bool {
 /// (per-ideograph/kana with kinsoku punctuation rules) and Thai (per Unicode
 /// extended grapheme cluster, keeping leading vowels attached to their base).
 /// Non-CJK/non-Thai tokens pass through intact as a single unit.
+#[cfg(test)]
 pub(super) fn split_breakable_units(word: &str) -> Vec<&str> {
     if !word.chars().any(|c| is_cjk_breakable(c) || is_thai_char(c)) {
         return vec![word];
@@ -8226,11 +8227,11 @@ pub(super) fn split_breakable_units(word: &str) -> Vec<&str> {
 /// `hyphens` and `line-break` computed values. `for_min_content` omits the
 /// line-breaking-only `overflow-wrap: break-word` / `word-break: break-word`
 /// allowance so min-content sizing stays unchanged by those values.
-fn split_breakable_units_styled(
-    word: &str,
+fn split_breakable_units_styled<'a>(
+    word: &'a str,
     style: &ComputedStyle,
     for_min_content: bool,
-) -> Vec<&str> {
+) -> Vec<&'a str> {
     let break_anywhere = style.line_break == LineBreak::Anywhere
         || style.word_break == WordBreak::BreakAll
         || if for_min_content {
