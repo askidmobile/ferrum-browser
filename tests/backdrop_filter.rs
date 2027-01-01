@@ -5,7 +5,7 @@
 use ferrum_css::{compute_styles, parse_stylesheet, ComputedStyle, InteractionState, MediaViewport};
 use ferrum_html::{parse_html, Document, NodeId};
 use ferrum_layout::{
-    build_layout_tree, paint_webpage, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
+    build_layout_tree, paint_webpage, LayoutContext, PaintWebpageParams, Rect,
 };
 use ferrum_render::{FontSystem, Painter};
 use std::collections::HashMap;
@@ -97,8 +97,8 @@ fn rgb(p: &Painter, x: i32, y: i32) -> [u8; 3] {
 
 /// Two solid blocks (red left, blue right) meeting at x = 50.
 const SPLIT_BACKDROP: &str = r#"<!doctype html><html><body style="margin:0">
-  <div style="position:absolute;left:0;top:0;width:50px;height:60px;background:rgb(255,0,0)"></div>
-  <div style="position:absolute;left:50px;top:0;width:50px;height:60px;background:rgb(0,0,255)"></div>"#;
+  <div style="position:absolute;left:0;top:0;width:50px;height:80px;background:rgb(255,0,0)"></div>
+  <div style="position:absolute;left:50px;top:0;width:50px;height:80px;background:rgb(0,0,255)"></div>"#;
 
 #[test]
 fn backdrop_blur_mixes_painted_backdrop_and_leaves_outside_sharp() {

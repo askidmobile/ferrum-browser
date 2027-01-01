@@ -284,7 +284,10 @@ fn serialize(value: &StyleValue) -> String {
                 format!("{num}{unit}")
             }
         }
-        StyleValue::Math { kind, values } => format!("calc({})", math_expr(kind, values)),
+        StyleValue::Math { kind, values } => match kind {
+            MathKind::Min | MathKind::Max => math_expr(kind, values),
+            _ => format!("calc({})", math_expr(kind, values)),
+        },
         StyleValue::Variable { variable, fallback } => unparsed_item_text(&UnparsedItem::Var {
             variable: variable.clone(),
             fallback: fallback.clone(),

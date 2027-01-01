@@ -23,7 +23,9 @@ impl Harness {
             height: 640,
             ..Default::default()
         });
-        let app = BrowserApp::new_isolated(960, 640, Some(&data_url(html)));
+        let mut app = BrowserApp::new_isolated(960, 640, Some(&data_url(html)));
+        // Ignore the host OS reduced-motion setting unless a test enables it explicitly.
+        app.set_reduced_motion(ReducedMotionPreference::Off);
         let mut h = Self { app, window };
         h.settle();
         h

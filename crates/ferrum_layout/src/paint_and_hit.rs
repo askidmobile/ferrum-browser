@@ -1019,7 +1019,14 @@ fn paint_node_pass(
 
     let clip_inner = ln.style.overflow_hidden && matches!(phase, Phase::Text | Phase::Scrollbar);
     if clip_inner {
-        let (r, clip_radii) = place.overflow_curve();
+        let (mut r, clip_radii) = place.overflow_curve();
+        if phase == Phase::Scrollbar {
+            let sb = ln.dims.scrollbar;
+            r.x -= sb.left;
+            r.y -= sb.top;
+            r.width += sb.left + sb.right;
+            r.height += sb.top + sb.bottom;
+        }
         painter.push_rounded_clip(vp.x + r.x * z, vp.y + r.y * z, r.width * z,
             r.height * z, clip_radii.map(|v| v * z));
     }

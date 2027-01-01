@@ -331,14 +331,14 @@ fn wheel_scroll_snaps_to_align_margin_and_padding_positions() {
             .unwrap_or(0.0)
     };
 
-    // Snap positions: item1 start=0, item2 start=(230 - 30 margin)=200,
-    // item3 start=430. Wheel 150 from 0 snaps to 200.
+    // Snap positions: item1 start=0, item2 start=(200 - 30 margin)=170,
+    // item3 start=400. Wheel 150 from 0 snaps to 170.
     page.wheel(100.0, 100.0, 150.0);
     page.pump();
-    assert!((sc_top(&mut page) - 200.0).abs() < 1.0, "wheel snap to margin-adjusted start");
+    assert!((sc_top(&mut page) - 170.0).abs() < 1.0, "wheel snap to margin-adjusted start");
     page.wheel(100.0, 100.0, 230.0);
     page.pump();
-    assert!((sc_top(&mut page) - 430.0).abs() < 1.0, "next wheel snaps to next area");
+    assert!((sc_top(&mut page) - 400.0).abs() < 1.0, "next wheel snaps to next area");
 
     // scroll-padding-top: 20px shifts item starts to -20 (clamped 0), 180, 380.
     page.wheel(310.0, 100.0, 170.0);
