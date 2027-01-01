@@ -13,6 +13,7 @@
 //! - **Soundness boundary**: `JsRuntime` currently mutates some interior
 //!   containers (`ObjectKind::Array`/`Map`/`Set`, direct `LexEnv` writes)
 //!   outside the central property write barrier. Therefore
+#![allow(dead_code)]
 //!   `JsRuntime::maybe_collect_garbage` keeps full mark-and-sweep (which also
 //!   updates generational aging, promotion, and card cleanup), while
 //!   [`GenerationalState::collect_minor`] runs true minor-only collection on

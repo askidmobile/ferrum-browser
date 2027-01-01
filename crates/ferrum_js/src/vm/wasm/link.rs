@@ -13,7 +13,7 @@ pub struct Instance {
 }
 
 pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
-    let mut reference = |value: Option<u32>, mark: &mut dyn FnMut(ObjId)| {
+    let reference = |value: Option<u32>, mark: &mut dyn FnMut(ObjId)| {
         if let Some(slot) = value
             && slot != objects::UNDEFINED
         {
