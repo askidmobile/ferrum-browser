@@ -657,3 +657,68 @@ fn import_map_scopes_prefixes_fallback_invalid_entries_and_null_blocking() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn import_meta_resolve_supports_relative_absolute_import_maps_and_errors() {
+    let (url, worker) = site(3, |path| match path {
+        "/" => {
+            r#"<!doctype html>
+            <script>window.res = [];</script>
+            <script type="importmap">{
+                "imports": {
+                    "pkg": "/vendor/pkg/index.js",
+                    "pkg/": "/vendor/pkg/",
+                    "blocked": null
+                },
+                "scopes": {
+                    "/app/": {
+                        "pkg": "/app-vendor/pkg.js"
+                    }
+                }
+            }</script>
+            <script type="module" src="/app/entry.js"></script>
+            <script>
+                try { eval("import.meta.resolve('./x.js')"); window.res.push('unexpected'); }
+                catch (e) { window.res.push(e.name); }
+            </script>"#
+        }
+        "/app/entry.js" => {
+            r#"
+            const detached = import.meta.resolve;
+            window.res.push(
+                typeof import.meta.resolve,
+                import.meta.resolve.name,
+                import.meta.resolve.length,
+                import.meta.resolve('./dep.js'),
+                detached('../other.js?v=1#h'),
+                import.meta.resolve('/root.js'),
+                import.meta.resolve('https://other.example/mod.js'),
+                import.meta.resolve('pkg'),
+                import.meta.resolve('pkg/sub.js')
+            );
+            for (const run of [
+                () => import.meta.resolve('unmapped-bare'),
+                () => import.meta.resolve('blocked'),
+                () => import.meta.resolve('pkg/../secret.js'),
+                () => import.meta.resolve(''),
+                () => import.meta.resolve(),
+                () => import.meta.resolve(Symbol('s')),
+                () => new import.meta.resolve('./dep.js'),
+            ]) {
+                try { run(); window.res.push('unexpected'); }
+                catch (e) { window.res.push(e.name); }
+            }
+            "#
+        }
+        _ => panic!("unexpected path {path}"),
+    });
+    let mut page = Page::open(&url);
+    assert!(page.errors().is_empty(), "{:?}", page.errors());
+    assert_eq!(
+        page.eval("res.join('|')"),
+        format!(
+            "SyntaxError|function|resolve|1|{url}/app/dep.js|{url}/other.js?v=1#h|{url}/root.js|https://other.example/mod.js|{url}/app-vendor/pkg.js|{url}/vendor/pkg/sub.js|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError"
+        )
+    );
+    worker.join().unwrap();
+}

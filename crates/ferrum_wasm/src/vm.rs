@@ -1,5 +1,6 @@
-//! Structured stack interpreter with bounded explicit call frames.
-//! No native recursion is needed for WebAssembly-to-WebAssembly calls.
+//! Structured stack interpreter with bounded explicit call frames,
+//! constant-stack tail calls, multi-memory, memory64, exception handling,
+//! GC objects (`struct`/`array`/`i31`), typed function references, and SIMD.
 
 use crate::types::*;
 use std::cell::RefCell;
@@ -21,6 +22,7 @@ pub struct WasmImports {
     pub memories: HashMap<(String, String), WasmMemory>,
     pub tables: HashMap<(String, String), WasmTable>,
     pub globals: HashMap<(String, String), WasmGlobal>,
+    pub tags: HashMap<(String, String), Rc<WasmTag>>,
 }
 
 impl WasmImports {
@@ -52,6 +54,7 @@ pub enum ExportValue {
     Memory(WasmMemory),
     Table(WasmTable),
     Global(WasmGlobal),
+    Tag(Rc<WasmTag>),
 }
 
 #[derive(Clone, Copy)]
@@ -62,16 +65,49 @@ struct LabelFrame {
     is_loop: bool,
 }
 
+enum HandlerKind {
+    TryTable {
+        clauses: Vec<CatchClause>,
+        outer_label_len: usize,
+    },
+    LegacyTry {
+        catches: Vec<LegacyCatch>,
+        delegate_depth: Option<u32>,
+        label_height: usize,
+        stack_height: usize,
+    },
+    LegacyCatch {
+        exn: Rc<WasmException>,
+        label_idx: usize,
+    },
+}
+
+struct HandlerFrame {
+    call_depth: usize,
+    kind: HandlerKind,
+}
+
+impl HandlerFrame {
+    fn label_anchor(&self) -> usize {
+        match &self.kind {
+            HandlerKind::TryTable { outer_label_len, .. } => *outer_label_len,
+            HandlerKind::LegacyTry { label_height, .. } => *label_height,
+            HandlerKind::LegacyCatch { label_idx, .. } => *label_idx,
+        }
+    }
+}
+
 struct CallFrame {
     pc: usize,
     code_idx: usize,
     local: usize,
     label: usize,
+    handler: usize,
     base: usize,
     results: usize,
 }
 
-fn check_limits(expected: Limits, min: u32, max: Option<u32>) -> Result<(), String> {
+fn check_limits(expected: Limits, min: u64, max: Option<u64>) -> Result<(), String> {
     if min < expected.min
         || expected
             .max
@@ -82,18 +118,30 @@ fn check_limits(expected: Limits, min: u32, max: Option<u32>) -> Result<(), Stri
     Ok(())
 }
 
-fn compatible(types: &[ValType], vals: &[WasmVal]) -> bool {
+fn compatible_val(ty: ValType, v: &WasmVal, type_defs: &[SubType]) -> bool {
+    match (ty, v) {
+        (ValType::I32, WasmVal::I32(_))
+        | (ValType::I64, WasmVal::I64(_))
+        | (ValType::F32, WasmVal::F32(_))
+        | (ValType::F64, WasmVal::F64(_))
+        | (ValType::V128, WasmVal::V128(_)) => true,
+        (t, WasmVal::Ref(r)) if t.is_ref() => r.is_some() || t.as_ref_type().is_some_and(|(_, n)| n),
+        (t, WasmVal::I31(_)) => {
+            t.as_ref_type()
+                .is_some_and(|(ht, _)| is_heap_subtype(HeapType::I31, ht, type_defs))
+        }
+        (t, WasmVal::GcRef(r)) if t.is_ref() => r.is_some() || t.as_ref_type().is_some_and(|(_, n)| n),
+        (t, WasmVal::ExnRef(r)) if t.is_ref() => r.is_some() || t.as_ref_type().is_some_and(|(_, n)| n),
+        _ => false,
+    }
+}
+
+fn compatible(types: &[ValType], vals: &[WasmVal], type_defs: &[SubType]) -> bool {
     types.len() == vals.len()
-        && types.iter().zip(vals).all(|(ty, v)| {
-            matches!(
-                (ty, v),
-                (ValType::I32, WasmVal::I32(_))
-                    | (ValType::I64, WasmVal::I64(_))
-                    | (ValType::F32, WasmVal::F32(_))
-                    | (ValType::F64, WasmVal::F64(_))
-                    | (ValType::FuncRef | ValType::ExternRef, WasmVal::Ref(_))
-            )
-        })
+        && types
+            .iter()
+            .zip(vals)
+            .all(|(&ty, v)| compatible_val(ty, v, type_defs))
 }
 
 fn table_span(start: usize, n: usize, len: usize) -> Result<std::ops::Range<usize>, String> {
@@ -114,11 +162,66 @@ fn bulk_cost(budget: &mut usize, n: usize) -> Result<(), String> {
 fn pop_index(stack: &mut Vec<WasmVal>) -> Result<usize, String> {
     Ok(pop_val(stack)?.as_i32()? as u32 as usize)
 }
+
+fn pop_mem_index(stack: &mut Vec<WasmVal>, mem: &WasmMemory) -> Result<usize, String> {
+    if mem.memory64 {
+        usize::try_from(pop_val(stack)?.as_i64()? as u64)
+            .map_err(|_| String::from("Wasm memory address overflow"))
+    } else {
+        Ok(pop_val(stack)?.as_i32()? as u32 as usize)
+    }
+}
+
 fn pop_ref(stack: &mut Vec<WasmVal>) -> Result<Option<u32>, String> {
-    let WasmVal::Ref(v) = pop_val(stack)? else {
-        return Err("Expected reference".into());
-    };
-    Ok(v)
+    match pop_val(stack)? {
+        WasmVal::Ref(v) | WasmVal::GcRef(v) | WasmVal::ExnRef(v) => Ok(v),
+        _ => Err("Expected reference".into()),
+    }
+}
+
+fn pack_val(storage: StorageType, v: WasmVal) -> Result<WasmVal, String> {
+    match storage {
+        StorageType::I8 => Ok(WasmVal::I32((v.as_i32()? as u8) as i32)),
+        StorageType::I16 => Ok(WasmVal::I32((v.as_i32()? as u16) as i32)),
+        StorageType::Val(_) => Ok(v),
+    }
+}
+
+fn read_data_elem(storage: StorageType, bytes: &[u8]) -> Result<WasmVal, String> {
+    Ok(match storage {
+        StorageType::I8 => WasmVal::I32(bytes[0] as i32),
+        StorageType::I16 => WasmVal::I32(u16::from_le_bytes([bytes[0], bytes[1]]) as i32),
+        StorageType::Val(ValType::I32) => {
+            WasmVal::I32(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        StorageType::Val(ValType::F32) => {
+            WasmVal::F32(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        StorageType::Val(ValType::I64) => WasmVal::I64(i64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])),
+        StorageType::Val(ValType::F64) => WasmVal::F64(f64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])),
+        StorageType::Val(ValType::V128) => {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(bytes);
+            WasmVal::V128(u128::from_le_bytes(arr))
+        }
+        StorageType::Val(_) => return Err("Unsupported element storage type for data init".into()),
+    })
+}
+
+fn trim_handlers(handlers: &mut Vec<HandlerFrame>, call_depth: usize, label_len: usize) {
+    while let Some(top) = handlers.last() {
+        if top.call_depth > call_depth
+            || (top.call_depth == call_depth && top.label_anchor() >= label_len)
+        {
+            handlers.pop();
+        } else {
+            break;
+        }
+    }
 }
 
 pub struct WasmInstance {
@@ -129,6 +232,9 @@ pub struct WasmInstance {
     pub memories: Vec<WasmMemory>,
     pub tables: Vec<WasmTable>,
     pub globals: Vec<WasmGlobal>,
+    pub tags: Vec<Rc<WasmTag>>,
+    gc_heap: RefCell<Vec<GcObject>>,
+    exn_heap: RefCell<Vec<Rc<WasmException>>>,
     dropped_datas: RefCell<Vec<bool>>,
     dropped_elements: RefCell<Vec<bool>>,
     pub exports: HashMap<String, ExportValue>,
@@ -150,12 +256,15 @@ impl WasmInstance {
         let mut memories = Vec::new();
         let mut tables = Vec::new();
         let mut globals = Vec::new();
+        let mut tags = Vec::new();
+        let mut gc_heap = Vec::new();
 
         let references = imports.function_refs;
         let indices = references
             .iter()
             .flat_map(|m| m.iter().map(|(&i, &addr)| (addr, i)))
             .collect();
+
         // 1. Link imports
         for (index, imp) in module.imports.iter().enumerate() {
             let key = (imp.module.clone(), imp.name.clone());
@@ -178,6 +287,9 @@ impl WasmInstance {
                     if lim.shared != mem.is_shared() {
                         return Err("WebAssembly memory import sharedness mismatch".into());
                     }
+                    if lim.memory64 != mem.memory64 {
+                        return Err("WebAssembly memory import address type mismatch".into());
+                    }
                     check_limits(lim, mem.pages(), mem.max_pages)?;
                     memories.push(mem.clone());
                 }
@@ -186,7 +298,11 @@ impl WasmInstance {
                     if tt.elem_type != table.elem_type {
                         return Err("Table import element type mismatch".into());
                     }
-                    check_limits(tt.limits, table.elements.borrow().len() as u32, table.max)?;
+                    check_limits(
+                        tt.limits,
+                        table.elements.borrow().len() as u64,
+                        table.max.map(u64::from),
+                    )?;
                     tables.push(table.clone());
                 }
                 ImportKind::Global(gt) => {
@@ -196,33 +312,45 @@ impl WasmInstance {
                     }
                     globals.push(g.clone());
                 }
+                ImportKind::Tag(tidx) => {
+                    let tag = imports.tags.get(&key).ok_or("Missing tag import")?;
+                    let expected = module
+                        .func_sig(tidx)
+                        .ok_or("Invalid tag signature index")?;
+                    if tag.func_type != *expected {
+                        return Err("Tag import signature mismatch".into());
+                    }
+                    tags.push(tag.clone());
+                }
             }
         }
 
-        // 2. Module-defined functions, tables, memories, globals
+        // 2. Module-defined functions, tables, memories, tags, globals
         for (code_idx, &type_idx) in module.func_types.iter().enumerate() {
             funcs.push(RuntimeFunc::Defined { type_idx, code_idx });
         }
         let mut total_slots = 0u32;
         for &tt in &module.tables {
+            let min = u32::try_from(tt.limits.min)
+                .map_err(|_| "WebAssembly instance table limit")?;
             total_slots = total_slots
-                .checked_add(tt.limits.min)
+                .checked_add(min)
                 .filter(|n| *n <= MAX_TABLE_SLOTS)
                 .ok_or("WebAssembly instance table limit")?;
             tables.push(WasmTable::new(tt)?);
         }
         for &lim in &module.memories {
-            if lim.shared {
-                let max = lim
-                    .max
-                    .ok_or_else(|| String::from("Shared memory requires maximum"))?;
-                memories.push(WasmMemory::new_shared(lim.min, max)?);
-            } else {
-                memories.push(WasmMemory::new(lim.min, lim.max)?);
-            }
+            memories.push(WasmMemory::new_with_limits(lim)?);
+        }
+        for &tidx in &module.tags {
+            let sig = module
+                .func_sig(tidx)
+                .ok_or("Invalid tag type index")?
+                .clone();
+            tags.push(Rc::new(WasmTag::new(sig)));
         }
         for (gt, init_expr) in &module.globals {
-            let val = eval_const_expr(init_expr, &globals, &references)?;
+            let val = eval_const_expr(&module, init_expr, &globals, &references, &mut gc_heap)?;
             globals.push(WasmGlobal {
                 ty: *gt,
                 value: Rc::new(RefCell::new(val)),
@@ -233,7 +361,8 @@ impl WasmInstance {
         for seg in &module.elements {
             if let Some((tidx, off_expr)) = &seg.active_table {
                 let offset =
-                    eval_const_expr(off_expr, &globals, &references)?.as_i32()? as u32 as usize;
+                    eval_const_expr(&module, off_expr, &globals, &references, &mut gc_heap)?
+                        .as_i32()? as u32 as usize;
                 let tbl = tables
                     .get(*tidx as usize)
                     .ok_or("Element segment references invalid table")?;
@@ -244,8 +373,19 @@ impl WasmInstance {
                 {
                     return Err(String::from("Element segment out of table bounds"));
                 }
-                for (i, &fidx) in seg.func_indices.iter().enumerate() {
-                    elems[offset + i] = fidx.map(|f| address(&references, f)).transpose()?;
+                if let Some(exprs) = &seg.exprs {
+                    for (i, expr) in exprs.iter().enumerate() {
+                        let v = eval_const_expr(&module, expr, &globals, &references, &mut gc_heap)?;
+                        elems[offset + i] = match v {
+                            WasmVal::Ref(r) | WasmVal::GcRef(r) | WasmVal::ExnRef(r) => r,
+                            WasmVal::I31(x) => Some(x as u32),
+                            _ => return Err("Invalid element expression value".into()),
+                        };
+                    }
+                } else {
+                    for (i, &fidx) in seg.func_indices.iter().enumerate() {
+                        elems[offset + i] = fidx.map(|f| address(&references, f)).transpose()?;
+                    }
                 }
             }
         }
@@ -254,11 +394,17 @@ impl WasmInstance {
         let mut dropped_datas = Vec::with_capacity(module.datas.len());
         for seg in &module.datas {
             if let Some((midx, off_expr)) = &seg.active_memory {
-                let offset =
-                    eval_const_expr(off_expr, &globals, &references)?.as_i32()? as u32 as usize;
                 let mem = memories
                     .get(*midx as usize)
                     .ok_or("Data segment references invalid memory")?;
+                let off_val =
+                    eval_const_expr(&module, off_expr, &globals, &references, &mut gc_heap)?;
+                let offset = if mem.memory64 {
+                    usize::try_from(off_val.as_i64()? as u64)
+                        .map_err(|_| String::from("Data segment offset overflow"))?
+                } else {
+                    off_val.as_i32()? as u32 as usize
+                };
                 mem.write_bytes(offset, &seg.bytes)
                     .map_err(|_| String::from("Data segment out of linear memory bounds"))?;
                 dropped_datas.push(true);
@@ -290,6 +436,11 @@ impl WasmInstance {
                         .ok_or("Invalid exported global")?
                         .clone(),
                 ),
+                ExportKind::Tag(idx) => ExportValue::Tag(
+                    tags.get(idx as usize)
+                        .ok_or("Invalid exported tag")?
+                        .clone(),
+                ),
             };
             exports.insert(exp.name.clone(), val);
         }
@@ -307,6 +458,9 @@ impl WasmInstance {
             memories,
             tables,
             globals,
+            tags,
+            gc_heap: RefCell::new(gc_heap),
+            exn_heap: RefCell::new(Vec::new()),
             dropped_datas: RefCell::new(dropped_datas),
             dropped_elements: RefCell::new(dropped_elements),
             exports,
@@ -319,14 +473,48 @@ impl WasmInstance {
         self.memories.first()
     }
 
-    pub fn func_type(&self, func_idx: u32) -> Option<&FuncType> {
-        let rf = self.funcs.get(func_idx as usize)?;
-        let tidx = match rf {
+    pub fn func_type_idx(&self, func_idx: u32) -> Option<u32> {
+        match self.funcs.get(func_idx as usize)? {
             RuntimeFunc::External { type_idx, .. }
             | RuntimeFunc::Host { type_idx, .. }
-            | RuntimeFunc::Defined { type_idx, .. } => *type_idx,
-        };
-        self.module.types.get(tidx as usize)
+            | RuntimeFunc::Defined { type_idx, .. } => Some(*type_idx),
+        }
+    }
+
+    pub fn func_type(&self, func_idx: u32) -> Option<&FuncType> {
+        let tidx = self.func_type_idx(func_idx)?;
+        self.module.func_sig(tidx)
+    }
+
+    /// Trace any JS externref handles retained inside this instance's GC or exception heaps.
+    pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
+        for obj in self.gc_heap.borrow().iter() {
+            match obj {
+                GcObject::ExternWrap(Some(slot)) => mark(*slot),
+                GcObject::Struct { fields, .. } => {
+                    for v in fields {
+                        if let WasmVal::Ref(Some(slot)) = *v {
+                            mark(slot);
+                        }
+                    }
+                }
+                GcObject::Array { elems, .. } => {
+                    for v in elems {
+                        if let WasmVal::Ref(Some(slot)) = *v {
+                            mark(slot);
+                        }
+                    }
+                }
+                GcObject::ExternWrap(None) => {}
+            }
+        }
+        for exn in self.exn_heap.borrow().iter() {
+            for v in &exn.payload {
+                if let WasmVal::Ref(Some(slot)) = *v {
+                    mark(slot);
+                }
+            }
+        }
     }
 
     pub fn call_export(
@@ -371,11 +559,264 @@ impl WasmInstance {
         interrupted: impl Fn() -> bool,
         mut external: impl FnMut(usize, &FuncType, &[WasmVal]) -> Result<Vec<WasmVal>, String>,
     ) -> Result<Vec<WasmVal>, String> {
+        self.call_with_eh(func_idx, args, step_budget, can_block, interrupted, |slot, sig, vals| {
+            external(slot, sig, vals).map_err(WasmExecError::Trap)
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn alloc_gc(&self, obj: GcObject) -> Result<u32, String> {
+        let mut heap = self.gc_heap.borrow_mut();
+        if heap.len() >= MAX_GC_OBJECTS {
+            return Err(String::from("Wasm GC heap limit exceeded"));
+        }
+        let id = heap.len() as u32;
+        heap.push(obj);
+        Ok(id)
+    }
+
+    fn store_exn(&self, exn: Rc<WasmException>) -> Result<u32, String> {
+        let mut heap = self.exn_heap.borrow_mut();
+        if heap.len() >= MAX_EXN_OBJECTS {
+            return Err(String::from("Wasm exception table limit exceeded"));
+        }
+        let id = heap.len() as u32;
+        heap.push(exn);
+        Ok(id)
+    }
+
+    fn resolve_func_idx_for_ref(&self, addr: u32) -> Option<u32> {
+        if self.references.is_none() {
+            (addr as usize < self.funcs.len()).then_some(addr)
+        } else {
+            self.indices.get(&addr).copied()
+        }
+    }
+
+    fn matches_heap_type(&self, val: WasmVal, ht: HeapType, nullable: bool) -> bool {
+        match val {
+            WasmVal::Ref(None) | WasmVal::GcRef(None) | WasmVal::ExnRef(None) => nullable,
+            WasmVal::I31(_) => matches!(ht, HeapType::Any | HeapType::Eq | HeapType::I31),
+            WasmVal::GcRef(Some(id)) => {
+                let heap = self.gc_heap.borrow();
+                match heap.get(id as usize) {
+                    Some(GcObject::Struct { type_idx, .. }) => is_heap_subtype(
+                        HeapType::TypeIdx(*type_idx),
+                        ht,
+                        &self.module.type_defs,
+                    ),
+                    Some(GcObject::Array { type_idx, .. }) => is_heap_subtype(
+                        HeapType::TypeIdx(*type_idx),
+                        ht,
+                        &self.module.type_defs,
+                    ),
+                    Some(GcObject::ExternWrap(_)) => matches!(ht, HeapType::Any | HeapType::Extern),
+                    None => false,
+                }
+            }
+            WasmVal::ExnRef(Some(_)) => matches!(ht, HeapType::Exn),
+            WasmVal::Ref(Some(addr)) => match ht {
+                HeapType::Extern => true,
+                HeapType::Func => true,
+                HeapType::TypeIdx(sup) => {
+                    if let Some(fidx) = self.resolve_func_idx_for_ref(addr) {
+                        if let Some(actual_tidx) = self.func_type_idx(fidx) {
+                            return is_heap_subtype(
+                                HeapType::TypeIdx(actual_tidx),
+                                HeapType::TypeIdx(sup),
+                                &self.module.type_defs,
+                            );
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn unwind_exception(
+        &self,
+        exn: Rc<WasmException>,
+        stack: &mut Vec<WasmVal>,
+        locals: &mut Vec<WasmVal>,
+        labels: &mut Vec<LabelFrame>,
+        calls: &mut Vec<CallFrame>,
+        handlers: &mut Vec<HandlerFrame>,
+        current: &mut Option<CallFrame>,
+        code_pc: &mut usize,
+    ) -> Result<(), WasmExecError> {
+        let mut skip_in_call: Option<(usize, usize)> = None;
+        let mut skip_to_caller: Option<usize> = None;
+
+        while let Some(hf) = handlers.pop() {
+            let mut active_depth = calls.len();
+            while hf.call_depth < active_depth {
+                if let Some(cur) = current.take() {
+                    stack.truncate(cur.base);
+                    labels.truncate(cur.label);
+                    locals.truncate(cur.local);
+                }
+                let Some(parent) = calls.pop() else {
+                    return Err(WasmExecError::Exception(exn));
+                };
+                *current = Some(parent);
+                active_depth = calls.len();
+            }
+            if let Some(skip_depth) = skip_to_caller {
+                if hf.call_depth == skip_depth {
+                    continue;
+                }
+                skip_to_caller = None;
+            }
+            if let Some((sd, max_label_pos)) = skip_in_call {
+                if hf.call_depth == sd && hf.label_anchor() > max_label_pos {
+                    continue;
+                }
+                if hf.call_depth == sd {
+                    skip_in_call = None;
+                }
+            }
+            let Some(cur) = current.as_ref() else {
+                return Err(WasmExecError::Exception(exn));
+            };
+            match hf.kind {
+                HandlerKind::LegacyCatch { .. } => {
+                    // Exceptions thrown inside a catch body are not caught by that same catch.
+                }
+                HandlerKind::TryTable {
+                    clauses,
+                    outer_label_len,
+                } => {
+                    for clause in clauses {
+                        let matched = match clause {
+                            CatchClause::Catch { tag_idx, label_idx } => {
+                                let t = self.tags.get(tag_idx as usize);
+                                if !exn.tag.is_js_exception()
+                                    && t.is_some_and(|tag| tag.identity == exn.tag.identity)
+                                {
+                                    Some((label_idx, true, false))
+                                } else {
+                                    None
+                                }
+                            }
+                            CatchClause::CatchRef { tag_idx, label_idx } => {
+                                let t = self.tags.get(tag_idx as usize);
+                                if !exn.tag.is_js_exception()
+                                    && t.is_some_and(|tag| tag.identity == exn.tag.identity)
+                                {
+                                    Some((label_idx, true, true))
+                                } else {
+                                    None
+                                }
+                            }
+                            CatchClause::CatchAll { label_idx } => Some((label_idx, false, false)),
+                            CatchClause::CatchAllRef { label_idx } => {
+                                Some((label_idx, false, true))
+                            }
+                        };
+                        if let Some((label_idx, push_payload, push_ref)) = matched {
+                            let target_idx = outer_label_len
+                                .checked_sub(label_idx as usize + 1)
+                                .ok_or("Invalid try_table branch label")?;
+                            if target_idx < cur.label {
+                                return Err(WasmExecError::Trap(
+                                    "try_table branch crossed call boundary".into(),
+                                ));
+                            }
+                            let frame = labels[target_idx];
+                            if push_payload {
+                                stack.extend_from_slice(&exn.payload);
+                            }
+                            if push_ref {
+                                let exn_id = self.store_exn(exn.clone())?;
+                                stack.push(WasmVal::ExnRef(Some(exn_id)));
+                            }
+                            if frame.is_loop {
+                                labels.truncate(target_idx + 1);
+                            } else {
+                                labels.truncate(target_idx);
+                            }
+                            if stack.len() < frame.stack_height + frame.branch_arity {
+                                return Err(WasmExecError::Trap(
+                                    "WebAssembly stack underflow on catch branch".into(),
+                                ));
+                            }
+                            let src = stack.len() - frame.branch_arity;
+                            stack.copy_within(src.., frame.stack_height);
+                            stack.truncate(frame.stack_height + frame.branch_arity);
+                            trim_handlers(handlers, active_depth, labels.len());
+                            *code_pc = frame.target_pc;
+                            return Ok(());
+                        }
+                    }
+                }
+                HandlerKind::LegacyTry {
+                    catches,
+                    delegate_depth,
+                    label_height,
+                    stack_height,
+                } => {
+                    if let Some(d) = delegate_depth {
+                        let target_pos = label_height.checked_sub(d as usize);
+                        if target_pos.is_none_or(|p| p < cur.label) {
+                            skip_to_caller = Some(hf.call_depth);
+                        } else if d > 0 {
+                            skip_in_call = Some((hf.call_depth, target_pos.unwrap()));
+                        }
+                        continue;
+                    }
+                    for lc in catches {
+                        let matched = match lc.tag_idx {
+                            None => true,
+                            Some(tidx) => {
+                                !exn.tag.is_js_exception()
+                                    && self
+                                        .tags
+                                        .get(tidx as usize)
+                                        .is_some_and(|tag| tag.identity == exn.tag.identity)
+                            }
+                        };
+                        if matched {
+                            labels.truncate(label_height + 1);
+                            stack.truncate(stack_height);
+                            if lc.tag_idx.is_some() {
+                                stack.extend_from_slice(&exn.payload);
+                            }
+                            trim_handlers(handlers, active_depth, labels.len());
+                            handlers.push(HandlerFrame {
+                                call_depth: active_depth,
+                                kind: HandlerKind::LegacyCatch {
+                                    exn: exn.clone(),
+                                    label_idx: label_height,
+                                },
+                            });
+                            *code_pc = lc.handler_pc;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        Err(WasmExecError::Exception(exn))
+    }
+
+    pub fn call_with_eh(
+        &self,
+        func_idx: u32,
+        args: &[WasmVal],
+        step_budget: usize,
+        can_block: bool,
+        interrupted: impl Fn() -> bool,
+        mut external: impl FnMut(usize, &FuncType, &[WasmVal]) -> Result<Vec<WasmVal>, WasmExecError>,
+    ) -> Result<Vec<WasmVal>, WasmExecError> {
         let mut remaining = step_budget;
         let budget = &mut remaining;
         let mut stack = Vec::with_capacity(64);
         let mut locals = Vec::with_capacity(32);
         let mut labels = Vec::with_capacity(16);
+        let mut handlers = Vec::<HandlerFrame>::new();
         let mut calls = Vec::<CallFrame>::new();
         let mut pc = 0;
         let mut code: &[Instr] = &[];
@@ -384,9 +825,9 @@ impl WasmInstance {
         stack.extend_from_slice(args);
         if self
             .func_type(func_idx)
-            .is_none_or(|f| !compatible(&f.params, args))
+            .is_none_or(|f| !compatible(&f.params, args, &self.module.type_defs))
         {
-            return Err("Invalid WebAssembly entry arguments".into());
+            return Err(WasmExecError::Trap("Invalid WebAssembly entry arguments".into()));
         }
         loop {
             if let Some(callee) = next.take() {
@@ -399,21 +840,21 @@ impl WasmInstance {
                 *budget = budget
                     .checked_sub(1)
                     .ok_or("WebAssembly call budget exceeded")?;
-                let results = match &self.funcs[callee as usize] {
+                let call_res = match &self.funcs[callee as usize] {
                     RuntimeFunc::Host { callback, .. } => {
                         let mut f = callback
                             .try_borrow_mut()
                             .map_err(|_| "Host function already executing")?;
-                        f(&stack[base..], self.primary_memory())?
+                        f(&stack[base..], self.primary_memory()).map_err(WasmExecError::Trap)
                     }
-                    RuntimeFunc::External { slot, .. } => external(*slot, sig, &stack[base..])?,
+                    RuntimeFunc::External { slot, .. } => external(*slot, sig, &stack[base..]),
                     RuntimeFunc::Defined { code_idx, .. } => {
                         let body = &self.module.codes[*code_idx];
                         if calls.len() >= 4096
                             || locals.len() + n + body.locals.len() > 1_048_576
                             || labels.len() > 131072
                         {
-                            return Err("WebAssembly call stack overflow".into());
+                            return Err(WasmExecError::Trap("WebAssembly call stack overflow".into()));
                         }
                         if let Some(mut previous) = current.take() {
                             previous.pc = pc;
@@ -424,6 +865,7 @@ impl WasmInstance {
                             code_idx: *code_idx,
                             local: locals.len(),
                             label: labels.len(),
+                            handler: handlers.len(),
                             base,
                             results: sig.results.len(),
                         };
@@ -442,12 +884,38 @@ impl WasmInstance {
                         continue;
                     }
                 };
-                if !compatible(&sig.results, &results) {
-                    return Err("Host result type mismatch".into());
+                let results = match call_res {
+                    Ok(v) => v,
+                    Err(WasmExecError::Trap(msg)) => return Err(WasmExecError::Trap(msg)),
+                    Err(WasmExecError::Exception(exn)) => {
+                        self.unwind_exception(
+                            exn,
+                            &mut stack,
+                            &mut locals,
+                            &mut labels,
+                            &mut calls,
+                            &mut handlers,
+                            &mut current,
+                            &mut pc,
+                        )?;
+                        if let Some(cur) = current.as_ref() {
+                            code = &self.module.codes[cur.code_idx].code;
+                        }
+                        continue;
+                    }
+                };
+                if !compatible(&sig.results, &results, &self.module.type_defs) {
+                    return Err(WasmExecError::Trap("Host result type mismatch".into()));
                 }
                 stack.truncate(base);
                 stack.extend(results);
                 if current.is_none() {
+                    if let Some(parent) = calls.pop() {
+                        code = &self.module.codes[parent.code_idx].code;
+                        pc = parent.pc;
+                        current = Some(parent);
+                        continue;
+                    }
                     return Ok(stack);
                 }
             }
@@ -460,6 +928,7 @@ impl WasmInstance {
                     .ok_or("Function result underflow")?;
                 stack.copy_within(src.., frame.base);
                 stack.truncate(frame.base + frame.results);
+                handlers.truncate(frame.handler);
                 labels.truncate(frame.label);
                 locals.truncate(frame.local);
                 let Some(parent) = calls.pop() else {
@@ -471,11 +940,13 @@ impl WasmInstance {
                 continue;
             }
             if stack.len() > 1_048_576 || labels.len() > 131072 {
-                return Err("WebAssembly stack limit".into());
+                return Err(WasmExecError::Trap("WebAssembly stack limit".into()));
             }
             let local_base = frame.local;
             if *budget == 0 {
-                return Err(String::from("WebAssembly execution step budget exceeded"));
+                return Err(WasmExecError::Trap(String::from(
+                    "WebAssembly execution step budget exceeded",
+                )));
             }
             *budget -= 1;
 
@@ -484,7 +955,9 @@ impl WasmInstance {
 
             match ins {
                 Instr::Unreachable => {
-                    return Err(String::from("WebAssembly trap: unreachable executed"));
+                    return Err(WasmExecError::Trap(String::from(
+                        "WebAssembly trap: unreachable executed",
+                    )));
                 }
                 Instr::Nop => {}
                 Instr::Block { arity, end_pc } => {
@@ -535,31 +1008,193 @@ impl WasmInstance {
                 }
                 Instr::Else { end_pc } => {
                     labels.pop();
+                    trim_handlers(&mut handlers, calls.len(), labels.len());
                     pc = *end_pc;
+                }
+                Instr::Try {
+                    arity,
+                    catches,
+                    delegate_depth,
+                    end_pc,
+                } => {
+                    let h = stack.len().saturating_sub(arity.params as usize);
+                    let label_height = labels.len();
+                    labels.push(LabelFrame {
+                        stack_height: h,
+                        branch_arity: arity.results as usize,
+                        target_pc: *end_pc,
+                        is_loop: false,
+                    });
+                    handlers.push(HandlerFrame {
+                        call_depth: calls.len(),
+                        kind: HandlerKind::LegacyTry {
+                            catches: catches.clone(),
+                            delegate_depth: *delegate_depth,
+                            label_height,
+                            stack_height: h,
+                        },
+                    });
+                }
+                Instr::Catch { end_pc, .. }
+                | Instr::CatchAll { end_pc }
+                | Instr::Delegate { end_pc, .. } => {
+                    labels.pop();
+                    trim_handlers(&mut handlers, calls.len(), labels.len());
+                    pc = *end_pc;
+                }
+                Instr::TryTable {
+                    arity,
+                    clauses,
+                    end_pc,
+                } => {
+                    let h = stack.len().saturating_sub(arity.params as usize);
+                    let outer_label_len = labels.len();
+                    labels.push(LabelFrame {
+                        stack_height: h,
+                        branch_arity: arity.results as usize,
+                        target_pc: *end_pc,
+                        is_loop: false,
+                    });
+                    handlers.push(HandlerFrame {
+                        call_depth: calls.len(),
+                        kind: HandlerKind::TryTable {
+                            clauses: clauses.clone(),
+                            outer_label_len,
+                        },
+                    });
                 }
                 Instr::End => {
                     labels.pop();
+                    trim_handlers(&mut handlers, calls.len(), labels.len());
                 }
                 Instr::Br(depth) => {
-                    pc = branch_to(&mut stack, &mut labels, *depth as usize)?;
+                    pc = branch_to(&mut stack, &mut labels, &mut handlers, calls.len(), *depth as usize)?;
                 }
                 Instr::BrIf(depth) => {
                     let cond = pop_val(&mut stack)?.as_i32()?;
                     if cond != 0 {
-                        pc = branch_to(&mut stack, &mut labels, *depth as usize)?;
+                        pc = branch_to(&mut stack, &mut labels, &mut handlers, calls.len(), *depth as usize)?;
                     }
                 }
                 Instr::BrTable(targets, def) => {
                     let idx = pop_val(&mut stack)?.as_i32()? as u32 as usize;
                     let depth = targets.get(idx).copied().unwrap_or(*def) as usize;
-                    pc = branch_to(&mut stack, &mut labels, depth)?;
+                    pc = branch_to(&mut stack, &mut labels, &mut handlers, calls.len(), depth)?;
                 }
                 Instr::Return => pc = code.len(),
+                Instr::Throw(tag_idx) => {
+                    let tag = self
+                        .tags
+                        .get(*tag_idx as usize)
+                        .ok_or("Invalid tag index")?
+                        .clone();
+                    let n = tag.func_type.params.len();
+                    let base = stack
+                        .len()
+                        .checked_sub(n)
+                        .ok_or("Throw operand stack underflow")?;
+                    let payload = stack.split_off(base);
+                    let exn = Rc::new(WasmException {
+                        tag,
+                        payload,
+                        js_handle: None,
+                    });
+                    self.unwind_exception(
+                        exn,
+                        &mut stack,
+                        &mut locals,
+                        &mut labels,
+                        &mut calls,
+                        &mut handlers,
+                        &mut current,
+                        &mut pc,
+                    )?;
+                    if let Some(cur) = current.as_ref() {
+                        code = &self.module.codes[cur.code_idx].code;
+                    }
+                }
+                Instr::Rethrow(depth) => {
+                    let target_idx = labels
+                        .len()
+                        .checked_sub(*depth as usize + 1)
+                        .ok_or("Invalid rethrow label")?;
+                    let cur_depth = calls.len();
+                    let found = handlers.iter().rev().find_map(|hf| {
+                        if hf.call_depth == cur_depth {
+                            if let HandlerKind::LegacyCatch { exn, label_idx } = &hf.kind {
+                                if *label_idx == target_idx {
+                                    return Some(exn.clone());
+                                }
+                            }
+                        }
+                        None
+                    });
+                    let Some(exn) = found else {
+                        return Err(WasmExecError::Trap("rethrow target is not a catch frame".into()));
+                    };
+                    self.unwind_exception(
+                        exn,
+                        &mut stack,
+                        &mut locals,
+                        &mut labels,
+                        &mut calls,
+                        &mut handlers,
+                        &mut current,
+                        &mut pc,
+                    )?;
+                    if let Some(cur) = current.as_ref() {
+                        code = &self.module.codes[cur.code_idx].code;
+                    }
+                }
+                Instr::ThrowRef => {
+                    let WasmVal::ExnRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null exception reference".into()));
+                    };
+                    let exn = self
+                        .exn_heap
+                        .borrow()
+                        .get(id as usize)
+                        .cloned()
+                        .ok_or("Invalid exception reference")?;
+                    self.unwind_exception(
+                        exn,
+                        &mut stack,
+                        &mut locals,
+                        &mut labels,
+                        &mut calls,
+                        &mut handlers,
+                        &mut current,
+                        &mut pc,
+                    )?;
+                    if let Some(cur) = current.as_ref() {
+                        code = &self.module.codes[cur.code_idx].code;
+                    }
+                }
                 Instr::Call(callee) => next = Some(*callee),
+                Instr::ReturnCall(callee) => {
+                    let sig = self.func_type(*callee).ok_or("Invalid tail callee")?;
+                    let n = sig.params.len();
+                    let arg_base = stack
+                        .len()
+                        .checked_sub(n)
+                        .ok_or("Tail call argument underflow")?;
+                    let frame = current.take().ok_or("Missing function frame")?;
+                    stack.copy_within(arg_base.., frame.base);
+                    stack.truncate(frame.base + n);
+                    handlers.truncate(frame.handler);
+                    labels.truncate(frame.label);
+                    locals.truncate(frame.local);
+                    next = Some(*callee);
+                }
                 Instr::CallIndirect {
                     type_idx: exp_tidx,
                     table_idx,
+                }
+                | Instr::ReturnCallIndirect {
+                    type_idx: exp_tidx,
+                    table_idx,
                 } => {
+                    let is_tail = matches!(ins, Instr::ReturnCallIndirect { .. });
                     let elem_idx = pop_val(&mut stack)?.as_i32()? as u32 as usize;
                     let callee = {
                         let tbl = self
@@ -571,31 +1206,150 @@ impl WasmInstance {
                             format!("Wasm trap: uninitialized table element {elem_idx}")
                         })?
                     };
+                    let exp_sig = self
+                        .module
+                        .func_sig(*exp_tidx)
+                        .ok_or("Invalid indirect function type")?;
+                    if is_tail {
+                        let n = exp_sig.params.len();
+                        let arg_base = stack
+                            .len()
+                            .checked_sub(n)
+                            .ok_or("Tail call argument underflow")?;
+                        let frame = current.take().ok_or("Missing function frame")?;
+                        stack.copy_within(arg_base.., frame.base);
+                        stack.truncate(frame.base + n);
+                        handlers.truncate(frame.handler);
+                        labels.truncate(frame.label);
+                        locals.truncate(frame.local);
+                    }
                     let callee = if self.references.is_none() {
                         callee
                     } else if let Some(&i) = self.indices.get(&callee) {
                         i
                     } else {
-                        let sig = self
-                            .module
-                            .types
-                            .get(*exp_tidx as usize)
-                            .ok_or("Invalid indirect function type")?;
                         let base = stack
                             .len()
-                            .checked_sub(sig.params.len())
+                            .checked_sub(exp_sig.params.len())
                             .ok_or("Call argument underflow")?;
-                        let out = external(callee as usize, sig, &stack[base..])?;
-                        if !compatible(&sig.results, &out) {
-                            return Err("Indirect call return type mismatch".into());
+                        match external(callee as usize, exp_sig, &stack[base..]) {
+                            Ok(out) => {
+                                if !compatible(&exp_sig.results, &out, &self.module.type_defs) {
+                                    return Err(WasmExecError::Trap("Indirect call return type mismatch".into()));
+                                }
+                                stack.truncate(base);
+                                stack.extend(out);
+                                if is_tail {
+                                    if let Some(parent) = calls.pop() {
+                                        code = &self.module.codes[parent.code_idx].code;
+                                        pc = parent.pc;
+                                        current = Some(parent);
+                                        continue;
+                                    }
+                                    return Ok(stack);
+                                }
+                                continue;
+                            }
+                            Err(WasmExecError::Trap(msg)) => return Err(WasmExecError::Trap(msg)),
+                            Err(WasmExecError::Exception(exn)) => {
+                                self.unwind_exception(
+                                    exn,
+                                    &mut stack,
+                                    &mut locals,
+                                    &mut labels,
+                                    &mut calls,
+                                    &mut handlers,
+                                    &mut current,
+                                    &mut pc,
+                                )?;
+                                if let Some(cur) = current.as_ref() {
+                                    code = &self.module.codes[cur.code_idx].code;
+                                }
+                                continue;
+                            }
                         }
-                        stack.truncate(base);
-                        stack.extend(out);
-                        continue;
                     };
                     let actual = self.func_type(callee).ok_or("Invalid indirect function")?;
-                    if Some(actual) != self.module.types.get(*exp_tidx as usize) {
-                        return Err("Wasm trap: indirect call signature mismatch".into());
+                    if actual != exp_sig {
+                        return Err(WasmExecError::Trap("Wasm trap: indirect call signature mismatch".into()));
+                    }
+                    next = Some(callee);
+                }
+                Instr::CallRef(type_idx) | Instr::ReturnCallRef(type_idx) => {
+                    let is_tail = matches!(ins, Instr::ReturnCallRef(_));
+                    let WasmVal::Ref(Some(callee_addr)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null function reference".into()));
+                    };
+                    let exp_sig = self
+                        .module
+                        .func_sig(*type_idx)
+                        .ok_or("Invalid call_ref type index")?;
+                    if is_tail {
+                        let n = exp_sig.params.len();
+                        let arg_base = stack
+                            .len()
+                            .checked_sub(n)
+                            .ok_or("Tail call argument underflow")?;
+                        let frame = current.take().ok_or("Missing function frame")?;
+                        stack.copy_within(arg_base.., frame.base);
+                        stack.truncate(frame.base + n);
+                        handlers.truncate(frame.handler);
+                        labels.truncate(frame.label);
+                        locals.truncate(frame.local);
+                    }
+                    let callee = if self.references.is_none() {
+                        callee_addr
+                    } else if let Some(&i) = self.indices.get(&callee_addr) {
+                        i
+                    } else {
+                        let base = stack
+                            .len()
+                            .checked_sub(exp_sig.params.len())
+                            .ok_or("Call argument underflow")?;
+                        match external(callee_addr as usize, exp_sig, &stack[base..]) {
+                            Ok(out) => {
+                                if !compatible(&exp_sig.results, &out, &self.module.type_defs) {
+                                    return Err(WasmExecError::Trap("call_ref return type mismatch".into()));
+                                }
+                                stack.truncate(base);
+                                stack.extend(out);
+                                if is_tail {
+                                    if let Some(parent) = calls.pop() {
+                                        code = &self.module.codes[parent.code_idx].code;
+                                        pc = parent.pc;
+                                        current = Some(parent);
+                                        continue;
+                                    }
+                                    return Ok(stack);
+                                }
+                                continue;
+                            }
+                            Err(WasmExecError::Trap(msg)) => return Err(WasmExecError::Trap(msg)),
+                            Err(WasmExecError::Exception(exn)) => {
+                                self.unwind_exception(
+                                    exn,
+                                    &mut stack,
+                                    &mut locals,
+                                    &mut labels,
+                                    &mut calls,
+                                    &mut handlers,
+                                    &mut current,
+                                    &mut pc,
+                                )?;
+                                if let Some(cur) = current.as_ref() {
+                                    code = &self.module.codes[cur.code_idx].code;
+                                }
+                                continue;
+                            }
+                        }
+                    };
+                    let actual_tidx = self.func_type_idx(callee).ok_or("Invalid call_ref target")?;
+                    if !is_heap_subtype(
+                        HeapType::TypeIdx(actual_tidx),
+                        HeapType::TypeIdx(*type_idx),
+                        &self.module.type_defs,
+                    ) {
+                        return Err(WasmExecError::Trap("Wasm trap: call_ref signature mismatch".into()));
                     }
                     next = Some(callee);
                 }
@@ -652,10 +1406,33 @@ impl WasmInstance {
                         .borrow()
                         .get(i)
                         .ok_or("Table access out of bounds")?;
-                    stack.push(WasmVal::Ref(v));
+                    stack.push(match tbl.elem_type {
+                        ValType::Ref(HeapType::Exn | HeapType::NoExn, _) => WasmVal::ExnRef(v),
+                        ValType::Ref(HeapType::I31, _) => {
+                            v.map_or(WasmVal::GcRef(None), |x| WasmVal::I31(x as i32))
+                        }
+                        ValType::Ref(
+                            HeapType::Any
+                            | HeapType::Eq
+                            | HeapType::Struct
+                            | HeapType::Array
+                            | HeapType::None,
+                            _,
+                        ) => WasmVal::GcRef(v),
+                        ValType::Ref(HeapType::TypeIdx(t), _)
+                            if self.module.func_sig(t).is_none() =>
+                        {
+                            WasmVal::GcRef(v)
+                        }
+                        _ => WasmVal::Ref(v),
+                    });
                 }
                 Instr::TableSet(tidx) => {
-                    let r = pop_ref(&mut stack)?;
+                    let r = match pop_val(&mut stack)? {
+                        WasmVal::Ref(v) | WasmVal::GcRef(v) | WasmVal::ExnRef(v) => v,
+                        WasmVal::I31(x) => Some(x as u32),
+                        _ => return Err(WasmExecError::Trap("Expected reference".into())),
+                    };
                     let i = pop_val(&mut stack)?.as_i32()? as u32 as usize;
                     let tbl = self.tables.get(*tidx as usize).ok_or("Invalid table")?;
                     let mut elems = tbl.elements.borrow_mut();
@@ -723,228 +1500,246 @@ impl WasmInstance {
                     let range = table_span(start, n, table.len())?;
                     table[range].fill(v);
                 }
-                // Memory loads
-                Instr::I32Load(off) => {
-                    let b = self.mem_read(&mut stack, *off, 4)?;
+                // Memory loads (multi-memory + memory64)
+                Instr::I32Load(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 4)?;
                     stack.push(WasmVal::I32(i32::from_le_bytes([b[0], b[1], b[2], b[3]])));
                 }
-                Instr::I64Load(off) => {
-                    let b = self.mem_read(&mut stack, *off, 8)?;
-                    stack.push(WasmVal::I64(i64::from_le_bytes([
-                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                    ])));
+                Instr::I64Load(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 8)?;
+                    stack.push(WasmVal::I64(i64::from_le_bytes(b)));
                 }
-                Instr::F32Load(off) => {
-                    let b = self.mem_read(&mut stack, *off, 4)?;
+                Instr::F32Load(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 4)?;
                     stack.push(WasmVal::F32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
                 }
-                Instr::F64Load(off) => {
-                    let b = self.mem_read(&mut stack, *off, 8)?;
-                    stack.push(WasmVal::F64(f64::from_le_bytes([
-                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                    ])));
+                Instr::F64Load(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 8)?;
+                    stack.push(WasmVal::F64(f64::from_le_bytes(b)));
                 }
-                Instr::I32Load8S(off) => {
-                    let b = self.mem_read(&mut stack, *off, 1)?;
+                Instr::I32Load8S(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 1)?;
                     stack.push(WasmVal::I32((b[0] as i8) as i32));
                 }
-                Instr::I32Load8U(off) => {
-                    let b = self.mem_read(&mut stack, *off, 1)?;
+                Instr::I32Load8U(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 1)?;
                     stack.push(WasmVal::I32(b[0] as i32));
                 }
-                Instr::I32Load16S(off) => {
-                    let b = self.mem_read(&mut stack, *off, 2)?;
+                Instr::I32Load16S(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 2)?;
                     stack.push(WasmVal::I32(i16::from_le_bytes([b[0], b[1]]) as i32));
                 }
-                Instr::I32Load16U(off) => {
-                    let b = self.mem_read(&mut stack, *off, 2)?;
+                Instr::I32Load16U(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 2)?;
                     stack.push(WasmVal::I32(u16::from_le_bytes([b[0], b[1]]) as i32));
                 }
-                Instr::I64Load8S(off) => {
-                    let b = self.mem_read(&mut stack, *off, 1)?;
+                Instr::I64Load8S(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 1)?;
                     stack.push(WasmVal::I64((b[0] as i8) as i64));
                 }
-                Instr::I64Load8U(off) => {
-                    let b = self.mem_read(&mut stack, *off, 1)?;
+                Instr::I64Load8U(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 1)?;
                     stack.push(WasmVal::I64(b[0] as i64));
                 }
-                Instr::I64Load16S(off) => {
-                    let b = self.mem_read(&mut stack, *off, 2)?;
+                Instr::I64Load16S(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 2)?;
                     stack.push(WasmVal::I64(i16::from_le_bytes([b[0], b[1]]) as i64));
                 }
-                Instr::I64Load16U(off) => {
-                    let b = self.mem_read(&mut stack, *off, 2)?;
+                Instr::I64Load16U(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 2)?;
                     stack.push(WasmVal::I64(u16::from_le_bytes([b[0], b[1]]) as i64));
                 }
-                Instr::I64Load32S(off) => {
-                    let b = self.mem_read(&mut stack, *off, 4)?;
+                Instr::I64Load32S(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 4)?;
                     stack.push(WasmVal::I64(
                         i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64
                     ));
                 }
-                Instr::I64Load32U(off) => {
-                    let b = self.mem_read(&mut stack, *off, 4)?;
+                Instr::I64Load32U(ma) => {
+                    let b = self.mem_read(&mut stack, *ma, 4)?;
                     stack.push(WasmVal::I64(
                         u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64
                     ));
                 }
 
-                // Memory stores
-                Instr::I32Store(off) => {
+                // Memory stores (multi-memory + memory64)
+                Instr::I32Store(ma) => {
                     let v = pop_val(&mut stack)?.as_i32()?;
-                    self.mem_write(&mut stack, *off, &v.to_le_bytes())?;
+                    self.mem_write(&mut stack, *ma, &v.to_le_bytes())?;
                 }
-                Instr::I64Store(off) => {
+                Instr::I64Store(ma) => {
                     let v = pop_val(&mut stack)?.as_i64()?;
-                    self.mem_write(&mut stack, *off, &v.to_le_bytes())?;
+                    self.mem_write(&mut stack, *ma, &v.to_le_bytes())?;
                 }
-                Instr::F32Store(off) => {
+                Instr::F32Store(ma) => {
                     let v = pop_val(&mut stack)?.as_f32()?;
-                    self.mem_write(&mut stack, *off, &v.to_le_bytes())?;
+                    self.mem_write(&mut stack, *ma, &v.to_le_bytes())?;
                 }
-                Instr::F64Store(off) => {
+                Instr::F64Store(ma) => {
                     let v = pop_val(&mut stack)?.as_f64()?;
-                    self.mem_write(&mut stack, *off, &v.to_le_bytes())?;
+                    self.mem_write(&mut stack, *ma, &v.to_le_bytes())?;
                 }
-                Instr::I32Store8(off) => {
+                Instr::I32Store8(ma) => {
                     let v = pop_val(&mut stack)?.as_i32()? as u8;
-                    self.mem_write(&mut stack, *off, &[v])?;
+                    self.mem_write(&mut stack, *ma, &[v])?;
                 }
-                Instr::I32Store16(off) => {
+                Instr::I32Store16(ma) => {
                     let v = pop_val(&mut stack)?.as_i32()? as u16;
-                    self.mem_write(&mut stack, *off, &v.to_le_bytes())?;
+                    self.mem_write(&mut stack, *ma, &v.to_le_bytes())?;
                 }
-                Instr::I64Store8(off) => {
+                Instr::I64Store8(ma) => {
                     let v = pop_val(&mut stack)?.as_i64()? as u8;
-                    self.mem_write(&mut stack, *off, &[v])?;
+                    self.mem_write(&mut stack, *ma, &[v])?;
                 }
-                Instr::I64Store16(off) => {
+                Instr::I64Store16(ma) => {
                     let v = pop_val(&mut stack)?.as_i64()? as u16;
-                    self.mem_write(&mut stack, *off, &v.to_le_bytes())?;
+                    self.mem_write(&mut stack, *ma, &v.to_le_bytes())?;
                 }
-                Instr::I64Store32(off) => {
+                Instr::I64Store32(ma) => {
                     let v = pop_val(&mut stack)?.as_i64()? as u32;
-                    self.mem_write(&mut stack, *off, &v.to_le_bytes())?;
+                    self.mem_write(&mut stack, *ma, &v.to_le_bytes())?;
                 }
-                Instr::MemorySize => {
-                    let pages = self.memories.first().map(|m| m.pages() as i32).unwrap_or(0);
-                    stack.push(WasmVal::I32(pages));
+                Instr::MemorySize(midx) => {
+                    let mem = self.memories.get(*midx as usize).ok_or("No memory")?;
+                    let pages = mem.pages();
+                    stack.push(if mem.memory64 {
+                        WasmVal::I64(pages as i64)
+                    } else {
+                        WasmVal::I32(pages as i32)
+                    });
                 }
-                Instr::MemoryGrow => {
-                    let delta = pop_val(&mut stack)?.as_i32()? as u32;
-                    let prev = self.memories.first().map(|m| m.grow(delta)).unwrap_or(-1);
-                    stack.push(WasmVal::I32(prev));
+                Instr::MemoryGrow(midx) => {
+                    let mem = self.memories.get(*midx as usize).ok_or("No memory")?;
+                    if mem.memory64 {
+                        let delta = pop_val(&mut stack)?.as_i64()? as u64;
+                        stack.push(WasmVal::I64(mem.grow(delta)));
+                    } else {
+                        let delta = u64::from(pop_val(&mut stack)?.as_i32()? as u32);
+                        stack.push(WasmVal::I32(mem.grow(delta) as i32));
+                    }
                 }
-                Instr::MemoryCopy => {
-                    let n = pop_index(&mut stack)?;
+                Instr::MemoryCopy { dst_mem, src_mem } => {
+                    let dmem = self.memories.get(*dst_mem as usize).ok_or("No dst memory")?;
+                    let smem = self.memories.get(*src_mem as usize).ok_or("No src memory")?;
+                    let n = if dmem.memory64 && smem.memory64 {
+                        usize::try_from(pop_val(&mut stack)?.as_i64()? as u64)
+                            .map_err(|_| String::from("Wasm trap: memory.copy overflow"))?
+                    } else {
+                        pop_index(&mut stack)?
+                    };
                     bulk_cost(budget, n)?;
-                    let src = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let dst = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let mem = self.memories.first().ok_or("No memory for memory.copy")?;
-                    mem.copy_within(src, dst, n)?;
+                    let src = pop_mem_index(&mut stack, smem)?;
+                    let dst = pop_mem_index(&mut stack, dmem)?;
+                    if *dst_mem == *src_mem {
+                        dmem.copy_within(src, dst, n)?;
+                    } else {
+                        let mut tmp = vec![0u8; n];
+                        smem.read_bytes(src, &mut tmp)?;
+                        dmem.write_bytes(dst, &tmp)?;
+                    }
                 }
-                Instr::MemoryFill => {
-                    let n = pop_index(&mut stack)?;
+                Instr::MemoryFill(midx) => {
+                    let mem = self.memories.get(*midx as usize).ok_or("No memory for memory.fill")?;
+                    let n = pop_mem_index(&mut stack, mem)?;
                     bulk_cost(budget, n)?;
                     let val = pop_val(&mut stack)?.as_i32()? as u8;
-                    let dst = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let mem = self.memories.first().ok_or("No memory for memory.fill")?;
+                    let dst = pop_mem_index(&mut stack, mem)?;
                     mem.fill_bytes(dst, n, val)?;
                 }
-                Instr::MemoryInit(didx) => {
+                Instr::MemoryInit { data_idx, mem_idx } => {
+                    let mem = self.memories.get(*mem_idx as usize).ok_or("No memory")?;
                     let n = pop_index(&mut stack)?;
                     bulk_cost(budget, n)?;
-                    let s = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let d = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let seg = if self.dropped_datas.borrow()[*didx as usize] {
+                    let s = pop_index(&mut stack)?;
+                    let d = pop_mem_index(&mut stack, mem)?;
+                    let seg = if self.dropped_datas.borrow()[*data_idx as usize] {
                         &[][..]
                     } else {
-                        &self.module.datas[*didx as usize].bytes[..]
+                        &self.module.datas[*data_idx as usize].bytes[..]
                     };
-                    let mem = self.memories.first().ok_or("No memory")?;
                     let s_end = s.checked_add(n).ok_or("Wasm trap: memory.init overflow")?;
                     if s_end > seg.len() {
-                        return Err(String::from("Wasm trap: memory.init out of bounds"));
+                        return Err(WasmExecError::Trap(String::from(
+                            "Wasm trap: memory.init out of bounds",
+                        )));
                     }
                     mem.write_bytes(d, &seg[s..s_end])
                         .map_err(|_| String::from("Wasm trap: memory.init out of bounds"))?;
                 }
+                Instr::DataDrop(didx) => {
+                    self.dropped_datas.borrow_mut()[*didx as usize] = true;
+                }
+
+                // SIMD (0xFD prefix)
+                Instr::Simd(simd_op) => {
+                    crate::simd::exec_simd(simd_op, &mut stack, &self.memories)?;
+                }
+
+                // Atomics (0xFE prefix)
                 Instr::AtomicFence => {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 }
-                Instr::MemoryAtomicNotify(off) => {
+                Instr::MemoryAtomicNotify(ma) => {
                     let count = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let base = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let addr = base
-                        .checked_add(*off as usize)
-                        .ok_or("Wasm memory address overflow")?;
-                    let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+                    let mem = self.memories.get(ma.mem_idx as usize).ok_or("No Wasm memory defined")?;
+                    let addr = self.resolve_mem_addr(&mut stack, mem, ma.offset)?;
                     if !addr.is_multiple_of(4) {
-                        return Err(String::from("Wasm trap: unaligned atomic"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: unaligned atomic")));
                     }
                     let end = addr.checked_add(4).ok_or("Wasm memory address overflow")?;
                     if end > mem.byte_len() {
-                        return Err(String::from("Wasm trap: out of bounds atomic notify"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: out of bounds atomic notify")));
                     }
                     let woken = mem
                         .shared_block()
                         .map_or(0, |b| b.waiters.notify(addr, count));
                     stack.push(WasmVal::I32(woken as i32));
                 }
-                Instr::MemoryAtomicWait32(off) => {
+                Instr::MemoryAtomicWait32(ma) => {
                     let timeout = pop_val(&mut stack)?.as_i64()?;
                     let expected = pop_val(&mut stack)?.as_i32()? as u32 as u64;
-                    let base = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let addr = base
-                        .checked_add(*off as usize)
-                        .ok_or("Wasm memory address overflow")?;
-                    let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+                    let mem = self.memories.get(ma.mem_idx as usize).ok_or("No Wasm memory defined")?;
+                    let addr = self.resolve_mem_addr(&mut stack, mem, ma.offset)?;
                     if !addr.is_multiple_of(4) {
-                        return Err(String::from("Wasm trap: unaligned atomic"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: unaligned atomic")));
                     }
                     let end = addr.checked_add(4).ok_or("Wasm memory address overflow")?;
                     if end > mem.byte_len() {
-                        return Err(String::from("Wasm trap: out of bounds atomic wait"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: out of bounds atomic wait")));
                     }
                     let Some(block) = mem.shared_block() else {
-                        return Err(String::from("Wasm trap: atomic wait on non-shared memory"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: atomic wait on non-shared memory")));
                     };
                     if !can_block {
-                        return Err(String::from("Wasm trap: cannot block on main thread"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: cannot block on main thread")));
                     }
                     let res = block.wait_blocking(addr, 4, expected, timeout, &interrupted)?;
                     stack.push(WasmVal::I32(res));
                 }
-                Instr::MemoryAtomicWait64(off) => {
+                Instr::MemoryAtomicWait64(ma) => {
                     let timeout = pop_val(&mut stack)?.as_i64()?;
                     let expected = pop_val(&mut stack)?.as_i64()? as u64;
-                    let base = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let addr = base
-                        .checked_add(*off as usize)
-                        .ok_or("Wasm memory address overflow")?;
-                    let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+                    let mem = self.memories.get(ma.mem_idx as usize).ok_or("No Wasm memory defined")?;
+                    let addr = self.resolve_mem_addr(&mut stack, mem, ma.offset)?;
                     if !addr.is_multiple_of(8) {
-                        return Err(String::from("Wasm trap: unaligned atomic"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: unaligned atomic")));
                     }
                     let end = addr.checked_add(8).ok_or("Wasm memory address overflow")?;
                     if end > mem.byte_len() {
-                        return Err(String::from("Wasm trap: out of bounds atomic wait"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: out of bounds atomic wait")));
                     }
                     let Some(block) = mem.shared_block() else {
-                        return Err(String::from("Wasm trap: atomic wait on non-shared memory"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: atomic wait on non-shared memory")));
                     };
                     if !can_block {
-                        return Err(String::from("Wasm trap: cannot block on main thread"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: cannot block on main thread")));
                     }
                     let res = block.wait_blocking(addr, 8, expected, timeout, &interrupted)?;
                     stack.push(WasmVal::I32(res));
                 }
-                Instr::AtomicLoad { width, i64, offset } => {
-                    let base = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let addr = base
-                        .checked_add(*offset as usize)
-                        .ok_or("Wasm memory address overflow")?;
-                    let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+                Instr::AtomicLoad { width, i64, memarg } => {
+                    let mem = self.memories.get(memarg.mem_idx as usize).ok_or("No Wasm memory defined")?;
+                    let addr = self.resolve_mem_addr(&mut stack, mem, memarg.offset)?;
                     let val = mem.atomic_load(addr, *width as usize)?;
                     stack.push(if *i64 {
                         WasmVal::I64(val as i64)
@@ -952,31 +1747,25 @@ impl WasmInstance {
                         WasmVal::I32(val as i32)
                     });
                 }
-                Instr::AtomicStore { width, i64, offset } => {
+                Instr::AtomicStore { width, i64, memarg } => {
                     let val = if *i64 {
                         pop_val(&mut stack)?.as_i64()? as u64
                     } else {
                         pop_val(&mut stack)?.as_i32()? as u32 as u64
                     };
-                    let base = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let addr = base
-                        .checked_add(*offset as usize)
-                        .ok_or("Wasm memory address overflow")?;
-                    let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+                    let mem = self.memories.get(memarg.mem_idx as usize).ok_or("No Wasm memory defined")?;
+                    let addr = self.resolve_mem_addr(&mut stack, mem, memarg.offset)?;
                     let mask = u64::MAX >> ((8 - *width as usize) * 8);
                     mem.atomic_update(addr, *width as usize, |_| val & mask)?;
                 }
-                Instr::AtomicRmw { op, width, i64, offset } => {
+                Instr::AtomicRmw { op, width, i64, memarg } => {
                     let rhs = if *i64 {
                         pop_val(&mut stack)?.as_i64()? as u64
                     } else {
                         pop_val(&mut stack)?.as_i32()? as u32 as u64
                     };
-                    let base = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let addr = base
-                        .checked_add(*offset as usize)
-                        .ok_or("Wasm memory address overflow")?;
-                    let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+                    let mem = self.memories.get(memarg.mem_idx as usize).ok_or("No Wasm memory defined")?;
+                    let addr = self.resolve_mem_addr(&mut stack, mem, memarg.offset)?;
                     let w = *width as usize;
                     let mask = u64::MAX >> ((8 - w) * 8);
                     let rhs_m = rhs & mask;
@@ -997,7 +1786,7 @@ impl WasmInstance {
                         WasmVal::I32(old as i32)
                     });
                 }
-                Instr::AtomicCmpxchg { width, i64, offset } => {
+                Instr::AtomicCmpxchg { width, i64, memarg } => {
                     let replacement = if *i64 {
                         pop_val(&mut stack)?.as_i64()? as u64
                     } else {
@@ -1008,11 +1797,8 @@ impl WasmInstance {
                     } else {
                         pop_val(&mut stack)?.as_i32()? as u32 as u64
                     };
-                    let base = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let addr = base
-                        .checked_add(*offset as usize)
-                        .ok_or("Wasm memory address overflow")?;
-                    let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+                    let mem = self.memories.get(memarg.mem_idx as usize).ok_or("No Wasm memory defined")?;
+                    let addr = self.resolve_mem_addr(&mut stack, mem, memarg.offset)?;
                     let w = *width as usize;
                     let mask = u64::MAX >> ((8 - w) * 8);
                     let exp_m = expected & mask;
@@ -1025,9 +1811,6 @@ impl WasmInstance {
                     } else {
                         WasmVal::I32(old as i32)
                     });
-                }
-                Instr::DataDrop(didx) => {
-                    self.dropped_datas.borrow_mut()[*didx as usize] = true;
                 }
 
                 Instr::I32Const(v) => stack.push(WasmVal::I32(*v)),
@@ -1060,7 +1843,7 @@ impl WasmInstance {
                     let b = pop_val(&mut stack)?.as_i32()?;
                     let a = pop_val(&mut stack)?.as_i32()?;
                     if b == 0 || (a == i32::MIN && b == -1) {
-                        return Err(String::from("Wasm trap: integer divide error"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: integer divide error")));
                     }
                     stack.push(WasmVal::I32(a / b));
                 }
@@ -1068,7 +1851,7 @@ impl WasmInstance {
                     let b = pop_val(&mut stack)?.as_i32()? as u32;
                     let a = pop_val(&mut stack)?.as_i32()? as u32;
                     if b == 0 {
-                        return Err(String::from("Wasm trap: integer divide by zero"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: integer divide by zero")));
                     }
                     stack.push(WasmVal::I32((a / b) as i32));
                 }
@@ -1076,7 +1859,7 @@ impl WasmInstance {
                     let b = pop_val(&mut stack)?.as_i32()?;
                     let a = pop_val(&mut stack)?.as_i32()?;
                     if b == 0 {
-                        return Err(String::from("Wasm trap: integer remainder by zero"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: integer remainder by zero")));
                     }
                     stack.push(WasmVal::I32(a.wrapping_rem(b)));
                 }
@@ -1084,7 +1867,7 @@ impl WasmInstance {
                     let b = pop_val(&mut stack)?.as_i32()? as u32;
                     let a = pop_val(&mut stack)?.as_i32()? as u32;
                     if b == 0 {
-                        return Err(String::from("Wasm trap: integer remainder by zero"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: integer remainder by zero")));
                     }
                     stack.push(WasmVal::I32((a % b) as i32));
                 }
@@ -1126,7 +1909,7 @@ impl WasmInstance {
                     let b = pop_val(&mut stack)?.as_i64()?;
                     let a = pop_val(&mut stack)?.as_i64()?;
                     if b == 0 || (a == i64::MIN && b == -1) {
-                        return Err(String::from("Wasm trap: i64 divide error"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: i64 divide error")));
                     }
                     stack.push(WasmVal::I64(a / b));
                 }
@@ -1134,7 +1917,7 @@ impl WasmInstance {
                     let b = pop_val(&mut stack)?.as_i64()? as u64;
                     let a = pop_val(&mut stack)?.as_i64()? as u64;
                     if b == 0 {
-                        return Err(String::from("Wasm trap: i64 divide by zero"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: i64 divide by zero")));
                     }
                     stack.push(WasmVal::I64((a / b) as i64));
                 }
@@ -1142,7 +1925,7 @@ impl WasmInstance {
                     let b = pop_val(&mut stack)?.as_i64()?;
                     let a = pop_val(&mut stack)?.as_i64()?;
                     if b == 0 {
-                        return Err(String::from("Wasm trap: i64 rem by zero"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: i64 rem by zero")));
                     }
                     stack.push(WasmVal::I64(a.wrapping_rem(b)));
                 }
@@ -1150,7 +1933,7 @@ impl WasmInstance {
                     let b = pop_val(&mut stack)?.as_i64()? as u64;
                     let a = pop_val(&mut stack)?.as_i64()? as u64;
                     if b == 0 {
-                        return Err(String::from("Wasm trap: i64 rem by zero"));
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: i64 rem by zero")));
                     }
                     stack.push(WasmVal::I64((a % b) as i64));
                 }
@@ -1222,7 +2005,7 @@ impl WasmInstance {
                     if matches!(ins, Instr::I32TruncF32S)
                         && !(-2147483648.0..2147483648.0).contains(&f64::from(a).trunc())
                     {
-                        return Err("Wasm trap: invalid conversion to integer".into());
+                        return Err(WasmExecError::Trap("Wasm trap: invalid conversion to integer".into()));
                     }
                     stack.push(WasmVal::I32(a as i32));
                 }
@@ -1231,7 +2014,7 @@ impl WasmInstance {
                     if matches!(ins, Instr::I32TruncF32U)
                         && !(0.0..4294967296.0).contains(&f64::from(a).trunc())
                     {
-                        return Err("Wasm trap: invalid conversion to integer".into());
+                        return Err(WasmExecError::Trap("Wasm trap: invalid conversion to integer".into()));
                     }
                     stack.push(WasmVal::I32((a as u32) as i32));
                 }
@@ -1240,7 +2023,7 @@ impl WasmInstance {
                     if matches!(ins, Instr::I32TruncF64S)
                         && !(-2147483648.0..2147483648.0).contains(&f64::from(a).trunc())
                     {
-                        return Err("Wasm trap: invalid conversion to integer".into());
+                        return Err(WasmExecError::Trap("Wasm trap: invalid conversion to integer".into()));
                     }
                     stack.push(WasmVal::I32(a as i32));
                 }
@@ -1249,7 +2032,7 @@ impl WasmInstance {
                     if matches!(ins, Instr::I32TruncF64U)
                         && !(0.0..4294967296.0).contains(&f64::from(a).trunc())
                     {
-                        return Err("Wasm trap: invalid conversion to integer".into());
+                        return Err(WasmExecError::Trap("Wasm trap: invalid conversion to integer".into()));
                     }
                     stack.push(WasmVal::I32((a as u32) as i32));
                 }
@@ -1267,7 +2050,7 @@ impl WasmInstance {
                         && !(-9223372036854775808.0..9223372036854775808.0)
                             .contains(&f64::from(a).trunc())
                     {
-                        return Err("Wasm trap: invalid conversion to integer".into());
+                        return Err(WasmExecError::Trap("Wasm trap: invalid conversion to integer".into()));
                     }
                     stack.push(WasmVal::I64(a as i64));
                 }
@@ -1276,7 +2059,7 @@ impl WasmInstance {
                     if matches!(ins, Instr::I64TruncF32U)
                         && !(0.0..18446744073709551616.0).contains(&f64::from(a).trunc())
                     {
-                        return Err("Wasm trap: invalid conversion to integer".into());
+                        return Err(WasmExecError::Trap("Wasm trap: invalid conversion to integer".into()));
                     }
                     stack.push(WasmVal::I64((a as u64) as i64));
                 }
@@ -1286,7 +2069,7 @@ impl WasmInstance {
                         && !(-9223372036854775808.0..9223372036854775808.0)
                             .contains(&f64::from(a).trunc())
                     {
-                        return Err("Wasm trap: invalid conversion to integer".into());
+                        return Err(WasmExecError::Trap("Wasm trap: invalid conversion to integer".into()));
                     }
                     stack.push(WasmVal::I64(a as i64));
                 }
@@ -1295,7 +2078,7 @@ impl WasmInstance {
                     if matches!(ins, Instr::I64TruncF64U)
                         && !(0.0..18446744073709551616.0).contains(&f64::from(a).trunc())
                     {
-                        return Err("Wasm trap: invalid conversion to integer".into());
+                        return Err(WasmExecError::Trap("Wasm trap: invalid conversion to integer".into()));
                     }
                     stack.push(WasmVal::I64((a as u64) as i64));
                 }
@@ -1356,42 +2139,547 @@ impl WasmInstance {
                     stack.push(WasmVal::F64(f64::from_bits(a as u64)));
                 }
 
-                Instr::RefNull(_) => stack.push(WasmVal::Ref(None)),
+                // Reference types & Wasm GC
+                Instr::RefNull(ht) => {
+                    stack.push(WasmVal::default_for(ValType::canonical_ref(*ht, true)));
+                }
                 Instr::RefIsNull => {
-                    let is_null = matches!(pop_val(&mut stack)?, WasmVal::Ref(None));
+                    let is_null = pop_val(&mut stack)?.is_null_ref();
                     stack.push(WasmVal::I32(i32::from(is_null)));
                 }
                 Instr::RefFunc(fidx) => {
-                    stack.push(WasmVal::Ref(Some(address(&self.references, *fidx)?)))
+                    stack.push(WasmVal::Ref(Some(address(&self.references, *fidx)?)));
+                }
+                Instr::RefEq => {
+                    let b = pop_val(&mut stack)?;
+                    let a = pop_val(&mut stack)?;
+                    let eq = match (a, b) {
+                        (x, y) if x.is_null_ref() && y.is_null_ref() => true,
+                        (WasmVal::I31(x), WasmVal::I31(y)) => {
+                            (x & 0x7FFF_FFFF) == (y & 0x7FFF_FFFF)
+                        }
+                        (WasmVal::GcRef(Some(x)), WasmVal::GcRef(Some(y))) => x == y,
+                        _ => false,
+                    };
+                    stack.push(WasmVal::I32(i32::from(eq)));
+                }
+                Instr::RefAsNonNull => {
+                    let v = pop_val(&mut stack)?;
+                    if v.is_null_ref() {
+                        return Err(WasmExecError::Trap(String::from(
+                            "Wasm trap: null reference",
+                        )));
+                    }
+                    stack.push(v);
+                }
+                Instr::BrOnNull(depth) => {
+                    let v = pop_val(&mut stack)?;
+                    if v.is_null_ref() {
+                        pc = branch_to(&mut stack, &mut labels, &mut handlers, calls.len(), *depth as usize)?;
+                    } else {
+                        stack.push(v);
+                    }
+                }
+                Instr::BrOnNonNull(depth) => {
+                    let v = pop_val(&mut stack)?;
+                    if !v.is_null_ref() {
+                        stack.push(v);
+                        pc = branch_to(&mut stack, &mut labels, &mut handlers, calls.len(), *depth as usize)?;
+                    }
+                }
+                Instr::StructNew(tidx) => {
+                    let def = self.module.struct_def(*tidx).ok_or("Invalid struct type")?;
+                    let n = def.len();
+                    let base = stack.len().checked_sub(n).ok_or("Stack underflow")?;
+                    let mut fields = stack.split_off(base);
+                    for (val, ft) in fields.iter_mut().zip(def) {
+                        *val = pack_val(ft.storage, *val)?;
+                    }
+                    let id = self.alloc_gc(GcObject::Struct {
+                        type_idx: *tidx,
+                        fields,
+                    })?;
+                    stack.push(WasmVal::GcRef(Some(id)));
+                }
+                Instr::StructNewDefault(tidx) => {
+                    let def = self.module.struct_def(*tidx).ok_or("Invalid struct type")?;
+                    let fields = def
+                        .iter()
+                        .map(|ft| WasmVal::default_for_storage(ft.storage))
+                        .collect();
+                    let id = self.alloc_gc(GcObject::Struct {
+                        type_idx: *tidx,
+                        fields,
+                    })?;
+                    stack.push(WasmVal::GcRef(Some(id)));
+                }
+                Instr::StructGet(tidx, fidx) => {
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null struct reference".into()));
+                    };
+                    let heap = self.gc_heap.borrow();
+                    let Some(GcObject::Struct { type_idx, fields }) = heap.get(id as usize) else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid struct reference".into()));
+                    };
+                    let _ = (tidx, type_idx);
+                    stack.push(*fields.get(*fidx as usize).ok_or("Invalid struct field")?);
+                }
+                Instr::StructGetS(tidx, fidx) | Instr::StructGetU(tidx, fidx) => {
+                    let signed = matches!(ins, Instr::StructGetS(..));
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null struct reference".into()));
+                    };
+                    let def = self.module.struct_def(*tidx).ok_or("Invalid struct type")?;
+                    let ft = def.get(*fidx as usize).ok_or("Invalid struct field")?;
+                    let heap = self.gc_heap.borrow();
+                    let Some(GcObject::Struct { fields, .. }) = heap.get(id as usize) else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid struct reference".into()));
+                    };
+                    let raw = fields[*fidx as usize].as_i32()?;
+                    let out = match (ft.storage, signed) {
+                        (StorageType::I8, true) => (raw as u8 as i8) as i32,
+                        (StorageType::I8, false) => (raw as u8) as i32,
+                        (StorageType::I16, true) => (raw as u16 as i16) as i32,
+                        (StorageType::I16, false) => (raw as u16) as i32,
+                        _ => raw,
+                    };
+                    stack.push(WasmVal::I32(out));
+                }
+                Instr::StructSet(tidx, fidx) => {
+                    let val = pop_val(&mut stack)?;
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null struct reference".into()));
+                    };
+                    let def = self.module.struct_def(*tidx).ok_or("Invalid struct type")?;
+                    let ft = def.get(*fidx as usize).ok_or("Invalid struct field")?;
+                    let packed = pack_val(ft.storage, val)?;
+                    let mut heap = self.gc_heap.borrow_mut();
+                    let Some(GcObject::Struct { fields, .. }) = heap.get_mut(id as usize) else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid struct reference".into()));
+                    };
+                    *fields.get_mut(*fidx as usize).ok_or("Invalid struct field")? = packed;
+                }
+                Instr::ArrayNew(tidx) => {
+                    let len = pop_index(&mut stack)?;
+                    let init = pop_val(&mut stack)?;
+                    bulk_cost(budget, len)?;
+                    let ft = self.module.array_def(*tidx).ok_or("Invalid array type")?;
+                    let packed = pack_val(ft.storage, init)?;
+                    if len > MAX_TABLE_SLOTS as usize {
+                        return Err(WasmExecError::Trap("Wasm array size limit exceeded".into()));
+                    }
+                    let id = self.alloc_gc(GcObject::Array {
+                        type_idx: *tidx,
+                        elem_storage: ft.storage,
+                        elems: vec![packed; len],
+                    })?;
+                    stack.push(WasmVal::GcRef(Some(id)));
+                }
+                Instr::ArrayNewDefault(tidx) => {
+                    let len = pop_index(&mut stack)?;
+                    bulk_cost(budget, len)?;
+                    let ft = self.module.array_def(*tidx).ok_or("Invalid array type")?;
+                    if len > MAX_TABLE_SLOTS as usize {
+                        return Err(WasmExecError::Trap("Wasm array size limit exceeded".into()));
+                    }
+                    let id = self.alloc_gc(GcObject::Array {
+                        type_idx: *tidx,
+                        elem_storage: ft.storage,
+                        elems: vec![WasmVal::default_for_storage(ft.storage); len],
+                    })?;
+                    stack.push(WasmVal::GcRef(Some(id)));
+                }
+                Instr::ArrayNewFixed(tidx, len) => {
+                    let n = *len as usize;
+                    let ft = self.module.array_def(*tidx).ok_or("Invalid array type")?;
+                    let base = stack.len().checked_sub(n).ok_or("Stack underflow")?;
+                    let mut elems = stack.split_off(base);
+                    for v in &mut elems {
+                        *v = pack_val(ft.storage, *v)?;
+                    }
+                    let id = self.alloc_gc(GcObject::Array {
+                        type_idx: *tidx,
+                        elem_storage: ft.storage,
+                        elems,
+                    })?;
+                    stack.push(WasmVal::GcRef(Some(id)));
+                }
+                Instr::ArrayNewData(tidx, didx) => {
+                    let len = pop_index(&mut stack)?;
+                    let off = pop_index(&mut stack)?;
+                    bulk_cost(budget, len)?;
+                    let ft = self.module.array_def(*tidx).ok_or("Invalid array type")?;
+                    let w = ft.storage.byte_width().ok_or("Invalid array.new_data element")?;
+                    let seg = if self.dropped_datas.borrow()[*didx as usize] {
+                        &[][..]
+                    } else {
+                        &self.module.datas[*didx as usize].bytes[..]
+                    };
+                    let total = len.checked_mul(w).ok_or("array.new_data overflow")?;
+                    let end = off.checked_add(total).ok_or("array.new_data overflow")?;
+                    if end > seg.len() {
+                        return Err(WasmExecError::Trap("Wasm trap: array.new_data out of bounds".into()));
+                    }
+                    let mut elems = Vec::with_capacity(len);
+                    for i in 0..len {
+                        let start = off + i * w;
+                        elems.push(read_data_elem(ft.storage, &seg[start..start + w])?);
+                    }
+                    let id = self.alloc_gc(GcObject::Array {
+                        type_idx: *tidx,
+                        elem_storage: ft.storage,
+                        elems,
+                    })?;
+                    stack.push(WasmVal::GcRef(Some(id)));
+                }
+                Instr::ArrayNewElem(tidx, eidx) => {
+                    let len = pop_index(&mut stack)?;
+                    let off = pop_index(&mut stack)?;
+                    bulk_cost(budget, len)?;
+                    let ft = self.module.array_def(*tidx).ok_or("Invalid array type")?;
+                    let seg = if self.dropped_elements.borrow()[*eidx as usize] {
+                        &[][..]
+                    } else {
+                        &self.module.elements[*eidx as usize].func_indices[..]
+                    };
+                    let range = table_span(off, len, seg.len())?;
+                    let mut elems = Vec::with_capacity(len);
+                    for &fidx in &seg[range] {
+                        let r = fidx.map(|f| address(&self.references, f)).transpose()?;
+                        elems.push(WasmVal::Ref(r));
+                    }
+                    let id = self.alloc_gc(GcObject::Array {
+                        type_idx: *tidx,
+                        elem_storage: ft.storage,
+                        elems,
+                    })?;
+                    stack.push(WasmVal::GcRef(Some(id)));
+                }
+                Instr::ArrayGet(_tidx) => {
+                    let idx = pop_index(&mut stack)?;
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
+                    };
+                    let heap = self.gc_heap.borrow();
+                    let Some(GcObject::Array { elems, .. }) = heap.get(id as usize) else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    };
+                    let v = *elems
+                        .get(idx)
+                        .ok_or("Wasm trap: array access out of bounds")?;
+                    stack.push(v);
+                }
+                Instr::ArrayGetS(_tidx) | Instr::ArrayGetU(_tidx) => {
+                    let signed = matches!(ins, Instr::ArrayGetS(_));
+                    let idx = pop_index(&mut stack)?;
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
+                    };
+                    let heap = self.gc_heap.borrow();
+                    let Some(GcObject::Array {
+                        elem_storage,
+                        elems,
+                        ..
+                    }) = heap.get(id as usize)
+                    else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    };
+                    let raw = elems
+                        .get(idx)
+                        .ok_or("Wasm trap: array access out of bounds")?
+                        .as_i32()?;
+                    let out = match (*elem_storage, signed) {
+                        (StorageType::I8, true) => (raw as u8 as i8) as i32,
+                        (StorageType::I8, false) => (raw as u8) as i32,
+                        (StorageType::I16, true) => (raw as u16 as i16) as i32,
+                        (StorageType::I16, false) => (raw as u16) as i32,
+                        _ => raw,
+                    };
+                    stack.push(WasmVal::I32(out));
+                }
+                Instr::ArraySet(_tidx) => {
+                    let val = pop_val(&mut stack)?;
+                    let idx = pop_index(&mut stack)?;
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
+                    };
+                    let mut heap = self.gc_heap.borrow_mut();
+                    let Some(GcObject::Array {
+                        elem_storage,
+                        elems,
+                        ..
+                    }) = heap.get_mut(id as usize)
+                    else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    };
+                    let packed = pack_val(*elem_storage, val)?;
+                    *elems
+                        .get_mut(idx)
+                        .ok_or("Wasm trap: array set out of bounds")? = packed;
+                }
+                Instr::ArrayLen => {
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
+                    };
+                    let heap = self.gc_heap.borrow();
+                    let Some(GcObject::Array { elems, .. }) = heap.get(id as usize) else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    };
+                    stack.push(WasmVal::I32(elems.len() as i32));
+                }
+                Instr::ArrayFill(_tidx) => {
+                    let len = pop_index(&mut stack)?;
+                    let val = pop_val(&mut stack)?;
+                    let dst = pop_index(&mut stack)?;
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
+                    };
+                    bulk_cost(budget, len)?;
+                    let mut heap = self.gc_heap.borrow_mut();
+                    let Some(GcObject::Array {
+                        elem_storage,
+                        elems,
+                        ..
+                    }) = heap.get_mut(id as usize)
+                    else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    };
+                    let range = table_span(dst, len, elems.len())?;
+                    let packed = pack_val(*elem_storage, val)?;
+                    elems[range].fill(packed);
+                }
+                Instr::ArrayCopy(_dst_t, _src_t) => {
+                    let len = pop_index(&mut stack)?;
+                    let src_idx = pop_index(&mut stack)?;
+                    let WasmVal::GcRef(Some(src_id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null src array".into()));
+                    };
+                    let dst_idx = pop_index(&mut stack)?;
+                    let WasmVal::GcRef(Some(dst_id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null dst array".into()));
+                    };
+                    bulk_cost(budget, len)?;
+                    let mut heap = self.gc_heap.borrow_mut();
+                    if src_id == dst_id {
+                        let Some(GcObject::Array { elems, .. }) = heap.get_mut(dst_id as usize)
+                        else {
+                            return Err(WasmExecError::Trap("Wasm trap: invalid array".into()));
+                        };
+                        let src_range = table_span(src_idx, len, elems.len())?;
+                        let _ = table_span(dst_idx, len, elems.len())?;
+                        elems.copy_within(src_range, dst_idx);
+                    } else {
+                        let slice = {
+                            let Some(GcObject::Array { elems, .. }) = heap.get(src_id as usize)
+                            else {
+                                return Err(WasmExecError::Trap("Wasm trap: invalid src array".into()));
+                            };
+                            let range = table_span(src_idx, len, elems.len())?;
+                            elems[range].to_vec()
+                        };
+                        let Some(GcObject::Array { elems, .. }) = heap.get_mut(dst_id as usize)
+                        else {
+                            return Err(WasmExecError::Trap("Wasm trap: invalid dst array".into()));
+                        };
+                        let range = table_span(dst_idx, len, elems.len())?;
+                        elems[range].copy_from_slice(&slice);
+                    }
+                }
+                Instr::ArrayInitData(_tidx, didx) => {
+                    let len = pop_index(&mut stack)?;
+                    let src_off = pop_index(&mut stack)?;
+                    let dst_idx = pop_index(&mut stack)?;
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
+                    };
+                    bulk_cost(budget, len)?;
+                    let seg = if self.dropped_datas.borrow()[*didx as usize] {
+                        &[][..]
+                    } else {
+                        &self.module.datas[*didx as usize].bytes[..]
+                    };
+                    let mut heap = self.gc_heap.borrow_mut();
+                    let Some(GcObject::Array {
+                        elem_storage,
+                        elems,
+                        ..
+                    }) = heap.get_mut(id as usize)
+                    else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    };
+                    let w = elem_storage.byte_width().ok_or("Invalid array.init_data element")?;
+                    let total = len.checked_mul(w).ok_or("array.init_data overflow")?;
+                    let end = src_off.checked_add(total).ok_or("array.init_data overflow")?;
+                    let range = table_span(dst_idx, len, elems.len())?;
+                    if end > seg.len() {
+                        return Err(WasmExecError::Trap("Wasm trap: array.init_data out of bounds".into()));
+                    }
+                    for (i, slot) in elems[range].iter_mut().enumerate() {
+                        let s = src_off + i * w;
+                        *slot = read_data_elem(*elem_storage, &seg[s..s + w])?;
+                    }
+                }
+                Instr::ArrayInitElem(_tidx, eidx) => {
+                    let len = pop_index(&mut stack)?;
+                    let src_idx = pop_index(&mut stack)?;
+                    let dst_idx = pop_index(&mut stack)?;
+                    let WasmVal::GcRef(Some(id)) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null array reference".into()));
+                    };
+                    bulk_cost(budget, len)?;
+                    let seg = if self.dropped_elements.borrow()[*eidx as usize] {
+                        &[][..]
+                    } else {
+                        &self.module.elements[*eidx as usize].func_indices[..]
+                    };
+                    let src_range = table_span(src_idx, len, seg.len())?;
+                    let mut heap = self.gc_heap.borrow_mut();
+                    let Some(GcObject::Array { elems, .. }) = heap.get_mut(id as usize) else {
+                        return Err(WasmExecError::Trap("Wasm trap: invalid array reference".into()));
+                    };
+                    let dst_range = table_span(dst_idx, len, elems.len())?;
+                    for (slot, &fidx) in elems[dst_range].iter_mut().zip(&seg[src_range]) {
+                        let r = fidx.map(|f| address(&self.references, f)).transpose()?;
+                        *slot = WasmVal::Ref(r);
+                    }
+                }
+                Instr::RefTest {
+                    heap_type,
+                    nullable,
+                } => {
+                    let v = pop_val(&mut stack)?;
+                    stack.push(WasmVal::I32(i32::from(
+                        self.matches_heap_type(v, *heap_type, *nullable),
+                    )));
+                }
+                Instr::RefCast {
+                    heap_type,
+                    nullable,
+                } => {
+                    let v = pop_val(&mut stack)?;
+                    if !self.matches_heap_type(v, *heap_type, *nullable) {
+                        return Err(WasmExecError::Trap(String::from("Wasm trap: cast failure")));
+                    }
+                    stack.push(v);
+                }
+                Instr::BrOnCast {
+                    flags,
+                    label_idx,
+                    dst_ht,
+                    ..
+                } => {
+                    let v = pop_val(&mut stack)?;
+                    let dst_nullable = (flags & 2) != 0;
+                    stack.push(v);
+                    if self.matches_heap_type(v, *dst_ht, dst_nullable) {
+                        pc = branch_to(&mut stack, &mut labels, &mut handlers, calls.len(), *label_idx as usize)?;
+                    }
+                }
+                Instr::BrOnCastFail {
+                    flags,
+                    label_idx,
+                    dst_ht,
+                    ..
+                } => {
+                    let v = pop_val(&mut stack)?;
+                    let dst_nullable = (flags & 2) != 0;
+                    stack.push(v);
+                    if !self.matches_heap_type(v, *dst_ht, dst_nullable) {
+                        pc = branch_to(&mut stack, &mut labels, &mut handlers, calls.len(), *label_idx as usize)?;
+                    }
+                }
+                Instr::AnyConvertExtern => {
+                    let v = pop_val(&mut stack)?;
+                    let out = match v {
+                        WasmVal::Ref(None) | WasmVal::GcRef(None) => WasmVal::GcRef(None),
+                        WasmVal::Ref(Some(ext)) => {
+                            let id = self.alloc_gc(GcObject::ExternWrap(Some(ext)))?;
+                            WasmVal::GcRef(Some(id))
+                        }
+                        other => other,
+                    };
+                    stack.push(out);
+                }
+                Instr::ExternConvertAny => {
+                    let v = pop_val(&mut stack)?;
+                    let out = match v {
+                        WasmVal::GcRef(None) | WasmVal::Ref(None) => WasmVal::Ref(None),
+                        WasmVal::GcRef(Some(id)) => {
+                            let unwrapped = match self.gc_heap.borrow().get(id as usize) {
+                                Some(GcObject::ExternWrap(ext)) => Some(*ext),
+                                _ => None,
+                            };
+                            match unwrapped {
+                                Some(ext) => WasmVal::Ref(ext),
+                                None => v,
+                            }
+                        }
+                        other => other,
+                    };
+                    stack.push(out);
+                }
+                Instr::RefI31 => {
+                    let v = pop_val(&mut stack)?;
+                    stack.push(WasmVal::I31(v.as_i32()? & 0x7FFF_FFFF));
+                }
+                Instr::I31GetS => {
+                    let WasmVal::I31(v) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null i31 reference".into()));
+                    };
+                    stack.push(WasmVal::I32((v << 1) >> 1));
+                }
+                Instr::I31GetU => {
+                    let WasmVal::I31(v) = pop_val(&mut stack)? else {
+                        return Err(WasmExecError::Trap("Wasm trap: null i31 reference".into()));
+                    };
+                    stack.push(WasmVal::I32(v & 0x7FFF_FFFF));
                 }
             }
         }
     }
 
     #[inline]
+    fn resolve_mem_addr(
+        &self,
+        stack: &mut Vec<WasmVal>,
+        mem: &WasmMemory,
+        offset: u64,
+    ) -> Result<usize, String> {
+        let base = if mem.memory64 {
+            pop_val(stack)?.as_i64()? as u64
+        } else {
+            pop_val(stack)?.as_i32()? as u32 as u64
+        };
+        let addr = base
+            .checked_add(offset)
+            .ok_or("Wasm memory address overflow")?;
+        usize::try_from(addr).map_err(|_| String::from("Wasm memory address overflow"))
+    }
+
+    #[inline]
     fn mem_read(
         &self,
         stack: &mut Vec<WasmVal>,
-        offset: u32,
+        ma: MemArg,
         len: usize,
     ) -> Result<[u8; 8], String> {
-        let base = pop_val(stack)?.as_i32()? as u32 as usize;
-        let addr = base
-            .checked_add(offset as usize)
-            .ok_or("Wasm memory address overflow")?;
-        let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+        let mem = self
+            .memories
+            .get(ma.mem_idx as usize)
+            .ok_or("No Wasm memory defined")?;
+        let addr = self.resolve_mem_addr(stack, mem, ma.offset)?;
         let mut out = [0u8; 8];
         mem.read_bytes(addr, &mut out[..len])?;
         Ok(out)
     }
 
     #[inline]
-    fn mem_write(&self, stack: &mut Vec<WasmVal>, offset: u32, src: &[u8]) -> Result<(), String> {
-        let base = pop_val(stack)?.as_i32()? as u32 as usize;
-        let addr = base
-            .checked_add(offset as usize)
-            .ok_or("Wasm memory address overflow")?;
-        let mem = self.memories.first().ok_or("No Wasm memory defined")?;
+    fn mem_write(&self, stack: &mut Vec<WasmVal>, ma: MemArg, src: &[u8]) -> Result<(), String> {
+        let mem = self
+            .memories
+            .get(ma.mem_idx as usize)
+            .ok_or("No Wasm memory defined")?;
+        let addr = self.resolve_mem_addr(stack, mem, ma.offset)?;
         mem.write_bytes(addr, src)
     }
 }
@@ -1406,6 +2694,8 @@ fn pop_val(stack: &mut Vec<WasmVal>) -> Result<WasmVal, String> {
 fn branch_to(
     stack: &mut Vec<WasmVal>,
     labels: &mut Vec<LabelFrame>,
+    handlers: &mut Vec<HandlerFrame>,
+    call_depth: usize,
     depth: usize,
 ) -> Result<usize, String> {
     if depth >= labels.len() {
@@ -1413,13 +2703,12 @@ fn branch_to(
     }
     let target_label_idx = labels.len() - 1 - depth;
     let frame = labels[target_label_idx];
-    // Per Wasm spec, branching to a `loop` jumps back to its start and KEEPS the loop label active;
-    // branching to a `block`/`if` exits it and POPS its label.
     if frame.is_loop {
         labels.truncate(target_label_idx + 1);
     } else {
         labels.truncate(target_label_idx);
     }
+    trim_handlers(handlers, call_depth, labels.len());
 
     if stack.len() < frame.stack_height + frame.branch_arity {
         return Err(String::from("WebAssembly stack underflow on branch"));
@@ -1441,9 +2730,11 @@ fn address(refs: &Option<HashMap<u32, u32>>, f: u32) -> Result<u32, String> {
 }
 
 fn eval_const_expr(
+    module: &WasmModule,
     expr: &[Instr],
     globals: &[WasmGlobal],
     refs: &Option<HashMap<u32, u32>>,
+    gc_heap: &mut Vec<GcObject>,
 ) -> Result<WasmVal, String> {
     let mut stack = Vec::new();
     for ins in expr {
@@ -1452,6 +2743,11 @@ fn eval_const_expr(
             Instr::I64Const(v) => stack.push(WasmVal::I64(*v)),
             Instr::F32Const(v) => stack.push(WasmVal::F32(*v)),
             Instr::F64Const(v) => stack.push(WasmVal::F64(*v)),
+            Instr::Simd(s) if matches!(**s, SimdOp::V128Const(_)) => {
+                if let SimdOp::V128Const(b) = **s {
+                    stack.push(WasmVal::V128(u128::from_le_bytes(b)));
+                }
+            }
             Instr::GlobalGet(idx) => {
                 let g = globals
                     .get(*idx as usize)
@@ -1464,8 +2760,126 @@ fn eval_const_expr(
             Instr::I32Add => bin_i32(&mut stack, i32::wrapping_add)?,
             Instr::I32Sub => bin_i32(&mut stack, i32::wrapping_sub)?,
             Instr::I32Mul => bin_i32(&mut stack, i32::wrapping_mul)?,
-            Instr::RefNull(_) => stack.push(WasmVal::Ref(None)),
+            Instr::RefNull(ht) => {
+                stack.push(WasmVal::default_for(ValType::canonical_ref(*ht, true)));
+            }
             Instr::RefFunc(idx) => stack.push(WasmVal::Ref(Some(address(refs, *idx)?))),
+            Instr::RefI31 => {
+                let v = pop_val(&mut stack)?.as_i32()?;
+                stack.push(WasmVal::I31(v & 0x7FFF_FFFF));
+            }
+            Instr::StructNew(tidx) => {
+                let def = module.struct_def(*tidx).ok_or("Invalid struct type in const expr")?;
+                let base = stack.len().checked_sub(def.len()).ok_or("Stack underflow")?;
+                let mut fields = stack.split_off(base);
+                for (val, ft) in fields.iter_mut().zip(def) {
+                    *val = pack_val(ft.storage, *val)?;
+                }
+                if gc_heap.len() >= MAX_GC_OBJECTS {
+                    return Err("Wasm GC heap limit exceeded".into());
+                }
+                let id = gc_heap.len() as u32;
+                gc_heap.push(GcObject::Struct {
+                    type_idx: *tidx,
+                    fields,
+                });
+                stack.push(WasmVal::GcRef(Some(id)));
+            }
+            Instr::StructNewDefault(tidx) => {
+                let def = module.struct_def(*tidx).ok_or("Invalid struct type in const expr")?;
+                let fields = def
+                    .iter()
+                    .map(|ft| WasmVal::default_for_storage(ft.storage))
+                    .collect();
+                if gc_heap.len() >= MAX_GC_OBJECTS {
+                    return Err("Wasm GC heap limit exceeded".into());
+                }
+                let id = gc_heap.len() as u32;
+                gc_heap.push(GcObject::Struct {
+                    type_idx: *tidx,
+                    fields,
+                });
+                stack.push(WasmVal::GcRef(Some(id)));
+            }
+            Instr::ArrayNew(tidx) => {
+                let len = pop_index(&mut stack)?;
+                let init = pop_val(&mut stack)?;
+                let ft = module.array_def(*tidx).ok_or("Invalid array type in const expr")?;
+                if len > MAX_TABLE_SLOTS as usize || gc_heap.len() >= MAX_GC_OBJECTS {
+                    return Err("Wasm GC limit exceeded".into());
+                }
+                let packed = pack_val(ft.storage, init)?;
+                let id = gc_heap.len() as u32;
+                gc_heap.push(GcObject::Array {
+                    type_idx: *tidx,
+                    elem_storage: ft.storage,
+                    elems: vec![packed; len],
+                });
+                stack.push(WasmVal::GcRef(Some(id)));
+            }
+            Instr::ArrayNewDefault(tidx) => {
+                let len = pop_index(&mut stack)?;
+                let ft = module.array_def(*tidx).ok_or("Invalid array type in const expr")?;
+                if len > MAX_TABLE_SLOTS as usize || gc_heap.len() >= MAX_GC_OBJECTS {
+                    return Err("Wasm GC limit exceeded".into());
+                }
+                let id = gc_heap.len() as u32;
+                gc_heap.push(GcObject::Array {
+                    type_idx: *tidx,
+                    elem_storage: ft.storage,
+                    elems: vec![WasmVal::default_for_storage(ft.storage); len],
+                });
+                stack.push(WasmVal::GcRef(Some(id)));
+            }
+            Instr::ArrayNewFixed(tidx, len) => {
+                let ft = module.array_def(*tidx).ok_or("Invalid array type in const expr")?;
+                let base = stack
+                    .len()
+                    .checked_sub(*len as usize)
+                    .ok_or("Stack underflow")?;
+                let mut elems = stack.split_off(base);
+                for v in &mut elems {
+                    *v = pack_val(ft.storage, *v)?;
+                }
+                if gc_heap.len() >= MAX_GC_OBJECTS {
+                    return Err("Wasm GC heap limit exceeded".into());
+                }
+                let id = gc_heap.len() as u32;
+                gc_heap.push(GcObject::Array {
+                    type_idx: *tidx,
+                    elem_storage: ft.storage,
+                    elems,
+                });
+                stack.push(WasmVal::GcRef(Some(id)));
+            }
+            Instr::AnyConvertExtern => {
+                let v = pop_val(&mut stack)?;
+                let out = match v {
+                    WasmVal::Ref(None) | WasmVal::GcRef(None) => WasmVal::GcRef(None),
+                    WasmVal::Ref(Some(ext)) => {
+                        if gc_heap.len() >= MAX_GC_OBJECTS {
+                            return Err("Wasm GC heap limit exceeded".into());
+                        }
+                        let id = gc_heap.len() as u32;
+                        gc_heap.push(GcObject::ExternWrap(Some(ext)));
+                        WasmVal::GcRef(Some(id))
+                    }
+                    other => other,
+                };
+                stack.push(out);
+            }
+            Instr::ExternConvertAny => {
+                let v = pop_val(&mut stack)?;
+                let out = match v {
+                    WasmVal::GcRef(None) | WasmVal::Ref(None) => WasmVal::Ref(None),
+                    WasmVal::GcRef(Some(id)) => match gc_heap.get(id as usize) {
+                        Some(GcObject::ExternWrap(ext)) => WasmVal::Ref(*ext),
+                        _ => v,
+                    },
+                    other => other,
+                };
+                stack.push(out);
+            }
             Instr::End => break,
             _ => {
                 return Err(format!(

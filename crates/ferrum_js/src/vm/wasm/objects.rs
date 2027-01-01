@@ -1,21 +1,37 @@
-//! JS-facing store objects and explicit conversions at the host boundary.
+//! JS-facing store objects and explicit conversions at the host boundary,
+//! including Memory64 (`address: "i64"`), `WebAssembly.Tag`, and `WebAssembly.Exception`.
 use super::*;
-use ferrum_wasm::{GlobalType, Limits, TableType};
+use ferrum_wasm::{GlobalType, HeapType, Limits, TableType};
 pub(super) const MEMORY: &str = "%WebAssembly.Memory.prototype%";
 pub(super) const TABLE: &str = "%WebAssembly.Table.prototype%";
 pub(super) const GLOBAL: &str = "%WebAssembly.Global.prototype%";
+pub(super) const TAG: &str = "%WebAssembly.Tag.prototype%";
+pub(super) const EXCEPTION: &str = "%WebAssembly.Exception.prototype%";
 pub(super) const UNDEFINED: u32 = u32::MAX;
 
 pub(super) fn install(rt: &mut JsRuntime, ns: ObjId) {
     create_class(rt, ns, "Memory", "WebAssembly.Memory", MEMORY, make_memory);
     create_class(rt, ns, "Table", "WebAssembly.Table", TABLE, make_table);
     create_class(rt, ns, "Global", "WebAssembly.Global", GLOBAL, make_global);
+    create_class(rt, ns, "Tag", "WebAssembly.Tag", TAG, make_tag);
+    let exn_ctor = create_class(
+        rt,
+        ns,
+        "Exception",
+        "WebAssembly.Exception",
+        EXCEPTION,
+        make_exception,
+    );
+    rt.heap[exn_ctor.0].native_length = 2;
     let mp = rt.dom_interfaces[MEMORY];
     let gp = rt.dom_interfaces[GLOBAL];
     let tp = rt.dom_interfaces[TABLE];
+    let tagp = rt.dom_interfaces[TAG];
+    let exnp = rt.dom_interfaces[EXCEPTION];
     rt.native_getter(mp, "buffer", "get buffer", memory_buffer);
     rt.native_getter(tp, "length", "get length", table_length);
     rt.native_getter(gp, "value", "get value", global_value);
+    rt.native_getter(exnp, "stack", "get stack", exn_stack);
     let setter = rt.alloc_native_fn("set value", set_global);
     rt.heap[setter.0].constructible = false;
     rt.heap[setter.0].native_length = 1;
@@ -26,6 +42,9 @@ pub(super) fn install(rt: &mut JsRuntime, ns: ObjId) {
         (tp, "set", 2, table_set),
         (tp, "grow", 1, table_grow),
         (gp, "valueOf", 0, global_value),
+        (tagp, "type", 0, tag_type),
+        (exnp, "is", 1, exn_is),
+        (exnp, "getArg", 2, exn_get_arg),
     ] {
         rt.set_native_method(owner, name, f);
         if let JsVal::Object(id) = rt.heap[owner.0].props[name].value {
@@ -41,24 +60,50 @@ fn u32_index(rt: &mut JsRuntime, v: Option<&JsVal>) -> Result<u32, JsVal> {
     }
     Ok(v as u32)
 }
+
+fn u64_bigint_index(rt: &mut JsRuntime, v: Option<&JsVal>) -> Result<u64, JsVal> {
+    let bi = rt.to_bigint(v.unwrap_or(&JsVal::Undefined), false)?;
+    bi.as_i128()
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| rt.throw_str("TypeError: WebAssembly i64 index out of range"))
+}
+
 fn descriptor(rt: &mut JsRuntime, args: &[JsVal]) -> Value {
     if let Some(v @ JsVal::Object(_)) = args.first() {
         return Ok(v.clone());
     }
     Err(rt.throw_str("TypeError: WebAssembly descriptor must be an object"))
 }
-fn limits(rt: &mut JsRuntime, desc: &JsVal) -> Result<Limits, JsVal> {
+
+fn limits(rt: &mut JsRuntime, desc: &JsVal, allow_mem64: bool) -> Result<Limits, JsVal> {
     let address = rt.get_prop(desc, "address")?;
-    if !matches!(address, JsVal::Undefined) && &*rt.checked_text(&address)? != "i32" {
-        return Err(rt.throw_str("TypeError: unsupported WebAssembly address type"));
-    }
-    let initial = rt.get_prop(desc, "initial")?;
-    let min = u32_index(rt, Some(&initial))?;
-    let maximum = rt.get_prop(desc, "maximum")?;
-    let max = if matches!(maximum, JsVal::Undefined) {
-        None
+    let memory64 = if matches!(address, JsVal::Undefined) {
+        false
     } else {
-        Some(u32_index(rt, Some(&maximum))?)
+        match &*rt.checked_text(&address)? {
+            "i32" => false,
+            "i64" if allow_mem64 => true,
+            _ => return Err(rt.throw_str("TypeError: unsupported WebAssembly address type")),
+        }
+    };
+    let initial = rt.get_prop(desc, "initial")?;
+    let maximum = rt.get_prop(desc, "maximum")?;
+    let (min, max) = if memory64 {
+        let min = u64_bigint_index(rt, Some(&initial))?;
+        let max = if matches!(maximum, JsVal::Undefined) {
+            None
+        } else {
+            Some(u64_bigint_index(rt, Some(&maximum))?)
+        };
+        (min, max)
+    } else {
+        let min = u64::from(u32_index(rt, Some(&initial))?);
+        let max = if matches!(maximum, JsVal::Undefined) {
+            None
+        } else {
+            Some(u64::from(u32_index(rt, Some(&maximum))?))
+        };
+        (min, max)
     };
     if max.is_some_and(|n| n < min) {
         return Err(rt.throw_str("RangeError: maximum below initial size"));
@@ -67,21 +112,19 @@ fn limits(rt: &mut JsRuntime, desc: &JsVal) -> Result<Limits, JsVal> {
         min,
         max,
         shared: false,
+        memory64,
     })
 }
+
 fn make_memory(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let desc = descriptor(rt, args)?;
-    let lim = limits(rt, &desc)?;
-    let shared = rt.get_prop(&desc, "shared")?.to_bool();
-    let mem = if shared {
-        let Some(max) = lim.max else {
-            return Err(rt.throw_str("TypeError: shared WebAssembly.Memory requires a maximum"));
-        };
-        WasmMemory::new_shared(lim.min, max)
-            .map_err(|e| rt.throw_str(format!("RangeError: {e}")))?
-    } else {
-        WasmMemory::new(lim.min, lim.max).map_err(|e| rt.throw_str(format!("RangeError: {e}")))?
-    };
+    let mut lim = limits(rt, &desc, true)?;
+    lim.shared = rt.get_prop(&desc, "shared")?.to_bool();
+    if lim.shared && lim.max.is_none() {
+        return Err(rt.throw_str("TypeError: shared WebAssembly.Memory requires a maximum"));
+    }
+    let mem = WasmMemory::new_with_limits(lim)
+        .map_err(|e| rt.throw_str(format!("RangeError: {e}")))?;
     Ok(JsVal::Object(rt.alloc_obj(
         Some(rt.dom_interfaces[MEMORY]),
         ObjectKind::WasmMemory(mem),
@@ -96,6 +139,7 @@ fn memory(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, WasmMemory), JsVal> {
     }
     Err(rt.throw_str("TypeError: expected a WebAssembly.Memory"))
 }
+
 fn memory_buffer(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     let (oid, mem) = memory(rt, t)?;
     if let Some(block) = mem.shared_block() {
@@ -113,27 +157,70 @@ fn memory_buffer(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     rt.buffer_limits.entry(ab).or_default().wasm_detached = Some(mem.detach_flag());
     Ok(JsVal::Object(ab))
 }
+
 fn memory_grow(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let (_, m) = memory(rt, t)?;
-    let delta = u32_index(rt, args.first())?;
-    let old = m.grow(delta);
-    if old < 0 {
-        return Err(rt.throw_str("RangeError: WebAssembly.Memory.grow failed"));
+    if m.memory64 {
+        let delta = u64_bigint_index(rt, args.first())?;
+        let old = m.grow(delta);
+        if old < 0 {
+            return Err(rt.throw_str("RangeError: WebAssembly.Memory.grow failed"));
+        }
+        Ok(JsVal::BigInt(BigInt::signed(old)))
+    } else {
+        let delta = u64::from(u32_index(rt, args.first())?);
+        let old = m.grow(delta);
+        if old < 0 {
+            return Err(rt.throw_str("RangeError: WebAssembly.Memory.grow failed"));
+        }
+        Ok(JsVal::Number(old as f64))
     }
-    Ok(JsVal::Number(old as f64))
 }
 
-fn type_name(rt: &mut JsRuntime, desc: &JsVal, table: bool) -> Result<ValType, JsVal> {
-    let name = rt.get_prop(desc, if table { "element" } else { "value" })?;
-    Ok(match &*rt.checked_text(&name)? {
+fn parse_val_type(rt: &mut JsRuntime, name: &str, table: bool) -> Result<ValType, JsVal> {
+    Ok(match name {
         "anyfunc" => ValType::FuncRef,
         "externref" => ValType::ExternRef,
+        "anyref" => ValType::Ref(HeapType::Any, true),
+        "eqref" => ValType::Ref(HeapType::Eq, true),
+        "i31ref" => ValType::Ref(HeapType::I31, true),
+        "structref" => ValType::Ref(HeapType::Struct, true),
+        "arrayref" => ValType::Ref(HeapType::Array, true),
+        "exnref" => ValType::Ref(HeapType::Exn, true),
         "i32" if !table => ValType::I32,
         "i64" if !table => ValType::I64,
         "f32" if !table => ValType::F32,
         "f64" if !table => ValType::F64,
+        "v128" if !table => ValType::V128,
         _ => return Err(rt.throw_str("TypeError: invalid WebAssembly value type")),
     })
+}
+
+fn val_type_name(ty: ValType) -> &'static str {
+    match ty {
+        ValType::I32 => "i32",
+        ValType::I64 => "i64",
+        ValType::F32 => "f32",
+        ValType::F64 => "f64",
+        ValType::V128 => "v128",
+        ValType::FuncRef => "anyfunc",
+        ValType::ExternRef => "externref",
+        ValType::Ref(HeapType::Any, _) => "anyref",
+        ValType::Ref(HeapType::Eq, _) => "eqref",
+        ValType::Ref(HeapType::I31, _) => "i31ref",
+        ValType::Ref(HeapType::Struct, _) => "structref",
+        ValType::Ref(HeapType::Array, _) => "arrayref",
+        ValType::Ref(HeapType::Exn | HeapType::NoExn, _) => "exnref",
+        ValType::Ref(HeapType::Func | HeapType::NoFunc, _) => "anyfunc",
+        ValType::Ref(HeapType::Extern | HeapType::NoExtern, _) => "externref",
+        ValType::Ref(..) => "anyref",
+    }
+}
+
+fn type_name(rt: &mut JsRuntime, desc: &JsVal, table: bool) -> Result<ValType, JsVal> {
+    let name = rt.get_prop(desc, if table { "element" } else { "value" })?;
+    let text = rt.checked_text(&name)?;
+    parse_val_type(rt, &text, table)
 }
 
 pub(super) fn to_wasm(rt: &mut JsRuntime, ty: ValType, v: &JsVal) -> Result<WasmVal, JsVal> {
@@ -142,13 +229,47 @@ pub(super) fn to_wasm(rt: &mut JsRuntime, ty: ValType, v: &JsVal) -> Result<Wasm
         ValType::I64 => WasmVal::I64(rt.to_bigint(v, false)?.modulo64() as i64),
         ValType::F32 => WasmVal::F32(rt.number_checked(v)? as f32),
         ValType::F64 => WasmVal::F64(rt.number_checked(v)?),
+        ValType::V128 => {
+            return Err(rt.throw_str("TypeError: v128 values cannot be converted at JS boundary"));
+        }
         ValType::FuncRef | ValType::ExternRef => WasmVal::Ref(reference(rt, ty, Some(v))?),
+        ValType::Ref(HeapType::Exn | HeapType::NoExn, nullable) => {
+            if matches!(v, JsVal::Null) && nullable {
+                WasmVal::ExnRef(None)
+            } else {
+                return Err(rt.throw_str("TypeError: expected exnref value"));
+            }
+        }
+        ValType::Ref(HeapType::I31, nullable) => {
+            if matches!(v, JsVal::Null) && nullable {
+                WasmVal::GcRef(None)
+            } else {
+                let n = JsVal::Number(rt.number_checked(v)?).to_i32();
+                WasmVal::I31(n & 0x7FFF_FFFF)
+            }
+        }
+        ValType::Ref(ht, nullable) => {
+            if matches!(v, JsVal::Null) && nullable {
+                if matches!(ht, HeapType::Func | HeapType::NoFunc | HeapType::Extern | HeapType::NoExtern) {
+                    WasmVal::Ref(None)
+                } else {
+                    WasmVal::GcRef(None)
+                }
+            } else if matches!(ht, HeapType::Func | HeapType::TypeIdx(_)) {
+                WasmVal::Ref(reference(rt, ValType::FuncRef, Some(v))?)
+            } else {
+                WasmVal::Ref(reference(rt, ValType::ExternRef, Some(v))?)
+            }
+        }
     })
 }
+
 pub(super) fn from_wasm(rt: &JsRuntime, v: WasmVal) -> JsVal {
     match v {
         WasmVal::I64(i) => JsVal::BigInt(BigInt::signed(i)),
-        WasmVal::Ref(None) => JsVal::Null,
+        WasmVal::I31(i) => JsVal::Number(((i << 1) >> 1) as f64),
+        WasmVal::V128(_) => JsVal::Undefined,
+        WasmVal::Ref(None) | WasmVal::GcRef(None) | WasmVal::ExnRef(None) => JsVal::Null,
         WasmVal::Ref(Some(UNDEFINED)) => JsVal::Undefined,
         WasmVal::Ref(Some(index)) => {
             let o = ObjId::new(index as usize);
@@ -157,9 +278,11 @@ pub(super) fn from_wasm(rt: &JsRuntime, v: WasmVal) -> JsVal {
             }
             JsVal::Object(o)
         }
+        WasmVal::GcRef(Some(id)) | WasmVal::ExnRef(Some(id)) => JsVal::Number(id as f64),
         _ => JsVal::Number(v.to_f64_lossy()),
     }
 }
+
 fn reference(rt: &mut JsRuntime, ty: ValType, val: Option<&JsVal>) -> Result<Option<u32>, JsVal> {
     if matches!(val, Some(JsVal::Null)) {
         return Ok(None);
@@ -185,6 +308,7 @@ fn reference(rt: &mut JsRuntime, ty: ValType, val: Option<&JsVal>) -> Result<Opt
     };
     Ok(Some(handle))
 }
+
 fn make_global(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let desc = descriptor(rt, args)?;
     let mutable = rt.get_prop(&desc, "mutable")?.to_bool();
@@ -208,6 +332,7 @@ fn make_global(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
         ObjectKind::WasmGlobal(g),
     )))
 }
+
 fn global(rt: &mut JsRuntime, t: JsVal) -> Result<WasmGlobal, JsVal> {
     if let JsVal::Object(o) = t
         && let ObjectKind::WasmGlobal(g) = &rt.heap[o.0].kind
@@ -216,10 +341,12 @@ fn global(rt: &mut JsRuntime, t: JsVal) -> Result<WasmGlobal, JsVal> {
     }
     Err(rt.throw_str("TypeError: expected a WebAssembly.Global"))
 }
+
 fn global_value(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     let g = global(rt, t)?;
     Ok(from_wasm(rt, *g.value.borrow()))
 }
+
 fn set_global(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let g = global(rt, t)?;
     if !g.ty.mutable {
@@ -233,7 +360,7 @@ fn set_global(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
 fn make_table(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let desc = descriptor(rt, args)?;
     let elem_type = type_name(rt, &desc, true)?;
-    let limits = limits(rt, &desc)?;
+    let limits = limits(rt, &desc, false)?;
     let value = reference(rt, elem_type, args.get(1))?;
     let table = WasmTable::new(TableType { elem_type, limits })
         .map_err(|e| rt.throw_str(format!("RangeError: {e}")))?;
@@ -245,6 +372,7 @@ fn make_table(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
         ObjectKind::WasmTable(table),
     )))
 }
+
 fn table(rt: &mut JsRuntime, t: JsVal) -> Result<WasmTable, JsVal> {
     if let JsVal::Object(o) = t
         && let ObjectKind::WasmTable(tb) = &rt.heap[o.0].kind
@@ -253,10 +381,12 @@ fn table(rt: &mut JsRuntime, t: JsVal) -> Result<WasmTable, JsVal> {
     }
     Err(rt.throw_str("TypeError: expected a WebAssembly.Table"))
 }
+
 fn table_length(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     let tb = table(rt, t)?;
     Ok(JsVal::Number(tb.elements.borrow().len() as f64))
 }
+
 fn table_get(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let tb = table(rt, t)?;
     let idx = u32_index(rt, args.first())?;
@@ -268,6 +398,7 @@ fn table_get(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
         .ok_or_else(|| rt.throw_str("RangeError: table index out of bounds"))?;
     Ok(from_wasm(rt, WasmVal::Ref(value)))
 }
+
 fn table_set(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let tb = table(rt, t)?;
     let idx = u32_index(rt, args.first())?;
@@ -278,6 +409,7 @@ fn table_set(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     tb.elements.borrow_mut()[idx as usize] = value;
     Ok(JsVal::Undefined)
 }
+
 fn table_grow(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let tb = table(rt, t)?;
     let delta = u32_index(rt, args.first())?;
@@ -286,4 +418,130 @@ fn table_grow(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
         .grow(delta, value)
         .ok_or_else(|| rt.throw_str("RangeError: table limit exceeded"))?;
     Ok(JsVal::Number(old as f64))
+}
+
+fn make_tag(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
+    let desc = descriptor(rt, args)?;
+    let params_val = rt.get_prop(&desc, "parameters")?;
+    let items = rt.iterable_to_vec(&params_val)?;
+    let mut params = Vec::with_capacity(items.len());
+    for item in &items {
+        let name = rt.checked_text(item)?;
+        params.push(parse_val_type(rt, &name, false)?);
+    }
+    let tag = Rc::new(WasmTag::new(FuncType {
+        params,
+        results: Vec::new(),
+    }));
+    Ok(JsVal::Object(rt.alloc_obj(
+        Some(rt.dom_interfaces[TAG]),
+        ObjectKind::WasmTag(tag),
+    )))
+}
+
+fn tag(rt: &mut JsRuntime, val: Option<&JsVal>) -> Result<Rc<WasmTag>, JsVal> {
+    if let Some(JsVal::Object(o)) = val
+        && let ObjectKind::WasmTag(t) = &rt.heap[o.0].kind
+    {
+        return Ok(t.clone());
+    }
+    Err(rt.throw_str("TypeError: expected a WebAssembly.Tag"))
+}
+
+fn tag_type(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
+    let t = tag(rt, Some(&t))?;
+    let params = t
+        .func_type
+        .params
+        .iter()
+        .map(|&vt| JsVal::str(val_type_name(vt)))
+        .collect();
+    let arr = rt.alloc_array(params);
+    let obj = rt.alloc_plain_obj();
+    rt.set_prop_raw(obj, "parameters", JsVal::Object(arr));
+    Ok(JsVal::Object(obj))
+}
+
+pub(super) fn alloc_exception(
+    rt: &mut JsRuntime,
+    exn: Rc<WasmException>,
+    stack: Option<String>,
+) -> ObjId {
+    let id = rt.alloc_obj(
+        Some(rt.dom_interfaces[EXCEPTION]),
+        ObjectKind::WasmException(exn),
+    );
+    if let Some(s) = stack {
+        rt.set_hidden(id, "%wasm_exn_stack%", JsVal::str(s));
+    }
+    id
+}
+
+fn make_exception(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
+    let tag = tag(rt, args.first())?;
+    let values_val = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+    let items = rt.iterable_to_vec(&values_val)?;
+    if items.len() != tag.func_type.params.len() {
+        return Err(rt.throw_str(
+            "TypeError: WebAssembly.Exception payload length does not match tag parameters",
+        ));
+    }
+    let mut payload = Vec::with_capacity(items.len());
+    for (&ty, item) in tag.func_type.params.iter().zip(&items) {
+        payload.push(to_wasm(rt, ty, item)?);
+    }
+    let trace_stack = match args.get(2) {
+        Some(opts @ JsVal::Object(_)) => rt.get_prop(opts, "traceStack")?.to_bool(),
+        Some(JsVal::Undefined | JsVal::Null) | None => false,
+        Some(_) => {
+            return Err(rt.throw_str(
+                "TypeError: WebAssembly.Exception options must be an object",
+            ));
+        }
+    };
+    let stack = trace_stack.then(|| crate::errors::capture_stack_string(rt));
+    let exn = Rc::new(WasmException {
+        tag,
+        payload,
+        js_handle: None,
+    });
+    Ok(JsVal::Object(alloc_exception(rt, exn, stack)))
+}
+
+fn exception(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, Rc<WasmException>), JsVal> {
+    if let JsVal::Object(o) = t
+        && let ObjectKind::WasmException(e) = &rt.heap[o.0].kind
+    {
+        return Ok((o, e.clone()));
+    }
+    Err(rt.throw_str("TypeError: expected a WebAssembly.Exception"))
+}
+
+fn exn_is(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
+    let (_, exn) = exception(rt, t)?;
+    let t = tag(rt, args.first())?;
+    Ok(JsVal::Bool(exn.tag.identity == t.identity))
+}
+
+fn exn_get_arg(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
+    let (_, exn) = exception(rt, t)?;
+    let t = tag(rt, args.first())?;
+    if exn.tag.identity != t.identity {
+        return Err(rt.throw_str(
+            "TypeError: WebAssembly.Exception does not match the provided tag",
+        ));
+    }
+    let idx = u32_index(rt, args.get(1))? as usize;
+    let Some(&val) = exn.payload.get(idx) else {
+        return Err(rt.throw_str("RangeError: WebAssembly.Exception argument index out of range"));
+    };
+    Ok(from_wasm(rt, val))
+}
+
+fn exn_stack(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
+    let (oid, _) = exception(rt, t)?;
+    Ok(rt.heap[oid.0]
+        .props
+        .get("%wasm_exn_stack%")
+        .map_or(JsVal::Undefined, |s| s.value.clone()))
 }

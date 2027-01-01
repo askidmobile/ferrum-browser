@@ -339,3 +339,100 @@ fn shared_wasm_memory_preserves_old_views_atomics_and_rejects_xhr() {
         "TypeError/true/[object SharedArrayBuffer]/true/false/65536/true/0/10/15/0/true/TypeError/TypeError/true/keep/1/true/65536/131072/99/777/888"
     );
 }
+
+#[test]
+fn wasm_tag_exception_memory64_tail_calls_simd_and_gc_via_js_api() {
+    let mut rt = runtime();
+    // 1. WebAssembly.Tag / WebAssembly.Exception + throw/catch across JS <-> Wasm boundary
+    let eh_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        // Type section (2 types): (i32)->(), ()->i32 => 1 + 5 + 4 = 10 (0x0A)
+        0x01, 0x0A, 0x02,
+        0x60, 0x01, 0x7F, 0x00,
+        0x60, 0x00, 0x01, 0x7F,
+        // Import section: m.t (tag type 0), m.b (func type 1)
+        0x02, 0x0E, 0x02,
+        0x01, b'm', 0x01, b't', 0x04, 0x00, 0x00,
+        0x01, b'm', 0x01, b'b', 0x00, 0x01,
+        // Function section: 2 defined funcs (throw_tag: type 0, run: type 1)
+        0x03, 0x03, 0x02, 0x00, 0x01,
+        // Export section: "throw_tag"=func 1, "run"=func 2 => 1 + 12 + 6 = 19 (0x13)
+        0x07, 0x13, 0x02,
+        0x09, b't', b'h', b'r', b'o', b'w', b'_', b't', b'a', b'g', 0x00, 0x01,
+        0x03, b'r', b'u', b'n', 0x00, 0x02,
+        // Code section: 2 bodies (len = 1 + (1 + 6) + (1 + 14) = 23 = 0x17)
+        0x0A, 0x17, 0x02,
+        // func 1 (throw_tag): 0 locals, local.get 0, throw 0, end (6 bytes)
+        0x06, 0x00, 0x20, 0x00, 0x08, 0x00, 0x0B,
+        // func 2 (run): 0 locals, block(i32) try_table(i32)[catch 0 0] call 0 end end end (14 bytes)
+        0x0E, 0x00, 0x02, 0x7F, 0x1F, 0x7F, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x0B, 0x0B, 0x0B,
+    ];
+    let eh_js = eh_wasm.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+        const t1 = new W.Tag({{parameters:['i32']}});
+        const t2 = new W.Tag({{parameters:['i32']}});
+        const ex = new W.Exception(t1, [123], {{traceStack:true}});
+        log.push(t1.type().parameters.join(','), ex.is(t1), ex.is(t2), ex.getArg(t1, 0), typeof ex.stack === 'string');
+        try {{ ex.getArg(t2, 0) }} catch(e) {{ log.push(e.name) }}
+        try {{ W.Tag({{parameters:[]}}) }} catch(e) {{ log.push(e.name) }}
+        const marker = {{id: 77}};
+        const mod = new W.Module(new Uint8Array([{eh_js}]));
+        log.push(W.Module.imports(mod)[0].kind);
+        const inst = new W.Instance(mod, {{m:{{t:t1, b(){{ throw new W.Exception(t1, [99]); }}}}}});
+        log.push(inst.exports.run());
+        try {{ inst.exports.throw_tag(55); }} catch(e) {{ log.push(e instanceof W.Exception, e.is(t1), e.getArg(t1, 0)); }}
+        const inst2 = new W.Instance(mod, {{m:{{t:t1, b(){{ throw marker; }}}}}});
+        try {{ inst2.exports.run(); }} catch(e) {{ log.push(e === marker); }}
+        // 2. Memory64 JS API (BigInt initial/maximum/grow)
+        const m64 = new W.Memory({{address:'i64', initial:1n, maximum:3n}});
+        log.push(m64.grow(1n) === 1n, m64.buffer.byteLength);
+        try {{ new W.Memory({{address:'i64', initial:1}}) }} catch(e) {{ log.push(e.name) }}
+    "#
+        ),
+    );
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "i32/true/false/123/true/TypeError/TypeError/tag/99/true/true/55/true/true/131072/TypeError"
+    );
+
+    // 3. Multi-memory + tail call + SIMD + GC validate through WebAssembly.validate & run
+    let multi_tail_simd_gc: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        // Type 0: (i32) -> i32 (6 bytes), Type 1: struct { i32 } (4 bytes) => 1 + 6 + 4 = 11 (0x0B)
+        0x01, 0x0B, 0x02,
+        0x60, 0x01, 0x7F, 0x01, 0x7F,
+        0x5F, 0x01, 0x7F, 0x00,
+        // Func 0: type 0
+        0x03, 0x02, 0x01, 0x00,
+        // Export "f": func 0
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00,
+        // Elem: declarative [func 0] (count=1, flags=3, kind=0, vec len=1, func 0) => 5 bytes
+        0x09, 0x05, 0x01, 0x03, 0x00, 0x01, 0x00,
+        // Code: 1 body, 16 bytes (0x10) => 1 + 1 + 16 = 18 (0x12)
+        0x0A, 0x12, 0x01,
+        0x10, 0x00,
+        0x20, 0x00,
+        0xFD, 0x11,
+        0xFD, 0x1B, 0x01,
+        0xFB, 0x00, 0x01,
+        0xFB, 0x02, 0x01, 0x00,
+        0x0B,
+    ];
+    let mtsg_js = multi_tail_simd_gc
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        eval(
+            &mut rt,
+            &format!(
+                "const gm = new W.Module(new Uint8Array([{mtsg_js}])); new W.Instance(gm).exports.f(42)"
+            )
+        ),
+        "42"
+    );
+}

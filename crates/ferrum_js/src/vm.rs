@@ -3303,7 +3303,8 @@ impl JsRuntime {
                     ObjectKind::Function(JsFunction::WasmExport(w)) =>
                         mark_obj(w.instance, &mut obj_marked, &mut obj_work),
                     ObjectKind::WasmInstance(_) | ObjectKind::WasmTable(_) |
-                    ObjectKind::WasmGlobal(_) | ObjectKind::WasmExtern(_) => {
+                    ObjectKind::WasmGlobal(_) | ObjectKind::WasmExtern(_) |
+                    ObjectKind::WasmTag(_) | ObjectKind::WasmException(_) => {
                         wasm::trace(&obj.kind,|id|mark_obj(id,&mut obj_marked,&mut obj_work));
                     }
                     ObjectKind::Function(JsFunction::Bound(b)) => {
@@ -7946,7 +7947,7 @@ impl JsRuntime {
                 if fn_obj==self.regexp_ctor && new_target.is_some(){return patterns::construct(self,args,false)}
                 if new_target.is_none()
                     && name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
-                    && (crate::temporal::constructor_name(name) || matches!(name,"AsyncDisposableStack"|"DisposableStack"|"Locale"|"Segmenter"|"DisplayNames"|"DurationFormat"|"PluralRules"|"ListFormat"|"RelativeTimeFormat"|"Worker"|"StorageEvent"|"FileSystemObserver"|"Module"|"Instance"|"Memory"|"Table"|"Global"|"Proxy"|"DataView"|"ArrayBuffer"|"SharedArrayBuffer"|"Promise"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Iterator") || matches!(name,"Request"|"Response"|"Headers"|"URLSearchParams"|"FormData"|"XMLHttpRequest"|"ProgressEvent"|"TextEncoder"|"TextDecoder") || crate::streams::constructor(name) || (name!="Array" && name.ends_with("Array") && self.dom_interfaces.contains_key(name))) {
+                    && (crate::temporal::constructor_name(name) || matches!(name,"AsyncDisposableStack"|"DisposableStack"|"Locale"|"Segmenter"|"DisplayNames"|"DurationFormat"|"PluralRules"|"ListFormat"|"RelativeTimeFormat"|"Worker"|"StorageEvent"|"FileSystemObserver"|"Module"|"Instance"|"Memory"|"Table"|"Global"|"Tag"|"Exception"|"Proxy"|"DataView"|"ArrayBuffer"|"SharedArrayBuffer"|"Promise"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Iterator") || matches!(name,"Request"|"Response"|"Headers"|"URLSearchParams"|"FormData"|"XMLHttpRequest"|"ProgressEvent"|"TextEncoder"|"TextDecoder") || crate::streams::constructor(name) || (name!="Array" && name.ends_with("Array") && self.dom_interfaces.contains_key(name))) {
                     return Err(self.throw_str(format!("TypeError: {name} requires new")));
                 }
                 let receiver = if (new_target.is_some() && matches!(name,"NumberFormat"|"DateTimeFormat")) || (new_target.is_none() && name=="Date") {

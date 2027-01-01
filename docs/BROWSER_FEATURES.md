@@ -24,7 +24,7 @@
 | JS-01 | ECMAScript 2024+ и новые builtins (`Float16Array`, `Math.sumPrecise`, Set-методы, `Object/Map.groupBy`, `Iterator.zipKeyed`, `using`/`await using`, `RegExp.escape`, `Promise.try`) | ✅ есть | `tests/js_numeric.rs`, `js_scopes.rs`, `js_iterators.rs`, `js_resources.rs` |
 | JS-02 | ESM, `import()`, import maps, top-level await, import attributes | ✅ есть | `tests/javascript_modules.rs` |
 | JS-03 | `import.meta.url` | ✅ есть | `crates/ferrum_js/src/vm/modules.rs` |
-| JS-04 | `import.meta.resolve()` | ❌ нет | в `import.meta` только `url` |
+| JS-04 | `import.meta.resolve()` | ✅ есть | `crates/ferrum_js/src/vm/modules.rs` (`import_meta_resolve`), использует URL/realm модуля и активные import maps, `TypeError` на неразрешённые/заблокированные/пустые/Symbol-спецификаторы, non-constructible, `name="resolve"`, `length=1`; тест `tests/javascript_modules.rs::import_meta_resolve_supports_relative_absolute_import_maps_and_errors` |
 | JS-05 | `async/await`, генераторы, async-генераторы, `for await`, Promise-комбинаторы | ✅ есть | `tests/js_async_iterators.rs`, `tests/js_promises.rs` |
 | JS-06 | Классы, private fields, static blocks, decorators, auto-accessors | ✅ есть | `tests/js_classes.rs`, `docs/JS_WASM_WEBGL.md` |
 | JS-07 | Proxy/Reflect, Symbol, BigInt | ✅ есть | `tests/ecma_conformance.rs`, `js_iterators.rs` |
@@ -196,9 +196,9 @@
 | MED-17 | Media Session / Media Capabilities | ✅ есть | `media_session.rs`, `tests/media_web_apis.rs` |
 | MED-18 | WebAssembly 1.0 Core (декодер, валидатор, VM) | ✅ есть | `crates/ferrum_wasm`; лимит 4096 страниц = 256 МиБ |
 | MED-19 | Wasm Threads/Atomics, shared memory | ✅ есть | `ferrum_wasm/src/shared.rs`, `tests/js_webassembly.rs` |
-| MED-20 | Wasm reference types / externref | 🟡 частично | `FuncRef/ExternRef`; полного GC/funcref-подтипирования нет |
-| MED-21 | Wasm SIMD, GC, exceptions, tail calls, memory64, multi-memory | ❌ нет | `types.rs`/`decoder.rs` отклоняют |
-| MED-22 | JS API WebAssembly (`Module/Instance/Memory/Table/Global`, streaming) | ✅ есть | `vm/wasm/`, `tests/js_webassembly.rs`; нет `Tag/Exception/JSPI` |
+| MED-20 | Wasm reference types / externref / typed funcref | ✅ есть | `FuncRef/ExternRef`, `any/eq/i31/struct/array/exn`, `ref.null`/`ref.is_null`/`ref.func`/`ref.eq`/`ref.as_non_null`, `br_on_null`/`br_on_non_null`, `call_ref`/`return_call_ref`, полное подтипирование в `validate.rs` |
+| MED-21 | Wasm SIMD, GC, exceptions, tail calls, memory64, multi-memory | 🟡 частично | `crates/ferrum_wasm` + `simd.rs`: реализованы декодер, валидатор и интерпретатор для tail calls (`return_call`/`return_call_indirect`/`return_call_ref`), multi-memory (индексы памяти и кросс-копирование), memory64 (64-битные адреса/limits/data-offset, JS BigInt API), exception handling (`tag`-секция, `try_table`/`throw`/`throw_ref`, legacy `try`/`catch`/`catch_all`/`delegate`/`rethrow`), SIMD (`v128`, 0xFD), GC (`rec`/`sub`, `struct`/`array`/`i31`, `ref.test`/`ref.cast`/`br_on_cast*`, `any.convert_extern`/`extern.convert_any`); Wasm JIT отсутствует |
+| MED-22 | JS API WebAssembly (`Module/Instance/Memory/Table/Global/Tag/Exception`, streaming) | ✅ есть | `vm/wasm/`, `tests/js_webassembly.rs`; добавлены `WebAssembly.Tag`, `WebAssembly.Exception` (`is`/`getArg`/`stack`), двусторонний проброс исключений, `address: "i64"` в `Memory`; JSPI отсутствует |
 | MED-23 | MathML | ❌ нет | только namespace |
 | MED-24 | WebRTC / ORTC | ❌ нет | не найдено; см. раздел 7 |
 
@@ -368,7 +368,7 @@
 - [ ] **P0-06 WebRTC / ORTC** (NET-08, MED-14) — `RTCPeerConnection`, `RTCDataChannel`, `RTCCertificate`, ICE/DTLS/SRTP, tracks; крупная отдельная подсистема.
 - [ ] **P0-07 Захват и запись медиа** (MED-13, MED-14, MED-15) — getUserMedia/getDisplayMedia/MediaRecorder/PiP.
 - [ ] **P0-08 WebGL 2 / WebGPU / GPU-растеризация** (MED-04, MED-06).
-- [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21).
+- [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21) — интерпретатор/декодер/валидатор предложений и `WebAssembly.Tag`/`Exception`/Memory64 реализованы; остаётся Wasm JIT.
 - [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04).
 - [ ] **P0-11 Safe Browsing** (APP-13, SEC-17).
 - [ ] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22).
