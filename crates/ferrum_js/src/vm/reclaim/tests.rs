@@ -362,7 +362,10 @@ fn runtime_incremental_gc_and_exact_roots_keep_reachable_objects() {
     assert!(rt.generational_gc_stats().old_live > 0);
 
     // Closing the root scope lets subsequent GC reclaim the unreferenced object.
-    let weak = rt.alloc_obj(None, ObjectKind::WeakRef(JsVal::Object(pinned)));
+    let weak = rt.alloc_obj(
+        Some(rt.dom_interfaces["WeakRef"]),
+        ObjectKind::WeakRef(JsVal::Object(pinned)),
+    );
     rt.set_global("probeWeak", JsVal::Object(weak));
     rt.pop_root_scope(scope);
     rt.collect_garbage();

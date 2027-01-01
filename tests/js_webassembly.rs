@@ -346,8 +346,8 @@ fn wasm_tag_exception_memory64_tail_calls_simd_and_gc_via_js_api() {
     // 1. WebAssembly.Tag / WebAssembly.Exception + throw/catch across JS <-> Wasm boundary
     let eh_wasm: &[u8] = &[
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-        // Type section (2 types): (i32)->(), ()->i32 => 1 + 5 + 4 = 10 (0x0A)
-        0x01, 0x0A, 0x02,
+        // Type section (2 types): (i32)->(), ()->i32 => 1 + 4 + 4 = 9 (0x09)
+        0x01, 0x09, 0x02,
         0x60, 0x01, 0x7F, 0x00,
         0x60, 0x00, 0x01, 0x7F,
         // Import section: m.t (tag type 0), m.b (func type 1)
@@ -401,8 +401,8 @@ fn wasm_tag_exception_memory64_tail_calls_simd_and_gc_via_js_api() {
     // 3. Multi-memory + tail call + SIMD + GC validate through WebAssembly.validate & run
     let multi_tail_simd_gc: &[u8] = &[
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-        // Type 0: (i32) -> i32 (6 bytes), Type 1: struct { i32 } (4 bytes) => 1 + 6 + 4 = 11 (0x0B)
-        0x01, 0x0B, 0x02,
+        // Type 0: (i32) -> i32 (5 bytes), Type 1: struct { i32 } (4 bytes) => 1 + 5 + 4 = 10 (0x0A)
+        0x01, 0x0A, 0x02,
         0x60, 0x01, 0x7F, 0x01, 0x7F,
         0x5F, 0x01, 0x7F, 0x00,
         // Func 0: type 0
