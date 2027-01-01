@@ -367,6 +367,11 @@ fn attribute_and_computed_style_maps_change_real_styles_and_layout() {
         map.append('background-image', CSSStyleValue.parse('background-image', 'url(b.png)'));
         out.push(box.style.backgroundImage, map.getAll('background-image').length,
             map.getAll('background-image').map(String).join(';'));
+        map.set('animation-name', 'fade');
+        map.append('animation-name', 'slide');
+        map.set('filter', 'blur(1px)');
+        map.append('filter', 'brightness(2)');
+        out.push(box.style.animationName, box.style.filter);
         map.delete('margin-left');
         out.push(map.has('margin-left'), box.style.marginLeft);
         map.set('z-index', '9');
@@ -440,7 +445,8 @@ fn attribute_and_computed_style_maps_change_real_styles_and_layout() {
             "|translate(1px, 2px)|translate(1px, 2px)|CSSTransformValue",
             "|1px 2px|1px|1px 2px|1px",
             "|5px|CSSUnparsedValue|5px",
-            "|url(\"a.png\") url(\"b.png\")|2|url(\"a.png\");url(\"b.png\")",
+            "|url(\"a.png\"), url(\"b.png\")|2|url(\"a.png\");url(\"b.png\")",
+            "|fade, slide|blur(1px) brightness(2)",
             "|false|",
             "|0|",
             "|20|20",

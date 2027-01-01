@@ -272,3 +272,81 @@ fn backdrop_filter_replays_identically_through_a_recorded_display_list() {
         );
     }
 }
+
+#[test]
+fn backdrop_filter_banded_replay_has_no_horizontal_seam() {
+    let html = r#"<!doctype html><html><body style="margin:0">
+        <div style="position:absolute;left:0;top:0;width:120px;height:30px;background:rgb(255,0,0)"></div>
+        <div style="position:absolute;left:0;top:30px;width:120px;height:50px;background:rgb(0,0,255)"></div>
+        <div style="position:absolute;left:20px;top:10px;width:80px;height:50px;backdrop-filter:blur(4px)"></div>
+    </body></html>"#;
+    let direct = render(html).painter;
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[],
+        MediaViewport {
+            width: 120.,
+            height: 80.,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let images = HashMap::new();
+    let layout = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &images,
+        viewport_w: 120.,
+        viewport_h: 80.,
+    });
+    let mut svg_cache = HashMap::new();
+    let list = Painter::record_display_list(120, 80, |painter| {
+        paint_webpage(
+            painter,
+            &mut fonts,
+            PaintWebpageParams {
+                doc: &doc,
+                layout: &layout,
+                styles: &styles,
+                images: &images,
+                svg_cache: &mut svg_cache,
+                frame_surfaces: None,
+                viewport_rect: Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 120.,
+                    height: 80.,
+                },
+                scroll_x: 0.,
+                scroll_y: 0.,
+                zoom: 1.,
+                animation_time_ms: 0.0,
+                focused_node: None,
+                caret_visible: false,
+                caret_rect: None,
+                search_matches: &[],
+                active_match_idx: None,
+                selection_rects: &[],
+                inspected_node: None,
+                elem_scroll_y: None,
+            },
+        );
+    })
+    .expect("display list");
+    assert!(list.has_custom_halo());
+    let mut replayed = vec![0u32; 120 * 80];
+    let split = 30 * 120;
+    list.replay_band(0, &mut replayed[..split], 120, false);
+    list.replay_band(30, &mut replayed[split..], 120, false);
+    for y in [26usize, 29, 30, 33] {
+        let idx = y * 120 + 60;
+        assert_eq!(
+            replayed[idx], direct.pixels[idx],
+            "banded replay must match direct backdrop blur at row {y}"
+        );
+    }
+}

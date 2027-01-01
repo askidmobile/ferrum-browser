@@ -31,11 +31,18 @@ fn parent_of(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
         .or_else(|| rt.doc.shadow(node).map(|root| root.host))
 }
 
+fn root_writing_mode(rt: &JsRuntime) -> ferrum_css::WritingMode {
+    rt.doc
+        .document_element()
+        .and_then(|id| rt.view.styles.get(&id))
+        .map(|s| s.writing_mode)
+        .unwrap_or_default()
+}
 fn scrollable(overflow: Overflow) -> bool {
     matches!(overflow, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
 }
 fn scrollable_axis(style: &ComputedStyle, axis: TimelineAxis) -> bool {
-    if axis.horizontal() {
+    if axis.horizontal(style.writing_mode) {
         scrollable(style.overflow_x)
     } else {
         scrollable(style.overflow_y)
@@ -208,7 +215,7 @@ fn scroll_metrics(
             let vp = rt.viewport_size;
             let content = rt.view.content_size;
             let scroll = rt.realms.scroll_pos_for(0, rt.scroll_pos);
-            let (offset, max) = if axis.horizontal() {
+            let (offset, max) = if axis.horizontal(root_writing_mode(rt)) {
                 (scroll.0, (content.0 - vp.0).max(0.0))
             } else {
                 (scroll.1, (content.1 - vp.1).max(0.0))
@@ -227,7 +234,7 @@ fn scroll_metrics(
                 return None;
             }
             let (limit_x, limit_y) = rt.view.scroll_limits(id);
-            if axis.horizontal() {
+            if axis.horizontal(style.writing_mode) {
                 let offset = rt.view.offsets_x.get(&id).copied().unwrap_or(0.0);
                 if limit_x < 0.0 {
                     let span = -limit_x;
@@ -286,7 +293,16 @@ fn view_metrics(
             )
         }
     };
-    let horizontal = axis.horizontal();
+    let scroller_wm = match scroller {
+        Some(id) => rt
+            .view
+            .styles
+            .get(&id)
+            .map(|s| s.writing_mode)
+            .unwrap_or_default(),
+        None => root_writing_mode(rt),
+    };
+    let horizontal = axis.horizontal(scroller_wm);
     let port_extent = if horizontal { port_w } else { port_h };
     let (inset_start, inset_end) = inset.resolve_px(port_extent);
     let effective = (port_extent - inset_start - inset_end).max(0.0);

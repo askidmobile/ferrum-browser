@@ -429,3 +429,49 @@ fn parsing_helpers_keep_new_enums_consistent() {
     assert_eq!(WordBreak::parse("bogus"), None);
     assert_eq!(WritingMode::parse("bogus"), None);
 }
+
+#[test]
+fn overflow_wrap_preserves_word_boundaries_before_emergency_break() {
+    let (doc, tree) = layout(
+        r#"<div id="ow">aaaaaa bbbbbb</div>"#,
+        "#ow { width: 10ch; font: 16px/1 monospace; overflow-wrap: anywhere; }",
+        300.0,
+        200.0,
+    );
+    let node = node_of(&tree, &doc, "ow");
+    let mut lines: Vec<(i32, String)> = Vec::new();
+    for run in &node.text_runs {
+        let y = run.rect.y.round() as i32;
+        if let Some((_, text)) = lines.iter_mut().find(|(ly, _)| (*ly - y).abs() <= 2) {
+            text.push_str(&run.text);
+        } else {
+            lines.push((y, run.text.clone()));
+        }
+    }
+    assert_eq!(lines.len(), 2, "expected 2 intact lines, got {lines:?}");
+    assert_eq!(lines[0].1.trim(), "aaaaaa");
+    assert_eq!(lines[1].1.trim(), "bbbbbb");
+}
+
+#[test]
+fn vertical_grid_applies_align_self_and_justify_self() {
+    let (doc, tree) = layout(
+        r#"<div id="g"><div id="c"></div></div>"#,
+        "body { margin: 0; } \
+         #g { display: grid; writing-mode: vertical-rl; \
+              grid-template-columns: 100px; grid-template-rows: 100px; \
+              align-items: center; justify-items: center; \
+              width: 100px; height: 100px; } \
+         #c { width: 20px; height: 20px; }",
+        300.0,
+        200.0,
+    );
+    let g = node_of(&tree, &doc, "g").dims.content;
+    let c = node_of(&tree, &doc, "c").dims.content;
+    assert!(
+        ((c.x - g.x) - 40.0).abs() < 0.5 && ((c.y - g.y) - 40.0).abs() < 0.5,
+        "expected centered (40,40) in vertical grid, got dx={} dy={}",
+        c.x - g.x,
+        c.y - g.y
+    );
+}

@@ -38,8 +38,13 @@ impl TimelineAxis {
             Self::Y => "y",
         }
     }
-    pub fn horizontal(self) -> bool {
-        matches!(self, Self::Inline | Self::X)
+    pub fn horizontal(self, writing_mode: crate::WritingMode) -> bool {
+        match self {
+            Self::X => true,
+            Self::Y => false,
+            Self::Inline => !writing_mode.is_vertical(),
+            Self::Block => writing_mode.is_vertical(),
+        }
     }
 }
 

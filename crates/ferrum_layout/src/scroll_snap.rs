@@ -68,6 +68,51 @@ impl LayoutTree {
         direction: f32,
         enforce_stop: bool,
     ) -> f32 {
+        self.snap_scroll_offset_inner(
+            container,
+            axis,
+            proposed,
+            current,
+            direction,
+            enforce_stop,
+            false,
+        )
+    }
+
+    /// Resolve a discrete (non-smooth) wheel scroll offset so a small delta
+    /// away from a snap point advances to the next snap target instead of
+    /// trapping at `current`.
+    pub fn snap_wheel_offset(
+        &self,
+        container: Option<NodeId>,
+        axis: usize,
+        proposed: f32,
+        current: f32,
+        direction: f32,
+        enforce_stop: bool,
+    ) -> f32 {
+        self.snap_scroll_offset_inner(
+            container,
+            axis,
+            proposed,
+            current,
+            direction,
+            enforce_stop,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn snap_scroll_offset_inner(
+        &self,
+        container: Option<NodeId>,
+        axis: usize,
+        proposed: f32,
+        current: f32,
+        direction: f32,
+        enforce_stop: bool,
+        wheel_directional: bool,
+    ) -> f32 {
         let container_node = match container {
             Some(id) => match find_dom_node(&self.root, id) {
                 Some(node) => node,
@@ -210,6 +255,32 @@ impl LayoutTree {
             {
                 best = (position, always);
                 best_distance = distance;
+            }
+        }
+        if wheel_directional {
+            let dir = if proposed > current + 0.01 {
+                1.0
+            } else if proposed < current - 0.01 {
+                -1.0
+            } else {
+                direction
+            };
+            let traps = (dir > 0.0 && best.0 <= current + 0.01)
+                || (dir < 0.0 && best.0 >= current - 0.01);
+            if traps {
+                if style.scroll_snap_type.strictness == SnapStrictness::Proximity {
+                    return proposed;
+                }
+                if dir > 0.0
+                    && let Some(&next) = dedup.iter().find(|entry| entry.0 > current + 0.01)
+                {
+                    return next.0;
+                }
+                if dir < 0.0
+                    && let Some(&prev) = dedup.iter().rev().find(|entry| entry.0 < current - 0.01)
+                {
+                    return prev.0;
+                }
             }
         }
         if style.scroll_snap_type.strictness == SnapStrictness::Proximity

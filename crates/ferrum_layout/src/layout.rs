@@ -8343,12 +8343,7 @@ fn split_breakable_units_styled<'a>(
 ) -> Vec<&'a str> {
     let break_anywhere = style.line_break == LineBreak::Anywhere
         || style.word_break == WordBreak::BreakAll
-        || if for_min_content {
-            style.overflow_wrap == OverflowWrap::Anywhere
-        } else {
-            matches!(style.overflow_wrap, OverflowWrap::Anywhere | OverflowWrap::BreakWord)
-                || style.word_break == WordBreak::BreakWord
-        };
+        || (for_min_content && style.overflow_wrap == OverflowWrap::Anywhere);
     let hyphen_enabled = style.hyphens != Hyphens::None;
     if !break_anywhere
         && !word.chars().any(|c| {
@@ -9534,6 +9529,106 @@ fn layout_inline_atoms_ex(
                             }
                             continue;
                         }
+                    }
+                }
+
+                let allow_emergency_wrap = (matches!(
+                    style.overflow_wrap,
+                    OverflowWrap::Anywhere | OverflowWrap::BreakWord
+                ) || style.word_break == WordBreak::BreakWord)
+                    && !no_soft_wrap(style.white_space);
+                let mut line_limit = area.2.min(wrap_limit);
+                if cur_line.is_empty() && allow_emergency_wrap && width > line_limit + 0.5 {
+                    let bounds: Vec<usize> =
+                        ferrum_render::text::grapheme_boundaries(&text).collect();
+                    if bounds.len() > 2 {
+                        let mut start_idx = 0usize;
+                        let mut first_chunk = true;
+                        while start_idx < bounds.len() - 1 {
+                            let mut end_idx = start_idx + 1;
+                            let mut chunk_w = ctx
+                                .fonts
+                                .measure_style(&text[bounds[start_idx]..bounds[end_idx]], &style);
+                            while end_idx + 1 < bounds.len() {
+                                let cand = ctx.fonts.measure_style(
+                                    &text[bounds[start_idx]..bounds[end_idx + 1]],
+                                    &style,
+                                );
+                                if cand > line_limit + 0.5 {
+                                    break;
+                                }
+                                end_idx += 1;
+                                chunk_w = cand;
+                            }
+                            if cur_line.is_empty() && chunk_w > area.2 && !floats.is_empty() {
+                                area = float_band(&floats, area.0, chunk_w);
+                                line_limit = area.2.min(wrap_limit);
+                            }
+                            let vertical = if style_node == parent_dom
+                                || no_inline_box
+                                || style.display == Display::Contents
+                            {
+                                Placement::Baseline(ascent + vertical_shift)
+                            } else if matches!(
+                                style.vertical_align,
+                                VerticalAlign::Top
+                                    | VerticalAlign::Bottom
+                                    | VerticalAlign::TextTop
+                                    | VerticalAlign::TextBottom
+                                    | VerticalAlign::Middle
+                            ) {
+                                let loop_strut =
+                                    if lines.is_empty() { first_line_strut } else { strut };
+                                loop_strut.position(&style, ascent, line_h)
+                            } else {
+                                Placement::Baseline(ascent + vertical_shift)
+                            };
+                            if !no_inline_box {
+                                metrics.include(vertical, line_h);
+                            }
+                            let x_rel = pen_x;
+                            pen_x += chunk_w;
+                            cur_line.push(PlacedItem {
+                                x_rel,
+                                vertical,
+                                atom: InlineAtom::Word {
+                                    text_node,
+                                    style_node,
+                                    style: style.clone(),
+                                    text: text[bounds[start_idx]..bounds[end_idx]].to_owned(),
+                                    raw_text: None,
+                                    width: chunk_w,
+                                    ascent,
+                                    line_h,
+                                    leading_space: if first_chunk { leading_space } else { 0.0 },
+                                    break_before: first_chunk && break_before,
+                                    vertical_shift,
+                                    inline_bg,
+                                    no_inline_box,
+                                    first_line_blocked,
+                                },
+                                space_before: first_chunk && had_space,
+                                rtl_level: false,
+                                has_typographic_pseudo: fl_applied,
+                            });
+                            first_chunk = false;
+                            start_idx = end_idx;
+                            if start_idx < bounds.len() - 1 {
+                                finish_line(
+                                    &floats,
+                                    &mut lines,
+                                    &mut area,
+                                    &mut cur_line,
+                                    &mut pen_x,
+                                    &mut pending_space,
+                                    &mut pending_space_wrappable,
+                                    &mut metrics,
+                                    false,
+                                );
+                                line_limit = area.2.min(wrap_limit);
+                            }
+                        }
+                        continue;
                     }
                 }
 

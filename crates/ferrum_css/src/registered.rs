@@ -215,7 +215,7 @@ fn compute_atom(atom: &str, raw: &str, ctx: UnitContext) -> Option<String> {
             }
             "string" => {
                 let (s, rest) = crate::values::css_string(v)?;
-                rest.trim().is_empty().then(|| s)
+                rest.trim().is_empty().then(|| format_string(&s))
             }
             "custom-ident" => valid_literal_ident(v).then(|| v.to_owned()),
             _ => None,
@@ -315,6 +315,23 @@ pub fn format_url(url: &str) -> String {
     format!("url(\"{escaped}\")")
 }
 
+pub fn format_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\a "),
+            '\r' => out.push_str("\\d "),
+            '\x0c' => out.push_str("\\c "),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +357,13 @@ mod tests {
         );
         assert_eq!(compute_value("<length>", "bogus", ctx), None);
         assert_eq!(compute_value("*", "anything here", ctx).as_deref(), Some("anything here"));
+        assert_eq!(
+            compute_value("<string>", r#""Hello""#, ctx).as_deref(),
+            Some(r#""Hello""#)
+        );
+        assert_eq!(
+            compute_value("<string>", r#""a\"b""#, ctx).as_deref(),
+            Some(r#""a\"b""#)
+        );
     }
 }

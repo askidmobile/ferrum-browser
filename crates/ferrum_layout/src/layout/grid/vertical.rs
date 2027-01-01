@@ -222,7 +222,27 @@ pub(super) fn layout(
             ),
         };
         let mb = child.dims.margin_box();
-        child.translate_subtree(cell_x - mb.x, cell_y - mb.y);
+        let align_block = child.style.align_self.unwrap_or(parent_style.align_items);
+        let align_inline = child.style.justify_self.unwrap_or(parent_style.justify_items);
+        let inline_rtl = parent_style.direction_rtl
+            ^ matches!(parent_style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
+        let dx = flex_align::cross_offset(
+            align_block,
+            cell_w - mb.width,
+            child.style.margin_left.is_auto(),
+            child.style.margin_right.is_auto(),
+            block_rtl,
+            0.,
+        );
+        let dy = flex_align::cross_offset(
+            align_inline,
+            cell_h - mb.height,
+            child.style.margin_top.is_auto(),
+            child.style.margin_bottom.is_auto(),
+            inline_rtl,
+            0.,
+        );
+        child.translate_subtree(cell_x + dx - mb.x, cell_y + dy - mb.y);
         ln.children.push(child);
     }
     col_total

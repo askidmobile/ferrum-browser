@@ -60,14 +60,12 @@ struct Transition {
     duration_ms: f64,
     viewport: (f32, f32),
     waiting_promise: Option<ObjId>,
-    waiting_cbs: Vec<ObjId>,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     transitions: HashMap<ObjId, Transition>,
     pending_steps: VecDeque<ObjId>,
-    async_waiter: Option<ObjId>,
     type_sets: HashMap<ObjId, Vec<String>>,
     /// A transition overlay was (or is) visible; the next host paint must be
     /// a full repaint so no stale overlay pixels remain after it ends.
@@ -76,9 +74,7 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn busy(&self) -> bool {
-        !self.transitions.is_empty()
-            || !self.pending_steps.is_empty()
-            || self.async_waiter.is_some()
+        !self.transitions.is_empty() || !self.pending_steps.is_empty()
     }
 
     pub(crate) fn roots(&self) -> Vec<ObjId> {
@@ -95,7 +91,6 @@ impl State {
             if let Some(p) = t.waiting_promise {
                 out.push(p);
             }
-            out.extend(t.waiting_cbs.iter().copied());
         }
         out.extend(self.pending_steps.iter().copied());
         out.extend(self.type_sets.keys().copied());
@@ -105,14 +100,9 @@ impl State {
     pub(crate) fn discard_realm(&mut self, realm: u16, heap: &crate::value::HeapArena) {
         let live = |id: ObjId| heap.get(id.0).is_some_and(|o| o.realm == realm);
         self.transitions.retain(|&id, t| {
-            !live(id)
-                && !t.waiting_cbs.iter().any(|&cb| live(cb))
-                && t.waiting_promise.is_none_or(|p| !live(p))
+            !live(id) && t.waiting_promise.is_none_or(|p| !live(p))
         });
         self.pending_steps.retain(|&id| !live(id));
-        if self.async_waiter.is_some_and(live) {
-            self.async_waiter = None;
-        }
         self.type_sets.retain(|&id, _| !live(id));
     }
 }
@@ -738,7 +728,6 @@ fn start_view_transition(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Res
         duration_ms: 0.0,
         viewport,
         waiting_promise: None,
-        waiting_cbs: Vec::new(),
     };
     rt.view_transition.transitions.insert(obj, transition);
     rt.view_transition.pending_steps.push_back(obj);
@@ -789,17 +778,13 @@ fn run_update_callback(
                 post_callback(rt, id, t, outcome);
                 return Ok(JsVal::Undefined);
             }
-            let on_fulfill = rt.alloc_native_fn("viewTransitionFulfill", async_fulfill);
-            let on_reject = rt.alloc_native_fn("viewTransitionReject", async_reject);
             t.phase = Phase::WaitingAsync;
             t.waiting_promise = Some(pid);
-            t.waiting_cbs = vec![on_fulfill, on_reject];
-            rt.view_transition.async_waiter = Some(id);
             rt.attach_reaction(
                 pid,
-                Some(on_fulfill),
-                Some(on_reject),
-                ReactionTarget::Ignore,
+                None,
+                None,
+                ReactionTarget::ViewTransition(id),
             );
             rt.view_transition.transitions.insert(id, t);
             return Ok(JsVal::Undefined);
@@ -810,33 +795,11 @@ fn run_update_callback(
     Ok(JsVal::Undefined)
 }
 
-fn async_fulfill(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
-    let Some(id) = rt.view_transition.async_waiter.take() else {
-        return Ok(JsVal::Undefined);
-    };
+pub(crate) fn on_async_settled(rt: &mut JsRuntime, id: ObjId, result: Result<JsVal, JsVal>) {
     if let Some(mut t) = rt.view_transition.transitions.remove(&id) {
         t.waiting_promise = None;
-        t.waiting_cbs.clear();
-        let value = args.first().cloned().unwrap_or(JsVal::Undefined);
-        post_callback(rt, id, t, Ok(value));
+        post_callback(rt, id, t, result);
     }
-    Ok(JsVal::Undefined)
-}
-
-fn async_reject(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
-    let Some(id) = rt.view_transition.async_waiter.take() else {
-        return Ok(JsVal::Undefined);
-    };
-    if let Some(mut t) = rt.view_transition.transitions.remove(&id) {
-        t.waiting_promise = None;
-        t.waiting_cbs.clear();
-        let value = args
-            .first()
-            .cloned()
-            .unwrap_or_else(|| rt.throw_str("Error: view transition update callback rejected"));
-        post_callback(rt, id, t, Err(value));
-    }
-    Ok(JsVal::Undefined)
 }
 
 fn post_callback(

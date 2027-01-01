@@ -65,7 +65,7 @@ pub(crate) fn apply(
             return;
         }
         let params = Arc::new(params);
-        painter.record_custom(y0, y1, move |p, _band_y0, _band_y1| {
+        painter.record_custom_with_halo(y0, y1, pad, move |p, _band_y0, _band_y1| {
             apply_pixels(p, &params);
         });
         return;

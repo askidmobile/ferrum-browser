@@ -455,3 +455,17 @@ fn time_based_and_scroll_driven_animations_coexist() {
         r[1]
     );
 }
+
+#[test]
+fn logical_timeline_axes_follow_scroller_writing_mode() {
+    use ferrum_css::timeline::TimelineAxis;
+    use ferrum_css::WritingMode;
+    assert!(!TimelineAxis::Block.horizontal(WritingMode::HorizontalTb));
+    assert!(TimelineAxis::Inline.horizontal(WritingMode::HorizontalTb));
+    assert!(TimelineAxis::Block.horizontal(WritingMode::VerticalRl));
+    assert!(!TimelineAxis::Inline.horizontal(WritingMode::VerticalRl));
+    assert!(TimelineAxis::Block.horizontal(WritingMode::VerticalLr));
+    assert!(!TimelineAxis::Inline.horizontal(WritingMode::VerticalLr));
+    assert!(TimelineAxis::X.horizontal(WritingMode::VerticalRl));
+    assert!(!TimelineAxis::Y.horizontal(WritingMode::VerticalRl));
+}

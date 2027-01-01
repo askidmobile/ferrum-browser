@@ -450,6 +450,7 @@ pub(crate) enum PaintOp {
     Custom {
         y0: i32,
         y1: i32,
+        halo: i32,
         op: CustomBandOp,
     },
 }
@@ -467,6 +468,7 @@ pub struct PaintDisplayList {
     ops: Vec<PaintOp>,
     shaded_arena: Vec<u8>,
     glyph_arena: Vec<RecordedGlyph>,
+    height: u32,
 }
 
 thread_local! {
@@ -491,6 +493,13 @@ impl PaintDisplayList {
         matches!(self.ops.first(), Some(PaintOp::Clear { .. }))
     }
 
+    #[inline]
+    pub fn has_custom_halo(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, PaintOp::Custom { halo, .. } if *halo > 0))
+    }
+
     /// Replays all recorded commands overlapping `[band_y0, band_y0 + band_h)` into `band_pixels`.
     /// When `preserve_backdrop` is true and the display list does not begin with `clear()`,
     /// existing pixels in `band_pixels` are preserved before compositing partial damage rects.
@@ -512,12 +521,31 @@ impl PaintDisplayList {
         let band_y1 = band_y0 + band_h;
         let band_len = (band_h as usize) * stride;
         let need_seed = preserve_backdrop && !self.starts_with_clear();
+        let max_halo = if need_seed {
+            0
+        } else {
+            self.ops
+                .iter()
+                .filter_map(|op| match op {
+                    PaintOp::Custom { y0, y1, halo, .. }
+                        if *halo > 0 && *y1 > band_y0 && *y0 < band_y1 =>
+                    {
+                        Some(*halo)
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let render_y0 = band_y0.saturating_sub(max_halo).max(0);
+        let render_y1 = band_y1.saturating_add(max_halo).min(self.height.max(band_y1 as u32) as i32);
+        let render_len = (render_y1 - render_y0) as usize * stride;
 
         BAND_REPLAY_PAINTER.with(|cell| {
             let mut p = cell.borrow_mut();
             p.width = width;
-            p.height = band_y1.max(1) as u32;
-            p.base_y = band_y0;
+            p.height = render_y1.max(1) as u32;
+            p.base_y = render_y0;
             p.recorder = None;
             p.curves.clear();
             p.curve_base = 0;
@@ -525,12 +553,12 @@ impl PaintDisplayList {
             p.clip_stack.clear();
             p.clip_stack.push(ClipRect {
                 x0: 0,
-                y0: band_y0,
+                y0: render_y0,
                 x1: width as i32,
-                y1: band_y1,
+                y1: render_y1,
             });
-            if p.pixels.len() != band_len {
-                p.pixels.resize(band_len, 0);
+            if p.pixels.len() != render_len {
+                p.pixels.resize(render_len, 0);
             }
             if need_seed {
                 p.pixels.copy_from_slice(&band_pixels[..band_len]);
@@ -539,7 +567,7 @@ impl PaintDisplayList {
             for op in &self.ops {
                 match op {
                     PaintOp::Clear { packed } => {
-                        ferrum_platform::pixels::fill_solid(&mut p.pixels[..band_len], *packed);
+                        ferrum_platform::pixels::fill_solid(&mut p.pixels[..render_len], *packed);
                     }
                     PaintOp::PushClip { x, y, w, h } => {
                         p.push_clip(*x, *y, *w, *h);
@@ -565,7 +593,7 @@ impl PaintDisplayList {
                         h,
                         radii,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.punch_transparent_rounded_rect(*x, *y, *w, *h, *radii);
                         }
                     }
@@ -578,7 +606,7 @@ impl PaintDisplayList {
                         h,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.fill_rect(*x, *y, *w, *h, *rgba);
                         }
                     }
@@ -592,7 +620,7 @@ impl PaintDisplayList {
                         radii,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.fill_rounded_rect(*x, *y, *w, *h, *radii, *rgba);
                         }
                     }
@@ -611,7 +639,7 @@ impl PaintDisplayList {
                         data_off,
                         row_stride_bytes,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.replay_shaded_rounded(
                                 *x,
                                 *y,
@@ -642,7 +670,7 @@ impl PaintDisplayList {
                         spread,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_box_shadow(
                                 *x, *y, *w, *h, *radii, *offset_x, *offset_y, *blur, *spread,
                                 *rgba,
@@ -660,7 +688,7 @@ impl PaintDisplayList {
                         widths,
                         colors,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.stroke_rounded_border(*x, *y, *w, *h, *radii, *widths, *colors);
                         }
                     }
@@ -674,7 +702,7 @@ impl PaintDisplayList {
                         thickness,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_line(*lx0, *ly0, *lx1, *ly1, *thickness, *rgba);
                         }
                     }
@@ -689,7 +717,7 @@ impl PaintDisplayList {
                         resource,
                         opacity,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_image_resource(*x, *y, *dst_w, *dst_h, *radii, resource, *opacity);
                         }
                     }
@@ -707,7 +735,7 @@ impl PaintDisplayList {
                         src_opaque,
                         opacity,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_rgba_buffer_with_opacity(
                                 *x,
                                 *y,
@@ -734,7 +762,7 @@ impl PaintDisplayList {
                         src_h,
                         tint_rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_masked_rgba_slice(
                                 *x, *y, *dst_w, *dst_h, data, *src_w, *src_h, *tint_rgba,
                             );
@@ -747,22 +775,23 @@ impl PaintDisplayList {
                         len,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.replay_glyph_run(
                                 &self.glyph_arena[*start..*start + *len],
                                 *rgba,
                             );
                         }
                     }
-                    PaintOp::Custom { y0, y1, op } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
-                            op(&mut p, band_y0, band_y1);
+                    PaintOp::Custom { y0, y1, op, .. } => {
+                        if *y1 > render_y0 && *y0 < render_y1 {
+                            op(&mut p, render_y0, render_y1);
                         }
                     }
                 }
             }
 
-            band_pixels[..band_len].copy_from_slice(&p.pixels[..band_len]);
+            let copy_off = (band_y0 - render_y0) as usize * stride;
+            band_pixels[..band_len].copy_from_slice(&p.pixels[copy_off..copy_off + band_len]);
         });
     }
 }
@@ -859,10 +888,12 @@ impl Painter {
     }
 
     pub fn finish_recording(&mut self) -> Option<PaintDisplayList> {
+        let height = self.height;
         self.recorder.take().map(|rec| PaintDisplayList {
             ops: rec.ops,
             shaded_arena: rec.shaded_arena,
             glyph_arena: rec.glyph_arena,
+            height,
         })
     }
 
@@ -872,12 +903,23 @@ impl Painter {
         y1: i32,
         op: impl Fn(&mut Painter, i32, i32) + Send + Sync + 'static,
     ) {
+        self.record_custom_with_halo(y0, y1, 0, op);
+    }
+
+    pub fn record_custom_with_halo(
+        &mut self,
+        y0: i32,
+        y1: i32,
+        halo: i32,
+        op: impl Fn(&mut Painter, i32, i32) + Send + Sync + 'static,
+    ) {
         if y0 < y1
             && let Some(rec) = &mut self.recorder
         {
             rec.ops.push(PaintOp::Custom {
                 y0,
                 y1,
+                halo: halo.max(0),
                 op: Arc::new(op),
             });
         }

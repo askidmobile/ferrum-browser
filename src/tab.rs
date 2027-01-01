@@ -10102,7 +10102,13 @@ impl Tab {
                     let prev_scroll = (self.scroll_x, self.scroll_y);
                     self.scroll_by_internal(step_x, step_y);
                     if finished {
-                        self.apply_root_snap(step_x.signum(), step_y.signum());
+                        self.apply_root_snap(
+                            self.scroll_x / self.zoom.max(0.1),
+                            self.scroll_y / self.zoom.max(0.1),
+                            step_x.signum(),
+                            step_y.signum(),
+                            false,
+                        );
                     }
                     if (self.scroll_x, self.scroll_y) != prev_scroll {
                         any_moved = true;
@@ -10377,7 +10383,7 @@ impl Tab {
                 let next = if smoothing || !snap_enabled {
                     next
                 } else {
-                    layout.snap_scroll_offset(
+                    layout.snap_wheel_offset(
                         Some(id),
                         axis,
                         next,
@@ -10416,7 +10422,14 @@ impl Tab {
             let prev_scroll = (self.scroll_x, self.scroll_y);
             self.scroll_by_internal(dx, dy);
             if !smoothing {
-                self.apply_root_snap(dx.signum(), dy.signum());
+                let z = self.zoom.max(0.1);
+                self.apply_root_snap(
+                    prev_scroll.0 / z,
+                    prev_scroll.1 / z,
+                    dx.signum(),
+                    dy.signum(),
+                    true,
+                );
             }
             if (self.scroll_x, self.scroll_y) != prev_scroll {
                 moved = true;
@@ -10524,7 +10537,14 @@ impl Tab {
             return;
         }
         if self.scroll_by_internal(dx, dy) {
-            self.apply_root_snap(dx.signum(), dy.signum());
+            let z = self.zoom.max(0.1);
+            self.apply_root_snap(
+                self.scroll_x / z,
+                self.scroll_y / z,
+                dx.signum(),
+                dy.signum(),
+                false,
+            );
         }
     }
 
@@ -10558,7 +10578,7 @@ impl Tab {
 
     /// Snaps the document viewport to its CSS scroll-snap positions when the
     /// root (`html`) enables `scroll-snap-type` along an axis.
-    fn apply_root_snap(&mut self, dir_x: f32, dir_y: f32) {
+    fn apply_root_snap(&mut self, prev_x: f32, prev_y: f32, dir_x: f32, dir_y: f32, wheel: bool) {
         let Some(layout) = self.layout.clone() else { return; };
         if layout.root().style.scroll_snap_type.axis == ferrum_css::ScrollSnapAxis::None {
             return;
@@ -10566,8 +10586,17 @@ impl Tab {
         let z = self.zoom.max(0.1);
         let cur_x = self.scroll_x / z;
         let cur_y = self.scroll_y / z;
-        let snap_x = layout.snap_scroll_offset(None, 0, cur_x, cur_x, dir_x, false);
-        let snap_y = layout.snap_scroll_offset(None, 1, cur_y, cur_y, dir_y, false);
+        let (snap_x, snap_y) = if wheel {
+            (
+                layout.snap_wheel_offset(None, 0, cur_x, prev_x, dir_x, false),
+                layout.snap_wheel_offset(None, 1, cur_y, prev_y, dir_y, false),
+            )
+        } else {
+            (
+                layout.snap_scroll_offset(None, 0, cur_x, prev_x, dir_x, false),
+                layout.snap_scroll_offset(None, 1, cur_y, prev_y, dir_y, false),
+            )
+        };
         let (old_x, old_y) = (self.scroll_x, self.scroll_y);
         if (snap_x - cur_x).abs() > 0.001 {
             self.scroll_x = (snap_x * z).max(0.0);
@@ -14165,6 +14194,12 @@ fn paint_webpage_rects_fast(
             let stride = pw as usize;
             let width = painter.width;
             let preserve_backdrop = !full_width_exact;
+            if list.has_custom_halo()
+                && (preserve_backdrop || min_y0 > 0 || max_y1 < painter.height as i32)
+            {
+                paint_dirty_rects_with_sprites(sprites, painter, fonts, params, dirty_rects);
+                return;
+            }
             let slice =
                 &mut painter.pixels[(min_y0 as usize) * stride..(max_y1 as usize) * stride];
             if list.op_count() < 24 {

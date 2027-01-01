@@ -366,3 +366,48 @@ fn view_transition_reduced_motion_skips_the_animation() {
         "reduced motion must paint the new state without an overlay, got ({r}, {g}, {b})"
     );
 }
+
+#[test]
+fn skipped_async_transition_does_not_cross_complete_next_transition() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #box { width: 40px; height: 40px; background: red; }
+    </style><div id="box"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        r#"
+        window.__events = [];
+        window.__resA = null;
+        window.__resB = null;
+        const vtA = document.startViewTransition(() => new Promise(r => { window.__resA = r; }));
+        vtA.ready.then(() => __events.push('A:ready'), e => __events.push('A:readyErr:' + e.name));
+        vtA.finished.then(() => __events.push('A:finished'));
+        vtA.skipTransition();
+        window.__vtB = null;
+        0"#,
+    );
+    h.render();
+    h.eval(
+        r#"
+        const vtB = document.startViewTransition(() => new Promise(r => { window.__resB = r; }));
+        vtB.ready.then(() => __events.push('B:ready'), e => __events.push('B:readyErr:' + e.name));
+        vtB.finished.then(() => __events.push('B:finished'));
+        window.__vtB = vtB;
+        0"#,
+    );
+    h.render();
+    h.eval("window.__resA && window.__resA(); 0");
+    h.render();
+    let mid = h.eval("window.__events.join('|')");
+    assert!(
+        mid.contains("A:readyErr:AbortError") && mid.contains("A:finished") && !mid.contains("B:ready"),
+        "settling skipped A must not settle B: {mid}"
+    );
+    h.eval("window.__resB && window.__resB(); 0");
+    h.render();
+    let after = h.eval("window.__events.join('|')");
+    assert!(
+        after.contains("B:ready"),
+        "B must resolve independently once its own promise settles: {after}"
+    );
+}

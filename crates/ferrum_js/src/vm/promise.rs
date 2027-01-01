@@ -184,6 +184,10 @@ impl JsRuntime {
                 let realm = self.heap.get(id.0).map_or(self.realms.current, |o| o.realm);
                 self.with_realm(realm, |rt| crate::streams::react(rt, id, step, result));
             }
+            ReactionTarget::ViewTransition(id) => {
+                let realm = self.heap.get(id.0).map_or(self.realms.current, |o| o.realm);
+                self.with_realm(realm, |rt| crate::view_transition::on_async_settled(rt, id, result));
+            }
             ReactionTarget::Promise(p) => {
                 let realm = self.heap.get(p.0).map_or(self.realms.current, |o| o.realm);
                 self.with_realm(realm, |rt| match result {

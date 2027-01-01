@@ -421,3 +421,41 @@ fn overscroll_behavior_contain_blocks_wheel_chaining_to_the_root() {
         "overscroll-behavior: auto lets the remaining wheel chain to the root, got {root_y}"
     );
 }
+
+#[test]
+fn small_wheel_delta_escapes_mandatory_snap_point() {
+    let inner_html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        section { height: 200px; scroll-snap-align: start; }
+    </style><div id="sc"><section></section><section></section><section></section></div>"#;
+    let mut page = Page::open(inner_html, 400, 300);
+    let top = |p: &mut Page| -> f32 {
+        p.eval("document.getElementById('sc').scrollTop").parse().unwrap_or(-1.0)
+    };
+    page.wheel(50.0, 50.0, 40.0);
+    page.pump();
+    assert!((top(&mut page) - 200.0).abs() < 1.0, "small forward wheel escapes 0 -> 200, got {}", top(&mut page));
+    page.wheel(50.0, 50.0, 40.0);
+    page.pump();
+    assert!((top(&mut page) - 400.0).abs() < 1.0, "small forward wheel escapes 200 -> 400, got {}", top(&mut page));
+    page.wheel(50.0, 50.0, -40.0);
+    page.pump();
+    assert!((top(&mut page) - 200.0).abs() < 1.0, "small backward wheel escapes 400 -> 200, got {}", top(&mut page));
+
+    let root_html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        html { scroll-snap-type: y mandatory; }
+        section { height: 200px; scroll-snap-align: start; }
+    </style><section></section><section></section><section></section>"#;
+    let mut root = Page::open(root_html, 400, 200);
+    root.wheel(50.0, 50.0, 40.0);
+    root.pump();
+    assert!((root.app.cur_tab().scroll_y - 200.0).abs() < 1.0, "root wheel escapes 0 -> 200");
+    root.wheel(50.0, 50.0, -40.0);
+    root.pump();
+    assert!((root.app.cur_tab().scroll_y - 0.0).abs() < 1.0, "root wheel escapes 200 -> 0");
+}

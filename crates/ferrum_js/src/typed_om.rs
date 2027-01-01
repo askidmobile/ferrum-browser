@@ -1569,6 +1569,14 @@ fn is_appendable_property(prop: &str) -> bool {
     is_list_property(prop) || matches!(prop, "transform" | "-webkit-transform")
 }
 
+fn append_separator(prop: &str) -> &'static str {
+    if is_list_property(prop) && prop != "filter" {
+        ", "
+    } else {
+        " "
+    }
+}
+
 fn split_list_values<'a>(prop: &str, text: &'a str) -> Vec<&'a str> {
     if !is_list_property(prop) {
         return vec![text];
@@ -2999,7 +3007,7 @@ fn map_append(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, 
     let combined = if existing.trim().is_empty() {
         text
     } else {
-        format!("{} {}", existing.trim(), text)
+        format!("{}{}{}", existing.trim(), append_separator(&prop), text)
     };
     declarations::update(rt, node, &prop, &combined, "");
     Ok(JsVal::Undefined)
