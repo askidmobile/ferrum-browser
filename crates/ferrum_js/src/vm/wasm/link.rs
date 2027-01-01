@@ -256,16 +256,20 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         ));
     }
     for table in &vm.tables[tables.len()..] {
-        tables.push(rt.alloc_obj(
+        let obj = rt.alloc_obj(
             Some(rt.dom_interfaces[objects::TABLE]),
             ObjectKind::WasmTable(table.clone()),
-        ));
+        );
+        rt.set_hidden(obj, "%wasm_instance%", JsVal::Object(instance));
+        tables.push(obj);
     }
     for global in &vm.globals[globals.len()..] {
-        globals.push(rt.alloc_obj(
+        let obj = rt.alloc_obj(
             Some(rt.dom_interfaces[objects::GLOBAL]),
             ObjectKind::WasmGlobal(global.clone()),
-        ));
+        );
+        rt.set_hidden(obj, "%wasm_instance%", JsVal::Object(instance));
+        globals.push(obj);
     }
     for tag in &vm.tags[tags.len()..] {
         tags.push(rt.alloc_obj(

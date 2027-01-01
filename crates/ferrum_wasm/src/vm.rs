@@ -511,6 +511,11 @@ impl WasmInstance {
         }
     }
 
+    pub fn wrap_extern_ref(&self, ext: Option<u32>) -> Result<WasmVal, String> {
+        let id = self.alloc_gc(GcObject::ExternWrap(ext))?;
+        Ok(WasmVal::GcRef(Some(id)))
+    }
+
     pub fn is_func_type(&self, tidx: u32) -> bool {
         self.module.func_sig(tidx).is_some()
     }

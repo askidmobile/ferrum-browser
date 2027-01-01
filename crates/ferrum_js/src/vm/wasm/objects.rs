@@ -253,8 +253,20 @@ pub(super) fn to_wasm_in(
             if matches!(v, JsVal::Null) && nullable {
                 WasmVal::GcRef(None)
             } else {
-                let n = JsVal::Number(rt.number_checked(v)?).to_i32();
-                WasmVal::I31(n & 0x7FFF_FFFF)
+                match v {
+                    JsVal::Number(n)
+                        if n.is_finite()
+                            && n.fract() == 0.0
+                            && (-1_073_741_824.0..=1_073_741_823.0).contains(n) =>
+                    {
+                        WasmVal::I31((*n as i32) & 0x7FFF_FFFF)
+                    }
+                    _ => {
+                        return Err(rt.throw_str(
+                            "TypeError: expected a signed 31-bit integer for i31ref",
+                        ));
+                    }
+                }
             }
         }
         ValType::Ref(ht, nullable) => {
@@ -314,7 +326,19 @@ pub(super) fn to_wasm_in(
                 return Ok(candidate);
             }
             if matches!(ht, HeapType::Any) {
-                WasmVal::Ref(reference(rt, ValType::ExternRef, Some(v))?)
+                let ext = reference(rt, ValType::ExternRef, Some(v))?;
+                if let Some(inst) = instance {
+                    let store = match &rt.heap[inst.0].kind {
+                        ObjectKind::WasmInstance(store) => store.clone(),
+                        _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+                    };
+                    store
+                        .vm
+                        .wrap_extern_ref(ext)
+                        .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?
+                } else {
+                    WasmVal::Ref(ext)
+                }
             } else {
                 return Err(rt.throw_str(
                     "TypeError: expected a matching WebAssembly GC reference",
@@ -431,27 +455,44 @@ fn make_global(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     )))
 }
 
-fn global(rt: &mut JsRuntime, t: JsVal) -> Result<WasmGlobal, JsVal> {
+fn owner_instance(rt: &JsRuntime, oid: ObjId) -> Option<ObjId> {
+    rt.heap[oid.0]
+        .props
+        .get("%wasm_instance%")
+        .and_then(|slot| match slot.value {
+            JsVal::Object(id) => Some(id),
+            _ => None,
+        })
+}
+
+fn global(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, WasmGlobal), JsVal> {
     if let JsVal::Object(o) = t
         && let ObjectKind::WasmGlobal(g) = &rt.heap[o.0].kind
     {
-        return Ok(g.clone());
+        return Ok((o, g.clone()));
     }
     Err(rt.throw_str("TypeError: expected a WebAssembly.Global"))
 }
 
 fn global_value(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
-    let g = global(rt, t)?;
+    let (oid, g) = global(rt, t)?;
+    let owner = owner_instance(rt, oid);
     let v = *g.value.borrow();
-    from_wasm_in(rt, None, v)
+    from_wasm_in(rt, owner, v)
 }
 
 fn set_global(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
-    let g = global(rt, t)?;
+    let (oid, g) = global(rt, t)?;
     if !g.ty.mutable {
         return Err(rt.throw_str("TypeError: immutable WebAssembly.Global"));
     }
-    let v = to_wasm(rt, g.ty.val_type, args.first().unwrap_or(&JsVal::Undefined))?;
+    let owner = owner_instance(rt, oid);
+    let v = to_wasm_in(
+        rt,
+        owner,
+        g.ty.val_type,
+        args.first().unwrap_or(&JsVal::Undefined),
+    )?;
     *g.value.borrow_mut() = v;
     Ok(JsVal::Undefined)
 }
@@ -484,38 +525,40 @@ fn make_table(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     )))
 }
 
-fn table(rt: &mut JsRuntime, t: JsVal) -> Result<WasmTable, JsVal> {
+fn table(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, WasmTable), JsVal> {
     if let JsVal::Object(o) = t
         && let ObjectKind::WasmTable(tb) = &rt.heap[o.0].kind
     {
-        return Ok(tb.clone());
+        return Ok((o, tb.clone()));
     }
     Err(rt.throw_str("TypeError: expected a WebAssembly.Table"))
 }
 
 fn table_length(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
-    let tb = table(rt, t)?;
+    let (_, tb) = table(rt, t)?;
     Ok(JsVal::Number(tb.elements.borrow().len() as f64))
 }
 
 fn table_get(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
-    let tb = table(rt, t)?;
+    let (oid, tb) = table(rt, t)?;
+    let owner = owner_instance(rt, oid);
     let idx = u32_index(rt, args.first())?;
     let value = tb
         .get_val(idx as usize)
         .ok_or_else(|| rt.throw_str("RangeError: table index out of bounds"))?;
-    from_wasm_in(rt, None, value)
+    from_wasm_in(rt, owner, value)
 }
 
 fn table_set(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
-    let tb = table(rt, t)?;
+    let (oid, tb) = table(rt, t)?;
+    let owner = owner_instance(rt, oid);
     let idx = u32_index(rt, args.first())?;
     if idx as usize >= tb.elements.borrow().len() {
         return Err(rt.throw_str("RangeError: table index out of bounds"));
     }
     let value = to_wasm_in(
         rt,
-        None,
+        owner,
         tb.elem_type,
         args.get(1).unwrap_or(&JsVal::Undefined),
     )?;
@@ -525,10 +568,11 @@ fn table_set(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
 }
 
 fn table_grow(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
-    let tb = table(rt, t)?;
+    let (oid, tb) = table(rt, t)?;
+    let owner = owner_instance(rt, oid);
     let delta = u32_index(rt, args.first())?;
     let value = match args.get(1) {
-        Some(v) => to_wasm_in(rt, None, tb.elem_type, v)?,
+        Some(v) => to_wasm_in(rt, owner, tb.elem_type, v)?,
         None => {
             if tb.elem_type == ValType::ExternRef {
                 WasmVal::Ref(Some(UNDEFINED))

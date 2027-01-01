@@ -524,4 +524,46 @@ fn codex_gc_wrappers_and_exception_identity_match_chrome_159() {
         ),
         "true/true/true/TypeError"
     );
+
+    // Codex r3-1/2/3: anyref internalizes JS values, exported GC global keeps owner, i31ref validates range.
+    let any_test: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x6E, 0x01, 0x7F,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00,
+        0x0A, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0xFB, 0x14, 0x6E, 0x0B,
+    ];
+    let g_gc: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x03, 0x01, 0x5F, 0x00,
+        0x06, 0x08, 0x01, 0x63, 0x00, 0x00, 0xFB, 0x00, 0x00, 0x0B,
+        0x07, 0x05, 0x01, 0x01, b'g', 0x03, 0x00,
+    ];
+    let i31_mod: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x6C, 0x01, 0x7F,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00,
+        0x0A, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0xFB, 0x1D, 0x0B,
+    ];
+    let any_js = any_test.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    let g_js = g_gc.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    let i31_js = i31_mod.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    assert_eq!(
+        eval(
+            &mut rt,
+            &format!(
+                r#"
+                const ft = new W.Instance(new W.Module(new Uint8Array([{any_js}]))).exports.f;
+                const gv = new W.Instance(new W.Module(new Uint8Array([{g_js}]))).exports.g.value;
+                const fi = new W.Instance(new W.Module(new Uint8Array([{i31_js}]))).exports.f;
+                const bad = ['7', 1.5, 1073741824, -1073741825, undefined].map(x => {{
+                    try {{ fi(x); return 'ok'; }} catch (e) {{ return e.name; }}
+                }});
+                [ft({{}}), ft(7), ft('hi'), ft(null), typeof gv, Object.getPrototypeOf(gv) === null, fi(7), fi(-1073741824), fi(1073741823), ...bad].join('/')
+                "#
+            )
+        ),
+        "1/1/1/0/object/true/7/-1073741824/1073741823/TypeError/TypeError/TypeError/TypeError/TypeError"
+    );
 }
