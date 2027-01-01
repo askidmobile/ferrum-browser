@@ -14146,7 +14146,7 @@ fn paint_webpage_rects_fast(
     sprites: Option<&ferrum_image::svg::SvgSprites>,
     painter: &mut Painter,
     fonts: &mut FontSystem,
-    params: PaintWebpageParams<'_>,
+    mut params: PaintWebpageParams<'_>,
     dirty_rects: &[Rect],
 ) {
     const PARALLEL_BAND_MIN_PIXELS: usize = 360_000;
@@ -14188,8 +14188,33 @@ fn paint_webpage_rects_fast(
         && pw > 0
         && params.doc.nodes.len() >= 24
     {
+        macro_rules! reborrow_params {
+            ($p:expr) => {
+                PaintWebpageParams {
+                    doc: $p.doc,
+                    layout: $p.layout,
+                    styles: $p.styles,
+                    images: $p.images,
+                    frame_surfaces: $p.frame_surfaces,
+                    svg_cache: &mut *$p.svg_cache,
+                    viewport_rect: $p.viewport_rect,
+                    scroll_x: $p.scroll_x,
+                    scroll_y: $p.scroll_y,
+                    zoom: $p.zoom,
+                    animation_time_ms: $p.animation_time_ms,
+                    focused_node: $p.focused_node,
+                    caret_visible: $p.caret_visible,
+                    caret_rect: $p.caret_rect,
+                    search_matches: $p.search_matches,
+                    active_match_idx: $p.active_match_idx,
+                    selection_rects: $p.selection_rects,
+                    inspected_node: $p.inspected_node,
+                    elem_scroll_y: $p.elem_scroll_y,
+                }
+            };
+        }
         painter.begin_recording();
-        paint_dirty_rects_with_sprites(sprites, painter, fonts, params, dirty_rects);
+        paint_dirty_rects_with_sprites(sprites, painter, fonts, reborrow_params!(params), dirty_rects);
         if let Some(list) = painter.finish_recording() {
             let stride = pw as usize;
             let width = painter.width;
