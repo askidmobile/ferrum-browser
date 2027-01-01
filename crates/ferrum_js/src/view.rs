@@ -19,6 +19,7 @@ pub struct BoxMetrics {
     pub scroll_width: f32,
     pub scroll_left_min: f32,
     pub scroll_height: f32,
+    pub scroll_top_min: f32,
     pub left: f32,
     pub top: f32,
     pub margin: ferrum_layout::EdgeSizes,
@@ -228,7 +229,13 @@ impl BoxMetrics {
             } else {
                 (self.scroll_width - self.client_width).max(0.)
             },
-            if scrollable(s.overflow_y) { (self.scroll_height - self.client_height).max(0.) } else { 0. },
+            if !scrollable(s.overflow_y) {
+                0.
+            } else if self.scroll_top_min < 0. {
+                self.scroll_top_min
+            } else {
+                (self.scroll_height - self.client_height).max(0.)
+            },
         )
     }
 }
@@ -606,9 +613,9 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
         // Inline scripts can scroll before the first paint or immediately
         // after a resize. Clamp against the same snapshot as scrollHeight.
         rt.flush_element_layout(id);
-        let (limit_x, max_y) = rt.view.scroll_limits(id);
+        let (limit_x, limit_y) = rt.view.scroll_limits(id);
         let mut tx = x.clamp(limit_x.min(0.), limit_x.max(0.));
-        let mut ty = y.max(0.).min(max_y);
+        let mut ty = y.clamp(limit_y.min(0.), limit_y.max(0.));
         let snap_enabled = rt
             .view
             .styles
@@ -624,8 +631,7 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
                 .clamp(limit_x.min(0.), limit_x.max(0.));
             ty = layout
                 .snap_scroll_offset(Some(id), 1, ty, cur_y, (ty - cur_y).signum(), false)
-                .max(0.)
-                .min(max_y);
+                .clamp(limit_y.min(0.), limit_y.max(0.));
         }
         let moved_x = update_offset(&mut rt.view.offsets_x, id, tx);
         let moved_y = update_offset(&mut rt.view.offsets, id, ty);

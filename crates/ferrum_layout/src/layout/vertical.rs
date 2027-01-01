@@ -828,7 +828,14 @@ pub(super) fn layout_vertical_block_children(
                 } else {
                     cursor
                 };
-                cbox.translate_subtree(target_left - mb.x, cy - mb.y);
+                let inline_rtl = ln.style.direction_rtl
+                    ^ matches!(ln.style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
+                let target_top = if inline_rtl && avail_inline > 0.0 {
+                    cy + avail_inline - mb.height
+                } else {
+                    cy
+                };
+                cbox.translate_subtree(target_left - mb.x, target_top - mb.y);
                 if block_rtl {
                     cursor -= mb.width;
                 } else {

@@ -289,6 +289,7 @@ fn visit_into(
     let extent = node.scroll_content_extent(|child| visit_into(boxes, doc, child, fonts));
     if let Some(id) = node.dom_node {
         let limit_x = node.horizontal_scroll_limit(extent);
+        let limit_y = node.vertical_scroll_limit(extent);
         let mut m = BoxMetrics {
             content_width: node.dims.content.width,
             content_height: node.dims.content.height,
@@ -299,7 +300,8 @@ fn visit_into(
             margin: node.dims.margin,
             scroll_width: client.width + limit_x.abs(),
             scroll_left_min: limit_x.min(0.),
-            scroll_height: (extent.bottom - client.y).max(client.height),
+            scroll_height: client.height + limit_y.abs(),
+            scroll_top_min: limit_y.min(0.),
         };
         if let Some(e) = doc.as_element(id)
             && e.tag_name == "textarea"
@@ -329,6 +331,7 @@ fn visit_capture(
     let extent = node.scroll_content_extent(|child| visit_capture(view, doc, child, fonts));
     if let Some(id) = node.dom_node {
         let limit_x = node.horizontal_scroll_limit(extent);
+        let limit_y = node.vertical_scroll_limit(extent);
         let mut m = BoxMetrics {
             content_width: node.dims.content.width,
             content_height: node.dims.content.height,
@@ -339,7 +342,8 @@ fn visit_capture(
             margin: node.dims.margin,
             scroll_width: client.width + limit_x.abs(),
             scroll_left_min: limit_x.min(0.),
-            scroll_height: (extent.bottom - client.y).max(client.height),
+            scroll_height: client.height + limit_y.abs(),
+            scroll_top_min: limit_y.min(0.),
         };
         if let Some(e) = doc.as_element(id)
             && e.tag_name == "textarea"
@@ -355,6 +359,7 @@ fn visit_capture(
             id,
             ferrum_layout::ScrollExtent {
                 left: extent.left - bb.x,
+                top: extent.top - bb.y,
                 right: extent.right - bb.x,
                 bottom: extent.bottom - bb.y,
             },
@@ -384,6 +389,7 @@ fn visit_delta(
         let bb = node.dims.border_box();
         return Some(ferrum_layout::ScrollExtent {
             left: rel.left + bb.x,
+            top: rel.top + bb.y,
             right: rel.right + bb.x,
             bottom: rel.bottom + bb.y,
         });
@@ -397,6 +403,7 @@ fn visit_delta(
                 failed = true;
                 ferrum_layout::ScrollExtent {
                     left: client.x,
+                    top: client.y,
                     right: client.right(),
                     bottom: client.bottom(),
                 }
@@ -408,6 +415,7 @@ fn visit_delta(
     }
     if let Some(id) = node.dom_node {
         let limit_x = node.horizontal_scroll_limit(extent);
+        let limit_y = node.vertical_scroll_limit(extent);
         let mut m = BoxMetrics {
             content_width: node.dims.content.width,
             content_height: node.dims.content.height,
@@ -418,7 +426,8 @@ fn visit_delta(
             margin: node.dims.margin,
             scroll_width: client.width + limit_x.abs(),
             scroll_left_min: limit_x.min(0.),
-            scroll_height: (extent.bottom - client.y).max(client.height),
+            scroll_height: client.height + limit_y.abs(),
+            scroll_top_min: limit_y.min(0.),
         };
         if let Some(e) = doc.as_element(id)
             && e.tag_name == "textarea"
@@ -434,6 +443,7 @@ fn visit_delta(
             id,
             ferrum_layout::ScrollExtent {
                 left: extent.left - bb.x,
+                top: extent.top - bb.y,
                 right: extent.right - bb.x,
                 bottom: extent.bottom - bb.y,
             },

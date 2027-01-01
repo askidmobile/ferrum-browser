@@ -2377,7 +2377,7 @@ pub fn find_scrollable_container_at(
         let ln = placed.node(index);
         if ln.style.overflow_y_scrollable && let Some(id) = ln.dom_node {
             let max_s = layout.static_nodes[index].scroll_limits.1;
-            if max_s > 1. {
+            if max_s.abs() > 1. {
                 return Some((id, max_s));
             }
         }

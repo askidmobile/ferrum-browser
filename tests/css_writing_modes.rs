@@ -496,3 +496,30 @@ fn vertical_rtl_grid_mirrors_column_tracks() {
         c.y - g.y
     );
 }
+
+#[test]
+fn vertical_inline_rtl_grid_scrolls_negative_scroll_top() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          body { margin: 0; }
+          #g {
+            width: 100px; height: 100px; overflow: scroll;
+            display: grid; writing-mode: vertical-lr; direction: rtl;
+            grid-template-columns: 120px 20px; grid-template-rows: 110px 10px;
+            padding: 10px;
+          }
+          #g > div { width: 110px; height: 120px; }
+        </style></head><body><div id="g"><div></div></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const g = document.getElementById('g');
+        const before = g.scrollTop;
+        g.scrollBy(0, -100);
+        const after = g.scrollTop;
+        [before, after, g.scrollHeight].join('|')
+        "#,
+    );
+    assert_eq!(result, "0|-40|160");
+}

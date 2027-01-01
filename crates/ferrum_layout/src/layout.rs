@@ -5876,6 +5876,11 @@ fn place_absolute(
             }
         };
         content_y + off_y + abs_node.dims.margin.top
+    } else if ln.style.writing_mode.is_vertical()
+        && (ln.style.direction_rtl
+            ^ matches!(ln.style.writing_mode, ferrum_css::WritingMode::SidewaysLr))
+    {
+        content_y + ln.dims.content.height - origin.y - bb.height - abs_node.dims.margin.bottom
     } else {
         content_y + origin.y + abs_node.dims.margin.top
     };

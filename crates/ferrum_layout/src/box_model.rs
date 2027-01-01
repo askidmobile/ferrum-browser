@@ -46,18 +46,24 @@ impl ElementScroll for ScrollAxes<'_> {
     }
 }
 
-/// CSS-pixel limits of the area contributing to scroll overflow. A
-/// right-to-left scroller can expose content left of its client origin.
+/// CSS-pixel limits of the area contributing to scroll overflow. Right-to-left
+/// or bottom-to-top scrollers can expose content before their client origin.
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollExtent {
     pub left: f32,
+    pub top: f32,
     pub right: f32,
     pub bottom: f32,
 }
 
 impl From<Rect> for ScrollExtent {
     fn from(rect: Rect) -> Self {
-        Self { left: rect.x, right: rect.right(), bottom: rect.bottom() }
+        Self {
+            left: rect.x,
+            top: rect.y,
+            right: rect.right(),
+            bottom: rect.bottom(),
+        }
     }
 }
 
@@ -374,12 +380,19 @@ impl LayoutNode {
         use ferrum_css::{Position, style::Overflow};
         let client = self.dims.padding_box();
         let mut left = client.x;
+        let mut top = client.y;
         let mut right = client.right();
         let mut bottom = client.bottom();
+        let inline_rtl = self.style.writing_mode.is_vertical()
+            && (self.style.direction_rtl
+                ^ matches!(self.style.writing_mode, ferrum_css::WritingMode::SidewaysLr));
         let trailing = self.style.overflow_hidden
             && matches!(self.style.overflow_x, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+        let trailing_y = self.style.overflow_hidden
+            && matches!(self.style.overflow_y, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let left_pad = if trailing { self.dims.padding.left } else { 0. };
         let right_pad = if trailing { self.dims.padding.right } else { 0. };
+        let top_pad = if trailing_y && inline_rtl { self.dims.padding.top } else { 0. };
         if let Some((x, y)) = self.grid_overflow_end() {
             if self.style.writing_mode.block_rtl() {
                 let [w, _] = self.grid_extent;
@@ -387,10 +400,16 @@ impl LayoutNode {
             } else {
                 right = right.max(x);
             }
-            bottom = bottom.max(y);
+            if inline_rtl {
+                let [_, h] = self.grid_extent;
+                top = top.min(self.dims.content.bottom() - h - top_pad);
+            } else {
+                bottom = bottom.max(y);
+            }
         }
         for run in &self.text_runs {
             left = left.min(run.rect.x - left_pad);
+            top = top.min(run.rect.y - top_pad);
             right = right.max(run.rect.right() + right_pad);
             bottom = bottom.max(run.rect.bottom());
         }
@@ -400,6 +419,7 @@ impl LayoutNode {
                 continue;
             }
             left = left.min(extent.left);
+            top = top.min(extent.top);
             right = right.max(extent.right);
             bottom = bottom.max(extent.bottom);
             // An absolute inset:0 overlay already covers the padding box.
@@ -409,13 +429,16 @@ impl LayoutNode {
                 left = left.min(border.x - left_pad);
                 right = right.max(border.right() + right_pad);
             }
+            if top_pad > 0. && child.style.position != Position::Absolute {
+                top = top.min(child.dims.border_box().y - top_pad);
+            }
         }
-        ScrollExtent { left, right, bottom }
+        ScrollExtent { left, top, right, bottom }
     }
 
     pub(crate) fn overlay_scrollbars(&self, (x, y): (f32, f32)) -> (bool, bool) {
         let (horizontal, vertical) = self.style.scrollbar_axes();
-        (horizontal && x.abs() > 4., vertical && y > 4.)
+        (horizontal && x.abs() > 4., vertical && y.abs() > 4.)
     }
 
     /// Signed distance from the initial origin. Reversed flex rows also
@@ -437,6 +460,20 @@ impl LayoutNode {
         }
     }
 
+    /// Signed vertical scroll limit from the initial origin. Vertical writing
+    /// modes whose inline axis runs bottom-to-top overflow upward (negative).
+    pub fn vertical_scroll_limit(&self, extent: ScrollExtent) -> f32 {
+        let client = self.dims.padding_box();
+        let reverse_y = self.style.writing_mode.is_vertical()
+            && (self.style.direction_rtl
+                ^ matches!(self.style.writing_mode, ferrum_css::WritingMode::SidewaysLr));
+        if reverse_y && extent.top < client.y - 0.01 {
+            extent.top - client.y
+        } else {
+            (extent.bottom - client.bottom()).max(0.)
+        }
+    }
+
     /// Each child contributes its border box to the parent. Only the
     /// unmasked axes can contribute overflow outside that border.
     pub fn propagated_scroll_extent(&self, extent: ScrollExtent) -> ScrollExtent {
@@ -446,6 +483,7 @@ impl LayoutNode {
         let clip_y = self.style.overflow_hidden && self.style.overflow_y != Overflow::Visible;
         ScrollExtent {
             left: if clip_x { border.x } else { extent.left.min(border.x) },
+            top: if clip_y { border.y } else { extent.top.min(border.y) },
             right: if clip_x { border.right() } else { extent.right.max(border.right()) },
             bottom: if clip_y { border.bottom() } else { extent.bottom.max(border.bottom()) },
         }

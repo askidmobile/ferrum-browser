@@ -387,7 +387,7 @@ impl Planner<'_> {
         if let Some(first) = scroll_after {
             self.static_nodes[index].scroll_limits = (
                 node.horizontal_scroll_limit(extent),
-                (extent.bottom - padding_box.bottom()).max(0.),
+                node.vertical_scroll_limit(extent),
             );
             let (group, layer) = self.scrollbar_slot(index, flow, outer, first);
             self.paint(group, index, Phase::Scrollbar, layer);
