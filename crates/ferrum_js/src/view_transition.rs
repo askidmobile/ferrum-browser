@@ -202,7 +202,7 @@ fn capture(rt: &mut JsRuntime) -> Captured {
     if u64::from(w) * u64::from(h) > 16_000_000 {
         return Captured::empty();
     }
-    let Some(tree) = rt.view.layout.clone() else {
+    let Some(tree) = rt.layout_with_pending_paint_styles() else {
         return Captured::empty();
     };
     let scroll = rt.realms.scroll_pos_for(0, rt.scroll_pos);

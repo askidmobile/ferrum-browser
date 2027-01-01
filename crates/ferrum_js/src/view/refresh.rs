@@ -930,6 +930,21 @@ impl JsRuntime {
     /// is released while patching and restored afterwards. Returns `false`
     /// when the patches were missing, structurally stale, or had no tree to
     /// target; the caller must then force a fresh style/layout pass.
+    /// Returns a layout tree reflecting any deferred paint-only style patches
+    /// without consuming `pending_paint_styles` or mutating the host's shared handle.
+    pub(crate) fn layout_with_pending_paint_styles(&self) -> Option<Rc<LayoutTree>> {
+        let tree = self.view.layout.as_ref()?;
+        if !self.view.pending_paint_styles.is_empty()
+            && pending_paint_matches(&self.doc, tree, self.view.pending_paint_provenance)
+        {
+            let mut copy = (**tree).clone();
+            copy.update_paint_styles_pruned(&self.doc, &self.view.pending_paint_styles);
+            Some(Rc::new(copy))
+        } else {
+            Some(Rc::clone(tree))
+        }
+    }
+
     pub fn flush_pending_paint_styles(&mut self, layout: &mut Option<Rc<LayoutTree>>) -> bool {
         let pending = std::mem::take(&mut self.view.pending_paint_styles);
         let provenance = self.view.pending_paint_provenance.take();
