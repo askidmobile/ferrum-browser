@@ -248,7 +248,7 @@ fn view_transition_duplicate_names_errors_skip_and_transform() {
         );
         window.__vt2.finished.then(
             () => window.__log.push('finished'),
-            e => window.__log.push('finishedErr:' + e.name)
+            e => window.__log.push('finishedErr:' + e.name + ':' + e.message)
         );
         0"#,
     );

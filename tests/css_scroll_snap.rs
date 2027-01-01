@@ -451,7 +451,7 @@ fn small_wheel_delta_escapes_mandatory_snap_point() {
         html { scroll-snap-type: y mandatory; }
         section { height: 200px; scroll-snap-align: start; }
     </style><section></section><section></section><section></section>"#;
-    let mut root = Page::open(root_html, 400, 200);
+    let mut root = Page::open(root_html, 400, 400);
     root.wheel(50.0, 50.0, 40.0);
     root.pump();
     assert!((root.app.cur_tab().scroll_y - 200.0).abs() < 1.0, "root wheel escapes 0 -> 200");
