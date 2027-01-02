@@ -359,12 +359,17 @@ pub fn paint_plane(
         None
     };
 
+    let isolating_subtree = NODE_FILTER
+        .with(|cell| cell.borrow().as_ref().is_some_and(|f| f.only_subtree.is_some()));
     for clip_vp in clips {
         painter.push_clip(clip_vp.x, clip_vp.y, clip_vp.width, clip_vp.height);
-        if fixed != Some(true) {
+        if fixed != Some(true) && !isolating_subtree {
             painter.fill_rect(clip_vp.x, clip_vp.y, clip_vp.width, clip_vp.height, canvas_bg);
         }
-        if fixed != Some(true) && let Some((cst, origin_bounds, origin_edges)) = canvas_bg_origin {
+        if fixed != Some(true)
+            && !isolating_subtree
+            && let Some((cst, origin_bounds, origin_edges)) = canvas_bg_origin
+        {
             background::paint_canvas(
                 painter,
                 &params,
