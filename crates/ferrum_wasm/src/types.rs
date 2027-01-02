@@ -1482,7 +1482,7 @@ pub struct WasmGlobal {
     pub gc_entry: Rc<RefCell<Option<GcFieldVal>>>,
     /// Originating module's type definitions for canonical cross-module
     /// comparison of concrete reference types (`None` for JS-created globals).
-    pub type_defs: Option<Rc<[SubType]>>,
+    pub type_defs: Option<Box<Rc<[SubType]>>>,
 }
 
 impl WasmGlobal {
@@ -1509,7 +1509,7 @@ impl WasmGlobal {
             ty,
             value: Rc::new(RefCell::new(value)),
             gc_entry: Rc::new(RefCell::new(entry)),
-            type_defs: Some(type_defs),
+            type_defs: Some(Box::new(type_defs)),
         }
     }
 
@@ -1519,7 +1519,10 @@ impl WasmGlobal {
         if self.ty.mutable != expected.mutable {
             return false;
         }
-        let src_defs = self.type_defs.as_deref().unwrap_or(&[]);
+        let src_defs = self
+            .type_defs
+            .as_deref()
+            .map_or(&[][..], |rc| rc.as_ref());
         match (self.ty.val_type.as_ref_type(), expected.val_type.as_ref_type()) {
             (Some((h1, n1)), Some((h2, n2))) => {
                 if expected.mutable {
