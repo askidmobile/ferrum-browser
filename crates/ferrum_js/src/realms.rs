@@ -4283,6 +4283,29 @@ pub(crate) fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) ->
         ferrum_html::CompatMode::Standards => 0x4,
     };
     hash ^= compat_bits.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if let Some(reg_map) = rt.doc.css_property_registry.get(&sub_doc)
+        && !reg_map.is_empty()
+    {
+        let mut keys: Vec<&str> = reg_map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        for key in keys {
+            for b in key.bytes() {
+                hash = hash.wrapping_mul(0x100_0000_01b3) ^ u64::from(b);
+            }
+            if let Some(reg) = reg_map.get(key) {
+                hash = hash.wrapping_mul(0x100_0000_01b3) ^ u64::from(reg.inherits);
+                for b in reg.syntax.bytes() {
+                    hash = hash.wrapping_mul(0x100_0000_01b3) ^ u64::from(b);
+                }
+                if let Some(init) = reg.initial_value.as_deref() {
+                    for b in init.bytes() {
+                        hash = hash.wrapping_mul(0x100_0000_01b3) ^ u64::from(b);
+                    }
+                }
+            }
+            hash = hash.wrapping_mul(0x100_0000_01b3) ^ 0xff;
+        }
+    }
     if !rt.doc.canvas_versions.is_empty() {
         for (&nid, &ver) in &rt.doc.canvas_versions {
             if rt.doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == sub_doc) {
@@ -4444,6 +4467,12 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
         out.append_child(out.root(), imp);
     }
     out.import_adopted_stylesheets(&rt.doc, meta.document_root, out.root());
+    if let Some(reg_map) = rt.doc.css_property_registry.get(&meta.document_root)
+        && !reg_map.is_empty()
+    {
+        out.css_property_registry
+            .insert(out.root(), reg_map.clone());
+    }
     if !rt.doc.modal_dialogs.is_empty() {
         for &live_dialog in &rt.doc.modal_dialogs {
             if rt

@@ -784,7 +784,9 @@ fn smooth_wheel_first_step_finish_snaps_and_rtl_gutter_sets_client_left() {
     <div id="both_rtl"><div style="height:50px"></div></div>"#;
     let mut page = Page::open(html, 500, 200);
     page.app.cur_tab_mut().set_smooth_wheel_enabled(true);
-    // A 1px smooth wheel impulse finishes immediately on step 1; it must still snap back to 0.
+    // A 1px forward smooth wheel impulse finishing immediately on step 1 runs the
+    // directional completion snap and advances to the next mandatory snap point (100px)
+    // instead of remaining stuck at 1px.
     page.wheel(50.0, 50.0, 1.0);
     page.pump();
     let sc_top: f32 = page
@@ -792,8 +794,8 @@ fn smooth_wheel_first_step_finish_snaps_and_rtl_gutter_sets_client_left() {
         .parse()
         .unwrap_or(-1.0);
     assert!(
-        sc_top.abs() < 0.5,
-        "1px smooth wheel finishing on step 1 must snap back to 0, got {sc_top}"
+        (sc_top - 100.0).abs() < 0.5,
+        "1px smooth wheel finishing on step 1 must snap forward to 100, got {sc_top}"
     );
     let gutters = page.eval(
         "['rtl','both_ltr','both_rtl'].map(id => { const el = document.getElementById(id); \
