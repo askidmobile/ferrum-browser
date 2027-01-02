@@ -548,3 +548,35 @@ fn view_transition_captures_nested_named_participant() {
         "nested named participant #inner must capture visibly inside named #outer, got ({r}, {g}, {b})"
     );
 }
+
+#[test]
+fn view_transition_snapshot_preserves_ink_overflow() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #hero {
+            position: absolute; left: 20px; top: 20px; width: 60px; height: 60px;
+            background: rgb(20, 20, 20);
+            box-shadow: 40px 0 0 0 rgb(220, 30, 30);
+            view-transition-name: hero;
+        }
+        ::view-transition-group(*), ::view-transition-image-pair(*) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(*), ::view-transition-new(*) { animation-name: none; }
+        ::view-transition-old(root), ::view-transition-new(root),
+        ::view-transition-new(hero) { opacity: 0; }
+        ::view-transition-old(hero) { opacity: 1; }
+    </style><div id="hero"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        "window.__vt = document.startViewTransition(() => { \
+            document.getElementById('hero').style.boxShadow = 'none'; \
+        }); 0",
+    );
+    h.render();
+    let (r, g, b) = h.rgb_at(100.0, 50.0);
+    assert!(
+        r > 170 && g < 90 && b < 90,
+        "old participant snapshot must preserve outer box-shadow ink overflow at (100,50), got ({r}, {g}, {b})"
+    );
+}

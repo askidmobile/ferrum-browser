@@ -320,8 +320,12 @@ fn compute_atom(atom: &str, raw: &str, ctx: UnitContext) -> Option<String> {
                 Some(n.to_string())
             }
             "color" => {
-                let c = crate::values::parse_color(v, CssColor::BLACK)?;
-                Some(color_text(c))
+                if v.eq_ignore_ascii_case("currentcolor") {
+                    Some("currentcolor".to_owned())
+                } else {
+                    let c = crate::values::parse_color(v, CssColor::BLACK)?;
+                    Some(color_text(c))
+                }
             }
             "angle" => {
                 let deg = parse_angle(v)?;

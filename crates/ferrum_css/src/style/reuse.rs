@@ -1168,7 +1168,39 @@ impl StyleCache {
         });
         let default_interaction = InteractionState::default();
         let interaction = self.last_interaction.as_ref().unwrap_or(&default_interaction);
-        let containers = crate::container::Context::new(&self.sizes, viewport);
+        let mut containers = crate::container::Context::new(&self.sizes, viewport);
+        let flat_parent = |id: NodeId| {
+            doc.assigned_slot(id)
+                .or_else(|| doc.nodes.get(id.0).and_then(|n| n.parent))
+                .or_else(|| doc.shadow(id).map(|r| r.host))
+        };
+        let mut ancestors = Vec::new();
+        let immediate_parent = flat_parent(node);
+        let mut cur = immediate_parent;
+        while let Some(anc) = cur {
+            if matches!(
+                doc.nodes.get(anc.0).map(|n| &n.kind),
+                Some(NodeKind::Element(_))
+            ) {
+                ancestors.push(anc);
+            }
+            if ancestors.len() > 512 {
+                break;
+            }
+            cur = flat_parent(anc);
+        }
+        ancestors.reverse();
+        for anc in ancestors {
+            if let Some(st) = self
+                .nodes
+                .entries
+                .get(&anc)
+                .and_then(|e| e.style.as_ref())
+                .or_else(|| (Some(anc) == immediate_parent).then_some(parent_style))
+            {
+                containers.enter(anc, st);
+            }
+        }
         let mut cand_buf = Vec::with_capacity(64);
         let mut style = super::compute_node_ex(
             doc,

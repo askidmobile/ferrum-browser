@@ -20,6 +20,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 struct Participant {
     rect: Rect,
+    image_rect: Rect,
     image: Arc<RgbaImage>,
 }
 
@@ -219,6 +220,42 @@ fn is_ancestor(rt: &JsRuntime, ancestor: NodeId, mut node: NodeId) -> bool {
     false
 }
 
+fn ink_overflow_rect(painter: &Painter, border: Rect) -> Rect {
+    let w = painter.width as i32;
+    let h = painter.height as i32;
+    let mut x0 = border.x.floor().clamp(0.0, w as f32) as i32;
+    let mut y0 = border.y.floor().clamp(0.0, h as f32) as i32;
+    let mut x1 = border.right().ceil().clamp(0.0, w as f32) as i32;
+    let mut y1 = border.bottom().ceil().clamp(0.0, h as f32) as i32;
+    let stride = painter.width as usize;
+    for y in 0..h as usize {
+        let row = &painter.pixels[y * stride..(y + 1) * stride];
+        let mut first = None;
+        let mut last = 0usize;
+        for (x, &px) in row.iter().enumerate() {
+            if (px >> 24) != 0 {
+                if first.is_none() {
+                    first = Some(x);
+                }
+                last = x;
+            }
+        }
+        if let Some(fx) = first {
+            let yi = y as i32;
+            x0 = x0.min(fx as i32);
+            x1 = x1.max(last as i32 + 1);
+            y0 = y0.min(yi);
+            y1 = y1.max(yi + 1);
+        }
+    }
+    Rect {
+        x: x0 as f32,
+        y: y0 as f32,
+        width: (x1 - x0).max(0) as f32,
+        height: (y1 - y0).max(0) as f32,
+    }
+}
+
 fn capture(rt: &mut JsRuntime) -> Captured {
     let (vw, vh) = rt.viewport_size;
     if !(vw.is_finite() && vh.is_finite()) || vw < 1.0 || vh < 1.0 {
@@ -303,15 +340,17 @@ fn capture(rt: &mut JsRuntime) -> Captured {
     }
     let mut participants = HashMap::new();
     let root_image = full_viewport_image(&painter);
+    let root_rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: w as f32,
+        height: h as f32,
+    };
     participants.insert(
         "root".to_owned(),
         Participant {
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: w as f32,
-                height: h as f32,
-            },
+            rect: root_rect,
+            image_rect: root_rect,
             image: root_image,
         },
     );
@@ -374,7 +413,8 @@ fn capture(rt: &mut JsRuntime) -> Captured {
                 &other_named,
                 Some(node),
             );
-            crop_painter(&node_painter, border)
+            let capture_rect = ink_overflow_rect(&node_painter, border);
+            crop_painter(&node_painter, capture_rect)
         } else {
             crop_painter(&painter, border)
         };
@@ -386,7 +426,8 @@ fn capture(rt: &mut JsRuntime) -> Captured {
             participants.insert(
                 name,
                 Participant {
-                    rect: image.rect,
+                    rect: border,
+                    image_rect: image.rect,
                     image: image.image,
                 },
             );
@@ -615,7 +656,10 @@ fn draw_snapshot(
 
 struct SnapshotSample<'a> {
     image: &'a RgbaImage,
-    dest: Rect,
+    offset_x: f32,
+    offset_y: f32,
+    draw_w: f32,
+    draw_h: f32,
     inv: Affine,
     opacity: f32,
 }
@@ -624,6 +668,7 @@ fn prepare_snapshot_sample<'a>(
     vp_rect: Rect,
     scale: f32,
     image: &'a RgbaImage,
+    base_rect: Rect,
     dest: Rect,
     local: Affine,
     opacity: f32,
@@ -643,16 +688,18 @@ fn prepare_snapshot_sample<'a>(
         b: 0.0,
         c: 0.0,
         d: 1.0,
-        e: dest.x,
-        f: dest.y,
+        e: base_rect.x,
+        f: base_rect.y,
     };
     let affine = translate * local;
     let inv = affine.inverse()?;
+    let ox = dest.x - base_rect.x;
+    let oy = dest.y - base_rect.y;
     let corners = [
-        affine.point(0.0, 0.0),
-        affine.point(dest.width, 0.0),
-        affine.point(dest.width, dest.height),
-        affine.point(0.0, dest.height),
+        affine.point(ox, oy),
+        affine.point(ox + dest.width, oy),
+        affine.point(ox + dest.width, oy + dest.height),
+        affine.point(ox, oy + dest.height),
     ];
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
@@ -669,7 +716,10 @@ fn prepare_snapshot_sample<'a>(
     Some((
         SnapshotSample {
             image,
-            dest,
+            offset_x: ox,
+            offset_y: oy,
+            draw_w: dest.width,
+            draw_h: dest.height,
             inv,
             opacity,
         },
@@ -678,15 +728,17 @@ fn prepare_snapshot_sample<'a>(
 }
 
 fn sample_premul(sample: &SnapshotSample<'_>, vx: f32, vy: f32) -> (f32, f32, f32, f32) {
-    let (lx, ly) = sample.inv.point(vx, vy);
-    if lx < 0.0 || ly < 0.0 || lx > sample.dest.width || ly > sample.dest.height {
+    let (gx, gy) = sample.inv.point(vx, vy);
+    let lx = gx - sample.offset_x;
+    let ly = gy - sample.offset_y;
+    if lx < 0.0 || ly < 0.0 || lx > sample.draw_w || ly > sample.draw_h {
         return (0.0, 0.0, 0.0, 0.0);
     }
     let iw = sample.image.width as f32;
     let ih = sample.image.height as f32;
-    let u = ((lx / sample.dest.width * iw).floor() as i32)
+    let u = ((lx / sample.draw_w * iw).floor() as i32)
         .clamp(0, sample.image.width as i32 - 1) as usize;
-    let v = ((ly / sample.dest.height * ih).floor() as i32)
+    let v = ((ly / sample.draw_h * ih).floor() as i32)
         .clamp(0, sample.image.height as i32 - 1) as usize;
     let idx = (v * sample.image.width as usize + u) * 4;
     let data = &sample.image.data;
@@ -704,27 +756,69 @@ fn draw_image_pair_cross_fade(
     painter: &mut Painter,
     vp_rect: Rect,
     scale: f32,
-    dest: Rect,
-    old: Option<(&RgbaImage, Affine, f32)>,
-    new: Option<(&RgbaImage, Affine, f32)>,
+    base_rect: Rect,
+    old: Option<(&RgbaImage, Rect, Affine, f32)>,
+    new: Option<(&RgbaImage, Rect, Affine, f32)>,
     pair_alpha: f32,
 ) {
     let pair_alpha = pair_alpha.clamp(0.0, 1.0);
     if pair_alpha <= 0.001 {
         return;
     }
-    let old_prepared = old.and_then(|(img, local, alpha)| {
-        prepare_snapshot_sample(vp_rect, scale, img, dest, local, alpha)
+    let old_prepared = old.and_then(|(img, dest, local, alpha)| {
+        prepare_snapshot_sample(vp_rect, scale, img, base_rect, dest, local, alpha)
     });
-    let new_prepared = new.and_then(|(img, local, alpha)| {
-        prepare_snapshot_sample(vp_rect, scale, img, dest, local, alpha)
+    let new_prepared = new.and_then(|(img, dest, local, alpha)| {
+        prepare_snapshot_sample(vp_rect, scale, img, base_rect, dest, local, alpha)
     });
     let (Some((old_s, old_b)), Some((new_s, new_b))) = (old_prepared, new_prepared) else {
-        if let Some((img, local, alpha)) = old {
-            draw_snapshot(painter, vp_rect, scale, img, dest, local, pair_alpha * alpha);
+        if let Some((img, dest, local, alpha)) = old {
+            let shift = Affine {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: dest.x - base_rect.x,
+                f: dest.y - base_rect.y,
+            };
+            draw_snapshot(
+                painter,
+                vp_rect,
+                scale,
+                img,
+                Rect {
+                    x: base_rect.x,
+                    y: base_rect.y,
+                    width: dest.width,
+                    height: dest.height,
+                },
+                local * shift,
+                pair_alpha * alpha,
+            );
         }
-        if let Some((img, local, alpha)) = new {
-            draw_snapshot(painter, vp_rect, scale, img, dest, local, pair_alpha * alpha);
+        if let Some((img, dest, local, alpha)) = new {
+            let shift = Affine {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                e: dest.x - base_rect.x,
+                f: dest.y - base_rect.y,
+            };
+            draw_snapshot(
+                painter,
+                vp_rect,
+                scale,
+                img,
+                Rect {
+                    x: base_rect.x,
+                    y: base_rect.y,
+                    width: dest.width,
+                    height: dest.height,
+                },
+                local * shift,
+                pair_alpha * alpha,
+            );
         }
         return;
     };
@@ -830,10 +924,21 @@ fn paint_transition(
         let group_alpha = root_alpha
             * group_style.opacity.clamp(0.0, 1.0)
             * pair_style.opacity.clamp(0.0, 1.0);
+        let mapped_dest = |p: &Participant| {
+            let sx = base_rect.width / p.rect.width.max(0.001);
+            let sy = base_rect.height / p.rect.height.max(0.001);
+            Rect {
+                x: base_rect.x + (p.image_rect.x - p.rect.x) * sx,
+                y: base_rect.y + (p.image_rect.y - p.rect.y) * sy,
+                width: p.image_rect.width * sx,
+                height: p.image_rect.height * sy,
+            }
+        };
         let old_layer = old_p.map(|p| {
             let old_m = transforms_affine(&old_style, base_rect.width, base_rect.height);
             (
                 p.image.as_ref(),
+                mapped_dest(p),
                 group_m * pair_m * old_m,
                 old_style.opacity.clamp(0.0, 1.0),
             )
@@ -842,6 +947,7 @@ fn paint_transition(
             let new_m = transforms_affine(&new_style, base_rect.width, base_rect.height);
             (
                 p.image.as_ref(),
+                mapped_dest(p),
                 group_m * pair_m * new_m,
                 new_style.opacity.clamp(0.0, 1.0),
             )

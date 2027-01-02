@@ -593,3 +593,36 @@ fn wheel_scroll_enforces_scroll_snap_stop_always() {
         root.app.cur_tab().scroll_y
     );
 }
+
+#[test]
+fn smooth_wheel_impulse_advances_mandatory_snap_section() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        section { height: 200px; scroll-snap-align: start; }
+    </style><div id="sc"><section></section><section></section><section></section></div>"#;
+    let mut page = Page::open(html, 400, 300);
+    page.app.cur_tab_mut().set_smooth_wheel_enabled(true);
+    page.wheel(50.0, 50.0, 40.0);
+    let mut now = Instant::now();
+    for _ in 0..80 {
+        now += Duration::from_millis(20);
+        if !page.app.cur_tab_mut().advance_smooth_scroll(now)
+            && !page.app.cur_tab().has_active_smooth_scroll()
+        {
+            break;
+        }
+    }
+    page.pump();
+    let top: f32 = page
+        .eval("document.getElementById('sc').scrollTop")
+        .parse()
+        .unwrap_or(-1.0);
+    assert!(
+        (top - 200.0).abs() < 1.0,
+        "smooth 40px wheel impulse on 200px mandatory snap container must advance to 200, got {top}"
+    );
+}

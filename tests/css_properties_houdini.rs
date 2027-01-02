@@ -421,3 +421,35 @@ fn rejects_dependent_initial_values_and_keeps_unregistered_discrete() {
         "100px|80px|\"10em\"|SyntaxError|SyntaxError|SyntaxError|ok|0px|0px|25px|100px|100px|75px"
     );
 }
+
+#[test]
+fn registered_currentcolor_and_container_queries_survive_custom_prop_animation() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --c { syntax: '<color>'; inherits: false; initial-value: rgb(0, 0, 0); }
+          @property --c2 { syntax: '<color>'; inherits: false; initial-value: currentColor; }
+          @property --shift { syntax: '<length>'; inherits: false; initial-value: 0px; }
+          #a { color: rgb(255, 0, 0); --c: currentColor; background-color: var(--c); }
+          #b { color: rgb(0, 128, 0); background-color: var(--c2); }
+          #wrap { width: 400px; container-type: inline-size; }
+          #card { width: var(--shift); height: 20px; }
+          @container (min-width: 300px) {
+            #card { height: 77px; }
+          }
+        </style></head><body><div id="a"></div><div id="b"></div><div id="wrap"><div id="card"></div></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const card = document.getElementById('card');
+        const anim = card.animate([{ '--shift': '10px' }, { '--shift': '50px' }], { duration: 1000, fill: 'both' });
+        anim.pause();
+        anim.currentTime = 500;
+        const a = getComputedStyle(document.getElementById('a'));
+        const b = getComputedStyle(document.getElementById('b'));
+        const c = getComputedStyle(card);
+        [a.getPropertyValue('--c').trim(), a.backgroundColor, b.backgroundColor, c.width, c.height].join('|')
+        "#,
+    );
+    assert_eq!(result, "currentcolor|rgb(255, 0, 0)|rgb(0, 128, 0)|30px|77px");
+}

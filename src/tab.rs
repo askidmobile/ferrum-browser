@@ -10044,7 +10044,7 @@ impl Tab {
                         {
                             let start_x = origin.map_or(cur, |o| o.0);
                             next = layout
-                                .snap_scroll_offset(
+                                .snap_wheel_offset(
                                     Some(id),
                                     0,
                                     next,
@@ -10075,7 +10075,7 @@ impl Tab {
                         {
                             let start_y = origin.map_or(cur, |o| o.1);
                             next = layout
-                                .snap_scroll_offset(
+                                .snap_wheel_offset(
                                     Some(id),
                                     1,
                                     next,
@@ -10124,7 +10124,7 @@ impl Tab {
                             start_y,
                             step_x.signum(),
                             step_y.signum(),
-                            false,
+                            true,
                             true,
                         );
                     }
