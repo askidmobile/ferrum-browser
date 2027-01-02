@@ -323,8 +323,8 @@ fn view_timeline_progress_lifecycle_events_and_cancel() {
          return [cs.animationTimeline.indexOf('view(') === 0, cs.animationIterationCount, window.__events.indexOf('animationstart') >= 0].join('|'); })()",
     );
     assert_eq!(
-        initial, "true|2|true",
-        "view timeline should be parsed and start event dispatched"
+        initial, "true|2|false",
+        "view timeline should be parsed and not fire animationstart before entering viewport"
     );
 
     let moved = h.eval(

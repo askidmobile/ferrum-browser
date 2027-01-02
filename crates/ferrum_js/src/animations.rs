@@ -2957,6 +2957,8 @@ impl JsRuntime {
         // Pass 1: sample custom properties (resolving registered syntax values
         // against each element's font context) and record own overrides.
         let mut node_overrides: HashMap<NodeId, Vec<(String, String)>> = HashMap::new();
+        let mut orig_custom: HashMap<NodeId, ferrum_css::variables::CustomProperties> =
+            HashMap::new();
         let mut non_custom: Vec<(NodeId, PseudoTarget, String, ferrum_css::motion::Value)> =
             Vec::new();
         for &id in &self.animations.active {
@@ -3012,6 +3014,9 @@ impl JsRuntime {
                     if e.pseudo == PseudoTarget::None
                         && let ferrum_css::motion::Value::Custom(ref text) = val
                     {
+                        orig_custom
+                            .entry(target)
+                            .or_insert_with(|| style.custom_props.clone());
                         let entry = node_overrides.entry(target).or_default();
                         if let Some(slot) = entry.iter_mut().find(|(k, _)| k == &key) {
                             slot.1 = text.clone();
@@ -3054,6 +3059,11 @@ impl JsRuntime {
                         vp,
                         &own_ov,
                     );
+                    if let Some(old_st) = styles.get(&node) {
+                        orig_custom
+                            .entry(node)
+                            .or_insert_with(|| old_st.custom_props.clone());
+                    }
                     styles.insert(node, recomputed);
                     layers = false;
                 }
@@ -3089,10 +3099,16 @@ impl JsRuntime {
                                     return false;
                                 }
                                 let cur_parent = self.doc.nodes.get(cur.0).and_then(|n| n.parent);
-                                if let (Some(cst), Some(pst)) = (
-                                    self.view.styles.get(&cur),
-                                    cur_parent.and_then(|p| self.view.styles.get(&p)),
-                                ) && cst.custom_props.has_own_since(k, &pst.custom_props)
+                                let cur_cp = orig_custom
+                                    .get(&cur)
+                                    .or_else(|| styles.get(&cur).map(|st| &st.custom_props));
+                                let parent_cp = cur_parent.and_then(|p| {
+                                    orig_custom
+                                        .get(&p)
+                                        .or_else(|| styles.get(&p).map(|st| &st.custom_props))
+                                });
+                                if let (Some(ccp), Some(pcp)) = (cur_cp, parent_cp)
+                                    && ccp.has_own_since(k, pcp)
                                 {
                                     return false;
                                 }
@@ -3115,6 +3131,9 @@ impl JsRuntime {
                     if let Some(desc_st) = styles.get(&desc)
                         && Self::custom_deps_hit(desc_st, &unshadowed)
                     {
+                        orig_custom
+                            .entry(desc)
+                            .or_insert_with(|| desc_st.custom_props.clone());
                         let mut parent_style = self
                             .doc
                             .nodes
