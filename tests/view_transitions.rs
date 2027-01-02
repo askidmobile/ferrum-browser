@@ -625,7 +625,7 @@ fn view_transition_respects_root_name_none_and_thenable_callback() {
     assert_eq!(
         h.eval("window.__vtLog.join('|')"),
         "then|done|ready",
-        ":root { view-transition-name: none } must allow #alias to take name 'root' without InvalidStateError"
+        ":root {{ view-transition-name: none }} must allow #alias to take name 'root' without InvalidStateError"
     );
     h.render();
     let (ar, ag, ab) = h.rgb_at(60.0, 60.0);
