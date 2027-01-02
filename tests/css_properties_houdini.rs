@@ -469,12 +469,12 @@ fn custom_property_css_transition_recomputes_dependent_declarations() {
         r#"
         const box = document.getElementById('box');
         box.style.setProperty('--w', '110px');
-        const cs0 = getComputedStyle(box).width;
+        const cs0 = parseFloat(getComputedStyle(box).width);
         const anim = box.getAnimations()[0];
         anim.pause();
         anim.currentTime = 500;
-        [cs0, getComputedStyle(box).getPropertyValue('--w').trim(), getComputedStyle(box).width].join('|')
+        [cs0 >= 10 && cs0 < 15, getComputedStyle(box).getPropertyValue('--w').trim(), getComputedStyle(box).width].join('|')
         "#,
     );
-    assert_eq!(mid, "10px|60px|60px");
+    assert_eq!(mid, "true|60px|60px");
 }

@@ -599,7 +599,7 @@ fn numeric_to_reduces_convertible_math_expressions() {
         const sumPx = new CSSMathSum(CSS.px(1), CSS.px(2)).to('px').value;
         const addCm = CSS.px(1).add(CSS.cm(1)).to('px').value;
         const negPx = new CSSMathNegate(CSS.px(5)).to('px').value;
-        const prodPx = new CSS.px(5).mul(2).to('px').value;
+        const prodPx = CSS.px(5).mul(2).to('px').value;
         const badMix = errName(() => new CSSMathSum(CSS.px(1), CSS.percent(50)).to('px'));
         const badDim = errName(() => CSS.px(5).mul(CSS.px(2)).to('px'));
         [
