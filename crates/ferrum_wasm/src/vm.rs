@@ -1744,7 +1744,7 @@ impl WasmInstance {
                             .len()
                             .checked_sub(exp_sig.params.len())
                             .ok_or("Call argument underflow")?;
-                        match external(callee as usize, *exp_tidx, exp_sig, &stack[base..]) {
+                        match external(elem_addr as usize, *exp_tidx, exp_sig, &stack[base..]) {
                             Ok(out) => {
                                 if !compatible(&exp_sig.results, &out, &self.module.type_defs) {
                                     return Err(WasmExecError::Trap("Indirect call return type mismatch".into()));
