@@ -291,7 +291,11 @@ fn capture(rt: &mut JsRuntime) -> Captured {
     if root_is_named_root {
         counts.insert("root".to_owned(), 1);
     }
+    let root_doc = rt.doc.root();
     for (&node, style) in rt.view.styles.iter() {
+        if rt.doc.nodes.get(node.0).is_none_or(|n| n.owner_doc != root_doc) {
+            continue;
+        }
         if matches!(style.display, Display::None | Display::Contents) {
             continue;
         }

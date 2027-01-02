@@ -327,6 +327,26 @@ fn view_timeline_progress_lifecycle_events_and_cancel() {
         "view timeline should be parsed and not fire animationstart before entering viewport"
     );
 
+    // First enter the active range (progress 0.25) so Chrome/spec fire animationstart.
+    h.eval(
+        r#"(() => {
+            const el = document.getElementById('viewel');
+            const V = window.innerHeight;
+            const H = 100;
+            const topDoc = el.getBoundingClientRect().top + window.scrollY;
+            const rel = V - 0.25 * (V + H);
+            const max = document.documentElement.scrollHeight - document.documentElement.clientHeight;
+            window.scrollTo(0, Math.max(0, Math.min(max, topDoc - rel)));
+            return 0;
+        })()"#,
+    );
+    h.render();
+    let entered = h.eval("window.__events.join(',')");
+    assert!(
+        entered.contains("animationstart") && !entered.contains("animationiteration"),
+        "entering at progress 0.25 should fire animationstart without animationiteration, got {entered}"
+    );
+
     let moved = h.eval(
         r#"(() => {
             const el = document.getElementById('viewel');
