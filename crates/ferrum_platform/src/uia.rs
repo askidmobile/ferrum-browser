@@ -500,7 +500,7 @@ pub(crate) mod win32 {
             return E_NOINTERFACE;
         }
         let iid = unsafe { *riid };
-        let is_root = unsafe { (*base).node_id == (*base).snapshot.root };
+        let is_root = unsafe { (*base).node_id == (&(*base).snapshot).root };
         let target: *mut c_void = if iid == IID_IUNKNOWN || iid == IID_IRAW_ELEMENT_PROVIDER_SIMPLE {
             base.cast()
         } else if iid == IID_IRAW_ELEMENT_PROVIDER_FRAGMENT {
@@ -511,18 +511,18 @@ pub(crate) mod win32 {
             return E_NOINTERFACE;
         };
         unsafe {
-            (*base).refcount.fetch_add(1, Ordering::Relaxed);
+            (&(*base).refcount).fetch_add(1, Ordering::Relaxed);
             *ppv = target;
         }
         S_OK
     }
 
     unsafe fn add_ref_impl(base: *mut UiaProvider) -> u32 {
-        unsafe { (*base).refcount.fetch_add(1, Ordering::Relaxed) + 1 }
+        unsafe { (&(*base).refcount).fetch_add(1, Ordering::Relaxed) + 1 }
     }
 
     unsafe fn release_impl(base: *mut UiaProvider) -> u32 {
-        let prev = unsafe { (*base).refcount.fetch_sub(1, Ordering::Release) };
+        let prev = unsafe { (&(*base).refcount).fetch_sub(1, Ordering::Release) };
         if prev == 1 {
             std::sync::atomic::fence(Ordering::Acquire);
             unsafe { drop(Box::from_raw(base)) };
