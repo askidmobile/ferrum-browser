@@ -516,11 +516,12 @@ pub(super) fn from_wasm_in(
                     "TypeError: cannot expose unowned WebAssembly GC reference to JavaScript",
                 ));
             };
-            let (unwrapped, unwrapped_any, existing) = match &rt.heap[inst.0].kind {
+            let (unwrapped, unwrapped_any, existing, gc_rc) = match &rt.heap[inst.0].kind {
                 ObjectKind::WasmInstance(store) => (
                     store.vm.unwrap_extern_ref(id),
                     store.vm.unwrap_extern_of_any(id),
                     store.gc_wrappers.borrow().get(&id).copied(),
+                    store.vm.gc_rc(id),
                 ),
                 _ => {
                     return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
@@ -533,13 +534,31 @@ pub(super) fn from_wasm_in(
                 let inner = res.map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
                 return from_wasm_in(rt, instance, inner);
             }
+            if let Some(ref rc) = gc_rc {
+                let ptr = Rc::as_ptr(rc) as usize;
+                if let Some((weak, oid)) = rt.wasm_gc_wrappers.get(&ptr)
+                    && weak.upgrade().is_some_and(|w| Rc::ptr_eq(&w, rc))
+                    && oid.0 < rt.heap.len()
+                    && matches!(rt.heap[oid.0].kind, ObjectKind::WasmGcRef { .. })
+                {
+                    return Ok(JsVal::Object(*oid));
+                }
+            }
             if let Some(oid) = existing {
+                if let Some(ref rc) = gc_rc {
+                    rt.wasm_gc_wrappers
+                        .insert(Rc::as_ptr(rc) as usize, (Rc::downgrade(rc), oid));
+                }
                 return Ok(JsVal::Object(oid));
             }
             let oid = rt.alloc_obj(None, ObjectKind::WasmGcRef { instance: inst, id });
             rt.heap[oid.0].extensible = false;
             if let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind {
                 store.gc_wrappers.borrow_mut().insert(id, oid);
+            }
+            if let Some(rc) = gc_rc {
+                rt.wasm_gc_wrappers
+                    .insert(Rc::as_ptr(&rc) as usize, (Rc::downgrade(&rc), oid));
             }
             JsVal::Object(oid)
         }

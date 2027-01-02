@@ -193,7 +193,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
                 let ObjectKind::WasmTag(tag) = &rt.heap[o.0].kind else {
                     return Err(rt.throw_str("LinkError: expected a WebAssembly.Tag"));
                 };
-                if &tag.func_type != expected {
+                if !tag.matches_sig_across(expected, &m.type_defs) {
                     return Err(rt.throw_str("LinkError: incompatible tag signature"));
                 }
                 inputs.tags.insert(key, tag.clone());

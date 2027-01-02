@@ -566,6 +566,9 @@ static NEXT_TAG_ID: AtomicU64 = AtomicU64::new(1);
 pub struct WasmTag {
     pub identity: u64,
     pub func_type: FuncType,
+    /// Originating module's type definitions for canonical cross-module
+    /// comparison of concrete GC reference parameters (`None` for JS-created tags).
+    pub type_defs: Option<Rc<[SubType]>>,
 }
 
 impl WasmTag {
@@ -576,6 +579,16 @@ impl WasmTag {
         Self {
             identity,
             func_type,
+            type_defs: None,
+        }
+    }
+
+    pub fn new_with_types(func_type: FuncType, type_defs: Rc<[SubType]>) -> Self {
+        let identity = NEXT_TAG_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            identity,
+            func_type,
+            type_defs: Some(type_defs),
         }
     }
 
@@ -586,7 +599,14 @@ impl WasmTag {
                 params: Vec::new(),
                 results: Vec::new(),
             },
+            type_defs: None,
         }
+    }
+
+    /// Structural canonical match against `expected` in `expected_defs`.
+    pub fn matches_sig_across(&self, expected: &FuncType, expected_defs: &[SubType]) -> bool {
+        let src_defs = self.type_defs.as_deref().unwrap_or(&[]);
+        func_type_eq_across(&self.func_type, src_defs, expected, expected_defs)
     }
 
     #[inline]

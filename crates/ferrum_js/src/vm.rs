@@ -267,6 +267,7 @@ pub struct JsRuntime {
     buffer_objects: binary::Buffers,
     buffer_limits: buffers::Registry,
     pub(crate) wasm_shared_buffers: FxHashMap<ObjId, (ObjId, usize)>,
+    pub(crate) wasm_gc_wrappers: FxHashMap<usize, (std::rc::Weak<ferrum_wasm::GcObject>, ObjId)>,
     atomic_waits: Vec<atomics::Pending>,
     #[cfg(feature="conformance")]
     test_agent:Option<Box<test_agents::Agent>>,
@@ -841,6 +842,7 @@ impl JsRuntime {
             buffer_objects: HashMap::new(),
             buffer_limits: Default::default(),
             wasm_shared_buffers: fx_hash_map(),
+            wasm_gc_wrappers: fx_hash_map(),
             atomic_waits: Vec::new(),
             #[cfg(feature="conformance")]
             test_agent: None,
@@ -3595,6 +3597,8 @@ impl JsRuntime {
         self.buffer_objects.retain(|_, id| obj_marked[id.0]);
         self.buffer_limits.retain(|id,_| obj_marked[id.0]);
         self.wasm_shared_buffers.retain(|id, _| obj_marked[id.0]);
+        self.wasm_gc_wrappers
+            .retain(|_, (weak, id)| weak.strong_count() > 0 && obj_marked[id.0]);
         self.continuations.retain(|id, _| obj_marked[id.0]);
         self.async_arrays.retain(|id, _| obj_marked[id.0]);
         self.requests.xhr.retain(|id, _| obj_marked[id.0]);

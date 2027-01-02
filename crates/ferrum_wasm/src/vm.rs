@@ -320,7 +320,7 @@ impl WasmInstance {
                     let expected = module
                         .func_sig(tidx)
                         .ok_or("Invalid tag signature index")?;
-                    if tag.func_type != *expected {
+                    if !tag.matches_sig_across(expected, &module.type_defs) {
                         return Err("Tag import signature mismatch".into());
                     }
                     tags.push(tag.clone());
@@ -350,7 +350,10 @@ impl WasmInstance {
                 .func_sig(tidx)
                 .ok_or("Invalid tag type index")?
                 .clone();
-            tags.push(Rc::new(WasmTag::new(sig)));
+            tags.push(Rc::new(WasmTag::new_with_types(
+                sig,
+                Rc::clone(&type_defs_rc),
+            )));
         }
         for (gt, init_expr) in &module.globals {
             let val = eval_const_expr(
@@ -555,6 +558,12 @@ impl WasmInstance {
             | RuntimeFunc::Host { type_idx, .. }
             | RuntimeFunc::Defined { type_idx, .. } => Some(*type_idx),
         }
+    }
+
+    /// Returns the shared `Rc<GcObject>` handle for `id` so embedders can
+    /// preserve JS wrapper identity across instances sharing GC references.
+    pub fn gc_rc(&self, id: u32) -> Option<Rc<GcObject>> {
+        self.gc_heap.borrow().get(id as usize).cloned()
     }
 
     pub fn unwrap_extern_ref(&self, id: u32) -> Option<Option<u32>> {
