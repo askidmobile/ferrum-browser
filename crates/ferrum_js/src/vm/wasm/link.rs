@@ -1,7 +1,7 @@
 //! Module linkage and host calls. An instance is traced from each exported
 //! function. References stored by WebAssembly are handles into the same
 //! managed heap, never raw Rust pointers.
-use super::objects::{self, from_wasm_in, to_wasm, to_wasm_in};
+use super::objects::{self, from_wasm_in, to_wasm_in};
 use super::*;
 use ferrum_wasm::{TableRefKind, WasmImports, WasmInstance};
 use std::cell::Cell;
@@ -116,13 +116,41 @@ fn imported_global(
     {
         return Err(rt.throw_str("LinkError: incompatible WebAssembly global import"));
     }
-    let value = to_wasm(rt, ty.val_type, v)
+    let item_owner = if let JsVal::Object(oid) = v
+        && let ObjectKind::WasmGcRef { instance, .. } = rt.heap[oid.0].kind
+    {
+        Some(instance)
+    } else {
+        None
+    };
+    let value = to_wasm_in(rt, item_owner, ty.val_type, v)
         .map_err(|_| rt.throw_str("LinkError: invalid WebAssembly global import"))?;
-    let global = WasmGlobal::new_with_entry(ty, value, objects::extern_i31_entry(ty.val_type, v));
+    let entry = match (value, item_owner) {
+        (WasmVal::GcRef(Some(id)), Some(inst)) => {
+            let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind else {
+                return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
+            };
+            store.vm.gc_rc(id).map(ferrum_wasm::GcFieldVal::Gc)
+        }
+        (WasmVal::Ref(Some(slot)), Some(inst)) => {
+            let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind else {
+                return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
+            };
+            Some(ferrum_wasm::GcFieldVal::Extern {
+                owner_id: store.vm.owner_id(),
+                slot,
+            })
+        }
+        _ => objects::extern_i31_entry(ty.val_type, v),
+    };
+    let global = WasmGlobal::new_with_entry(ty, value, entry);
     let id = rt.alloc_obj(
         Some(rt.dom_interfaces[objects::GLOBAL]),
         ObjectKind::WasmGlobal(global.clone()),
     );
+    if let Some(inst) = item_owner {
+        rt.set_hidden(id, "%wasm_instance%", JsVal::Object(inst));
+    }
     Ok((id, global))
 }
 
@@ -484,7 +512,8 @@ fn host(
         .chain(&sig.results)
         .find_map(|&ty| objects::js_boundary_error(ty))
     {
-        return Err(WasmExecError::Trap(String::from(msg)));
+        let err = rt.throw_str(msg);
+        return Err(wrap_js_error(rt, caller_store, err));
     }
     let mut js_args = Vec::with_capacity(args.len());
     for &v in args {
