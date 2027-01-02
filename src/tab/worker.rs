@@ -1226,6 +1226,15 @@ impl Client {
         }
         self.configure(|v| v.preserve_net_log = preserve);
     }
+    pub(super) fn set_audio_muted(&mut self, muted: bool) {
+        let mut state = self.pipe.lock();
+        if state.closed {
+            return;
+        }
+        state.enqueue(Input::Task(Command::SetAudioMuted(muted)));
+        drop(state);
+        self.pipe.wake.notify_one();
+    }
     pub(super) fn clear_perf_log(&mut self) {
         if let Some(perf) = &mut self.inspector.perf {
             perf.long_tasks.clear();
@@ -1241,6 +1250,30 @@ impl Client {
         state.enqueue(Input::Task(Command::ClearPerfLog));
         state.serial = state.serial.wrapping_add(1);
         self.suppress_perf = state.serial;
+        if self.work_dispatched_at.get().is_none() {
+            self.work_dispatched_at.set(Some(Instant::now()));
+        }
+        self.pipe.wake.notify_one();
+    }
+    pub(super) fn debug_toggle_breakpoint(&mut self, url: String, line: u32) {
+        let mut state = self.pipe.lock();
+        if state.closed {
+            return;
+        }
+        state.enqueue(Input::Task(Command::DebugToggleBreakpoint(url, line)));
+        state.serial = state.serial.wrapping_add(1);
+        if self.work_dispatched_at.get().is_none() {
+            self.work_dispatched_at.set(Some(Instant::now()));
+        }
+        self.pipe.wake.notify_one();
+    }
+    pub(super) fn debug_command(&mut self, cmd: u8) {
+        let mut state = self.pipe.lock();
+        if state.closed {
+            return;
+        }
+        state.enqueue(Input::Task(Command::DebugCommand(cmd)));
+        state.serial = state.serial.wrapping_add(1);
         if self.work_dispatched_at.get().is_none() {
             self.work_dispatched_at.set(Some(Instant::now()));
         }

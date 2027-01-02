@@ -468,13 +468,54 @@ pub fn paint_browser_chrome(
     let win_w = painter.width as f32;
 
     // 1. Ряд вкладок (38 px)
-    painter.fill_rect(0.0, 0.0, win_w, TAB_BAR_H, pal.tab_strip_bg);
+    let strip_bg = if state.storage.incognito {
+        if dark {
+            [42, 24, 62, 255]
+        } else {
+            [233, 224, 248, 255]
+        }
+    } else {
+        pal.tab_strip_bg
+    };
+    painter.fill_rect(0.0, 0.0, win_w, TAB_BAR_H, strip_bg);
+
+    if layout.vertical_tabs {
+        let sb = layout.vertical_sidebar_rect;
+        painter.fill_rect(sb.x, sb.y, sb.width, sb.height, strip_bg);
+        painter.fill_rect(sb.right() - 1.0, sb.y, 1.0, sb.height, pal.border);
+    }
+
+    for &(gid, pill) in &layout.tab_group_pills {
+        if let Some(group) = state.tab_groups.iter().find(|g| g.id == gid) {
+            let gcol = group.color.rgba(dark);
+            painter.fill_rounded_rect(pill.x, pill.y, pill.width, pill.height, [6.0; 4], gcol);
+            let label = crate::storage::links::text(&group.title, 20);
+            painter.push_clip(pill.x + 6.0, pill.y, (pill.width - 12.0).max(4.0), pill.height);
+            painter.draw_text(
+                fonts,
+                pill.x + 8.0,
+                item_center_y(pill, 11.5),
+                &label,
+                FONT_UI,
+                11.5,
+                600,
+                false,
+                0.0,
+                if dark { [16, 17, 20, 255] } else { [255, 255, 255, 255] },
+            );
+            painter.pop_clip();
+        }
+    }
 
     for &(idx, tr, cr) in &layout.tab_rects {
         let tab = &state.tabs[idx];
         let is_active = idx == state.active_tab;
         let hovered = !is_active && tr.contains(mx, my);
         let hp = motion::hover_progress(1000 + idx as u64, hovered);
+        let group_color = tab
+            .group_id
+            .and_then(|gid| state.tab_groups.iter().find(|g| g.id == gid))
+            .map(|g| g.color.rgba(dark));
         if is_active {
             fill_active_tab(painter, tr, pal.toolbar_bg);
             let line_x = tr.x + TAB_SKEW + 2.0;
@@ -485,7 +526,7 @@ pub fn paint_browser_chrome(
                 line_w,
                 TAB_ACTIVE_LINE_H,
                 [1.0; 4],
-                pal.active_line,
+                group_color.unwrap_or(pal.active_line),
             );
         } else if hp > 0.01 {
             painter.fill_rounded_rect(
@@ -496,10 +537,19 @@ pub fn paint_browser_chrome(
                 [TAB_RADIUS; 4],
                 with_alpha(pal.tab_hover_bg, hp),
             );
+            if let Some(gc) = group_color {
+                painter.fill_rect(tr.x + 4.0, tr.y, (tr.width - 8.0).max(4.0), 2.0, gc);
+            }
+        } else if let Some(gc) = group_color {
+            painter.fill_rect(tr.x + 4.0, tr.y, (tr.width - 8.0).max(4.0), 2.0, gc);
         }
 
         let icon_s = 16.0;
-        let icon_x = tr.x + if is_active { 12.0 } else { 10.0 };
+        let icon_x = if tab.pinned {
+            tr.x + (tr.width - icon_s) * 0.5
+        } else {
+            tr.x + if is_active { 12.0 } else { 10.0 }
+        };
         let icon_y = tr.y + (tr.height - icon_s) * 0.5;
         paint_tab_icon(
             painter,
@@ -513,8 +563,16 @@ pub fn paint_browser_chrome(
             state.anim_phase,
         );
 
+        if tab.pinned {
+            if tab.muted {
+                painter.fill_rounded_rect(tr.right() - 10.0, tr.y + 4.0, 6.0, 6.0, [3.0; 4], pal.warning);
+            }
+            continue;
+        }
+
+        let mute_reserve = if tab.muted { 16.0 } else { 0.0 };
         let text_x = icon_x + icon_s + 7.0;
-        let text_w = (cr.x - text_x - 4.0).max(8.0);
+        let text_w = (cr.x - text_x - 4.0 - mute_reserve).max(8.0);
         painter.push_clip(text_x, tr.y, text_w, tr.height);
         let title = crate::storage::links::text(&tab.title, 240);
         let weight = if is_active { 600 } else { 400 };
@@ -534,6 +592,18 @@ pub fn paint_browser_chrome(
             if is_active { pal.text } else { pal.muted },
         );
         painter.pop_clip();
+
+        if tab.muted {
+            painter.stroke_svg_icon(
+                "M11 5L6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6",
+                cr.x - 16.0,
+                cr.y + 3.0,
+                12.0,
+                24.0,
+                1.7,
+                pal.muted,
+            );
+        }
 
         // Кнопка закрытия вкладки
         let close_hover = cr.contains(mx, my);
@@ -560,6 +630,54 @@ pub fn paint_browser_chrome(
             12.0,
             1.6,
             if close_hover { pal.text } else { pal.muted },
+        );
+    }
+
+    if layout.incognito_badge.width > 0.0 {
+        let ib = layout.incognito_badge;
+        painter.fill_rounded_rect(ib.x, ib.y, ib.width, ib.height, [11.0; 4], [124, 58, 237, 255]);
+        painter.draw_text(
+            fonts,
+            ib.x + 9.0,
+            item_center_y(ib, 11.5),
+            "Incognito",
+            FONT_UI,
+            11.5,
+            600,
+            false,
+            0.0,
+            [255, 255, 255, 255],
+        );
+    }
+
+    if layout.profile_btn.width > 0.0 {
+        let pb = layout.profile_btn;
+        hover_bg(painter, pb, 505, pb.contains(mx, my), [13.0; 4], &pal);
+        let badge_col = if state.storage.incognito {
+            [124, 58, 237, 255]
+        } else {
+            pal.accent
+        };
+        painter.fill_rounded_rect(pb.x + 3.0, pb.y + 3.0, 20.0, 20.0, [10.0; 4], badge_col);
+        let initial = state
+            .storage
+            .profile_id
+            .as_str()
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| String::from("P"));
+        painter.draw_text(
+            fonts,
+            pb.x + 9.0,
+            item_center_y(pb, 11.5),
+            &initial,
+            FONT_UI,
+            11.5,
+            700,
+            false,
+            0.0,
+            [255, 255, 255, 255],
         );
     }
 
@@ -1014,6 +1132,33 @@ pub fn paint_browser_chrome(
     }
 
     // 9. Плавающая панель поиска по странице (Ctrl+F)
+    if let Some(label) = state.password_prompt_label.or(state.autofill_prompt_label) {
+        let is_save = state.password_prompt_label.is_some();
+        let br = layout.autofill_bar_rect;
+        painter.draw_box_shadow(br.x, br.y, br.width, br.height, [10.0; 4], 0.0, 4.0, 10.0, 0.0, [0, 0, 0, 80]);
+        painter.fill_rounded_rect(br.x, br.y, br.width, br.height, [10.0; 4], pal.panel_bg);
+        painter.stroke_rounded_border(br.x, br.y, br.width, br.height, [10.0; 4], [1.0; 4], [pal.border; 4]);
+        let max_tw = (layout.autofill_accept_btn.x - br.x - 16.0).max(40.0);
+        let fitted = address::elide(label, false, |t| fonts.measure_text(t, FONT_UI, 12.0, 600, false, 0.0) <= max_tw);
+        painter.draw_text(fonts, br.x + 12.0, item_center_y(br, 12.0), &fitted, FONT_UI, 12.0, 600, false, 0.0, pal.text);
+        let ok_r = layout.autofill_accept_btn;
+        let ok_txt = if is_save {
+            if lang == crate::i18n::Language::Ru { "Сохр." } else { "Save" }
+        } else if lang == crate::i18n::Language::Ru {
+            "Встав."
+        } else {
+            "Fill"
+        };
+        painter.fill_rounded_rect(ok_r.x, ok_r.y, ok_r.width, ok_r.height, [6.0; 4], pal.accent);
+        let otw = fonts.measure_text(ok_txt, FONT_UI, 11.5, 600, false, 0.0);
+        painter.draw_text(fonts, ok_r.x + ((ok_r.width - otw) * 0.5).max(3.0), item_center_y(ok_r, 11.5), ok_txt, FONT_UI, 11.5, 600, false, 0.0, [255, 255, 255, 255]);
+        let no_r = layout.autofill_dismiss_btn;
+        let no_txt = if lang == crate::i18n::Language::Ru { "Нет" } else { "Skip" };
+        painter.fill_rounded_rect(no_r.x, no_r.y, no_r.width, no_r.height, [6.0; 4], pal.omnibox_bg);
+        let ntw = fonts.measure_text(no_txt, FONT_UI, 11.5, 600, false, 0.0);
+        painter.draw_text(fonts, no_r.x + ((no_r.width - ntw) * 0.5).max(3.0), item_center_y(no_r, 11.5), no_txt, FONT_UI, 11.5, 600, false, 0.0, pal.text);
+    }
+
     if state.show_find {
         let fb = layout.find_box_rect;
         painter.draw_box_shadow(
@@ -1380,11 +1525,19 @@ fn paint_devtools_panel(
     } else {
         std::borrow::Cow::Borrowed(s.devtools_network)
     };
-    let tabs: [(DevToolsTab, std::borrow::Cow<'_, str>); 4] = [
+    let (sources_lbl, app_lbl, a11y_lbl) = if lang == crate::i18n::Language::Ru {
+        ("Код", "Данн.", "Дост.")
+    } else {
+        ("Sources", "App", "A11y")
+    };
+    let tabs: [(DevToolsTab, std::borrow::Cow<'_, str>); 7] = [
         (DevToolsTab::Elements, std::borrow::Cow::Borrowed(s.devtools_elements)),
         (DevToolsTab::Console, std::borrow::Cow::Borrowed(s.devtools_console)),
         (DevToolsTab::Network, net_tab_label),
         (DevToolsTab::Performance, std::borrow::Cow::Borrowed(s.devtools_perf)),
+        (DevToolsTab::Sources, std::borrow::Cow::Borrowed(sources_lbl)),
+        (DevToolsTab::Application, std::borrow::Cow::Borrowed(app_lbl)),
+        (DevToolsTab::Accessibility, std::borrow::Cow::Borrowed(a11y_lbl)),
     ];
     for (i, (kind, label)) in tabs.iter().enumerate() {
         let br = layout.devtools_tab_btns[i];
@@ -1608,6 +1761,58 @@ fn paint_devtools_panel(
                 &mut layout.devtools_perf_hits,
                 state.mouse_pos,
                 now,
+                pal,
+                lang,
+            );
+            painter.pop_clip();
+        }
+        DevToolsTab::Sources => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
+            let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
+            sources::paint(
+                painter,
+                fonts,
+                body,
+                &info.sources,
+                &info.breakpoints,
+                info.pause_state.as_ref(),
+                state.sources_view,
+                &mut layout.devtools_sources_hits,
+                state.mouse_pos,
+                pal,
+                lang,
+            );
+            painter.pop_clip();
+        }
+        DevToolsTab::Application => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
+            let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
+            let site_usage = ferrum_net::SiteDataScope::site(&tab.url)
+                .map(|sc| state.storage.origin_storage.storage_bytes(&sc))
+                .unwrap_or((0, 0, 0));
+            application::paint(
+                painter,
+                fonts,
+                body,
+                info.application.as_ref(),
+                site_usage,
+                state.app_view,
+                &mut layout.devtools_app_hits,
+                pal,
+                lang,
+            );
+            painter.pop_clip();
+        }
+        DevToolsTab::Accessibility => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
+            let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
+            a11y_panel::paint(
+                painter,
+                fonts,
+                body,
+                &info.a11y_rows,
+                state.a11y_view,
+                &mut layout.devtools_a11y_hits,
                 pal,
                 lang,
             );

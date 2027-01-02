@@ -13,8 +13,14 @@ fn main() {
     ferrum_browser::tab::initialize_desktop();
     #[cfg(target_os = "windows")]
     ferrum_platform::d3d11::prewarm();
-    let initial_arg = std::env::args().nth(1);
-    let mut app = BrowserApp::new_desktop(1320, 860, initial_arg.as_deref());
+    let opts = ferrum_browser::profile::LaunchOptions::parse(std::env::args().skip(1));
+    let mut app = if opts.incognito {
+        BrowserApp::new_incognito_desktop(1320, 860, opts.url.as_deref())
+    } else if let Some(profile_name) = opts.profile.as_deref() {
+        BrowserApp::new_profile_desktop(1320, 860, profile_name, opts.url.as_deref())
+    } else {
+        BrowserApp::new_desktop(1320, 860, opts.url.as_deref())
+    };
 
     let config = WindowConfig {
         title: app.window_title(),
@@ -38,6 +44,16 @@ fn main() {
         }
     };
 
+    let _remote_debug = opts.remote_debugging_port.and_then(|port| {
+        let bridge = ferrum_browser::remote_debug::LiveDebugBridge::new();
+        let handler = Box::new(ferrum_browser::remote_debug::LiveDebugHandler {
+            bridge: bridge.clone(),
+        });
+        let srv = ferrum_browser::remote_debug::RemoteDebugServer::start(port, handler).ok()?;
+        app.attach_remote_debug(bridge);
+        Some(srv)
+    });
+
     app.attach_waker(window.waker());
     app.set_gpu_video_overlay(window.supports_gpu_video_overlay());
     app.render_and_present(&mut window);
@@ -49,7 +65,9 @@ fn main() {
             if app.should_quit {return;}
         }
 
+        app.drain_remote_debug_commands(&mut window);
         app.tick(&mut window);
+        app.sync_remote_debug_targets();
 
         if app.needs_redraw || ferrum_browser::ui::has_active_ui_animation() {
             app.render_and_present(&mut window);

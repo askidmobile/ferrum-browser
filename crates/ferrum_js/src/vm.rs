@@ -557,6 +557,7 @@ pub struct JsRuntime {
     annex_b_functions: HashMap<usize, (std::sync::Weak<FunctionAst>, bool)>,
     pub(crate) dom_version: u64,
     pub(crate) perf: perf::JsPerfTracker,
+    pub debugger: crate::debugger::DebuggerState,
 }
 
 const NO_CACHE_INDEX: u16 = u16::MAX;
@@ -1045,6 +1046,7 @@ impl JsRuntime {
             annex_b_functions: HashMap::new(),
             dom_version: 0,
             perf: perf::JsPerfTracker::default(),
+            debugger: crate::debugger::DebuggerState::default(),
             rng_state: 0x9E37_79B9_7F4A_7C15
                 ^ (SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1061,6 +1063,32 @@ impl JsRuntime {
         let doc_obj = rt.dom_wrappers.get(&doc_root).copied().unwrap_or(ObjId::new(0));
         rt.realms.init_main(rt.global_obj, rt.global_env, rt.location, doc_root, doc_obj);
         rt
+    }
+
+    pub(crate) fn eval_debug_condition(&mut self, expr: &str, env: EnvId) -> bool {
+        let Ok((stmts, _)) =
+            parse_script_with_budget(expr, Some("<breakpoint-condition>"), self.ast_budget)
+        else {
+            return false;
+        };
+        match self.exec_stmt_list(&stmts, env, JsVal::Object(self.global_obj)) {
+            Ok(StmtFlow::Normal(v) | StmtFlow::Return(v)) => v.to_bool(),
+            _ => false,
+        }
+    }
+
+    /// Returns bounded `(local_entries, session_entries, local_bytes, session_bytes)`
+    /// for the DevTools Application panel without mutating live storage areas.
+    pub fn storage_inspector_snapshot(
+        &self,
+        max_entries: usize,
+    ) -> (Vec<(String, String)>, Vec<(String, String)>, usize, usize) {
+        (
+            self.web_storage.snapshot_entries(true, max_entries),
+            self.web_storage.snapshot_entries(false, max_entries),
+            self.web_storage.usage(),
+            self.web_storage.session_bytes(),
+        )
     }
 
     /// Clear any `document.write()` insertion cursor tracked for `script_nid`.
@@ -4476,6 +4504,10 @@ impl JsRuntime {
         if script.origin.resolved_url().is_none() {
             let default_url = self.current_default_script_url();
             script.origin.set_default_url(&default_url);
+        }
+        if self.debugger.enabled || self.debugger.track_sources {
+            let url = script.origin.resolved_url().unwrap_or("<inline>");
+            self.debugger.record_source(url, &script.origin.text);
         }
         if let Some((line, column)) = position {
             self.bind_profile_source(&script.origin, line, column);
@@ -9068,6 +9100,9 @@ impl JsRuntime {
         this_val: &JsVal,
     ) -> Result<StmtFlow, JsVal> {
         self.check_budget()?;
+        if self.debugger.enabled {
+            crate::debugger::on_stmt(self, stmt, env)?;
+        }
         match stmt {
             JsStmt::Empty | JsStmt::Strict => Ok(StmtFlow::Empty),
             JsStmt::With(w) => {

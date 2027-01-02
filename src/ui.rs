@@ -6,13 +6,16 @@
 //! - Custom draggable Vertical Scrollbar, Floating Find-in-Page Bar (`Ctrl+F`), Hovered Link Pill
 //! - Docked DevTools Inspector (`F12`: Live DOM Elements + Computed CSS, Interactive JS Console REPL, Network Monitor)
 
+pub mod a11y_panel;
 pub(crate) mod address;
+pub mod application;
 pub mod console;
 mod menu;
 mod motion;
 pub mod network;
 mod paint;
 pub mod perf;
+pub mod sources;
 pub use menu::{BrowserCommand, MenuPage};
 pub use paint::{
     is_hovering_top_tooltip_control, paint_browser_chrome, paint_hovered_link_pill, paint_scrollbar,
@@ -50,6 +53,7 @@ fn text_baseline(fonts: &mut FontSystem, rect: Rect, size: f32) -> f32 {
     (rect.y + (rect.height + asc + desc) * 0.5).round()
 }
 pub const DEVTOOLS_W: f32 = 420.0;
+pub const VERTICAL_TAB_SIDEBAR_W: f32 = 220.0;
 
 // Метрики гайда (docs/design/guide.md): панель 44 px, кнопка 32×32,
 // адресная строка 32 px radius 8 px, фокус 2 px, закладки 30 px.
@@ -82,6 +86,9 @@ pub enum DevToolsTab {
     Console,
     Network,
     Performance,
+    Sources,
+    Application,
+    Accessibility,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +409,20 @@ pub enum ContextMenuAction {
     ConsoleClear,
     ViewSource,
     InspectElement(Option<NodeId>),
+    SpellReplace {
+        node: NodeId,
+        start: usize,
+        end: usize,
+        replacement: String,
+    },
+    SpellAddWord(String),
+    TabPin(usize),
+    TabMute(usize),
+    TabDuplicate(usize),
+    TabNewGroup(usize),
+    TabRemoveFromGroup(usize),
+    TabClose(usize),
+    TabCloseOthers(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -419,7 +440,10 @@ pub struct ContextMenu {
 #[derive(Default)]
 pub struct ChromeLayout {
     pub tab_rects: Vec<(usize, Rect, Rect)>, // (real_tab_idx, tab_rect, close_btn_rect)
+    pub tab_group_pills: Vec<(u64, Rect)>,
     pub new_tab_btn: Rect,
+    pub profile_btn: Rect,
+    pub incognito_badge: Rect,
     pub win_min_btn: Rect,
     pub win_max_btn: Rect,
     pub win_close_btn: Rect,
@@ -457,7 +481,7 @@ pub struct ChromeLayout {
     pub scrollbar_track: Rect,
     pub scrollbar_thumb: Rect,
     pub devtools_rect: Rect,
-    pub devtools_tab_btns: [Rect; 4],
+    pub devtools_tab_btns: [Rect; 7],
     pub devtools_telemetry_strip: Rect,
     pub devtools_console_toolbar: Rect,
     pub devtools_console_copy_btn: Rect,
@@ -469,6 +493,14 @@ pub struct ChromeLayout {
     pub devtools_repl_rect: Rect,
     pub devtools_network_hits: network::NetworkHitRects,
     pub devtools_perf_hits: perf::PerfHitRects,
+    pub devtools_sources_hits: sources::SourcesHitRects,
+    pub devtools_app_hits: application::AppHitRects,
+    pub devtools_a11y_hits: a11y_panel::A11yHitRects,
+    pub vertical_tabs: bool,
+    pub vertical_sidebar_rect: Rect,
+    pub autofill_bar_rect: Rect,
+    pub autofill_accept_btn: Rect,
+    pub autofill_dismiss_btn: Rect,
     pub webpage_viewport: Rect,
 }
 
@@ -665,12 +697,12 @@ impl ChromeLayout {
                 width: dt_w,
                 height: content_h,
             };
-            let tab_btn_w = (dt_w - 16.0) / 4.0;
-            for i in 0..4 {
+            let tab_btn_w = (dt_w - 16.0) / 7.0;
+            for i in 0..7 {
                 cl.devtools_tab_btns[i] = Rect {
                     x: dx + 8.0 + (i as f32) * tab_btn_w,
                     y: content_y + 6.0,
-                    width: (tab_btn_w - 4.0).max(16.0),
+                    width: (tab_btn_w - 2.0).max(16.0),
                     height: 26.0,
                 };
             }
@@ -721,6 +753,25 @@ impl ChromeLayout {
             width: SCROLLBAR_W,
             height: content_h,
         };
+        let bar_w = 340.0_f32.min((page_area_w - 24.0).max(160.0));
+        cl.autofill_bar_rect = Rect {
+            x: (page_area_w - bar_w - 16.0).max(8.0),
+            y: content_y + 8.0,
+            width: bar_w,
+            height: 44.0,
+        };
+        cl.autofill_accept_btn = Rect {
+            x: cl.autofill_bar_rect.right() - 132.0,
+            y: cl.autofill_bar_rect.y + 9.0,
+            width: 62.0,
+            height: 26.0,
+        };
+        cl.autofill_dismiss_btn = Rect {
+            x: cl.autofill_bar_rect.right() - 64.0,
+            y: cl.autofill_bar_rect.y + 9.0,
+            width: 54.0,
+            height: 26.0,
+        };
 
         // 5. Floating Omnibox Autocomplete Suggestions
         for (i, (_, url)) in suggestions.iter().take(6).enumerate() {
@@ -754,6 +805,221 @@ impl ChromeLayout {
 
         cl
     }
+
+    /// Refines the tab strip hit regions with pinned compact chips, collapsible
+    /// named/colored tab groups, a profile switcher chip, and an incognito badge.
+    /// Rearranges tabs into a left vertical sidebar when `Settings.vertical_tabs`
+    /// is enabled and the window is wide enough (`>= 640px`).
+    pub fn apply_vertical_tabs(
+        &mut self,
+        win_w: f32,
+        win_h: f32,
+        show_bookmarks: bool,
+        tabs: &[Tab],
+        groups: &[crate::tabs_meta::TabGroup],
+    ) {
+        if win_w < 640.0 {
+            self.vertical_tabs = false;
+            self.vertical_sidebar_rect = Rect::default();
+            return;
+        }
+        let content_y = top_height(show_bookmarks);
+        let content_h = (win_h - content_y).max(60.0);
+        let side_w = VERTICAL_TAB_SIDEBAR_W.min(win_w * 0.3);
+        self.vertical_tabs = true;
+        self.vertical_sidebar_rect = Rect {
+            x: 0.0,
+            y: content_y,
+            width: side_w,
+            height: content_h,
+        };
+        self.tab_rects.clear();
+        self.tab_group_pills.clear();
+        let mut y = content_y + 8.0;
+        let row_h = 30.0;
+        let mut seen_groups = std::collections::HashSet::new();
+        for (idx, tab) in tabs.iter().enumerate() {
+            if let Some(gid) = tab.group_id
+                && let Some(group) = groups.iter().find(|g| g.id == gid)
+            {
+                if seen_groups.insert(gid) {
+                    self.tab_group_pills.push((
+                        gid,
+                        Rect {
+                            x: 8.0,
+                            y,
+                            width: side_w - 16.0,
+                            height: 22.0,
+                        },
+                    ));
+                    y += 26.0;
+                }
+                if group.collapsed {
+                    continue;
+                }
+            }
+            if y + row_h > win_h - 40.0 {
+                break;
+            }
+            let tr = Rect {
+                x: 6.0,
+                y,
+                width: side_w - 12.0,
+                height: row_h,
+            };
+            let cr = Rect {
+                x: tr.x + tr.width - 24.0,
+                y: tr.y + 5.0,
+                width: 20.0,
+                height: 20.0,
+            };
+            self.tab_rects.push((idx, tr, cr));
+            y += row_h + 3.0;
+        }
+        self.new_tab_btn = Rect {
+            x: 8.0,
+            y: (win_h - 34.0).max(y),
+            width: 28.0,
+            height: 28.0,
+        };
+        self.webpage_viewport.x = side_w;
+        self.webpage_viewport.width = (self.webpage_viewport.width - side_w).max(80.0);
+    }
+
+    pub fn apply_tab_extras(
+        &mut self,
+        tabs: &[Tab],
+        active_tab: usize,
+        groups: &[crate::tabs_meta::TabGroup],
+        incognito: bool,
+        fonts: &mut FontSystem,
+    ) {
+        self.tab_group_pills.clear();
+        let win_ctrl_x = self.win_min_btn.x;
+        let btn_size = 26.0f32;
+        self.profile_btn = Rect {
+            x: (win_ctrl_x - btn_size - 8.0).max(0.0),
+            y: 6.0,
+            width: btn_size,
+            height: btn_size,
+        };
+        let mut right_edge = self.profile_btn.x - 6.0;
+        if incognito {
+            let label = "Incognito";
+            let w = fonts.measure_text(label, FONT_UI, 11.5, 600, false, 0.0) + 18.0;
+            self.incognito_badge = Rect {
+                x: (right_edge - w).max(0.0),
+                y: 8.0,
+                width: w,
+                height: 22.0,
+            };
+            right_edge = self.incognito_badge.x - 6.0;
+        } else {
+            self.incognito_badge = Rect::default();
+        }
+
+        // Rebuild tab rects only if we actually have pinned tabs, groups, or incognito badge.
+        let has_special = incognito || !groups.is_empty() || tabs.iter().any(|t| t.pinned);
+        if !has_special {
+            self.caption_drag_x1 = self.profile_btn.x - 4.0;
+            return;
+        }
+
+        let area_end = (right_edge - 36.0).max(120.0);
+        let mut pinned_w = 0.0f32;
+        let mut group_pills_w = 0.0f32;
+        let mut normal_count = 0usize;
+        let mut seen_groups: Vec<u64> = Vec::new();
+        for (i, tab) in tabs.iter().enumerate() {
+            if let Some(gid) = tab.group_id
+                && let Some(g) = groups.iter().find(|g| g.id == gid)
+            {
+                if !seen_groups.contains(&gid) {
+                    seen_groups.push(gid);
+                    let lw = fonts.measure_text(&g.title, FONT_UI, 11.5, 600, false, 0.0);
+                    group_pills_w += (lw + 18.0).clamp(28.0, 120.0) + 4.0;
+                }
+                if g.collapsed && i != active_tab {
+                    continue;
+                }
+            }
+            if tab.pinned {
+                pinned_w += 42.0;
+            } else {
+                normal_count += 1;
+            }
+        }
+        let avail_normal = (area_end - 8.0 - pinned_w - group_pills_w).max(60.0);
+        let normal_w = if normal_count > 0 {
+            (avail_normal / normal_count as f32).clamp(64.0, 215.0)
+        } else {
+            0.0
+        };
+
+        self.tab_rects.clear();
+        let mut tx = 8.0f32;
+        let mut placed_groups: Vec<u64> = Vec::new();
+        for (i, tab) in tabs.iter().enumerate() {
+            if let Some(gid) = tab.group_id
+                && let Some(g) = groups.iter().find(|g| g.id == gid)
+            {
+                if !placed_groups.contains(&gid) {
+                    placed_groups.push(gid);
+                    let lw = fonts.measure_text(&g.title, FONT_UI, 11.5, 600, false, 0.0);
+                    let pw = (lw + 18.0).clamp(28.0, 120.0);
+                    self.tab_group_pills.push((
+                        gid,
+                        Rect {
+                            x: tx,
+                            y: 9.0,
+                            width: pw,
+                            height: 20.0,
+                        },
+                    ));
+                    tx += pw + 4.0;
+                }
+                if g.collapsed && i != active_tab {
+                    continue;
+                }
+            }
+            if tx >= area_end {
+                break;
+            }
+            if tab.pinned {
+                let tr = Rect {
+                    x: tx,
+                    y: 5.0,
+                    width: 38.0,
+                    height: TAB_BAR_H - 5.0,
+                };
+                self.tab_rects.push((i, tr, Rect::default()));
+                tx += 42.0;
+            } else {
+                let tr = Rect {
+                    x: tx,
+                    y: 5.0,
+                    width: (normal_w - 4.0).max(40.0),
+                    height: TAB_BAR_H - 5.0,
+                };
+                let cr = Rect {
+                    x: tr.x + tr.width - 24.0,
+                    y: tr.y + 7.0,
+                    width: 18.0,
+                    height: 18.0,
+                };
+                self.tab_rects.push((i, tr, cr));
+                tx += normal_w;
+            }
+        }
+        self.new_tab_btn = Rect {
+            x: tx + 2.0,
+            y: 5.0,
+            width: 28.0,
+            height: 28.0,
+        };
+        self.caption_drag_x0 = self.new_tab_btn.right() + 4.0;
+        self.caption_drag_x1 = right_edge.max(self.caption_drag_x0);
+    }
 }
 
 pub struct ChromeRenderState<'a> {
@@ -771,10 +1037,16 @@ pub struct ChromeRenderState<'a> {
     pub show_site_info: bool,
     pub(crate) panel: Option<&'a site_info::Panel>,
     pub context_menu: Option<&'a ContextMenu>,
+    pub tab_groups: &'a [crate::tabs_meta::TabGroup],
     pub devtools_tab: DevToolsTab,
     pub console_view: Option<&'a console::ConsoleViewState>,
     pub network_view: Option<&'a network::NetworkViewState>,
     pub perf_state: Option<&'a perf::AppPerfState>,
+    pub sources_view: Option<&'a sources::SourcesViewState>,
+    pub app_view: Option<&'a application::AppViewState>,
+    pub a11y_view: Option<&'a a11y_panel::A11yViewState>,
+    pub password_prompt_label: Option<&'a str>,
+    pub autofill_prompt_label: Option<&'a str>,
     pub mouse_pos: (f32, f32),
     pub anim_phase: f32,
     pub caret_visible: bool,
@@ -990,10 +1262,16 @@ mod tests {
                 show_site_info: false,
                 panel: None,
                 context_menu: None,
+                tab_groups: &[],
                 devtools_tab: DevToolsTab::Elements,
                 console_view: None,
                 network_view: None,
                 perf_state: None,
+                sources_view: None,
+                app_view: None,
+                a11y_view: None,
+                password_prompt_label: None,
+                autofill_prompt_label: None,
                 mouse_pos: (0.0, 0.0),
                 anim_phase: 0.0,
                 caret_visible: false,

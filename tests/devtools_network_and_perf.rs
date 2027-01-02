@@ -203,7 +203,7 @@ fn all_36_locales_define_devtools_perf_strings_and_paint_cleanly() {
             for dt_tab in [DevToolsTab::Network, DevToolsTab::Performance] {
                 app.devtools_tab = dt_tab;
                 app.render_and_present(&mut window);
-                assert_eq!(app.chrome_layout.devtools_tab_btns.len(), 4);
+                assert_eq!(app.chrome_layout.devtools_tab_btns.len(), 7);
                 assert!(app.chrome_layout.devtools_telemetry_strip.height >= 20.0);
             }
         }

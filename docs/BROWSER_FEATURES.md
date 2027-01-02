@@ -102,7 +102,7 @@
 | FORM-16 | CSS-псевдоклассы форм: `:valid`, `:invalid`, `:required`, `:optional`, `:indeterminate`, `:in-range`, `:out-of-range`, `:read-only`, `:read-write`, `:user-invalid` | 🟡 частично | `selector.rs`, `style/reuse.rs`; добавлены `:valid`/`:invalid`/`:required`/`:optional`/`:in-range`/`:out-of-range`/`:indeterminate` по состоянию валидации с инвалидацией кэша стилей (Chrome 159); нет `:read-only`, `:read-write`, `:user-invalid` |
 | FORM-17 | Form-associated custom elements / ElementInternals / `attachInternals`, `setFormValue`, `setValidity` | ❌ нет | не найдено |
 | FORM-18 | `dialog`-формы (`method=dialog`) | ❌ нет | `forms.rs` возвращает `None` |
-| FORM-19 | Autofill / менеджер паролей | ❌ нет | вне задачи браузерного движка; отдельный план |
+| FORM-19 | Autofill / менеджер паролей | 🟡 частично | `crates/ferrum_platform/src/keystore.rs`, `src/storage/passwords.rs` (`ProfileAutofillData`, `autofill.tsv`), `src/pages.rs` (`about:passwords`), `src/ui/paint.rs` (inline-баннер «Save/Fill»), `src/app.rs`, `src/tab.rs`: Windows DPAPI, `SecretBytes` zero-on-drop, атомарный `passwords.tsv`, строгая привязка к `scheme://host[:port]`, блокировка cross-origin `action`/`formaction`, несекретное автозаполнение профиля (`name`/`email`/`tel`/адрес) и управление в `about:passwords` без вывода открытых паролей |
 
 ---
 
@@ -323,31 +323,31 @@
 |---|---|---|---|
 | APP-01 | Вкладки (открытие/закрытие/восстановление/переключение) | ✅ есть | `src/app.rs`, `tests/tab_processes.rs` |
 | APP-02 | Навигация, история, омнибокс, back/forward | ✅ есть | `src/tab/history.rs`, `src/app.rs` |
-| APP-03 | Закладки и панель закладок | ✅ есть | `src/storage.rs`, `about:bookmarks`; папок/импорта нет |
+| APP-03 | Закладки и панель закладок | ✅ есть | `src/storage.rs`, `src/storage/bookmarks.rs`, `about:bookmarks`; иерархические папки (`folder` в `bookmarks.tsv`, дерево `BookmarkFolderNode`) и безопасный импорт/экспорт Netscape Bookmark HTML |
 | APP-04 | Настройки (тема, home, поисковик, JS, zoom, язык, reduced motion) | ✅ есть | `src/storage.rs`, `about:settings` |
 | APP-05 | Встроенные страницы `about:` и `view-source:` | ✅ есть | `src/pages.rs` (home, demo, webgl, wasm, bookmarks, history, downloads, cache, settings, ferrum, help, blank, invalid-url) |
-| APP-06 | Менеджер загрузок | 🟡 частично | `about:downloads`, сохранение завершённых attachment; нет прогресса/pause/resume |
+| APP-06 | Менеджер загрузок | ✅ есть | `src/downloads.rs`, `src/storage.rs`, `about:downloads`; потоковый прогресс (байты/всего/скорость/ETA), pause/resume через HTTP `Range: bytes=N-` + `If-Range` (206 append / 200 restart / 416 fail), cancel, retry, MotW, персистентная история в `downloads.tsv` |
 | APP-07 | HTTP-кэш | ✅ есть | `ferrum_net/src/cache.rs` |
 | APP-08 | Кэш обработанных ресурсов L1/L2 | 🟡 частично | L1 256 МиБ/1024; L2 host-store и кодеки AST/изображений/шрифтов добавлены, в загрузке страниц L2 ещё не участвует |
 | APP-09 | bfcache (back/forward cache) | 🟡 частично | `tests/bfcache.rs` 35/35 для in-process; Windows process-per-document не использует `Tab::bfcache` и не шлёт `pagehide` при навигации |
 | APP-10 | Process-renderer, sandbox, восстановление после crash | ✅ есть | Windows AppContainer на документ, Job Object-лимит 2–8 ГиБ |
-| APP-11 | DevTools (Elements/Console/Network/Performance) | 🟡 частично | `src/ui.rs`; нет Sources/debugger/breakpoints/source maps/Application/A11y/RDP |
-| APP-12 | Профили и изоляция данных | 🟡 частично | один профиль `browser_data/`, site-info/очистка, эфемерные cache-scope; multi-profile/аккаунтов нет |
+| APP-11 | DevTools (Elements/Console/Network/Performance/Sources/Application/Accessibility) | 🟡 частично | `src/ui/{sources,application,a11y_panel}.rs`, `crates/ferrum_js/src/debugger.rs`, `src/remote_debug.rs` (`LiveDebugBridge` + `LiveDebugHandler`): точки останова (вкл. условные), step over/into/out, call stack, scope inspector, VLQ source maps v3, Application storage, Accessibility tree, opt-in loopback `--remote-debugging-port` с живым реестром вкладок и очередью CDP (`Runtime.evaluate`, `Page.navigate`, `DOM.getDocument`, `Accessibility.getFullAXTree`, `Debugger.*`); отладка v2-байткода ведётся в Phase 4 `@js-wasm-eng` |
+| APP-12 | Профили и изоляция данных | ✅ есть | `src/profile.rs`, `src/storage.rs`, `src/app.rs`, `src/ui/menu.rs`; `ProfileId` с валидацией, изолированные каталоги `browser_data/profiles/<id>/`, `profiles.tsv`, переключатель/создание профилей в UI и CLI `--profile <name>` |
 | APP-13 | Safe Browsing / фишинг / malware | ❌ нет | не найдено |
-| APP-14 | Автообновление и релиз-каналы | ❌ нет | ручной ZIP, подписи/updater нет |
-| APP-15 | Доступность (A11y tree, UIA, screen reader) | ❌ нет | A11y-дерева/UIA нет |
+| APP-14 | Автообновление и релиз-каналы | 🟡 частично | `src/updater/{mod,ed25519}.rs`, `about:updates?channel=...`: SemVer 2.0, каналы `stable`/`beta`/`nightly`, проверка подписей RFC 8032 **Ed25519** (`Sha2::Sha512`) и **ECDSA P-256** (`ferrum_js::p256_verify`) с защитой от подмены алгоритма и `min_current_version`, `download_and_stage_update` (HTTPS-only загрузка + SHA-256 + атомарный staging) и `verify_staged_package`; удалённый CDN по умолчанию не настроен |
+| APP-15 | Доступность (A11y tree, UIA, screen reader) | ✅ есть | `crates/ferrum_layout/src/a11y.rs` (implicit HTML/ARIA roles, AccName 1.2 с защитой от циклов, states, bounding rects), `crates/ferrum_platform/src/uia.rs` (`IRawElementProviderSimple`/`Fragment`/`FragmentRoot` COM FFI + `WM_GETOBJECT`), подключено в `src/app.rs` |
 | APP-16 | Печать / print preview / `window.print` | ❌ нет | не найдено |
 | APP-17 | Поиск по странице, масштаб | ✅ есть | `src/tab.rs`, `Ctrl+F`, `Ctrl+/-/0` |
 | APP-18 | Клавиатурные сокращения | ✅ есть | `src/app.rs`, README |
 | APP-19 | Жесты / touch / pinch | 🟡 частично | колесо/трекпад-скролл; touch/pinch/swipe нет |
-| APP-20 | Менеджер паролей / autofill | ❌ нет | не найдено |
-| APP-21 | Расширения / WebExtensions | ❌ нет | не найдено |
-| APP-22 | Пользовательские скрипты (userscripts) | ❌ нет | не найдено |
-| APP-23 | Приватный режим / incognito | ❌ нет | нет отдельного профиля/режима |
-| APP-24 | PDF-просмотрщик | ❌ нет | `navigator.pdfViewerEnabled === false` |
+| APP-20 | Менеджер паролей / autofill | 🟡 частично | `crates/ferrum_platform/src/keystore.rs`, `src/storage/passwords.rs` (`ProfileAutofillData`), `src/pages.rs` (`about:passwords`), `src/ui/paint.rs` (inline-баннер «Save/Fill»), `src/app.rs`, `src/tab.rs`: Windows DPAPI, `SecretBytes`, `passwords.tsv`, `autofill.tsv`, origin-scoped autofill и явный UI-баннер сохранения/подстановки (на не-Windows `ErrorKind::Unsupported` без plaintext-fallback) |
+| APP-21 | Расширения / WebExtensions | 🟡 частично | `src/extensions/{mod,manifest}.rs`, `about:extensions`: MV3-расширения (`manifest_version: 3`), `MatchPattern`, защита от path traversal, `content_scripts` JS/CSS (`DocumentStart`/`DocumentEnd`/`DocumentIdle`), двусторонняя шина `ExtensionBackgroundBus` (`runtime.sendMessage`/`onMessage`), профильная изоляция `load_for_profile` и `sync_storage_from_js` для `chrome.storage.local`, `chrome.tabs.{query,create,update}` с проверкой прав; без CRX3/магазина |
+| APP-22 | Пользовательские скрипты (userscripts) | 🟡 частично | `src/extensions/userscripts.rs`, `about:extensions`: разбор `==UserScript==` (`@name`, `@namespace`, `@version`, `@match`, `@include`, `@exclude`, `@exclude-match`, `@run-at`, `@grant`, `@noframes`, `@updateURL`, `@downloadURL`), профильная изоляция `load_for_profile`, хранилище `GM_getValue`/`GM_setValue`/`GM_deleteValue`/`GM_listValues`/`GM.*`, `GM_addStyle`, `GM_info`, режим `@grant none` и проверка обновлений по строгому HTTPS `@updateURL` (`check_remote_update`) |
+| APP-23 | Приватный режим / incognito | ✅ есть | `BrowserStorage::incognito()`, `BrowserApp::new_incognito(_desktop)`, CLI `--incognito`/`--private`, `Ctrl+Shift+N`; полностью эфемерные cookies/HTTP cache/localStorage/IndexedDB/OPFS в памяти, нулевые записи на диск (history/bookmarks/downloads/session/spell_dict), отдельный индикатор `Incognito` в полосе вкладок |
+| APP-24 | PDF-просмотрщик | 🟡 частично | `src/pdf/{mod,parser,render}.rs`, `about:pdf?page=&zoom=&q=`, `application/pdf`, `navigator.pdfViewerEnabled === true`: PDF 1.4–1.7 xref/xref-stream/ObjStm/`FlateDecode`/`ASCIIHex`/`ASCII85`/PNG predictors, `/ToUnicode` CMap (`bfchar`/`bfrange`), XObject `/Image` (RGB/Gray/JPEG) и `/Form`, текст и векторная графика, межстраничный поиск с подсветкой `<mark>`, навигация и zoom; нет аннотаций/форм и subset-TTF растеризации |
 | APP-25 | i18n (36 языков), fullscreen, site-info | ✅ есть | `src/i18n.rs`, `src/app/fullscreen.rs`, `src/ui/site_info.rs` |
-| APP-26 | Spellcheck в полях/contenteditable | ❌ нет | не найдено |
-| APP-27 | Расширенное управление вкладками (pin/mute/duplicate/vertical/tab groups/сессии) | ❌ нет | не найдено |
+| APP-26 | Spellcheck в полях/contenteditable | ✅ есть | `crates/ferrum_layout/src/spellcheck.rs`: EN+RU словари, Damerau-Levenshtein подсказки (1–2), пользовательский словарь (`spell_dict.tsv`), наследование `spellcheck="true|false"`, красное волнистое подчёркивание в `<input>`/`<textarea>`/`contenteditable` и подсказки замены в контекстном меню |
+| APP-27 | Расширенное управление вкладками (pin/mute/duplicate/vertical/tab groups/сессии) | ✅ есть | `src/tabs_meta.rs`, `src/app.rs`, `src/ui.rs`, `src/ui/paint.rs`, `src/storage.rs`: pin, реальный mute аудио (`JsRuntime::set_tab_muted` + IPC `SetAudioMuted`), duplicate, именованные цветные сворачиваемые tab groups, контекстное меню вкладки, save/restore сессий (`session.tsv`) и режим вертикальной боковой панели (`Settings.vertical_tabs` + `apply_vertical_tabs`) |
 | APP-28 | Прокси / PAC / VPN, DoH/DNSSEC | ❌ нет | не найдено |
 | APP-29 | Кроссплатформенность (Linux/macOS/ARM64) | 🟡 частично | Windows x64 — основной; Linux/macOS только headless-окно; ARM64 без нативного прогона |
 | APP-30 | WPT-инфраструктура (`tools/wpt.py`, `tools/test262.py`, `css_reftests.py`) | ✅ есть | 15 WPT-наборов, Test262 20 разделов, CSS 60/60 |
@@ -364,14 +364,14 @@
 - [ ] **P0-02 Поколенческий/инкрементальный GC и точные stack maps** (JS-18).
 - [ ] **P0-03 Service Worker + Push + Background Sync** (NET-21, DEV-03) — есть CacheStorage/IndexedDB/OPFS; без ServiceWorker нет PWA/offline.
 - [ ] **P0-04 OOPIF/site isolation и bfcache в production-пути Windows** (APP-09, APP-10).
-- [ ] **P0-05 Полноценный DevTools debugger** (APP-11).
+- [ ] **P0-05 Полноценный DevTools debugger** (APP-11) — реализованы `Sources`/`Application`/`Accessibility` панели, хук VM (breakpoints/условные/step over/into/out/call stack/scopes/source maps v3) и живой loopback `--remote-debugging-port` CDP-мост (`LiveDebugBridge`). Остаётся отладка v2-байткода (`FERRUM_V2=on`, в работе в Phase 4 `@js-wasm-eng`).
 - [ ] **P0-06 WebRTC / ORTC** (NET-08, MED-14) — `RTCPeerConnection`, `RTCDataChannel`, `RTCCertificate`, ICE/DTLS/SRTP, tracks; крупная отдельная подсистема.
 - [ ] **P0-07 Захват и запись медиа** (MED-13, MED-14, MED-15) — getUserMedia/getDisplayMedia/MediaRecorder/PiP.
 - [ ] **P0-08 WebGL 2 / WebGPU / GPU-растеризация** (MED-04, MED-06).
 - [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21).
-- [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04).
+- [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04) — ядро менеджера паролей и autofill реализовано (`keystore.rs`, `src/storage/passwords.rs`, `tests/password_autofill.rs`); остаются UI-промпт/управление, автохук submit в `Tab`, non-Windows keystore и WebAuthn/passkeys.
 - [ ] **P0-11 Safe Browsing** (APP-13, SEC-17).
-- [ ] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22).
+- [ ] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22) — реализованы загрузчик MV3, `MatchPattern`, `ExtensionBackgroundBus` (`runtime.sendMessage`/`onMessage`), профильно-изолированный `chrome.storage.local`, `chrome.tabs.{query,create,update}`, движок `*.user.js` (`GM_*`/`GM_addStyle`) и HTTPS-проверка `@updateURL`. Остаются CRX3/магазин и полноценный background service worker runtime.
 
 ### P1 — пользовательская и платформенная полнота
 
@@ -398,12 +398,12 @@
 - [ ] **P1-21 HTMLProgressElement/HTMLMeterElement, label.control/labels, datalist UI** (FORM-09, FORM-13, FORM-14, FORM-15): `output`/`progress`/`meter` (FORM-13/14/15 ✅) и `label.control`/`labels` (FORM-09 ✅) закрыты; остаётся datalist UI.
 - [ ] **P1-22 Canvas 2D: Path2D, patterns, roundRect, isPointInPath, shadows/filters, text metrics** (MED-01).
 - [ ] **P1-23 CSS zoom и print (`window.print`, `@media print`, `@page`)** (CSS-20, CSS-29, APP-16).
-- [ ] **P1-24 Accessibility tree/UIA, multi-profile/incognito, downloads pause/resume, автообновление, PDF viewer** (APP-15, APP-12, APP-06, APP-14, APP-24).
+- [ ] **P1-24 Accessibility tree/UIA, multi-profile/incognito, downloads pause/resume, автообновление, PDF viewer** (APP-15, APP-12, APP-06, APP-14, APP-24): APP-15, APP-12/APP-23 и APP-06 закрыты (✅); APP-14 (Ed25519 + ECDSA P-256 + HTTPS download/staging) и APP-24 (CMap/XObject/поиск) — 🟡 частично.
 - [ ] **P1-25 Прокси/PAC/VPN, DoH/DNSSEC, Web Locks, Compression Streams, URLPattern, CookieStore** (NET-17, NET-16, NET-22, NET-19, STO-12, STO-07).
 - [ ] **P1-26 Device APIs: Geolocation, Notifications, File System Access pickers, Clipboard полностью, Screen Orientation lock, Battery/Vibration/Wake Lock/NetworkInformation, аппаратные API, WebXR, Payment, Speech, WebTransport** (DEV-01…DEV-29, NET-07).
 - [ ] **P1-27 Медиа-покрытие: WebCodecs encoder/audio, Web Audio live/AudioWorklet, кодеки на не-Windows** (MED-10, MED-11, MED-12).
 - [ ] **P1-28 Остаточные Test262/WPT-пробелы** (JS-20, JS-21; DOM-27 — режимы вставки HTML закрыты, остаётся поведение `colgroup` из регрессионных тестов).
-- [ ] **P1-29 Touch/pinch/swipe, spellcheck, расширенное управление вкладками, кроссплатформенность** (APP-19, APP-26, APP-27, APP-29).
+- [ ] **P1-29 Touch/pinch/swipe, spellcheck, расширенное управление вкладками, кроссплатформенность** (APP-19, APP-26, APP-27, APP-29): APP-26 и APP-27 закрыты (✅, вкл. вертикальные вкладки); остаются touch/pinch/swipe и кроссплатформенность.
 - [x] **P1-30 Медиа-страница W3C `mediaevents.html` — приёмочная сверка с Chrome 159** (MED-08): сверено 2026-12-30 на шести этапах (`initial`, `load()`, `play()`, `pause()`, seek/rate/volume, `switchVideo`); остаётся `<track>`/`addTextTrack`.
 
 ### P2 — поддержание матрицы

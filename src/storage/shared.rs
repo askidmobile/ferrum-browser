@@ -16,8 +16,11 @@ struct Shared {
 
 struct Pages {
     bookmarks: Vec<Bookmark>,
+    bookmark_folders: HashMap<String, String>,
+    explicit_folders: Vec<String>,
     history: Vec<HistoryItem>,
     downloads: Vec<DownloadItem>,
+    download_tasks: Vec<crate::downloads::DownloadTask>,
     settings: BrowserSettings,
 }
 pub(super) enum Update {
@@ -34,15 +37,23 @@ impl BrowserStorage {
             settings: self.settings.clone(),
             channels: self.channels.clone(),
             origin_storage: self.origin_storage.clone(),
+            passwords: self.passwords.clone(),
             shared: self.shared.clone(),
             persistent: self.persistent,
             replica: true,
             resource_cache_scope: self.resource_cache_scope,
             ephemeral_scope_base: self.ephemeral_scope_base,
             ephemeral_owner: self.ephemeral_owner,
+            profile_id: self.profile_id.clone(),
+            profile_dir: self.profile_dir.clone(),
+            incognito: self.incognito,
             bookmarks: super::default_bookmarks(BrowserSettings::default().language),
+            bookmark_folders: HashMap::new(),
+            explicit_folders: Vec::new(),
             history: Vec::new(),
             downloads: Vec::new(),
+            download_tasks: Vec::new(),
+            spell_user_words: self.spell_user_words.clone(),
             next_visit: 1,
         }
     }
@@ -56,8 +67,11 @@ impl BrowserStorage {
         }
         shared.pages = Some(Arc::new(Pages {
             bookmarks: self.bookmarks.clone(),
+            bookmark_folders: self.bookmark_folders.clone(),
+            explicit_folders: self.explicit_folders.clone(),
             history: self.history.clone(),
             downloads: self.downloads.clone(),
+            download_tasks: self.download_tasks.clone(),
             settings: self.settings.clone(),
         }));
     }
@@ -74,8 +88,11 @@ impl BrowserStorage {
             .clone();
         if let Some(pages) = pages {
             self.bookmarks.clone_from(&pages.bookmarks);
+            self.bookmark_folders.clone_from(&pages.bookmark_folders);
+            self.explicit_folders.clone_from(&pages.explicit_folders);
             self.history.clone_from(&pages.history);
             self.downloads.clone_from(&pages.downloads);
+            self.download_tasks.clone_from(&pages.download_tasks);
             self.settings.clone_from(&pages.settings);
         }
     }

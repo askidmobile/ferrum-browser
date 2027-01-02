@@ -130,6 +130,10 @@ pub struct BrowserApp {
     next_rebound_popup_id: u64,
 
     pub storage: BrowserStorage,
+    pub profile_manager: crate::profile::ProfileManager,
+    pub download_manager: crate::downloads::DownloadManager,
+    pub tab_groups: Vec<crate::tabs_meta::TabGroup>,
+    next_group_id: u64,
     pub http: HttpClient,
     pub fonts: FontSystem,
     pub painter: Painter,
@@ -159,6 +163,12 @@ pub struct BrowserApp {
     pub devtools_console: crate::ui::console::DevToolsConsoleStore,
     pub devtools_network: crate::ui::network::DevToolsNetworkStore,
     pub perf_state: crate::ui::perf::AppPerfState,
+    pub devtools_sources: crate::ui::sources::DevToolsSourcesStore,
+    pub devtools_app: crate::ui::application::DevToolsAppStore,
+    pub devtools_a11y: crate::ui::a11y_panel::DevToolsA11yStore,
+    pub remote_debug: Option<crate::remote_debug::LiveDebugBridge>,
+    pub pending_password_prompt: Option<crate::storage::passwords::PasswordPrompt>,
+    pub autofill_suggestion: Option<(String, String)>,
 
     pub mouse_pos: (f32, f32),
     pub dragging_scrollbar: Option<f32>,
@@ -189,9 +199,14 @@ pub struct BrowserApp {
 
 impl BrowserApp {
     pub fn new(width: u32, height: u32, initial_url_arg: Option<&str>) -> Self {
-        let storage = BrowserStorage::load();
-        let http = HttpClient::with_persistent_profile(&BrowserStorage::data_dir());
-        Self::with_profile(width, height, initial_url_arg, storage, http, false)
+        let mgr = crate::profile::ProfileManager::default();
+        let pid = crate::profile::ProfileId::default_profile();
+        let pdir = mgr.profile_dir(&pid);
+        let storage = BrowserStorage::load_for_profile(pid, pdir.clone());
+        let http = HttpClient::with_persistent_profile(&pdir);
+        let mut app = Self::with_profile(width, height, initial_url_arg, storage, http, false);
+        app.profile_manager = mgr;
+        app
     }
 
     /// A standalone session for tests. Never opens the user's profile or disk cache.
@@ -199,12 +214,52 @@ impl BrowserApp {
         Self::with_profile(width, height, initial_url_arg, BrowserStorage::in_memory(), HttpClient::new(), false)
     }
 
+    /// Ephemeral private/incognito session: zero disk reads/writes across cookies,
+    /// HTTP cache, localStorage, IndexedDB, OPFS, history, bookmarks, downloads,
+    /// sessions, and spellcheck user dictionary.
+    pub fn new_incognito(width: u32, height: u32, initial_url_arg: Option<&str>) -> Self {
+        Self::with_profile(width, height, initial_url_arg, BrowserStorage::incognito(), HttpClient::new(), false)
+    }
+
+    pub fn new_incognito_desktop(width: u32, height: u32, initial_url_arg: Option<&str>) -> Self {
+        Self::with_profile(width, height, initial_url_arg, BrowserStorage::incognito(), HttpClient::new(), true)
+    }
+
+    pub fn new_profile_desktop(
+        width: u32,
+        height: u32,
+        profile_name: &str,
+        initial_url_arg: Option<&str>,
+    ) -> Self {
+        let mut mgr = crate::profile::ProfileManager::default();
+        let info = mgr
+            .ensure_profile(profile_name)
+            .unwrap_or_else(|_| mgr.list()[0].clone());
+        let dir = mgr.profile_dir(&info.id);
+        let storage = BrowserStorage::load_for_profile(info.id, dir.clone());
+        let http = HttpClient::with_persistent_profile(&dir);
+        let mut app = Self::with_profile(width, height, initial_url_arg, storage, http, true);
+        app.profile_manager = mgr;
+        if initial_url_arg.is_none() {
+            app.restore_session();
+        }
+        app
+    }
+
     /// Desktop windows drive only the browser UI on their message loop.
     /// Every top-level tab owns a separate page thread.
     pub fn new_desktop(width: u32, height: u32, initial: Option<&str>) -> Self {
-        let profile=BrowserStorage::load();
-        let http=HttpClient::with_persistent_profile(&BrowserStorage::data_dir());
-        Self::with_profile(width,height,initial,profile,http,true)
+        let mgr = crate::profile::ProfileManager::default();
+        let pid = crate::profile::ProfileId::default_profile();
+        let pdir = mgr.profile_dir(&pid);
+        let profile = BrowserStorage::load_for_profile(pid, pdir.clone());
+        let http = HttpClient::with_persistent_profile(&pdir);
+        let mut app = Self::with_profile(width, height, initial, profile, http, true);
+        app.profile_manager = mgr;
+        if initial.is_none() {
+            app.restore_session();
+        }
+        app
     }
 
     pub fn new_isolated_desktop(width:u32,height:u32,initial:Option<&str>)->Self {
@@ -262,6 +317,11 @@ impl BrowserApp {
             &mut fonts,
         ).for_page(&first_tab);
 
+        let profile_manager = if storage.is_persistent() {
+            crate::profile::ProfileManager::default()
+        } else {
+            crate::profile::ProfileManager::in_memory()
+        };
         let mut app = Self {
             threaded,
             ui_wake,
@@ -275,6 +335,10 @@ impl BrowserApp {
             window_focused: true,
             window_visible: true,
             storage,
+            profile_manager,
+            download_manager: crate::downloads::DownloadManager::new(),
+            tab_groups: Vec::new(),
+            next_group_id: 1,
             http,
             fonts,
             painter,
@@ -301,6 +365,12 @@ impl BrowserApp {
             devtools_console: crate::ui::console::DevToolsConsoleStore::default(),
             devtools_network: crate::ui::network::DevToolsNetworkStore::default(),
             perf_state: crate::ui::perf::AppPerfState::default(),
+            devtools_sources: crate::ui::sources::DevToolsSourcesStore::default(),
+            devtools_app: crate::ui::application::DevToolsAppStore::default(),
+            devtools_a11y: crate::ui::a11y_panel::DevToolsA11yStore::default(),
+            remote_debug: None,
+            pending_password_prompt: None,
+            autofill_suggestion: None,
             mouse_pos: (-1000.0, -1000.0),
             dragging_scrollbar: None,
             dragging_console_scrollbar: None,
@@ -1313,8 +1383,304 @@ impl BrowserApp {
 
     pub fn flush_all_tabs_storage(&mut self) {
         self.storage.merge_tab_updates();
-        self.http.cookies.save();
-        self.storage.save_all();
+        if !self.storage.incognito {
+            self.http.cookies.save();
+            self.save_session();
+            self.storage.save_all();
+        }
+    }
+
+    pub fn is_incognito(&self) -> bool {
+        self.storage.incognito
+    }
+
+    /// Launches a separate isolated incognito browser window on desktop.
+    /// Returns `false` if spawning the process fails.
+    pub fn launch_incognito_window(&self) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        std::process::Command::new(exe).arg("--incognito").spawn().is_ok()
+    }
+
+    /// Switches this browser session to another profile directory, flushing
+    /// the outgoing profile's state and reloading isolated cookies, cache,
+    /// storage, bookmarks, history, downloads, spellcheck dictionary, and tabs.
+    pub fn switch_profile(&mut self, profile_id: &crate::profile::ProfileId) {
+        self.flush_all_tabs_storage();
+        let dir = self.profile_manager.profile_dir(profile_id);
+        let new_storage = BrowserStorage::load_for_profile(profile_id.clone(), dir.clone());
+        let new_http = HttpClient::with_persistent_profile(&dir);
+        new_http.set_accept_language(new_storage.settings.language.accept_language_header());
+        new_http.set_dark_mode(new_storage.settings.dark_mode);
+        self.storage = new_storage;
+        self.http = new_http;
+        self.tab_groups.clear();
+        self.closed_tabs.clear();
+        let home = self.storage.settings.home();
+        let vp = self.chrome_layout.webpage_viewport;
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut first_tab = if self.threaded {
+            Tab::desktop(
+                tab_id,
+                home,
+                self.http.clone(),
+                &mut self.storage,
+                vp.width.max(200.0),
+                vp.height.max(200.0),
+                true,
+                Arc::clone(&self.ui_wake),
+            )
+        } else {
+            Tab::new(
+                tab_id,
+                home,
+                self.http.clone(),
+                &mut self.storage,
+                vp.width.max(200.0),
+                vp.height.max(200.0),
+            )
+        };
+        first_tab.configure_gpu_video(self.gpu_video_overlay);
+        let old_tabs = std::mem::replace(&mut self.tabs, vec![first_tab]);
+        for mut tab in old_tabs {
+            if let Some(handle) = tab.stop_renderer() {
+                self.retiring.push(handle);
+            }
+        }
+        self.active_tab = 0;
+        let _ = self.restore_session();
+        self.refresh_after_tab_switch();
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    /// Captures the current tab layout (URLs, pinned, muted, groups, active index).
+    pub fn snapshot_session(&self) -> crate::tabs_meta::SessionSnapshot {
+        crate::tabs_meta::SessionSnapshot {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| crate::tabs_meta::SavedTab {
+                    url: t.url.to_string(),
+                    title: t.title.clone(),
+                    pinned: t.pinned,
+                    muted: t.muted,
+                    group_id: t.group_id,
+                })
+                .collect(),
+            active_index: self.active_tab,
+            groups: self.tab_groups.clone(),
+        }
+    }
+
+    pub fn save_session(&self) {
+        if self.storage.is_persistent() {
+            self.storage.save_session(&self.snapshot_session());
+        }
+    }
+
+    pub fn restore_session(&mut self) -> bool {
+        let snap = self.storage.load_session();
+        if snap.tabs.is_empty() {
+            return false;
+        }
+        let vp = self.chrome_layout.webpage_viewport;
+        let mut restored = Vec::new();
+        for saved in snap.tabs {
+            if let Some(url) = crate::storage::links::native_destination(&saved.url) {
+                let tab_id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let mut tab = if self.threaded {
+                    Tab::desktop(
+                        tab_id,
+                        url,
+                        self.http.clone(),
+                        &mut self.storage,
+                        vp.width.max(200.0),
+                        vp.height.max(200.0),
+                        false,
+                        Arc::clone(&self.ui_wake),
+                    )
+                } else {
+                    Tab::new(
+                        tab_id,
+                        url,
+                        self.http.clone(),
+                        &mut self.storage,
+                        vp.width.max(200.0),
+                        vp.height.max(200.0),
+                    )
+                };
+                tab.configure_gpu_video(self.gpu_video_overlay);
+                tab.pinned = saved.pinned;
+                tab.group_id = saved.group_id;
+                if saved.muted {
+                    tab.set_audio_muted(true);
+                }
+                if !saved.title.is_empty() {
+                    tab.title = saved.title;
+                }
+                restored.push(tab);
+            }
+        }
+        if restored.is_empty() {
+            return false;
+        }
+        self.tab_groups = snap.groups;
+        self.next_group_id = self
+            .tab_groups
+            .iter()
+            .map(|g| g.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let old_tabs = std::mem::replace(&mut self.tabs, restored);
+        for mut tab in old_tabs {
+            if let Some(handle) = tab.stop_renderer() {
+                self.retiring.push(handle);
+            }
+        }
+        self.active_tab = snap.active_index.min(self.tabs.len() - 1);
+        self.refresh_after_tab_switch();
+        true
+    }
+
+    /// Pins or unpins a tab, keeping pinned tabs grouped on the left edge.
+    pub fn pin_tab(&mut self, index: usize, pinned: bool) {
+        if index >= self.tabs.len() || self.tabs[index].pinned == pinned {
+            return;
+        }
+        self.tabs[index].pinned = pinned;
+        let active_id = self.tabs[self.active_tab].id;
+        let tab = self.tabs.remove(index);
+        let insert_at = self.tabs.iter().take_while(|t| t.pinned).count();
+        self.tabs.insert(insert_at, tab);
+        self.active_tab = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .unwrap_or(0);
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    pub fn toggle_mute_tab(&mut self, index: usize) -> bool {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return false;
+        };
+        let next = !tab.muted;
+        tab.set_audio_muted(next);
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+        next
+    }
+
+    pub fn duplicate_tab(&mut self, index: usize) -> Option<usize> {
+        let url = self.tabs.get(index)?.url.clone();
+        let group_id = self.tabs[index].group_id;
+        self.open_new_tab(url, true);
+        let new_idx = self.tabs.len() - 1;
+        self.tabs[new_idx].group_id = group_id;
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+        Some(new_idx)
+    }
+
+    pub fn create_tab_group(
+        &mut self,
+        title: &str,
+        color: crate::tabs_meta::TabGroupColor,
+        tab_indices: &[usize],
+    ) -> u64 {
+        let id = self.next_group_id;
+        self.next_group_id = self.next_group_id.saturating_add(1);
+        self.tab_groups.push(crate::tabs_meta::TabGroup {
+            id,
+            title: if title.trim().is_empty() {
+                format!("Group {id}")
+            } else {
+                title.trim().to_owned()
+            },
+            color,
+            collapsed: false,
+        });
+        for &idx in tab_indices {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.group_id = Some(id);
+            }
+        }
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+        id
+    }
+
+    pub fn toggle_group_collapsed(&mut self, group_id: u64) {
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == group_id) {
+            g.collapsed = !g.collapsed;
+            self.top_chrome_dirty = true;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn remove_tab_from_group(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            if let Some(gid) = tab.group_id.take()
+                && !self.tabs.iter().any(|t| t.group_id == Some(gid))
+            {
+                self.tab_groups.retain(|g| g.id != gid);
+            }
+            self.top_chrome_dirty = true;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn start_download(&mut self, url: Url, raw_filename: &str) -> u64 {
+        let dir = self.storage.downloads_dir();
+        let persistent = self.storage.is_persistent();
+        let id = self
+            .download_manager
+            .start(self.http.clone(), url, raw_filename, dir, persistent);
+        self.sync_download_tasks();
+        id
+    }
+
+    pub fn sync_download_tasks(&mut self) {
+        let snap = self.download_manager.snapshot();
+        if !snap.is_empty() {
+            let mut changed = false;
+            for task in snap {
+                if task.state == crate::downloads::DownloadState::Completed
+                    && !self
+                        .storage
+                        .downloads
+                        .iter()
+                        .any(|d| d.url == task.url && d.filename == task.filename)
+                {
+                    self.storage.downloads.push(crate::storage::DownloadItem {
+                        filename: task.filename.clone(),
+                        url: task.url.clone(),
+                        size_bytes: task.received_bytes as usize,
+                        saved_rel_path: task.saved_rel_path.clone(),
+                    });
+                    changed = true;
+                }
+                if let Some(existing) = self
+                    .storage
+                    .download_tasks
+                    .iter_mut()
+                    .find(|t| t.id == task.id)
+                {
+                    *existing = task;
+                } else {
+                    self.storage.download_tasks.push(task);
+                }
+            }
+            if changed {
+                self.storage.save_downloads();
+            }
+        }
     }
 
     pub fn close_tab(&mut self, index: usize) {
@@ -1360,6 +1726,11 @@ impl BrowserApp {
             return;
         }
         let mut removed = self.tabs.remove(index);
+        if let Some(gid) = removed.group_id
+            && !self.tabs.iter().any(|t| t.group_id == Some(gid))
+        {
+            self.tab_groups.retain(|g| g.id != gid);
+        }
         let mut retired_scopes = Vec::new();
         removed.collect_cache_scopes(&mut retired_scopes);
         let profile_scope = self.storage.resource_cache_scope();
@@ -1525,6 +1896,22 @@ impl BrowserApp {
             self.context_menu.as_ref(),
             &mut self.fonts,
         ).for_page(&self.tabs[self.active_tab]);
+        self.chrome_layout.apply_tab_extras(
+            &self.tabs,
+            self.active_tab,
+            &self.tab_groups,
+            self.storage.incognito,
+            &mut self.fonts,
+        );
+        if self.storage.settings.vertical_tabs {
+            self.chrome_layout.apply_vertical_tabs(
+                self.painter.width as f32,
+                self.painter.height as f32,
+                self.storage.settings.show_bookmark_bar,
+                &self.tabs,
+                &self.tab_groups,
+            );
+        }
         let vp = self.chrome_layout.webpage_viewport;
         let dark = self.storage.settings.dark_mode;
         self.tabs[self.active_tab].set_viewport(vp.width, vp.height, dark);
@@ -1539,6 +1926,186 @@ impl BrowserApp {
         let focused = visible && self.window_focused && self.focus == ActiveFocus::Page;
         let panel = (visible && self.show_devtools).then_some(self.devtools_tab);
         self.tabs[self.active_tab].prepare_panel(visible, focused, panel);
+    }
+
+    pub fn toggle_vertical_tabs(&mut self) {
+        self.storage.settings.vertical_tabs = !self.storage.settings.vertical_tabs;
+        self.storage.save_settings();
+        self.sync_active_viewport();
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    pub fn attach_remote_debug(&mut self, bridge: crate::remote_debug::LiveDebugBridge) {
+        self.remote_debug = Some(bridge);
+        self.sync_remote_debug_targets();
+    }
+
+    pub fn sync_remote_debug_targets(&self) {
+        let Some(bridge) = &self.remote_debug else {
+            return;
+        };
+        let targets: Vec<crate::remote_debug::DebugTargetInfo> = self
+            .tabs
+            .iter()
+            .map(|t| crate::remote_debug::DebugTargetInfo {
+                id: format!("tab-{}", t.id),
+                title: t.title.clone(),
+                url: t.url.to_string(),
+            })
+            .collect();
+        let cur = self.cur_tab();
+        let nav_entries = vec![(cur.url.to_string(), cur.title.clone())];
+        let mut a11y_json = String::from(r#"{"nodes":[]}"#);
+        let mut dom_json = String::new();
+        if let Some(doc) = cur.doc() {
+            if let Some(layout) = cur.layout.as_deref() {
+                let tree = ferrum_layout::a11y::build_a11y_tree(doc, layout, cur.interaction.focused);
+                let items: Vec<String> = tree
+                    .nodes
+                    .iter()
+                    .take(128)
+                    .map(|n| {
+                        format!(
+                            r#"{{"nodeId":{},"role":"{:?}","name":"{}"}}"#,
+                            n.id,
+                            n.role,
+                            crate::remote_debug::json_escape(&n.name)
+                        )
+                    })
+                    .collect();
+                a11y_json = format!(r#"{{"nodes":[{}]}}"#, items.join(","));
+            }
+            dom_json = format!(
+                r#"{{"root":{{"nodeId":0,"nodeType":9,"childNodeCount":{}}}}}"#,
+                doc.children(doc.root()).len()
+            );
+        }
+        bridge.update_targets(targets, nav_entries, a11y_json, dom_json);
+    }
+
+    pub fn drain_remote_debug_commands(&mut self, window: &mut PlatformWindow) {
+        let Some(bridge) = self.remote_debug.clone() else {
+            return;
+        };
+        let cmds = bridge.drain_commands();
+        if cmds.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            match cmd {
+                crate::remote_debug::CdpCommand::RuntimeEvaluate { id, expression } => {
+                    let reply = if let Some(js) = self.cur_tab_mut().js.as_mut() {
+                        match js.eval_script_with_url(&expression, Some("cdp://runtime-evaluate")) {
+                            Ok(val) => {
+                                let text = js.format_console_val(&val, 0);
+                                Ok(format!(
+                                    r#"{{"result":{{"type":"string","value":"{}"}}}}"#,
+                                    crate::remote_debug::json_escape(&text)
+                                ))
+                            }
+                            Err(err) => Err((-32000, err)),
+                        }
+                    } else {
+                        Err((-32000, String::from("No active JS runtime in tab")))
+                    };
+                    bridge.complete_command(id, reply);
+                }
+                crate::remote_debug::CdpCommand::PageNavigate { id, url } => {
+                    self.navigate_active_from_string(&url, window);
+                    bridge.complete_command(id, Ok(format!(r#"{{"frameId":"tab-{}"}}"#, self.cur_tab().id)));
+                }
+                crate::remote_debug::CdpCommand::DomGetDocument { id } => {
+                    let count = self
+                        .cur_tab()
+                        .doc()
+                        .map(|d| d.children(d.root()).len())
+                        .unwrap_or(0);
+                    bridge.complete_command(
+                        id,
+                        Ok(format!(r#"{{"root":{{"nodeId":0,"nodeType":9,"childNodeCount":{count}}}}}"#)),
+                    );
+                }
+                crate::remote_debug::CdpCommand::DebuggerEnable { id } => {
+                    if let Some(js) = self.cur_tab_mut().js.as_mut() {
+                        js.debugger.set_enabled(true);
+                    }
+                    bridge.complete_command(id, Ok(String::from(r#"{"debuggerId":"ferrum-vm-1"}"#)));
+                }
+                crate::remote_debug::CdpCommand::DebuggerDisable { id } => {
+                    if let Some(js) = self.cur_tab_mut().js.as_mut() {
+                        js.debugger.set_enabled(false);
+                    }
+                    bridge.complete_command(id, Ok(String::from("{}")));
+                }
+                crate::remote_debug::CdpCommand::DebuggerSetBreakpointByUrl { id, url, line } => {
+                    let bp_id = if let Some(js) = self.cur_tab_mut().js.as_mut() {
+                        js.debugger.set_breakpoint(&url, line)
+                    } else {
+                        0
+                    };
+                    bridge.complete_command(
+                        id,
+                        Ok(format!(
+                            r#"{{"breakpointId":"bp-{bp_id}","locations":[{{"lineNumber":{},"columnNumber":0}}]}}"#,
+                            line.saturating_sub(1)
+                        )),
+                    );
+                }
+                crate::remote_debug::CdpCommand::DebuggerResume { id } => {
+                    self.cur_tab_mut().debug_command(1);
+                    bridge.complete_command(id, Ok(String::from("{}")));
+                }
+                crate::remote_debug::CdpCommand::DebuggerPause { id } => {
+                    self.cur_tab_mut().debug_command(0);
+                    bridge.complete_command(id, Ok(String::from("{}")));
+                }
+                crate::remote_debug::CdpCommand::DebuggerStepOver { id } => {
+                    self.cur_tab_mut().debug_command(2);
+                    bridge.complete_command(id, Ok(String::from("{}")));
+                }
+            }
+        }
+        self.sync_remote_debug_targets();
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    pub fn offer_password_prompt(&mut self, prompt: crate::storage::passwords::PasswordPrompt) {
+        if self.storage.incognito {
+            return;
+        }
+        self.pending_password_prompt = Some(prompt);
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    pub fn accept_password_prompt(&mut self) -> Result<(), String> {
+        let Some(prompt) = self.pending_password_prompt.take() else {
+            return Ok(());
+        };
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+        self.storage.passwords.accept_prompt(prompt)
+    }
+
+    pub fn dismiss_password_prompt(&mut self) {
+        if let Some(prompt) = self.pending_password_prompt.take() {
+            self.storage.passwords.dismiss_prompt(prompt);
+            self.top_chrome_dirty = true;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn trigger_autofill_suggestion(&mut self) -> crate::storage::passwords::AutofillResult {
+        let Some((_, username)) = self.autofill_suggestion.take() else {
+            return crate::storage::passwords::AutofillResult::NoCredentials;
+        };
+        let idx = self.active_tab;
+        let res = self.tabs[idx].autofill_saved_credentials(&self.storage, Some(&username));
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+        res
     }
 
     fn toggle_devtools(&mut self) {
@@ -1734,6 +2301,7 @@ impl BrowserApp {
         if self.should_quit {return;}
         self.reap_renderers();
         self.finish_cleanup(false);
+        self.sync_download_tasks();
         self.storage.merge_tab_updates();
         self.sync_os_reduced_motion();
         self.sync_fullscreen(window);
@@ -2205,6 +2773,51 @@ impl BrowserApp {
                                     self.needs_redraw = true;
                                 }
                             }
+                            DevToolsTab::Sources => {
+                                let tab_id = self.cur_tab().id;
+                                let max_scroll = self.chrome_layout.devtools_sources_hits.max_scroll;
+                                let v = self.devtools_sources.get_or_default_mut(tab_id);
+                                let next = if delta_y > 0.0 {
+                                    v.scroll.saturating_sub(3)
+                                } else {
+                                    (v.scroll + 3).min(max_scroll)
+                                };
+                                if next != v.scroll {
+                                    v.scroll = next;
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
+                            DevToolsTab::Application => {
+                                let tab_id = self.cur_tab().id;
+                                let max_scroll = self.chrome_layout.devtools_app_hits.max_scroll;
+                                let v = self.devtools_app.get_or_default_mut(tab_id);
+                                let next = if delta_y > 0.0 {
+                                    v.scroll.saturating_sub(3)
+                                } else {
+                                    (v.scroll + 3).min(max_scroll)
+                                };
+                                if next != v.scroll {
+                                    v.scroll = next;
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
+                            DevToolsTab::Accessibility => {
+                                let tab_id = self.cur_tab().id;
+                                let max_scroll = self.chrome_layout.devtools_a11y_hits.max_scroll;
+                                let v = self.devtools_a11y.get_or_default_mut(tab_id);
+                                let next = if delta_y > 0.0 {
+                                    v.scroll.saturating_sub(3)
+                                } else {
+                                    (v.scroll + 3).min(max_scroll)
+                                };
+                                if next != v.scroll {
+                                    v.scroll = next;
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
                             DevToolsTab::Elements => {}
                         }
                     }
@@ -2388,6 +3001,18 @@ impl BrowserApp {
                 && cl.devtools_perf_hits.clear_btn.contains(x, y)
             {
                 return CursorIcon::Pointer;
+            } else if self.devtools_tab == DevToolsTab::Sources {
+                let sh = &cl.devtools_sources_hits;
+                if sh.pause_btn.contains(x, y)
+                    || sh.resume_btn.contains(x, y)
+                    || sh.step_over_btn.contains(x, y)
+                    || sh.step_into_btn.contains(x, y)
+                    || sh.step_out_btn.contains(x, y)
+                    || sh.source_rows.iter().any(|(r, _)| r.contains(x, y))
+                    || sh.line_rows.iter().any(|(r, _, _)| r.contains(x, y))
+                {
+                    return CursorIcon::Pointer;
+                }
             }
             return CursorIcon::Default;
         }
@@ -2402,6 +3027,8 @@ impl BrowserApp {
                 || cl.find_btn.contains(x, y)
                 || cl.theme_btn.contains(x, y)
                 || cl.menu_btn.contains(x, y)
+                || (cl.profile_btn.width > 0.0 && cl.profile_btn.contains(x, y))
+                || cl.tab_group_pills.iter().any(|(_, r)| r.contains(x, y))
                 || cl.devtools_btn.contains(x, y)
                 || cl.zoom_out_btn.contains(x, y)
                 || cl.zoom_reset_btn.contains(x, y)
@@ -2456,10 +3083,38 @@ impl BrowserApp {
             self.open_menu(crate::ui::MenuPage::Main, None);
             return;
         }
+        if button == MouseButton::Left
+            && self.chrome_layout.profile_btn.width > 0.0
+            && self.chrome_layout.profile_btn.contains(x, y)
+        {
+            self.open_menu(crate::ui::MenuPage::Profiles, None);
+            return;
+        }
+        if button == MouseButton::Left
+            && let Some((gid, _)) = self
+                .chrome_layout
+                .tab_group_pills
+                .iter()
+                .find(|(_, r)| r.contains(x, y))
+                .copied()
+        {
+            self.toggle_group_collapsed(gid);
+            return;
+        }
 
         if button == MouseButton::Right
             && (!self.chrome_layout.webpage_viewport.contains(x, y) || self.is_point_in_floating_ui(x, y))
         {
+            if let Some((tab_idx, _, _)) = self
+                .chrome_layout
+                .tab_rects
+                .iter()
+                .find(|(_, tr, _)| tr.contains(x, y))
+                .copied()
+            {
+                self.open_tab_context_menu(tab_idx, x, y);
+                return;
+            }
             if self.show_devtools
                 && self.devtools_tab == DevToolsTab::Console
                 && self.chrome_layout.devtools_console_rect.contains(x, y)
@@ -2662,7 +3317,29 @@ impl BrowserApp {
             return;
         }
 
-        // 7. Floating Find Bar clicks
+        // 7. Inline Password Save / Autofill bar & Floating Find Bar clicks
+        if (self.pending_password_prompt.is_some() || self.autofill_suggestion.is_some())
+            && self.chrome_layout.autofill_bar_rect.contains(x, y)
+        {
+            if self.chrome_layout.autofill_accept_btn.contains(x, y) {
+                if self.pending_password_prompt.is_some() {
+                    let _ = self.accept_password_prompt();
+                } else if let Some((_, username)) = self.autofill_suggestion.take() {
+                    let storage = &self.storage;
+                    let idx = self.active_tab;
+                    self.tabs[idx].autofill_saved_credentials(storage, Some(&username));
+                }
+            } else if self.chrome_layout.autofill_dismiss_btn.contains(x, y) {
+                if self.pending_password_prompt.is_some() {
+                    self.dismiss_password_prompt();
+                } else {
+                    self.autofill_suggestion = None;
+                }
+            }
+            self.top_chrome_dirty = true;
+            self.needs_redraw = true;
+            return;
+        }
         if self.show_find && self.chrome_layout.find_box_rect.contains(x, y) {
             if self.chrome_layout.find_prev_btn.contains(x, y) {
                 self.cur_tab_mut().step_find_match(false);
@@ -2709,6 +3386,9 @@ impl BrowserApp {
                 DevToolsTab::Console,
                 DevToolsTab::Network,
                 DevToolsTab::Performance,
+                DevToolsTab::Sources,
+                DevToolsTab::Application,
+                DevToolsTab::Accessibility,
             ]
             .into_iter()
             .enumerate()
@@ -2789,6 +3469,51 @@ impl BrowserApp {
                     self.top_chrome_dirty = true;
                     self.needs_redraw = true;
                 }
+                return;
+            }
+            if self.devtools_tab == DevToolsTab::Sources {
+                let sh = &self.chrome_layout.devtools_sources_hits;
+                let cmd = if sh.pause_btn.contains(x, y) {
+                    Some(0u8)
+                } else if sh.resume_btn.contains(x, y) {
+                    Some(1u8)
+                } else if sh.step_over_btn.contains(x, y) {
+                    Some(2u8)
+                } else if sh.step_into_btn.contains(x, y) {
+                    Some(3u8)
+                } else if sh.step_out_btn.contains(x, y) {
+                    Some(4u8)
+                } else {
+                    None
+                };
+                if let Some(c) = cmd {
+                    self.cur_tab_mut().debug_command(c);
+                    self.notify_active_devtools_panel();
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                if let Some((_, url)) = sh.source_rows.iter().find(|(r, _)| r.contains(x, y)).cloned() {
+                    let tab_id = self.cur_tab().id;
+                    let v = self.devtools_sources.get_or_default_mut(tab_id);
+                    v.selected_url = Some(url);
+                    v.scroll = 0;
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                if let Some((_, url, line)) = sh.line_rows.iter().find(|(r, _, _)| r.contains(x, y)).cloned() {
+                    self.cur_tab_mut().debug_toggle_breakpoint(&url, line);
+                    self.notify_active_devtools_panel();
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+                return;
+            }
+            if self.devtools_tab == DevToolsTab::Application
+                || self.devtools_tab == DevToolsTab::Accessibility
+            {
                 return;
             }
             if self.devtools_tab == DevToolsTab::Console {
@@ -2882,11 +3607,92 @@ impl BrowserApp {
         }
     }
 
+    fn open_tab_context_menu(&mut self, index: usize, x: f32, y: f32) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let mut items = vec![
+            (
+                if tab.pinned {
+                    String::from("Unpin tab")
+                } else {
+                    String::from("Pin tab")
+                },
+                ContextMenuAction::TabPin(index),
+            ),
+            (
+                if tab.muted {
+                    String::from("Unmute tab")
+                } else {
+                    String::from("Mute tab")
+                },
+                ContextMenuAction::TabMute(index),
+            ),
+            (
+                String::from("Duplicate tab"),
+                ContextMenuAction::TabDuplicate(index),
+            ),
+        ];
+        if tab.group_id.is_some() {
+            items.push((
+                String::from("Remove from group"),
+                ContextMenuAction::TabRemoveFromGroup(index),
+            ));
+        } else {
+            items.push((
+                String::from("Add tab to new group"),
+                ContextMenuAction::TabNewGroup(index),
+            ));
+        }
+        items.push((String::from("Close tab"), ContextMenuAction::TabClose(index)));
+        if self.tabs.len() > 1 {
+            items.push((
+                String::from("Close other tabs"),
+                ContextMenuAction::TabCloseOthers(index),
+            ));
+        }
+        self.context_menu = Some(ContextMenu {
+            x,
+            y,
+            items,
+            page: None,
+            selected: None,
+            hints: Vec::new(),
+            scroll: 0,
+        });
+        self.chrome_layout.context_menu_rows.clear();
+        self.chrome_layout.context_menu_indices.clear();
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
     fn open_context_menu(&mut self, x: f32, y: f32, target: Option<crate::tab::ContextReply>) {
         self.show_site_info = false;
         let s = self.storage.settings.language.strings();
         let mut items: Vec<(String, ContextMenuAction)> = Vec::new();
         let tab = self.cur_tab();
+        let spell_node = target
+            .as_ref()
+            .and_then(|t| t.node.map(ferrum_html::NodeId));
+        if let Some((nid, start, end, bad_word, suggestions)) =
+            tab.spellcheck_context_at(spell_node)
+        {
+            for sug in suggestions {
+                items.push((
+                    sug.clone(),
+                    ContextMenuAction::SpellReplace {
+                        node: nid,
+                        start,
+                        end,
+                        replacement: sug,
+                    },
+                ));
+            }
+            items.push((
+                format!("Add \"{bad_word}\" to dictionary"),
+                ContextMenuAction::SpellAddWord(bad_word),
+            ));
+        }
         // Use the release hit, including when no hover update has arrived.
         if let Some(link) = target.as_ref().and_then(|t| t.link.clone()) {
             items.push((
@@ -2983,6 +3789,58 @@ impl BrowserApp {
                 self.cur_tab_mut().inspect(node);
                 self.notify_active_devtools_panel();
             }
+            ContextMenuAction::SpellReplace {
+                node,
+                start,
+                end,
+                replacement,
+            } => {
+                self.cur_tab_mut()
+                    .apply_spell_replacement(node, start, end, &replacement);
+            }
+            ContextMenuAction::SpellAddWord(word) => {
+                self.storage.add_spell_word(&word);
+                self.cur_tab_mut().needs_repaint = true;
+            }
+            ContextMenuAction::TabPin(idx) => {
+                if let Some(tab) = self.tabs.get(idx) {
+                    let next = !tab.pinned;
+                    self.pin_tab(idx, next);
+                }
+            }
+            ContextMenuAction::TabMute(idx) => {
+                self.toggle_mute_tab(idx);
+            }
+            ContextMenuAction::TabDuplicate(idx) => {
+                self.duplicate_tab(idx);
+                window.set_title(&self.window_title());
+            }
+            ContextMenuAction::TabNewGroup(idx) => {
+                let n = self.tab_groups.len();
+                let color = crate::tabs_meta::TabGroupColor::ALL
+                    [n % crate::tabs_meta::TabGroupColor::ALL.len()];
+                self.create_tab_group(&format!("Group {}", n + 1), color, &[idx]);
+            }
+            ContextMenuAction::TabRemoveFromGroup(idx) => {
+                self.remove_tab_from_group(idx);
+            }
+            ContextMenuAction::TabClose(idx) => {
+                self.close_tab(idx);
+                window.set_title(&self.window_title());
+            }
+            ContextMenuAction::TabCloseOthers(keep) => {
+                if keep < self.tabs.len() {
+                    let keep_id = self.tabs[keep].id;
+                    let mut i = self.tabs.len();
+                    while i > 0 {
+                        i -= 1;
+                        if self.tabs[i].id != keep_id && !self.tabs[i].pinned {
+                            self.close_tab(i);
+                        }
+                    }
+                    window.set_title(&self.window_title());
+                }
+            }
         }
         self.needs_redraw = true;
     }
@@ -3012,6 +3870,12 @@ impl BrowserApp {
         // Global Browser Shortcuts
         if mods.ctrl && !mods.alt {
             match key {
+                Key::Char('n') if mods.shift => {
+                    if !repeat {
+                        self.launch_incognito_window();
+                    }
+                    return;
+                }
                 Key::Char('t') => {
                     if mods.shift {
                         if self.reopen_closed_tab() {
@@ -3635,6 +4499,22 @@ impl BrowserApp {
             self.context_menu.as_ref(),
             &mut self.fonts,
         ).for_page(&self.tabs[self.active_tab]);
+        self.chrome_layout.apply_tab_extras(
+            &self.tabs,
+            self.active_tab,
+            &self.tab_groups,
+            self.storage.incognito,
+            &mut self.fonts,
+        );
+        if self.storage.settings.vertical_tabs {
+            self.chrome_layout.apply_vertical_tabs(
+                win_w as f32,
+                win_h as f32,
+                self.storage.settings.show_bookmark_bar,
+                &self.tabs,
+                &self.tab_groups,
+            );
+        }
         self.sync_console_view();
 
         window.set_caption_drag_region(
@@ -3850,6 +4730,17 @@ impl BrowserApp {
 
             let anim_phase = self.start_time.elapsed().as_secs_f32();
             let is_maximized = window.is_maximized();
+            let pw_label = self
+                .pending_password_prompt
+                .as_ref()
+                .map(|p| format!("Save {} ({})?", p.origin, p.username));
+            let af_label = if pw_label.is_none() {
+                self.autofill_suggestion
+                    .as_ref()
+                    .map(|(_, u)| format!("Fill login {u}?"))
+            } else {
+                None
+            };
             paint_browser_chrome(
                 &mut self.painter,
                 &mut self.fonts,
@@ -3869,10 +4760,16 @@ impl BrowserApp {
                     show_site_info: self.show_site_info,
                     panel: self.panel.as_ref(),
                     context_menu: self.context_menu.as_ref(),
+                    tab_groups: &self.tab_groups,
                     devtools_tab: self.devtools_tab,
                     console_view: self.devtools_console.get(self.tabs[self.active_tab].id),
                     network_view: self.devtools_network.get(self.tabs[self.active_tab].id),
                     perf_state: Some(&self.perf_state),
+                    sources_view: self.devtools_sources.get(self.tabs[self.active_tab].id),
+                    app_view: self.devtools_app.get(self.tabs[self.active_tab].id),
+                    a11y_view: self.devtools_a11y.get(self.tabs[self.active_tab].id),
+                    password_prompt_label: pw_label.as_deref(),
+                    autofill_prompt_label: af_label.as_deref(),
                     mouse_pos: self.mouse_pos,
                     anim_phase,
                     caret_visible: caret_on,
@@ -3967,6 +4864,9 @@ impl BrowserApp {
         );
         if let Some(panel) = &mut self.panel {
             panel.painted = true;
+        }
+        if let Some(a11y) = self.tabs[self.active_tab].a11y_snapshot((vp.x, vp.y)) {
+            window.set_accessibility_tree(a11y);
         }
         self.last_present_sig = Some(cur_sig);
         self.last_present_scrollbar = cur_scrollbar;

@@ -7,6 +7,62 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 pub(crate) const MAX_INSPECTOR_NET_ROWS: usize = 128;
+pub(crate) const MAX_INSPECTOR_SOURCES: usize = 32;
+pub(crate) const MAX_INSPECTOR_SOURCE_LINES: usize = 200;
+pub(crate) const MAX_INSPECTOR_BREAKPOINTS: usize = 64;
+pub(crate) const MAX_INSPECTOR_STORAGE_ROWS: usize = 64;
+pub(crate) const MAX_INSPECTOR_A11Y_ROWS: usize = 256;
+
+#[derive(Clone, Default)]
+pub struct A11ySummaryRow {
+    pub depth: u32,
+    pub dom_node: u32,
+    pub role: String,
+    pub name: String,
+    pub states: String,
+    pub bounds: String,
+}
+
+#[derive(Clone, Default)]
+pub struct SourceSummary {
+    pub url: String,
+    pub lines: u32,
+    pub has_source_map: bool,
+    pub preview: Vec<(u32, String)>,
+}
+
+#[derive(Clone, Default)]
+pub struct BreakpointSummary {
+    pub id: u64,
+    pub url: String,
+    pub line: u32,
+    pub enabled: bool,
+    pub hit_count: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct PauseSummary {
+    pub reason: String,
+    pub url: String,
+    pub line: u32,
+    pub column: u32,
+    pub frames: Vec<String>,
+    pub scopes: Vec<(String, Vec<(String, String)>)>,
+}
+
+#[derive(Clone, Default)]
+pub struct ApplicationSnapshot {
+    pub origin: String,
+    pub local_storage: Vec<(String, String)>,
+    pub session_storage: Vec<(String, String)>,
+    pub local_bytes: usize,
+    pub session_bytes: usize,
+    pub cookie_count: usize,
+    pub cookie_preview: String,
+    pub indexed_db_bytes: usize,
+    pub cache_api_bytes: usize,
+    pub opfs_bytes: usize,
+}
 
 #[derive(Clone, Default)]
 pub struct Inspector {
@@ -17,6 +73,11 @@ pub struct Inspector {
     pub network: Vec<NetLogEntry>,
     pub network_collected: bool,
     pub perf: Option<PerfSnapshot>,
+    pub sources: Vec<SourceSummary>,
+    pub breakpoints: Vec<BreakpointSummary>,
+    pub pause_state: Option<PauseSummary>,
+    pub application: Option<ApplicationSnapshot>,
+    pub a11y_rows: Vec<A11ySummaryRow>,
 }
 
 impl Inspector {
@@ -234,6 +295,160 @@ impl Inspector {
             DevToolsTab::Performance => {
                 info.perf = Some(tab.collect_perf_snapshot());
             }
+            DevToolsTab::Sources => {
+                if let Some(js) = &tab.js {
+                    for src in js.debugger.sources.iter().take(MAX_INSPECTOR_SOURCES) {
+                        let total_lines = src.text.lines().count() as u32;
+                        let preview = src
+                            .text
+                            .lines()
+                            .enumerate()
+                            .take(MAX_INSPECTOR_SOURCE_LINES)
+                            .map(|(i, line)| {
+                                (
+                                    i as u32 + 1,
+                                    line.chars().take(180).collect::<String>(),
+                                )
+                            })
+                            .collect();
+                        info.sources.push(SourceSummary {
+                            url: src.url.chars().take(512).collect(),
+                            lines: total_lines,
+                            has_source_map: src.source_map.is_some(),
+                            preview,
+                        });
+                    }
+                    for bp in js.debugger.breakpoints.iter().take(MAX_INSPECTOR_BREAKPOINTS) {
+                        info.breakpoints.push(BreakpointSummary {
+                            id: bp.id,
+                            url: bp.url.chars().take(512).collect(),
+                            line: bp.line,
+                            enabled: bp.enabled,
+                            hit_count: bp.hit_count,
+                        });
+                    }
+                    if let Some(p) = &js.debugger.paused {
+                        let frames = p
+                            .frames
+                            .iter()
+                            .take(16)
+                            .map(|f| {
+                                let label = if let (Some(mu), Some(ml)) = (&f.mapped_url, f.mapped_line) {
+                                    format!("{} ({mu}:{ml})", f.function_name)
+                                } else {
+                                    format!("{} ({}:{})", f.function_name, f.url, f.line)
+                                };
+                                label.chars().take(256).collect()
+                            })
+                            .collect();
+                        let scopes = p
+                            .frames
+                            .first()
+                            .map(|f| {
+                                f.scopes
+                                    .iter()
+                                    .take(4)
+                                    .map(|sc| {
+                                        let entries = sc
+                                            .entries
+                                            .iter()
+                                            .take(24)
+                                            .map(|e| {
+                                                (
+                                                    e.name.chars().take(64).collect(),
+                                                    e.value.chars().take(120).collect(),
+                                                )
+                                            })
+                                            .collect();
+                                        (sc.kind.clone(), entries)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        info.pause_state = Some(PauseSummary {
+                            reason: p.reason.label(),
+                            url: p.url.chars().take(512).collect(),
+                            line: p.line,
+                            column: p.column,
+                            frames,
+                            scopes,
+                        });
+                    }
+                }
+            }
+            DevToolsTab::Application => {
+                let (local_storage, session_storage, local_bytes, session_bytes) = tab
+                    .js
+                    .as_ref()
+                    .map(|js| js.storage_inspector_snapshot(MAX_INSPECTOR_STORAGE_ROWS))
+                    .unwrap_or_default();
+                let cookie_count = tab.http.cookies.count_for_url(&tab.url);
+                let cookie_preview = tab
+                    .http
+                    .cookies
+                    .cookie_header_for_js(&tab.url)
+                    .chars()
+                    .take(256)
+                    .collect();
+                info.application = Some(ApplicationSnapshot {
+                    origin: tab.url.origin(),
+                    local_storage: local_storage
+                        .into_iter()
+                        .map(|(k, v)| (k.chars().take(96).collect(), v.chars().take(160).collect()))
+                        .collect(),
+                    session_storage: session_storage
+                        .into_iter()
+                        .map(|(k, v)| (k.chars().take(96).collect(), v.chars().take(160).collect()))
+                        .collect(),
+                    local_bytes,
+                    session_bytes,
+                    cookie_count,
+                    cookie_preview,
+                    indexed_db_bytes: 0,
+                    cache_api_bytes: 0,
+                    opfs_bytes: 0,
+                });
+            }
+            DevToolsTab::Accessibility => {
+                if let (Some(doc), Some(layout)) = (tab.doc(), tab.layout.as_deref()) {
+                    let focused = tab.interaction.focused;
+                    let tree = ferrum_layout::a11y::build_a11y_tree(doc, layout, focused);
+                    let mut stack = vec![(tree.root, 0u32)];
+                    while let Some((nid, depth)) = stack.pop() {
+                        if info.a11y_rows.len() >= MAX_INSPECTOR_A11Y_ROWS {
+                            break;
+                        }
+                        if let Some(node) = tree.node(nid) {
+                            let mut st = Vec::new();
+                            if node.states.focused { st.push("focused"); }
+                            if node.states.disabled { st.push("disabled"); }
+                            if node.states.required { st.push("required"); }
+                            if node.states.invalid { st.push("invalid"); }
+                            if node.states.hidden { st.push("hidden"); }
+                            if node.states.readonly { st.push("readonly"); }
+                            if node.states.expanded == Some(true) { st.push("expanded"); }
+                            if node.states.selected == Some(true) { st.push("selected"); }
+                            if matches!(node.states.checked, Some(ferrum_layout::a11y::CheckedState::True)) {
+                                st.push("checked");
+                            }
+                            info.a11y_rows.push(A11ySummaryRow {
+                                depth,
+                                dom_node: node.dom_node.0 as u32,
+                                role: format!("{:?}", node.role),
+                                name: node.name.chars().take(120).collect(),
+                                states: st.join(","),
+                                bounds: format!(
+                                    "{:.0}x{:.0}@{:.0},{:.0}",
+                                    node.bounds.width, node.bounds.height, node.bounds.x, node.bounds.y
+                                ),
+                            });
+                            for &child in node.children.iter().rev() {
+                                stack.push((child, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
             DevToolsTab::Elements => {
                 let Some(doc) = tab.doc() else { return info };
                 if let Some(id) = doc.document_element() {
@@ -390,6 +605,28 @@ impl Tab {
             return;
         }
         clear_perf_log_tree(self, 0);
+        self.needs_repaint = true;
+    }
+
+    pub fn debug_toggle_breakpoint(&mut self, url: &str, line: u32) {
+        if let Some(worker) = &mut self.worker {
+            worker.debug_toggle_breakpoint(url.to_owned(), line);
+            return;
+        }
+        if let Some(js) = &mut self.js {
+            js.debugger.toggle_breakpoint(url, line);
+        }
+        self.needs_repaint = true;
+    }
+
+    pub fn debug_command(&mut self, cmd: u8) {
+        if let Some(worker) = &mut self.worker {
+            worker.debug_command(cmd);
+            return;
+        }
+        if let Some(js) = &mut self.js {
+            js.debugger.apply_ui_command(cmd);
+        }
         self.needs_repaint = true;
     }
 }

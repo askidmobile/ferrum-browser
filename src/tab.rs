@@ -60,7 +60,7 @@ pub(crate) fn tab_ast_budget() -> usize {
 mod input;
 mod pointer;
 pub(crate) mod pool;
-mod inspector;
+pub mod inspector;
 mod worker;
 use worker::Command;
 mod fonts;
@@ -1112,6 +1112,7 @@ pub struct Tab {
     pub layout: Option<Rc<LayoutTree>>,
     pub js: Option<JsRuntime>,
     session_storage: ferrum_js::StorageNamespace,
+    pdf_doc: Option<(String, crate::pdf::PdfDocument, usize, f32)>,
 
     pub interaction: InteractionState,
     pub hovered_link: Option<String>,
@@ -1140,6 +1141,9 @@ pub struct Tab {
     pub elem_scroll_x: HashMap<NodeId, f32>,
     pub elem_scroll_y: HashMap<NodeId, f32>,
     pub zoom: f32,
+    pub pinned: bool,
+    pub muted: bool,
+    pub group_id: Option<u64>,
     pub viewport_w: f32,
     pub viewport_h: f32,
     pub dark_mode: bool,
@@ -1835,6 +1839,7 @@ impl Tab {
             layout: None,
             js: None,
             session_storage: Default::default(),
+            pdf_doc: None,
             interaction: InteractionState::default(),
             hovered_link: None,
             mouse_buttons_mask: 0,
@@ -1859,6 +1864,9 @@ impl Tab {
             elem_scroll_x: HashMap::new(),
             elem_scroll_y: HashMap::new(),
             zoom,
+            pinned: false,
+            muted: false,
+            group_id: None,
             viewport_w: viewport_w.max(200.0),
             viewport_h: viewport_h.max(200.0),
             dark_mode,
@@ -2443,8 +2451,193 @@ impl Tab {
         self.select_images(new_imgs);
     }
 
+    fn inject_extensions_for_run_at(
+        js: &mut JsRuntime,
+        url: &Url,
+        is_subframe: bool,
+        run_at: crate::extensions::RunAt,
+    ) {
+        let ext_dir = std::path::Path::new("browser_data/extensions");
+        let us_dir = std::path::Path::new("browser_data/userscripts");
+        if !ext_dir.is_dir() && !us_dir.is_dir() {
+            return;
+        }
+        let page_url = url.to_string();
+        if ext_dir.is_dir() {
+            let _ = js.eval_script_with_url(
+                "globalThis.__ferrumExtHasTabHost = true;",
+                Some("ferrum-extension://host-bridge"),
+            );
+            let mgr = crate::extensions::ExtensionManager::load_from_dir(ext_dir);
+            for payload in mgr.collect_scripts_for_url(&page_url, run_at, is_subframe) {
+                for css in payload.css {
+                    let inject = format!(
+                        "(function(){{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s);}})();",
+                        crate::extensions::js_str(&css)
+                    );
+                    let _ = js.eval_script_with_url(
+                        &inject,
+                        Some(&format!("ferrum-extension://{}/style.css", payload.extension_id)),
+                    );
+                }
+                for code in payload.js {
+                    let _ = js.eval_script_with_url(
+                        &code,
+                        Some(&format!("ferrum-extension://{}/content.js", payload.extension_id)),
+                    );
+                }
+            }
+        }
+        if us_dir.is_dir() {
+            let mgr = crate::extensions::UserscriptManager::load_from_dir(us_dir);
+            for (id, code) in mgr.collect_for_url(&page_url, run_at, is_subframe) {
+                let _ = js.eval_script_with_url(
+                    &code,
+                    Some(&format!("ferrum-userscript://{id}.user.js")),
+                );
+            }
+        }
+    }
+
+    /// Drains validated `http(s)` tab-create/update requests queued by MV3
+    /// content scripts (`chrome.tabs.create` / `chrome.tabs.update`).
+    pub fn drain_extension_tab_actions(&mut self) -> Vec<(String, String)> {
+        let Some(js) = &mut self.js else {
+            return Vec::new();
+        };
+        let Ok(raw) = js.eval_script_with_url(
+            "(function(){ const q = globalThis.__ferrumExtTabQueue; if (!Array.isArray(q) || !q.length) return ''; globalThis.__ferrumExtTabQueue = []; return q.map(x => x.kind + '\\t' + x.url).join('\\n'); })()",
+            Some("ferrum-extension://host-drain"),
+        ) else {
+            return Vec::new();
+        };
+        let text = js.format_console_val(&raw, 0);
+        text.lines()
+            .filter_map(|line| line.split_once('\t').map(|(k, u)| (k.to_owned(), u.to_owned())))
+            .collect()
+    }
+
+    pub fn extract_password_prompt_for_form(
+        &self,
+        form_node: NodeId,
+        storage: &BrowserStorage,
+    ) -> Option<crate::storage::passwords::PasswordPrompt> {
+        if storage.incognito {
+            return None;
+        }
+        let doc = self.doc()?;
+        crate::storage::passwords::extract_submitted_credential(
+            doc,
+            form_node,
+            &self.url,
+            &storage.passwords,
+        )
+    }
+
+    pub fn autofill_saved_credentials(
+        &mut self,
+        storage: &BrowserStorage,
+        selected_username: Option<&str>,
+    ) -> crate::storage::passwords::AutofillResult {
+        if storage.incognito {
+            return crate::storage::passwords::AutofillResult::NoCredentials;
+        }
+        let Some(js) = &mut self.js else {
+            return crate::storage::passwords::AutofillResult::NoLoginForm;
+        };
+        let res = crate::storage::passwords::autofill_login_form(
+            &mut js.doc,
+            &self.url,
+            &storage.passwords,
+            selected_username,
+        );
+        if matches!(res, crate::storage::passwords::AutofillResult::Filled { .. }) {
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
+        }
+        res
+    }
+
     pub fn doc(&self) -> Option<&Document> {
         self.js.as_ref().map(|j| &j.doc)
+    }
+
+    /// Silences or restores audio output for this tab without mutating JS `el.muted`.
+    pub fn set_audio_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(worker) = &mut self.worker {
+            worker.set_audio_muted(muted);
+            return;
+        }
+        if let Some(js) = &mut self.js {
+            js.set_tab_muted(muted);
+        }
+    }
+
+    /// Computes the live accessibility snapshot for OS screen readers (Windows UIA).
+    pub fn a11y_snapshot(
+        &self,
+        viewport_origin: (f32, f32),
+    ) -> Option<ferrum_platform::uia::UiaSnapshot> {
+        let doc = self.doc()?;
+        let layout = self.layout.as_deref()?;
+        let tree = ferrum_layout::a11y::build_a11y_tree(doc, layout, self.interaction.focused);
+        Some(tree.to_uia_snapshot(
+            viewport_origin,
+            (self.scroll_x, self.scroll_y),
+            self.zoom,
+            self.nav_generation,
+        ))
+    }
+
+    /// Returns misspelled word metadata and up to 5 replacement suggestions at the
+    /// caret of the given or focused editable control (`<input>`/`<textarea>`).
+    pub fn spellcheck_context_at(
+        &self,
+        node: Option<NodeId>,
+    ) -> Option<(NodeId, usize, usize, String, Vec<String>)> {
+        let doc = self.doc()?;
+        let nid = node.or(self.interaction.focused)?;
+        let el = doc.as_element(nid)?;
+        if !el.can_edit() || !ferrum_layout::spellcheck::should_spellcheck(doc, nid, el) {
+            return None;
+        }
+        let caret = el.selection_ends().1;
+        let span = ferrum_layout::spellcheck::global_misspelled_at(&el.input_value, caret)?;
+        let suggestions = ferrum_layout::spellcheck::global_suggest(&span.word, 5);
+        Some((nid, span.start, span.end, span.word, suggestions))
+    }
+
+    /// Replaces a misspelled UTF-8 byte range inside an editable control's value.
+    pub fn apply_spell_replacement(
+        &mut self,
+        node: NodeId,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let Some(el) = js.doc.as_element_mut(node) else {
+            return false;
+        };
+        if !el.can_edit()
+            || start > end
+            || end > el.input_value.len()
+            || !el.input_value.is_char_boundary(start)
+            || !el.input_value.is_char_boundary(end)
+        {
+            return false;
+        }
+        el.input_value.replace_range(start..end, replacement);
+        let new_caret = start + replacement.len();
+        el.selection = Some((new_caret, new_caret));
+        el.dirty_value = true;
+        el.user_edited = true;
+        self.needs_style_and_layout = true;
+        self.needs_repaint = true;
+        true
     }
 
     #[inline]
@@ -3316,6 +3509,48 @@ impl Tab {
 
         // 1. Internal `about:*` pages
         if url.scheme == "about" {
+            if let Some(opaque) = url.opaque.as_deref()
+                && let Some(query) = opaque.strip_prefix("updates?")
+                && !storage.incognito
+            {
+                for pair in query.split('&') {
+                    if let Some(("channel", val)) = pair.split_once('=')
+                        && let Some(ch) = crate::updater::ReleaseChannel::parse(val)
+                    {
+                        let _ = crate::updater::save_channel(&storage.profile_dir, ch);
+                    }
+                }
+            }
+            if let Some(opaque) = url.opaque.as_deref()
+                && (opaque == "pdf" || opaque.starts_with("pdf?"))
+                && let Some((src_url, pdf, cur_page, cur_zoom)) = self.pdf_doc.as_mut()
+            {
+                let (req_page, req_zoom, search_q) = if opaque.contains('?') {
+                    crate::pdf::parse_pdf_query_full(opaque)
+                } else {
+                    (*cur_page, *cur_zoom, None)
+                };
+                let page_idx = req_page.min(pdf.page_count().saturating_sub(1));
+                *cur_page = page_idx;
+                *cur_zoom = req_zoom;
+                let mut fonts = FontSystem::new();
+                let html = crate::pdf::build_viewer_html_with_query(
+                    pdf,
+                    src_url,
+                    page_idx,
+                    req_zoom,
+                    search_q.as_deref(),
+                    self.dark_mode,
+                    &mut fonts,
+                )
+                .unwrap_or_else(|e| crate::pdf::build_error_html(src_url, &e, self.dark_mode));
+                let title = pdf
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("PDF ({}/{})", page_idx + 1, pdf.page_count()));
+                self.install_html_document(url.clone(), html, Some(title), None, storage);
+                return;
+            }
             let (title,html)=self.internal_page(&url,storage);
             self.net_logs.push(NetLogEntry {
                 id: ferrum_js::next_net_request_id(),
@@ -3407,6 +3642,7 @@ impl Tab {
         }
 
         // 4. Async HTTP / HTTPS / File / Data fetch on worker thread
+        self.pdf_doc = None;
         self.title = self
             .language
             .strings()
@@ -4828,6 +5064,13 @@ impl Tab {
         if !opaque_frame {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, &top);
         }
+        rt.debugger.track_sources = true;
+        Self::inject_extensions_for_run_at(
+            &mut rt,
+            &self.url,
+            opaque_frame,
+            crate::extensions::RunAt::DocumentStart,
+        );
         rt.connect_initial_blank_iframes();
 
         // Start parser-inserted `<link rel="preload">` fetches before stylesheets
@@ -5531,6 +5774,38 @@ impl Tab {
                         };
                         doc.set_doc_meta(doc.root(), mime, &url_str, false, wrapper_kind);
                         self.install_document(final_url, resp.text(), doc, None, resp.csp, storage);
+                    } else if mime == "application/pdf" {
+                        let u_str = final_url.to_string();
+                        match crate::pdf::PdfDocument::parse(&resp.body) {
+                            Ok(pdf) => {
+                                let mut fonts = FontSystem::new();
+                                let html = crate::pdf::build_viewer_html(
+                                    &pdf,
+                                    &u_str,
+                                    0,
+                                    1.0,
+                                    self.dark_mode,
+                                    &mut fonts,
+                                )
+                                .unwrap_or_else(|e| {
+                                    crate::pdf::build_error_html(&u_str, &e, self.dark_mode)
+                                });
+                                let title = pdf.title.clone();
+                                self.pdf_doc = Some((u_str, pdf, 0, 1.0));
+                                self.install_html_document(final_url, html, title, resp.csp, storage);
+                            }
+                            Err(err) => {
+                                self.pdf_doc = None;
+                                let html = crate::pdf::build_error_html(&u_str, &err, self.dark_mode);
+                                self.install_html_document(
+                                    final_url,
+                                    html,
+                                    Some(String::from("PDF Error")),
+                                    resp.csp,
+                                    storage,
+                                );
+                            }
+                        }
                     } else if mime.starts_with("image/") {
                         if let Ok(mut img) = decode_image_resource(&resp.body) {
                             let u_str = final_url.to_string();
@@ -9821,6 +10096,12 @@ impl Tab {
                 return;
             }
             self.dom_load_events_fired = true;
+            Self::inject_extensions_for_run_at(
+                js,
+                &self.url,
+                self.frames.context.is_some(),
+                crate::extensions::RunAt::DocumentEnd,
+            );
             js.navigation_event("domContentLoadedEventStart");
             let doc_root = js.doc.root();
             let _ = dispatch_dom_event(
@@ -9865,6 +10146,12 @@ impl Tab {
                 }
             }
             self.window_load_fired = true;
+            Self::inject_extensions_for_run_at(
+                js,
+                &self.url,
+                self.frames.context.is_some(),
+                crate::extensions::RunAt::DocumentIdle,
+            );
             // loadEventStart measures the load event itself, so it is
             // recorded immediately before dispatching it, after any
             // deferred checkpoint passes.

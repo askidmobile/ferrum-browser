@@ -59,6 +59,7 @@ impl BrowserSettings {
                 }
                 "js_enabled" => settings.js_enabled = value == "true",
                 "allow_home_motion" => settings.allow_home_motion = value == "true",
+                "vertical_tabs" => settings.vertical_tabs = value == "true",
                 "show_bookmark_bar" => settings.show_bookmark_bar = value != "false",
                 "default_zoom" => {
                     if let Ok(z) = value.parse::<f32>()
@@ -101,6 +102,9 @@ impl BrowserSettings {
         );
         if self.allow_home_motion {
             rows.push_str("allow_home_motion\ttrue\n");
+        }
+        if self.vertical_tabs {
+            rows.push_str("vertical_tabs\ttrue\n");
         }
         if let Some(other) = &self.custom_search_template {
             rows.push_str(&format!(
