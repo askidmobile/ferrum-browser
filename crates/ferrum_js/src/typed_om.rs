@@ -2895,7 +2895,11 @@ fn map_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsV
     if text.is_empty() {
         return Ok(JsVal::Undefined);
     }
-    Ok(value_to_js_for_property(rt, &prop, &text, computed))
+    let first = split_list_values(&prop, &text)
+        .into_iter()
+        .next()
+        .unwrap_or(&text);
+    Ok(value_to_js_for_property(rt, &prop, first, computed))
 }
 
 fn map_get_all(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
