@@ -608,6 +608,13 @@ impl WasmInstance {
         Ok(WasmVal::GcRef(Some(wrap_id)))
     }
 
+    pub fn wrap_i31_as_extern(&self, val: i32) -> Result<WasmVal, String> {
+        let wrap_id = self.alloc_gc(GcObject::ExternOfAny {
+            val: GcFieldVal::Scalar(WasmVal::I31(val & 0x7FFF_FFFF)),
+        })?;
+        Ok(WasmVal::GcRef(Some(wrap_id)))
+    }
+
     fn type_matches_across(&self, src_tidx: u32, src_defs: &[SubType], target_tidx: u32) -> bool {
         is_type_subtype_across(src_tidx, src_defs, target_tidx, &self.module.type_defs)
     }

@@ -1,7 +1,7 @@
 //! JS-facing store objects and explicit conversions at the host boundary,
 //! including Memory64 (`address: "i64"`), `WebAssembly.Tag`, and `WebAssembly.Exception`.
 use super::*;
-use ferrum_wasm::{GlobalType, HeapType, Limits, TableType};
+use ferrum_wasm::{GcFieldVal, GcObject, GlobalType, HeapType, Limits, TableType};
 pub(super) const MEMORY: &str = "%WebAssembly.Memory.prototype%";
 pub(super) const TABLE: &str = "%WebAssembly.Table.prototype%";
 pub(super) const GLOBAL: &str = "%WebAssembly.Global.prototype%";
@@ -255,6 +255,67 @@ fn import_gc_for_instance(
     Ok(local_id)
 }
 
+pub(super) fn js_to_i31(v: &JsVal) -> Option<i32> {
+    match v {
+        JsVal::Number(n)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && !(*n == 0.0 && n.is_sign_negative())
+                && (-1_073_741_824.0..=1_073_741_823.0).contains(n) =>
+        {
+            Some((*n as i32) & 0x7FFF_FFFF)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn extern_i31_entry(ty: ValType, v: &JsVal) -> Option<GcFieldVal> {
+    if matches!(ty, ValType::ExternRef | ValType::Ref(HeapType::Extern, _)) {
+        js_to_i31(v).map(|x| {
+            GcFieldVal::Gc(Rc::new(GcObject::ExternOfAny {
+                val: GcFieldVal::Scalar(WasmVal::I31(x)),
+            }))
+        })
+    } else {
+        None
+    }
+}
+
+fn wrap_extern_special(
+    rt: &mut JsRuntime,
+    instance: ObjId,
+    v: &JsVal,
+) -> Option<Result<WasmVal, JsVal>> {
+    if let JsVal::Object(oid) = v
+        && let ObjectKind::WasmGcRef { instance: owner, id } = rt.heap[oid.0].kind
+    {
+        return Some((|| {
+            let local_id = import_gc_for_instance(rt, instance, owner, *oid, id, HeapType::Any)?;
+            let store = match &rt.heap[instance.0].kind {
+                ObjectKind::WasmInstance(store) => store.clone(),
+                _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+            };
+            store
+                .vm
+                .wrap_any_as_extern(local_id)
+                .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))
+        })());
+    }
+    if let Some(i31) = js_to_i31(v) {
+        return Some((|| {
+            let store = match &rt.heap[instance.0].kind {
+                ObjectKind::WasmInstance(store) => store.clone(),
+                _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+            };
+            store
+                .vm
+                .wrap_i31_as_extern(i31)
+                .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))
+        })());
+    }
+    None
+}
+
 pub(super) fn to_wasm_in(
     rt: &mut JsRuntime,
     instance: Option<ObjId>,
@@ -272,19 +333,9 @@ pub(super) fn to_wasm_in(
         ValType::FuncRef => WasmVal::Ref(reference(rt, ty, Some(v))?),
         ValType::ExternRef => {
             if let Some(inst) = instance
-                && let JsVal::Object(oid) = v
-                && let ObjectKind::WasmGcRef { instance: owner, id } = rt.heap[oid.0].kind
+                && let Some(res) = wrap_extern_special(rt, inst, v)
             {
-                let local_id =
-                    import_gc_for_instance(rt, inst, owner, *oid, id, HeapType::Any)?;
-                let store = match &rt.heap[inst.0].kind {
-                    ObjectKind::WasmInstance(store) => store.clone(),
-                    _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
-                };
-                return store
-                    .vm
-                    .wrap_any_as_extern(local_id)
-                    .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")));
+                return res;
             }
             WasmVal::Ref(reference(rt, ty, Some(v))?)
         }
@@ -378,19 +429,9 @@ pub(super) fn to_wasm_in(
             }
             if matches!(ht, HeapType::Extern) {
                 if let Some(inst) = instance
-                    && let JsVal::Object(oid) = v
-                    && let ObjectKind::WasmGcRef { instance: owner, id } = rt.heap[oid.0].kind
+                    && let Some(res) = wrap_extern_special(rt, inst, v)
                 {
-                    let local_id =
-                        import_gc_for_instance(rt, inst, owner, *oid, id, HeapType::Any)?;
-                    let store = match &rt.heap[inst.0].kind {
-                        ObjectKind::WasmInstance(store) => store.clone(),
-                        _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
-                    };
-                    return store
-                        .vm
-                        .wrap_any_as_extern(local_id)
-                        .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")));
+                    return res;
                 }
                 return Ok(WasmVal::Ref(reference(rt, ValType::ExternRef, Some(v))?));
             }
@@ -551,7 +592,10 @@ fn make_global(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
         }
         Some(v) => to_wasm(rt, val_type, v)?,
     };
-    let g = WasmGlobal::new(GlobalType { val_type, mutable }, v);
+    let entry = args
+        .get(1)
+        .and_then(|arg| extern_i31_entry(val_type, arg));
+    let g = WasmGlobal::new_with_entry(GlobalType { val_type, mutable }, v, entry);
     Ok(JsVal::Object(rt.alloc_obj(
         Some(rt.dom_interfaces[GLOBAL]),
         ObjectKind::WasmGlobal(g),
@@ -618,7 +662,8 @@ fn set_global(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
             .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
     } else {
         *g.value.borrow_mut() = v;
-        *g.gc_entry.borrow_mut() = None;
+        *g.gc_entry.borrow_mut() =
+            extern_i31_entry(g.ty.val_type, args.first().unwrap_or(&JsVal::Undefined));
     }
     Ok(JsVal::Undefined)
 }
@@ -641,8 +686,9 @@ fn make_table(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     };
     let len = table.elements.borrow().len();
     if len > 0 {
+        let entry = args.get(1).and_then(|arg| extern_i31_entry(elem_type, arg));
         table
-            .fill_val(0..len, init)
+            .fill_field(0..len, init, entry)
             .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
     }
     Ok(JsVal::Object(rt.alloc_obj(
@@ -711,7 +757,8 @@ fn table_set(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
             .table_set_val(&tb, idx as usize, value)
             .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
     } else {
-        tb.set_val(idx as usize, value)
+        let entry = extern_i31_entry(tb.elem_type, args.get(1).unwrap_or(&JsVal::Undefined));
+        tb.set_field(idx as usize, value, entry)
             .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
     }
     Ok(JsVal::Undefined)
@@ -738,7 +785,10 @@ fn table_grow(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
         };
         store.vm.table_grow_val(&tb, delta, value)
     } else {
-        tb.grow_val(delta, value)
+        let entry = args
+            .get(1)
+            .and_then(|arg| extern_i31_entry(tb.elem_type, arg));
+        tb.grow_field(delta, value, entry)
     }
     .ok_or_else(|| rt.throw_str("RangeError: table limit exceeded"))?;
     Ok(JsVal::Number(old as f64))
@@ -790,11 +840,15 @@ pub(super) fn alloc_exception(
     rt: &mut JsRuntime,
     exn: Rc<WasmException>,
     stack: Option<String>,
+    owner: Option<ObjId>,
 ) -> ObjId {
     let id = rt.alloc_obj(
         Some(rt.dom_interfaces[EXCEPTION]),
         ObjectKind::WasmException(exn),
     );
+    if let Some(inst) = owner {
+        rt.set_hidden(id, "%wasm_instance%", JsVal::Object(inst));
+    }
     if let Some(s) = stack {
         rt.set_hidden(id, "%wasm_exn_stack%", JsVal::str(s));
     }
@@ -829,7 +883,7 @@ fn make_exception(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
         payload,
         js_handle: None,
     });
-    Ok(JsVal::Object(alloc_exception(rt, exn, stack)))
+    Ok(JsVal::Object(alloc_exception(rt, exn, stack, None)))
 }
 
 fn exception(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, Rc<WasmException>), JsVal> {
@@ -848,7 +902,7 @@ fn exn_is(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
 }
 
 fn exn_get_arg(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
-    let (_, exn) = exception(rt, t)?;
+    let (oid, exn) = exception(rt, t)?;
     let t = tag(rt, args.first())?;
     if exn.tag.identity != t.identity {
         return Err(rt.throw_str(
@@ -859,7 +913,8 @@ fn exn_get_arg(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let Some(&val) = exn.payload.get(idx) else {
         return Err(rt.throw_str("RangeError: WebAssembly.Exception argument index out of range"));
     };
-    from_wasm_in(rt, None, val)
+    let owner = owner_instance(rt, oid);
+    from_wasm_in(rt, owner, val)
 }
 
 fn exn_stack(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {

@@ -117,7 +117,7 @@ fn imported_global(
     }
     let value = to_wasm(rt, ty.val_type, v)
         .map_err(|_| rt.throw_str("LinkError: invalid WebAssembly global import"))?;
-    let global = WasmGlobal::new(ty, value);
+    let global = WasmGlobal::new_with_entry(ty, value, objects::extern_i31_entry(ty.val_type, v));
     let id = rt.alloc_obj(
         Some(rt.dom_interfaces[objects::GLOBAL]),
         ObjectKind::WasmGlobal(global.clone()),
@@ -348,6 +348,14 @@ fn host(
             return Err(rt.throw_str("RuntimeError: WebAssembly indirect call signature mismatch"));
         }
     }
+    if sig
+        .params
+        .iter()
+        .chain(&sig.results)
+        .any(|&ty| ty == ValType::V128)
+    {
+        return Err(rt.throw_str("TypeError: v128 values cannot be converted at JS boundary"));
+    }
     let mut js_args = Vec::with_capacity(args.len());
     for &v in args {
         js_args.push(from_wasm_in(rt, Some(instance), v)?);
@@ -384,6 +392,14 @@ pub(in crate::vm) fn invoke(
         .vm
         .func_type(index)
         .ok_or_else(|| rt.throw_str("RuntimeError: invalid function"))?;
+    if sig
+        .params
+        .iter()
+        .chain(&sig.results)
+        .any(|&ty| ty == ValType::V128)
+    {
+        return Err(rt.throw_str("TypeError: v128 values cannot be converted at JS boundary"));
+    }
     let mut input = Vec::with_capacity(sig.params.len());
     for (n, &ty) in sig.params.iter().enumerate() {
         input.push(to_wasm_in(
@@ -453,7 +469,7 @@ pub(in crate::vm) fn invoke(
             {
                 orig
             } else {
-                JsVal::Object(objects::alloc_exception(rt, exn, None))
+                JsVal::Object(objects::alloc_exception(rt, exn, None, Some(instance)))
             };
             if prev_depth == 0 {
                 let live = store.vm.retained_js_handles();
