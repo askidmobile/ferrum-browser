@@ -2464,6 +2464,10 @@ impl Tab {
         }
         let page_url = url.to_string();
         if ext_dir.is_dir() {
+            let _ = js.eval_script_with_url(
+                "globalThis.__ferrumExtHasTabHost = true;",
+                Some("ferrum-extension://host-bridge"),
+            );
             let mgr = crate::extensions::ExtensionManager::load_from_dir(ext_dir);
             for payload in mgr.collect_scripts_for_url(&page_url, run_at, is_subframe) {
                 for css in payload.css {
@@ -2493,6 +2497,24 @@ impl Tab {
                 );
             }
         }
+    }
+
+    /// Drains validated `http(s)` tab-create/update requests queued by MV3
+    /// content scripts (`chrome.tabs.create` / `chrome.tabs.update`).
+    pub fn drain_extension_tab_actions(&mut self) -> Vec<(String, String)> {
+        let Some(js) = &mut self.js else {
+            return Vec::new();
+        };
+        let Ok(raw) = js.eval_script_with_url(
+            "(function(){ const q = globalThis.__ferrumExtTabQueue; if (!Array.isArray(q) || !q.length) return ''; globalThis.__ferrumExtTabQueue = []; return q.map(x => x.kind + '\\t' + x.url).join('\\n'); })()",
+            Some("ferrum-extension://host-drain"),
+        ) else {
+            return Vec::new();
+        };
+        let text = js.format_console_val(&raw, 0);
+        text.lines()
+            .filter_map(|line| line.split_once('\t').map(|(k, u)| (k.to_owned(), u.to_owned())))
+            .collect()
     }
 
     pub fn extract_password_prompt_for_form(

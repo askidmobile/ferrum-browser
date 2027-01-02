@@ -35,7 +35,7 @@ pub fn parse_pdf_query_full(opaque: &str) -> (usize, f32, Option<String>) {
                 }
             }
             "q" => {
-                let decoded = v.replace('+', " ");
+                let decoded = percent_decode_query(v);
                 if !decoded.trim().is_empty() {
                     search = Some(decoded);
                 }
@@ -115,7 +115,7 @@ pub fn build_viewer_html_with_query(
                     format!(
                         "<a class=\"btn\" href=\"about:pdf?page={}&zoom={safe_zoom:.2}&q={}\">с.{} ({c})</a>",
                         p + 1,
-                        escape_html(q),
+                        escape_html(&percent_encode_query(q)),
                         p + 1
                     )
                 })
@@ -177,6 +177,52 @@ pre {{ white-space:pre-wrap; word-break:break-word; color:{muted}; font-size:12p
         text_len = text.chars().count(),
         open_attr = if q_clean.is_some() { "open" } else { "" },
     ))
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_query(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Ok(hex_s), Some(v)) = (
+                    std::str::from_utf8(&bytes[i + 1..i + 3]),
+                    std::str::from_utf8(&bytes[i + 1..i + 3])
+                        .ok()
+                        .and_then(|h| u8::from_str_radix(h, 16).ok()),
+                ) {
+                    let _ = hex_s;
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn highlight_query_html(text: &str, query: &str) -> String {

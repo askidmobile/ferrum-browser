@@ -229,24 +229,50 @@ fn wrap_content_script(ext: &LoadedExtension, code: &str) -> String {
   create: (opts) => {
     const u = opts && typeof opts.url === 'string' ? opts.url.trim() : '';
     if (!/^https?:\/\//i.test(u)) return Promise.reject(new Error('Refused non-http(s) tab URL'));
-    __extCalls.push({ api: 'tabs.create', url: u });
-    return Promise.resolve({ id: -1, url: u });
+    if (!globalThis.__ferrumExtHasTabHost) return Promise.reject(new Error('NotSupportedError: tabs.create host handler unavailable'));
+    __extTabQueue.push({ kind: 'create', url: u });
+    return Promise.resolve({ url: u });
   },
   update: (_id, opts) => {
     const u = opts && typeof opts.url === 'string' ? opts.url.trim() : '';
-    if (u && !/^https?:\/\//i.test(u)) return Promise.reject(new Error('Refused non-http(s) tab URL'));
-    __extCalls.push({ api: 'tabs.update', url: u });
-    return Promise.resolve({ id: 1, url: u });
+    if (!u || !/^https?:\/\//i.test(u)) return Promise.reject(new Error('Refused non-http(s) tab URL'));
+    if (!globalThis.__ferrumExtHasTabHost) return Promise.reject(new Error('NotSupportedError: tabs.update host handler unavailable'));
+    __extTabQueue.push({ kind: 'update', url: u });
+    return Promise.resolve({ url: u });
   }
 }"#
     } else {
         "tabs: undefined"
     };
     format!(
-        "(function() {{\n'use strict';\nconst __extCalls = [];\n{store_init}\
-const chrome = {{ runtime: {{ id: {id}, getManifest: () => ({{ manifest_version: 3, name: {name}, version: {ver} }}), sendMessage: (m) => {{ __extCalls.push({{ api: 'runtime.sendMessage', msg: m }}); return Promise.resolve({{ ok: true }}); }} }}, {storage_api}, {tabs_api} }};\n\
+        "(function() {{\n'use strict';\n\
+const __extTabQueue = Array.isArray(globalThis.__ferrumExtTabQueue) ? globalThis.__ferrumExtTabQueue : (globalThis.__ferrumExtTabQueue = []);\n\
+const __msgListeners = [];\n\
+{store_init}\
+const __extId = {id};\n\
+const chrome = {{ runtime: {{\n\
+  id: __extId,\n\
+  getManifest: () => ({{ manifest_version: 3, name: {name}, version: {ver} }}),\n\
+  onMessage: {{\n\
+    addListener: (fn) => {{ if (typeof fn === 'function' && __msgListeners.indexOf(fn) === -1) __msgListeners.push(fn); }},\n\
+    removeListener: (fn) => {{ const i = __msgListeners.indexOf(fn); if (i >= 0) __msgListeners.splice(i, 1); }},\n\
+    hasListener: (fn) => __msgListeners.indexOf(fn) >= 0\n\
+  }},\n\
+  sendMessage: (msg) => {{\n\
+    if (__msgListeners.length === 0) return Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'));\n\
+    return new Promise((resolve) => {{\n\
+      let responded = false;\n\
+      const sendResponse = (val) => {{ if (!responded) {{ responded = true; resolve(val); }} }};\n\
+      for (const fn of __msgListeners.slice()) {{\n\
+        const keepOpen = fn(msg, {{ id: __extId }}, sendResponse);\n\
+        if (responded) return;\n\
+        if (keepOpen === true) return;\n\
+      }}\n\
+      if (!responded) resolve(undefined);\n\
+    }});\n\
+  }}\n\
+}}, {storage_api}, {tabs_api} }};\n\
 const browser = chrome;\n\
-if (typeof globalThis !== 'undefined') globalThis.__ferrumExtCalls = __extCalls;\n\
 {code}\n}})();",
         id = js_str(&ext.id),
         name = js_str(&ext.manifest.name),

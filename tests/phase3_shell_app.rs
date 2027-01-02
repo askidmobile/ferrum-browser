@@ -311,7 +311,12 @@ fn about_passwords_never_leaks_plaintext_and_mv3_tabs_gated() {
     .unwrap();
     fs::write(
         ext_dir.join("c.js"),
-        "chrome.tabs.create({ url: 'https://example.test/new' }); chrome.tabs.create({ url: 'javascript:alert(1)' }).catch(() => {});",
+        "window.__noHostErr = ''; window.__noListenerErr = ''; window.__echo = ''; \
+         chrome.tabs.create({ url: 'https://example.test/new' }).catch(e => { window.__noHostErr = e.message; }); \
+         chrome.runtime.sendMessage({ ping: 1 }).catch(e => { window.__noListenerErr = e.message; }); \
+         chrome.runtime.onMessage.addListener((m, _s, send) => { send('pong:' + m.ping); }); \
+         chrome.runtime.sendMessage({ ping: 7 }).then(v => { window.__echo = v; }); \
+         chrome.tabs.create({ url: 'javascript:alert(1)' }).catch(() => {});",
     )
     .unwrap();
     let mgr = ExtensionManager::load_from_dir(&root);
@@ -322,7 +327,19 @@ fn about_passwords_never_leaks_plaintext_and_mv3_tabs_gated() {
         HttpClient::new(),
     );
     let _ = rt.eval_script(&hits[0].js[0]).unwrap();
-    let count = rt.eval_script("globalThis.__ferrumExtCalls.length").unwrap().to_number();
+    rt.drain_microtasks();
+    let no_host = rt.eval_script("window.__noHostErr").unwrap();
+    assert!(rt.format_console_val(&no_host, 0).contains("NotSupportedError"));
+    let no_listener = rt.eval_script("window.__noListenerErr").unwrap();
+    assert!(rt.format_console_val(&no_listener, 0).contains("Receiving end does not exist"));
+    let echo = rt.eval_script("window.__echo").unwrap();
+    assert_eq!(rt.format_console_val(&echo, 0), "pong:7");
+
+    // With host tab bridge enabled, only https:// requests enter __ferrumExtTabQueue.
+    let _ = rt.eval_script("globalThis.__ferrumExtHasTabHost = true;");
+    let _ = rt.eval_script(&hits[0].js[0]).unwrap();
+    rt.drain_microtasks();
+    let count = rt.eval_script("globalThis.__ferrumExtTabQueue.length").unwrap().to_number();
     assert_eq!(count, 1.0, "only https:// tabs.create should enqueue, javascript: must be rejected");
     let _ = fs::remove_dir_all(&root);
 }
