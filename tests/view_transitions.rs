@@ -471,3 +471,49 @@ fn view_transition_preserves_participant_paint_order() {
         "z-index:10 participant 'a' must paint above 'z' despite name order, got ({r}, {g}, {b})"
     );
 }
+
+#[test]
+fn view_transition_cross_fade_uses_isolated_plus_lighter() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 0, 0); }
+        ::view-transition-group(root), ::view-transition-image-pair(root) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(root) { animation-name: none; opacity: 0.5; }
+        ::view-transition-new(root) { animation-name: none; opacity: 0.5; }
+    </style>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        "window.__vt = document.startViewTransition(() => { \
+            document.documentElement.style.background = 'rgb(0, 0, 255)'; \
+            document.body.style.background = 'rgb(0, 0, 255)'; \
+        }); 0",
+    );
+    h.render();
+    let (r, g, b) = h.rgb_at(60.0, 60.0);
+    assert!(
+        (r - 128).abs() <= 4 && g <= 4 && (b - 128).abs() <= 4,
+        "isolated plus-lighter cross-fade of red and blue at 0.5/0.5 must be ~(128, 0, 128), got ({r}, {g}, {b})"
+    );
+}
+
+#[test]
+fn view_transition_skip_inside_update_callback_settles_properly() {
+    let html = r#"<!doctype html><body><div id="x"></div></body>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        r#"
+        window.__log = [];
+        window.__vt = document.startViewTransition(() => {
+            window.__log.push('cb');
+            window.__vt.skipTransition();
+        });
+        window.__vt.ready.catch(e => window.__log.push('ready:' + e.name));
+        window.__vt.updateCallbackDone.then(() => window.__log.push('done'));
+        window.__vt.finished.then(() => window.__log.push('fin'));
+        0"#,
+    );
+    h.render();
+    let log = h.eval("window.__log.join('|')");
+    assert_eq!(log, "cb|ready:AbortError|done|fin");
+}

@@ -598,6 +598,164 @@ fn draw_snapshot(
     }
 }
 
+struct SnapshotSample<'a> {
+    image: &'a RgbaImage,
+    dest: Rect,
+    inv: Affine,
+    opacity: f32,
+}
+
+fn prepare_snapshot_sample<'a>(
+    vp_rect: Rect,
+    scale: f32,
+    image: &'a RgbaImage,
+    dest: Rect,
+    local: Affine,
+    opacity: f32,
+) -> Option<(SnapshotSample<'a>, [f32; 4])> {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.001
+        || dest.width <= 0.0
+        || dest.height <= 0.0
+        || image.width == 0
+        || image.height == 0
+    {
+        return None;
+    }
+    let scale = scale.max(0.05);
+    let translate = Affine {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: dest.x,
+        f: dest.y,
+    };
+    let affine = translate * local;
+    let inv = affine.inverse()?;
+    let corners = [
+        affine.point(0.0, 0.0),
+        affine.point(dest.width, 0.0),
+        affine.point(dest.width, dest.height),
+        affine.point(0.0, dest.height),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (cx, cy) in corners {
+        let px = vp_rect.x + cx * scale;
+        let py = vp_rect.y + cy * scale;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    Some((
+        SnapshotSample {
+            image,
+            dest,
+            inv,
+            opacity,
+        },
+        [min_x, min_y, max_x, max_y],
+    ))
+}
+
+fn sample_premul(sample: &SnapshotSample<'_>, vx: f32, vy: f32) -> (f32, f32, f32, f32) {
+    let (lx, ly) = sample.inv.point(vx, vy);
+    if lx < 0.0 || ly < 0.0 || lx > sample.dest.width || ly > sample.dest.height {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let iw = sample.image.width as f32;
+    let ih = sample.image.height as f32;
+    let u = ((lx / sample.dest.width * iw).floor() as i32)
+        .clamp(0, sample.image.width as i32 - 1) as usize;
+    let v = ((ly / sample.dest.height * ih).floor() as i32)
+        .clamp(0, sample.image.height as i32 - 1) as usize;
+    let idx = (v * sample.image.width as usize + u) * 4;
+    let data = &sample.image.data;
+    let a = (data[idx + 3] as f32 / 255.0) * sample.opacity;
+    (
+        (data[idx] as f32 / 255.0) * a,
+        (data[idx + 1] as f32 / 255.0) * a,
+        (data[idx + 2] as f32 / 255.0) * a,
+        a,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_image_pair_cross_fade(
+    painter: &mut Painter,
+    vp_rect: Rect,
+    scale: f32,
+    dest: Rect,
+    old: Option<(&RgbaImage, Affine, f32)>,
+    new: Option<(&RgbaImage, Affine, f32)>,
+    pair_alpha: f32,
+) {
+    let pair_alpha = pair_alpha.clamp(0.0, 1.0);
+    if pair_alpha <= 0.001 {
+        return;
+    }
+    let old_prepared = old.and_then(|(img, local, alpha)| {
+        prepare_snapshot_sample(vp_rect, scale, img, dest, local, alpha)
+    });
+    let new_prepared = new.and_then(|(img, local, alpha)| {
+        prepare_snapshot_sample(vp_rect, scale, img, dest, local, alpha)
+    });
+    let (Some((old_s, old_b)), Some((new_s, new_b))) = (old_prepared, new_prepared) else {
+        if let Some((img, local, alpha)) = old {
+            draw_snapshot(painter, vp_rect, scale, img, dest, local, pair_alpha * alpha);
+        }
+        if let Some((img, local, alpha)) = new {
+            draw_snapshot(painter, vp_rect, scale, img, dest, local, pair_alpha * alpha);
+        }
+        return;
+    };
+    let scale = scale.max(0.05);
+    let min_x = old_b[0].min(new_b[0]).max(vp_rect.x);
+    let min_y = old_b[1].min(new_b[1]).max(vp_rect.y);
+    let max_x = old_b[2].max(new_b[2]).min(vp_rect.right());
+    let max_y = old_b[3].max(new_b[3]).min(vp_rect.bottom());
+    let x0 = min_x.floor().max(0.0) as i32;
+    let y0 = min_y.floor().max(0.0) as i32;
+    let x1 = max_x.ceil().min(painter.width as f32) as i32;
+    let y1 = max_y.ceil().min(painter.height as f32) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    // Isolated image-pair cross-fade: combine old and new using clamped
+    // premultiplied plus-lighter, then source-over the pair onto the page.
+    for py in y0..y1 {
+        let vy = (py as f32 + 0.5 - vp_rect.y) / scale;
+        for px in x0..x1 {
+            let vx = (px as f32 + 0.5 - vp_rect.x) / scale;
+            let (or, og, ob, oa) = sample_premul(&old_s, vx, vy);
+            let (nr, ng, nb, na) = sample_premul(&new_s, vx, vy);
+            let out_a = (oa + na).min(1.0);
+            if out_a <= 1e-4 {
+                continue;
+            }
+            let final_a = (out_a * pair_alpha * 255.0).round() as u8;
+            if final_a == 0 {
+                continue;
+            }
+            let out_r = ((or + nr).min(1.0) / out_a).clamp(0.0, 1.0);
+            let out_g = ((og + ng).min(1.0) / out_a).clamp(0.0, 1.0);
+            let out_b = ((ob + nb).min(1.0) / out_a).clamp(0.0, 1.0);
+            painter.blend_px(
+                px,
+                py,
+                (out_r * 255.0).round() as u8,
+                (out_g * 255.0).round() as u8,
+                (out_b * 255.0).round() as u8,
+                final_a,
+            );
+        }
+    }
+}
+
 fn paint_transition(
     painter: &mut Painter,
     vp_rect: Rect,
@@ -657,32 +815,31 @@ fn paint_transition(
         let group_alpha = root_alpha
             * group_style.opacity.clamp(0.0, 1.0)
             * pair_style.opacity.clamp(0.0, 1.0);
-        if let Some(old_p) = old_p {
+        let old_layer = old_p.map(|p| {
             let old_m = transforms_affine(&old_style, base_rect.width, base_rect.height);
-            let local = group_m * pair_m * old_m;
-            draw_snapshot(
-                painter,
-                vp_rect,
-                scale,
-                old_p.image.as_ref(),
-                base_rect,
-                local,
-                group_alpha * old_style.opacity.clamp(0.0, 1.0),
-            );
-        }
-        if let Some(new_p) = new_p {
+            (
+                p.image.as_ref(),
+                group_m * pair_m * old_m,
+                old_style.opacity.clamp(0.0, 1.0),
+            )
+        });
+        let new_layer = new_p.map(|p| {
             let new_m = transforms_affine(&new_style, base_rect.width, base_rect.height);
-            let local = group_m * pair_m * new_m;
-            draw_snapshot(
-                painter,
-                vp_rect,
-                scale,
-                new_p.image.as_ref(),
-                base_rect,
-                local,
-                group_alpha * new_style.opacity.clamp(0.0, 1.0),
-            );
-        }
+            (
+                p.image.as_ref(),
+                group_m * pair_m * new_m,
+                new_style.opacity.clamp(0.0, 1.0),
+            )
+        });
+        draw_image_pair_cross_fade(
+            painter,
+            vp_rect,
+            scale,
+            base_rect,
+            old_layer,
+            new_layer,
+            group_alpha,
+        );
     }
 }
 
@@ -831,10 +988,14 @@ fn run_update_callback(
     let Some(id) = id else {
         return Ok(JsVal::Undefined);
     };
-    let Some(mut t) = rt.view_transition.transitions.remove(&id) else {
-        return Ok(JsVal::Undefined);
+    let cb = {
+        let Some(t) = rt.view_transition.transitions.get_mut(&id) else {
+            return Ok(JsVal::Undefined);
+        };
+        t.phase = Phase::WaitingAsync;
+        t.update_cb.take()
     };
-    let result = if let Some(cb) = t.update_cb {
+    let result = if let Some(cb) = cb {
         rt.call_function(cb, JsVal::Undefined, &[])
     } else {
         Ok(JsVal::Undefined)
@@ -850,23 +1011,28 @@ fn run_update_callback(
                 _ => None,
             };
             if let Some(outcome) = state {
-                post_callback(rt, id, t, outcome);
+                if let Some(t) = rt.view_transition.transitions.remove(&id) {
+                    post_callback(rt, id, t, outcome);
+                }
                 return Ok(JsVal::Undefined);
             }
-            t.phase = Phase::WaitingAsync;
-            t.waiting_promise = Some(pid);
+            if let Some(t) = rt.view_transition.transitions.get_mut(&id) {
+                t.phase = Phase::WaitingAsync;
+                t.waiting_promise = Some(pid);
+            }
             rt.attach_reaction(
                 pid,
                 None,
                 None,
                 ReactionTarget::ViewTransition(id),
             );
-            rt.view_transition.transitions.insert(id, t);
             return Ok(JsVal::Undefined);
         }
         other => other,
     };
-    post_callback(rt, id, t, result);
+    if let Some(t) = rt.view_transition.transitions.remove(&id) {
+        post_callback(rt, id, t, result);
+    }
     Ok(JsVal::Undefined)
 }
 
@@ -969,6 +1135,7 @@ fn skip_transition_by_id(rt: &mut JsRuntime, id: ObjId) {
     let Some(mut t) = rt.view_transition.transitions.remove(&id) else {
         return;
     };
+    let already_skipped = t.skipped;
     t.skipped = true;
     match t.phase {
         Phase::Animating => {
@@ -979,8 +1146,10 @@ fn skip_transition_by_id(rt: &mut JsRuntime, id: ObjId) {
             rt.animations.mark_scroll_dirty();
         }
         Phase::PendingUpdate | Phase::WaitingAsync => {
-            let err = abort_error(rt);
-            rt.settle_promise(t.ready, err, true);
+            if !already_skipped {
+                let err = abort_error(rt);
+                rt.settle_promise(t.ready, err, true);
+            }
             rt.view_transition.transitions.insert(id, t);
         }
     }

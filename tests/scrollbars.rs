@@ -395,3 +395,23 @@ fn hit_testing_respects_the_reserved_scrollbar_strip() {
         .expect("scrollbar strip hit");
     assert_eq!(strip.node, port, "content is clipped before the reserved scrollbar strip");
 }
+
+#[test]
+fn horizontal_auto_scrollbar_paints_with_stable_vertical_gutter() {
+    let page = render(
+        r#"<!doctype html><html><body style="margin:0">
+        <div id="port" style="width:120px;height:80px;overflow-x:auto;overflow-y:auto;scrollbar-gutter:stable;
+             scrollbar-color: rgb(255, 0, 0) rgb(0, 0, 255);background:rgb(238,238,255)">
+            <div style="width:400px;height:40px"></div>
+        </div>
+        </body></html>"#,
+    );
+    let port = id_of(&page, "port");
+    let client = content_box(&page, port);
+    assert!((client.width - 105.).abs() < 0.01, "vertical gutter reserved: {}", client.width);
+    assert!((client.height - 80.).abs() < 0.01, "no classic bottom strip: {}", client.height);
+    // Horizontal auto scrollbar falls back to an overlay strip at y = 72..77
+    // inside the padding box without painting into the reserved vertical gutter.
+    assert_eq!(rgb(&page.painter, 15, 74), [255, 0, 0], "horizontal overlay thumb");
+    assert_ne!(rgb(&page.painter, 112, 74), [255, 0, 0], "gutter must stay clear of horizontal thumb");
+}

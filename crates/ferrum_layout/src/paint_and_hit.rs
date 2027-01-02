@@ -1330,6 +1330,8 @@ fn paint_scrollbars(
         || ln.style.webkit_scrollbar.thumb_color.is_some()
         || ln.style.webkit_scrollbar.track_color.is_some();
     let classic = sb.left > 0. || sb.right > 0. || sb.bottom > 0.;
+    let mut overlay_x = show_x;
+    let mut overlay_y = show_y;
     if classic {
         let inner_x0 = pad_x - sb.left * z;
         let inner_x1 = pad_x + pad_w + sb.right * z;
@@ -1396,15 +1398,19 @@ fn paint_scrollbars(
                 thumb_color,
             );
         }
-        return;
+        overlay_x = show_x && h_strip_h <= 0.5;
+        overlay_y = show_y && v_strip_w <= 0.5;
+        if !overlay_x && !overlay_y {
+            return;
+        }
     }
     // Overlay mode: compact translucent thumbs inside the padding box.
-    let x = sx + ln.dims.border.left * z;
-    let y = sy + ln.dims.border.top * z;
+    let x = pad_x;
+    let y = pad_y;
     let width = pad_w;
     let height = pad_h;
-    let vertical = show_y && height > 36. && width > 16.;
-    let horizontal = show_x && width > 36. && height > 16.;
+    let vertical = overlay_y && height > 36. && width > 16.;
+    let horizontal = overlay_x && width > 36. && height > 16.;
     let thin = ln.style.scrollbar_width == ferrum_css::style::ScrollbarWidth::Thin;
     let thickness = if thin { 3. } else { 5. };
     let inset = if horizontal && vertical { thickness + 2. } else { 0. };

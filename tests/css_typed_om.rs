@@ -561,3 +561,30 @@ fn transform_value_preserves_live_component_references() {
     );
     assert_eq!(result, "true|true|20|35|35|true|60");
 }
+
+#[test]
+fn style_property_map_set_and_append_are_variadic() {
+    let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const el = document.getElementById('box');
+        const map = el.attributeStyleMap;
+        const errName = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };
+        map.set('animation-name', 'fade', 'slide');
+        const afterSet = el.style.animationName;
+        const getFirst = String(map.get('animation-name'));
+        map.append('animation-name', 'a', 'b');
+        const afterAppend = el.style.animationName;
+        const getAll = map.getAll('animation-name').map(String).join(',');
+        const badMulti = errName(() => map.set('width', '10px', '20px'));
+        const badArg = errName(() => map.set('animation-name', 'one', 42));
+        const unchanged = el.style.animationName;
+        [afterSet, getFirst, afterAppend, getAll, badMulti, badArg, unchanged, el.style.width].join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "fade, slide|fade|fade, slide, a, b|fade,slide,a,b|TypeError|TypeError|fade, slide, a, b|"
+    );
+}

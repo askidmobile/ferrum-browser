@@ -72,7 +72,7 @@ fn find_name_index(names: &[Option<String>], target: &str) -> Option<usize> {
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, item)| item.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(target)))
+        .find(|(_, item)| item.as_deref().is_some_and(|n| n == target))
         .map(|(idx, _)| idx)
 }
 

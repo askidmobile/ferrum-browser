@@ -653,3 +653,53 @@ fn named_timeline_lists_and_view_range_edges_and_negative_inset() {
         "negative view-timeline-inset (-50px) at scrollTop=200 must reach ~0.5, got {neg_mid}"
     );
 }
+
+#[test]
+fn named_timelines_match_case_sensitively() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 100px; overflow: auto;
+            scroll-timeline-name: --Progress;
+            scroll-timeline-axis: inline;
+        }
+        #wide { width: 600px; height: 100px; }
+        #hit, #miss, #vhit, #vmiss {
+            width: 40px; height: 20px; opacity: 1;
+            animation: dim linear both;
+        }
+        #hit { animation-timeline: --Progress; }
+        #miss { animation-timeline: --progress; }
+        #vwrap {
+            width: 200px; height: 200px; overflow: auto;
+        }
+        #vsubj {
+            width: 100px; height: 100px;
+            view-timeline-name: --Card;
+            view-timeline-axis: block;
+        }
+        #vhit { animation-timeline: --Card; }
+        #vmiss { animation-timeline: --card; }
+        @keyframes dim { from { opacity: 0; } to { opacity: 0.5; } }
+    </style>
+    <div id="sc"><div id="wide"><div id="hit"></div><div id="miss"></div></div></div>
+    <div id="vwrap"><div id="vsubj"><div id="vhit"></div><div id="vmiss"></div></div></div>"#;
+    let mut h = Harness::open(html);
+    h.eval("document.getElementById('sc').scrollLeft = 200; 0");
+    h.render();
+    let res = h.eval(
+        "[getComputedStyle(document.getElementById('hit')).opacity, \
+          getComputedStyle(document.getElementById('miss')).opacity, \
+          getComputedStyle(document.getElementById('vhit')).opacity, \
+          getComputedStyle(document.getElementById('vmiss')).opacity].join('|')",
+    );
+    let p: Vec<&str> = res.split('|').collect();
+    let hit = parse_f32(p[0]);
+    let miss = parse_f32(p[1]);
+    let vhit = parse_f32(p[2]);
+    let vmiss = parse_f32(p[3]);
+    assert!((hit - 0.25).abs() < 0.05, "exact --Progress must animate (~0.25), got {hit}");
+    assert!((miss - 1.0).abs() < 0.05, "mismatched --progress must stay inactive (1), got {miss}");
+    assert!(vhit < 0.9, "exact --Card view-timeline must be active, got {vhit}");
+    assert!((vmiss - 1.0).abs() < 0.05, "mismatched --card view-timeline must stay inactive (1), got {vmiss}");
+}

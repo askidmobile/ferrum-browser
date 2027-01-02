@@ -2991,11 +2991,20 @@ fn map_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsV
     let Some(prop_val) = args.first() else {
         return Err(rt.throw_str("TypeError: 2 arguments required, but only 0 present."));
     };
-    let Some(value) = args.get(1) else {
+    if args.len() < 2 {
         return Err(rt.throw_str("TypeError: 2 arguments required, but only 1 present."));
-    };
+    }
     let prop = property_name(rt, prop_val)?;
-    let text = convert_style_value_arg(rt, &prop, value)?;
+    if args.len() > 2 && !is_appendable_property(&prop) {
+        return Err(rt.throw_str(
+            "TypeError: Failed to execute 'set' on 'StylePropertyMap': Property does not support multiple values",
+        ));
+    }
+    let mut parts = Vec::with_capacity(args.len() - 1);
+    for value in &args[1..] {
+        parts.push(convert_style_value_arg(rt, &prop, value)?);
+    }
+    let text = parts.join(append_separator(&prop));
     declarations::update(rt, node, &prop, &text, "");
     Ok(JsVal::Undefined)
 }
@@ -3005,16 +3014,20 @@ fn map_append(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, 
     let Some(prop_val) = args.first() else {
         return Err(rt.throw_str("TypeError: 2 arguments required, but only 0 present."));
     };
-    let Some(value) = args.get(1) else {
+    if args.len() < 2 {
         return Err(rt.throw_str("TypeError: 2 arguments required, but only 1 present."));
-    };
+    }
     let prop = property_name(rt, prop_val)?;
     if !is_appendable_property(&prop) {
         return Err(rt.throw_str(
             "TypeError: Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values",
         ));
     }
-    let text = convert_style_value_arg(rt, &prop, value)?;
+    let mut parts = Vec::with_capacity(args.len() - 1);
+    for value in &args[1..] {
+        parts.push(convert_style_value_arg(rt, &prop, value)?);
+    }
+    let text = parts.join(append_separator(&prop));
     let existing = declarations::inline_value(rt, node, &prop);
     let combined = if existing.trim().is_empty() {
         text
