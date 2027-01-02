@@ -728,6 +728,7 @@ struct SmoothScrollEntry {
     screen_y: f32,
     rem_x: f32,
     rem_y: f32,
+    origin: Option<(f32, f32)>,
     last_step_at: Option<std::time::Instant>,
 }
 
@@ -828,6 +829,7 @@ impl SmoothWheelAnimator {
                 screen_y,
                 rem_x: 0.0,
                 rem_y: 0.0,
+                origin: None,
                 last_step_at: None,
             });
             self.entries.len() - 1
@@ -861,13 +863,21 @@ impl SmoothWheelAnimator {
         (sx, sy)
     }
 
+    fn set_origin_if_unset(&mut self, target: Option<NodeId>, x: f32, y: f32) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.target == target)
+            && entry.origin.is_none()
+        {
+            entry.origin = Some((x, y));
+        }
+    }
+
     /// Advances all active scroll targets for the current vsync timestamp `now`,
-    /// returning `(target, vp_rect, screen_x, screen_y, step_x, step_y, finished)`
+    /// returning `(target, vp_rect, screen_x, screen_y, step_x, step_y, finished, origin)`
     /// for each target that moved by at least 1 integer pixel.
     pub fn advance_all(
         &mut self,
         now: std::time::Instant,
-    ) -> Vec<(Option<NodeId>, Rect, f32, f32, f32, f32, bool)> {
+    ) -> Vec<(Option<NodeId>, Rect, f32, f32, f32, f32, bool, Option<(f32, f32)>)> {
         let mut steps = Vec::new();
         let mut i = 0usize;
         while i < self.entries.len() {
@@ -899,6 +909,7 @@ impl SmoothWheelAnimator {
                     sx,
                     sy,
                     !active,
+                    entry.origin,
                 ));
             }
             if !active {
@@ -915,7 +926,7 @@ impl SmoothWheelAnimator {
         self.advance_all(now)
             .into_iter()
             .next()
-            .map(|(_, vp, x, y, sx, sy, _)| (vp, x, y, sx, sy))
+            .map(|(_, vp, x, y, sx, sy, _, _)| (vp, x, y, sx, sy))
     }
 }
 
@@ -10010,7 +10021,7 @@ impl Tab {
         let mut any_moved = false;
         let z = self.zoom.max(0.1);
         let layout_snap = self.layout.clone();
-        for (target, _vp_rect, _x, _y, step_x, step_y, finished) in steps {
+        for (target, _vp_rect, _x, _y, step_x, step_y, finished, origin) in steps {
             match target {
                 Some(id) => {
                     let Some((max_x, max_y)) = layout_snap
@@ -10031,14 +10042,15 @@ impl Tab {
                             && snap_enabled
                             && let Some(layout) = layout_snap.as_ref()
                         {
+                            let start_x = origin.map_or(cur, |o| o.0);
                             next = layout
                                 .snap_scroll_offset(
                                     Some(id),
                                     0,
                                     next,
-                                    cur,
+                                    start_x,
                                     step_x.signum(),
-                                    false,
+                                    true,
                                 )
                                 .clamp(max_x.min(0.0), max_x.max(0.0));
                         }
@@ -10061,14 +10073,15 @@ impl Tab {
                             && snap_enabled
                             && let Some(layout) = layout_snap.as_ref()
                         {
+                            let start_y = origin.map_or(cur, |o| o.1);
                             next = layout
                                 .snap_scroll_offset(
                                     Some(id),
                                     1,
                                     next,
-                                    cur,
+                                    start_y,
                                     step_y.signum(),
-                                    false,
+                                    true,
                                 )
                                 .clamp(max_y.min(0.0), max_y.max(0.0));
                         }
@@ -10102,12 +10115,17 @@ impl Tab {
                     let prev_scroll = (self.scroll_x, self.scroll_y);
                     self.scroll_by_internal(step_x, step_y);
                     if finished {
-                        self.apply_root_snap(
+                        let (start_x, start_y) = origin.unwrap_or((
                             self.scroll_x / self.zoom.max(0.1),
                             self.scroll_y / self.zoom.max(0.1),
+                        ));
+                        self.apply_root_snap(
+                            start_x,
+                            start_y,
                             step_x.signum(),
                             step_y.signum(),
                             false,
+                            true,
                         );
                     }
                     if (self.scroll_x, self.scroll_y) != prev_scroll {
@@ -10340,6 +10358,15 @@ impl Tab {
                 })
             });
             smooth_target = resolved.and_then(|t| t[1].map(|(id, _)| id));
+            let (origin_x, origin_y) = if let Some(id) = smooth_target {
+                (
+                    self.elem_scroll_x.get(&id).copied().unwrap_or(0.0),
+                    self.elem_scroll_y.get(&id).copied().unwrap_or(0.0),
+                )
+            } else {
+                let z = self.zoom.max(0.1);
+                (self.scroll_x / z, self.scroll_y / z)
+            };
             let (sx, sy) = self.smooth_scroll.add_for_target(
                 vp_rect,
                 screen_x,
@@ -10349,6 +10376,8 @@ impl Tab {
                 dy,
                 std::time::Instant::now(),
             );
+            self.smooth_scroll
+                .set_origin_if_unset(smooth_target, origin_x, origin_y);
             dx = sx;
             dy = sy;
             None
@@ -10389,7 +10418,7 @@ impl Tab {
                         next,
                         current,
                         (next - current).signum(),
-                        false,
+                        true,
                     )
                 };
                 if (current - next).abs() <= 0.01 {
@@ -10428,6 +10457,7 @@ impl Tab {
                     prev_scroll.1 / z,
                     dx.signum(),
                     dy.signum(),
+                    true,
                     true,
                 );
             }
@@ -10544,6 +10574,7 @@ impl Tab {
                 dx.signum(),
                 dy.signum(),
                 false,
+                false,
             );
         }
     }
@@ -10578,7 +10609,15 @@ impl Tab {
 
     /// Snaps the document viewport to its CSS scroll-snap positions when the
     /// root (`html`) enables `scroll-snap-type` along an axis.
-    fn apply_root_snap(&mut self, prev_x: f32, prev_y: f32, dir_x: f32, dir_y: f32, wheel: bool) {
+    fn apply_root_snap(
+        &mut self,
+        prev_x: f32,
+        prev_y: f32,
+        dir_x: f32,
+        dir_y: f32,
+        wheel: bool,
+        enforce_stop: bool,
+    ) {
         let Some(layout) = self.layout.clone() else { return; };
         if layout.root().style.scroll_snap_type.axis == ferrum_css::ScrollSnapAxis::None {
             return;
@@ -10588,13 +10627,13 @@ impl Tab {
         let cur_y = self.scroll_y / z;
         let (snap_x, snap_y) = if wheel {
             (
-                layout.snap_wheel_offset(None, 0, cur_x, prev_x, dir_x, false),
-                layout.snap_wheel_offset(None, 1, cur_y, prev_y, dir_y, false),
+                layout.snap_wheel_offset(None, 0, cur_x, prev_x, dir_x, enforce_stop),
+                layout.snap_wheel_offset(None, 1, cur_y, prev_y, dir_y, enforce_stop),
             )
         } else {
             (
-                layout.snap_scroll_offset(None, 0, cur_x, prev_x, dir_x, false),
-                layout.snap_scroll_offset(None, 1, cur_y, prev_y, dir_y, false),
+                layout.snap_scroll_offset(None, 0, cur_x, prev_x, dir_x, enforce_stop),
+                layout.snap_scroll_offset(None, 1, cur_y, prev_y, dir_y, enforce_stop),
             )
         };
         let (old_x, old_y) = (self.scroll_x, self.scroll_y);

@@ -1021,21 +1021,24 @@ impl Value {
 }
 fn insert_frame_property<'a>(
     frame_vals: &mut std::collections::BTreeMap<&'a str, Value>,
+    custom_interpolable: &mut std::collections::BTreeMap<&'a str, bool>,
     name: &'a str,
     raw: &str,
     style: &ComputedStyle,
     ctx: UnitContext,
-    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<String>>,
+    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<(String, bool)>>,
 ) {
     let resolved = style.custom_props.substitute(raw);
     if name.starts_with("--") {
-        let computed = match resolve_custom {
+        let (computed, interpolable) = match resolve_custom {
             Some(resolve) => match resolve(name, &resolved, ctx) {
-                Some(v) => v,
+                Some(pair) => pair,
                 None => return,
             },
-            None => resolved.into_owned(),
+            None => (resolved.into_owned(), false),
         };
+        let entry = custom_interpolable.entry(name).or_insert(false);
+        *entry |= interpolable;
         frame_vals.insert(name, Value::Custom(computed));
         return;
     }
@@ -1118,9 +1121,10 @@ pub fn sample_with_registry(
     style: &ComputedStyle,
     ctx: UnitContext,
     default_easing: Option<&str>,
-    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<String>>,
+    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<(String, bool)>>,
 ) -> Vec<(String, Value)> {
     let mut tracks = std::collections::BTreeMap::<&str, Vec<(f64, Value, &str)>>::new();
+    let mut custom_interpolable = std::collections::BTreeMap::<&str, bool>::new();
     for f in frames {
         let easing = if f.easing == "linear" {
             default_easing.unwrap_or("linear")
@@ -1129,7 +1133,15 @@ pub fn sample_with_registry(
         };
         let mut frame_vals = std::collections::BTreeMap::<&str, Value>::new();
         for (name, raw) in &f.values {
-            insert_frame_property(&mut frame_vals, name, raw, style, ctx, resolve_custom);
+            insert_frame_property(
+                &mut frame_vals,
+                &mut custom_interpolable,
+                name,
+                raw,
+                style,
+                ctx,
+                resolve_custom,
+            );
         }
         for (k, v) in frame_vals {
             tracks.entry(k).or_default().push((f.offset, v, easing));
@@ -1171,10 +1183,14 @@ pub fn sample_with_registry(
         } else {
             (progress - start) / (end - start)
         };
-        let value = a.interpolate(
-            b,
-            Easing::parse(easing).unwrap_or_default().at(ratio) as f32,
-        );
+        let t = Easing::parse(easing).unwrap_or_default().at(ratio) as f32;
+        let value = if name.starts_with("--")
+            && !custom_interpolable.get(name).copied().unwrap_or(false)
+        {
+            if t < 0.5 { a } else { b }
+        } else {
+            a.interpolate(b, t)
+        };
         result.push((name.to_owned(), value));
     }
     result

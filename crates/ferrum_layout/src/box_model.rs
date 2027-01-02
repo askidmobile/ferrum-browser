@@ -182,6 +182,8 @@ pub struct TextRun {
     /// For vertical runs, true when the glyphs are rotated 90° clockwise
     /// (sideways text) and false when each cluster is drawn upright.
     pub vertical_rotated: bool,
+    /// True for `sideways-lr` rotated runs, which turn 90° counterclockwise.
+    pub vertical_ccw: bool,
 }
 
 impl TextRun {

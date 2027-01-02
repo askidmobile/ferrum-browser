@@ -204,6 +204,21 @@ fn resolve_transition_name(rt: &JsRuntime, node: NodeId, raw: &str) -> Option<St
     Some(raw.to_owned())
 }
 
+fn is_ancestor(rt: &JsRuntime, ancestor: NodeId, mut node: NodeId) -> bool {
+    let mut steps = 0usize;
+    while let Some(parent) = rt.doc.nodes.get(node.0).and_then(|n| n.parent) {
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+        steps += 1;
+        if steps > 512 {
+            break;
+        }
+    }
+    false
+}
+
 fn capture(rt: &mut JsRuntime) -> Captured {
     let (vw, vh) = rt.viewport_size;
     if !(vw.is_finite() && vh.is_finite()) || vw < 1.0 || vh < 1.0 {
@@ -323,7 +338,7 @@ fn capture(rt: &mut JsRuntime) -> Captured {
         let other_named: HashSet<NodeId> = named_nodes
             .iter()
             .copied()
-            .filter(|&id| id != node)
+            .filter(|&id| id != node && !is_ancestor(rt, id, node))
             .collect();
         let image = if let Some(mut node_painter) = Painter::transparent(w, h) {
             let params = PaintWebpageParams {

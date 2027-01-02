@@ -325,7 +325,38 @@ fn view_metrics(
         scroller.is_some_and(|id| rt.view.scroll_limits(id).1 < 0.0)
     };
     let port_extent = if horizontal { port_w } else { port_h };
-    let (inset_start, inset_end) = inset.resolve_px(port_extent);
+    let (pad_start, pad_end) = match scroller
+        .and_then(|id| rt.view.styles.get(&id))
+        .or_else(|| {
+            if scroller.is_none() {
+                rt.doc
+                    .document_element()
+                    .and_then(|id| rt.view.styles.get(&id))
+            } else {
+                None
+            }
+        }) {
+        Some(st) if horizontal => (
+            st.scroll_padding_left.resolve_or(port_w, 0.0).max(0.0),
+            st.scroll_padding_right.resolve_or(port_w, 0.0).max(0.0),
+        ),
+        Some(st) => (
+            st.scroll_padding_top.resolve_or(port_h, 0.0).max(0.0),
+            st.scroll_padding_bottom.resolve_or(port_h, 0.0).max(0.0),
+        ),
+        None => (0.0, 0.0),
+    };
+    let (pad_start, pad_end) = if reverse {
+        (pad_end, pad_start)
+    } else {
+        (pad_start, pad_end)
+    };
+    let resolve_edge = |v: &ferrum_css::timeline::ViewInsetValue, fallback: f32| match v {
+        ferrum_css::timeline::ViewInsetValue::Auto => fallback,
+        other => other.resolve_px(port_extent),
+    };
+    let inset_start = resolve_edge(&inset.start, pad_start);
+    let inset_end = resolve_edge(&inset.end, pad_end);
     let effective = (port_extent - inset_start - inset_end).max(0.0);
     let (subject_rel, subject_extent) = if horizontal {
         let rel = if reverse {

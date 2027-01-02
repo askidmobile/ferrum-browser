@@ -2772,7 +2772,7 @@ impl JsRuntime {
         name: &str,
         raw: &str,
         ctx: UnitContext,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         let reg = self
             .doc
             .css_property_registry
@@ -2780,8 +2780,11 @@ impl JsRuntime {
             .cloned()
             .or_else(|| self.view.cascade.registered_property(name));
         match reg {
-            Some(reg) => ferrum_css::registered::compute_value(&reg.syntax, raw, ctx),
-            None => Some(raw.to_owned()),
+            Some(reg) if reg.syntax.trim() != "*" => {
+                ferrum_css::registered::compute_value(&reg.syntax, raw, ctx)
+                    .map(|val| (val, true))
+            }
+            _ => Some((raw.to_owned(), false)),
         }
     }
 

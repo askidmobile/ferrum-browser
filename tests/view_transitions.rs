@@ -517,3 +517,34 @@ fn view_transition_skip_inside_update_callback_settles_properly() {
     let log = h.eval("window.__log.join('|')");
     assert_eq!(log, "cb|ready:AbortError|done|fin");
 }
+
+#[test]
+fn view_transition_captures_nested_named_participant() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #outer { position: absolute; left: 0; top: 0; width: 200px; height: 200px;
+                 background: rgb(220, 30, 30); view-transition-name: outer; }
+        #inner { position: absolute; left: 40px; top: 40px; width: 80px; height: 80px;
+                 background: rgb(30, 60, 220); view-transition-name: inner; }
+        ::view-transition-group(*), ::view-transition-image-pair(*) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(*), ::view-transition-new(*) { animation-name: none; }
+        ::view-transition-old(root), ::view-transition-new(root),
+        ::view-transition-old(outer), ::view-transition-new(outer),
+        ::view-transition-new(inner) { opacity: 0; }
+        ::view-transition-old(inner) { opacity: 1; }
+    </style><div id="outer"><div id="inner"></div></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        "window.__vt = document.startViewTransition(() => { \
+            document.getElementById('inner').style.background = 'rgb(20, 180, 40)'; \
+        }); 0",
+    );
+    h.render();
+    let (r, g, b) = h.rgb_at(80.0, 80.0);
+    assert!(
+        b > 170 && r < 90 && g < 90,
+        "nested named participant #inner must capture visibly inside named #outer, got ({r}, {g}, {b})"
+    );
+}

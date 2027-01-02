@@ -563,3 +563,78 @@ fn vertical_text_align_center_and_inline_batch_after_block() {
         );
     }
 }
+
+#[test]
+fn sideways_lr_rotates_glyphs_counterclockwise() {
+    use ferrum_render::Painter;
+    let (doc, tree) = layout(
+        r#"<div id="slr">L</div><div id="srl">L</div><div id="vrl">L</div>"#,
+        "body { margin: 0; font: 32px/40px sans-serif; } \
+         #slr { writing-mode: sideways-lr; } \
+         #srl { writing-mode: sideways-rl; } \
+         #vrl { writing-mode: vertical-rl; }",
+        200.0,
+        200.0,
+    );
+    let slr = node_of(&tree, &doc, "slr");
+    let srl = node_of(&tree, &doc, "srl");
+    let vrl = node_of(&tree, &doc, "vrl");
+    assert!(slr.text_runs.iter().any(|r| r.vertical_rotated && r.vertical_ccw));
+    assert!(srl.text_runs.iter().any(|r| r.vertical_rotated && !r.vertical_ccw));
+    assert!(vrl.text_runs.iter().any(|r| r.vertical_rotated && !r.vertical_ccw));
+
+    let mut style = ferrum_css::ComputedStyle::default();
+    style.font_size = 32.0;
+    let mut fonts = FontSystem::new();
+    let measure = |painter: &Painter| -> (f32, f32, usize) {
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut n = 0usize;
+        for py in 0..painter.height as usize {
+            for px in 0..painter.width as usize {
+                let p = painter.pixels[py * painter.width as usize + px];
+                let darkness = 255 - (p & 0xFF);
+                if darkness > 40 {
+                    let fx = px as f32;
+                    let fy = py as f32;
+                    sx += fx;
+                    sy += fy;
+                    min_x = min_x.min(fx);
+                    max_x = max_x.max(fx);
+                    min_y = min_y.min(fy);
+                    max_y = max_y.max(fy);
+                    n += 1;
+                }
+            }
+        }
+        let inv = 1.0 / n.max(1) as f32;
+        let rx = (sx * inv - min_x) / (max_x - min_x).max(1.0);
+        let ry = (sy * inv - min_y) / (max_y - min_y).max(1.0);
+        (rx, ry, n)
+    };
+    let mut cw = Painter::new(80, 80);
+    cw.clear([255, 255, 255, 255]);
+    cw.draw_vertical_styled_text(&mut fonts, 10.0, 10.0, 48.0, "L", &style, 1.0, [0, 0, 0, 255], true, false);
+    let mut ccw = Painter::new(80, 80);
+    ccw.clear([255, 255, 255, 255]);
+    ccw.draw_vertical_styled_text(&mut fonts, 10.0, 10.0, 48.0, "L", &style, 1.0, [0, 0, 0, 255], true, true);
+    let (cw_x, cw_y, cw_n) = measure(&cw);
+    let (ccw_x, ccw_y, ccw_n) = measure(&ccw);
+    assert!(cw_n > 20 && ccw_n > 20, "glyph 'L' must rasterize ink pixels");
+    assert!(
+        ccw_x > cw_x + 0.1 && ccw_y > cw_y + 0.1,
+        "CCW 'L' foot faces right/stem bottom vs CW left/top: ccw=({ccw_x},{ccw_y}) cw=({cw_x},{cw_y})"
+    );
+    let mut rec = Painter::new(80, 80);
+    rec.begin_recording();
+    rec.clear([255, 255, 255, 255]);
+    rec.draw_vertical_styled_text(&mut fonts, 10.0, 10.0, 48.0, "L", &style, 1.0, [0, 0, 0, 255], true, true);
+    let list = rec.finish_recording().expect("display list");
+    let mut replay = vec![0xFFFFFFFFu32; 80 * 80];
+    list.replay_band(0, &mut replay, 80, false);
+    assert_eq!(replay, ccw.pixels, "recorded CCW glyph replay must match direct rasterization");
+}

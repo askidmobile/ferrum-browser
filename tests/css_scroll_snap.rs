@@ -553,3 +553,43 @@ fn layout_snap_solver_flips_start_end_for_reversed_axes() {
         "vertical-rl block end must align left edge (-300), got {s3_snap}"
     );
 }
+
+#[test]
+fn wheel_scroll_enforces_scroll_snap_stop_always() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        .a { height: 200px; scroll-snap-align: start; }
+        #stop { height: 200px; scroll-snap-align: start; scroll-snap-stop: always; }
+        .tail { height: 400px; }
+    </style><div id="sc"><div class="a"></div><div id="stop"></div><div class="a"></div><div class="tail"></div></div>"#;
+    let mut page = Page::open(html, 400, 300);
+    let top = |p: &mut Page| -> f32 {
+        p.eval("document.getElementById('sc').scrollTop").parse().unwrap_or(-1.0)
+    };
+    page.wheel(50.0, 50.0, 450.0);
+    page.pump();
+    assert!(
+        (top(&mut page) - 200.0).abs() < 1.0,
+        "wheel must stop at intermediate scroll-snap-stop: always area (200), got {}",
+        top(&mut page)
+    );
+
+    let root_html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        html { scroll-snap-type: y mandatory; }
+        section { height: 200px; scroll-snap-align: start; }
+        #stop { scroll-snap-stop: always; }
+    </style><section></section><section id="stop"></section><section></section><section></section>"#;
+    let mut root = Page::open(root_html, 400, 400);
+    root.wheel(50.0, 50.0, 450.0);
+    root.pump();
+    assert!(
+        (root.app.cur_tab().scroll_y - 200.0).abs() < 1.0,
+        "root wheel must stop at intermediate scroll-snap-stop: always area (200), got {}",
+        root.app.cur_tab().scroll_y
+    );
+}

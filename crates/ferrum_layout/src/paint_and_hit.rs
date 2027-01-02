@@ -1179,6 +1179,7 @@ fn paint_node_pass(
                         z,
                         sc,
                         run.vertical_rotated,
+                        run.vertical_ccw,
                     );
                 }
                 let drawn_h = painter.draw_vertical_styled_text(
@@ -1191,6 +1192,7 @@ fn paint_node_pass(
                     z,
                     col,
                     run.vertical_rotated,
+                    run.vertical_ccw,
                 );
                 let line_thick = (run.style.font_size * z * 0.07).max(1.0);
                 if run.style.underline {

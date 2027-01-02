@@ -3138,12 +3138,13 @@ fn register_property(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsV
         ));
     }
     if let Some(value) = initial.as_deref()
-        && ferrum_css::registered::compute_value(
-            &syntax,
-            value,
-            ferrum_css::UnitContext::default(),
-        )
-        .is_none()
+        && (!ferrum_css::registered::is_computationally_independent(&syntax, value)
+            || ferrum_css::registered::compute_value(
+                &syntax,
+                value,
+                ferrum_css::UnitContext::default(),
+            )
+            .is_none())
     {
         return Err(dom_error(
             rt,

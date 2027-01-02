@@ -521,6 +521,11 @@ fn layout_vertical_atoms(
                         has_typographic_pseudo: false,
                         vertical: true,
                         vertical_rotated: !*upright,
+                        vertical_ccw: !*upright
+                            && matches!(
+                                parent_style.writing_mode,
+                                ferrum_css::WritingMode::SidewaysLr
+                            ),
                     });
                 }
                 VPlacedKind::Atomic { node, width } => {

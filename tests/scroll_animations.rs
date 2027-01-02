@@ -703,3 +703,44 @@ fn named_timelines_match_case_sensitively() {
     assert!(vhit < 0.9, "exact --Card view-timeline must be active, got {vhit}");
     assert!((vmiss - 1.0).abs() < 0.05, "mismatched --card view-timeline must stay inactive (1), got {vmiss}");
 }
+
+#[test]
+fn view_timeline_auto_inset_uses_scroll_padding() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            width: 200px; height: 200px; overflow: auto;
+            scroll-padding-top: 50px;
+            scroll-padding-bottom: 50px;
+        }
+        #spacer { width: 200px; height: 150px; }
+        #subj {
+            width: 200px; height: 100px;
+            animation: fade linear both;
+            animation-timeline: view(block);
+        }
+        #tail { width: 200px; height: 400px; }
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    </style><div id="sc"><div id="spacer"></div><div id="subj"></div><div id="tail"></div></div>"#;
+    let mut h = Harness::open(html);
+    h.render();
+    let start = parse_f32(&h.eval("getComputedStyle(document.getElementById('subj')).opacity"));
+    assert!(
+        start < 0.05,
+        "view(block) with scroll-padding 50px must still be at 0 when subject is at y=150, got {start}"
+    );
+    h.eval("document.getElementById('sc').scrollTop = 100; 0");
+    h.render();
+    let mid = parse_f32(&h.eval("getComputedStyle(document.getElementById('subj')).opacity"));
+    assert!(
+        (mid - 0.5).abs() < 0.06,
+        "view(block) with scroll-padding 50px at scrollTop=100 must be ~0.5, got {mid}"
+    );
+    h.eval("document.getElementById('sc').scrollTop = 200; 0");
+    h.render();
+    let end = parse_f32(&h.eval("getComputedStyle(document.getElementById('subj')).opacity"));
+    assert!(
+        end > 0.95,
+        "view(block) with scroll-padding 50px at scrollTop=200 must reach 1, got {end}"
+    );
+}

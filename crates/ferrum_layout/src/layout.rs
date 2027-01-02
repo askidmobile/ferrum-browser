@@ -5488,6 +5488,7 @@ fn layout_positioned(
                     has_typographic_pseudo: false,
                     vertical: false,
                     vertical_rotated: false,
+                    vertical_ccw: false,
                 });
                 ln.children.push(pnode);
             }
@@ -5633,6 +5634,7 @@ fn place_oof_pseudo_blocks(
                     has_typographic_pseudo: false,
                     vertical: false,
                     vertical_rotated: false,
+                    vertical_ccw: false,
                 });
             }
             if style.display.is_list_item() {
@@ -10544,6 +10546,7 @@ fn layout_inline_atoms_ex(
                         has_typographic_pseudo: placed.has_typographic_pseudo,
                         vertical: false,
                         vertical_rotated: false,
+                        vertical_ccw: false,
                     });
                 }
                 InlineAtom::AtomicBox { node: mut abox, .. } => {

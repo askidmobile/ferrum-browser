@@ -94,6 +94,147 @@ pub fn canonical_syntax(raw: &str) -> Option<String> {
     Some(s.to_owned())
 }
 
+/// Returns `false` when a non-universal registration `initial-value` contains
+/// computationally dependent units (`em`, `rem`, viewport, container) or
+/// substitution functions (`var(`, `env(`).
+pub fn is_computationally_independent(syntax: &str, raw: &str) -> bool {
+    if syntax.trim() == "*" {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Skip CSS string literals so `<string>` values like `"10em"` remain valid.
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip CSS comments.
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Reject var(...) and env(...) function calls.
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'-' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'(') {
+                let name = &raw[start..i];
+                if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env") {
+                    return false;
+                }
+            }
+            continue;
+        }
+        // Reject relative dimension tokens (number immediately followed by a unit).
+        let starts_number = b.is_ascii_digit()
+            || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit));
+        if starts_number {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'.') {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                let mut exp = i + 1;
+                if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+                    exp += 1;
+                }
+                if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+                    i = exp;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            if bytes.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c == b'-') {
+                let ustart = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+                {
+                    i += 1;
+                }
+                let unit = raw[ustart..i].to_ascii_lowercase();
+                if matches!(
+                    unit.as_str(),
+                    "em" | "rem"
+                        | "ex"
+                        | "rex"
+                        | "ch"
+                        | "rch"
+                        | "cap"
+                        | "rcap"
+                        | "ic"
+                        | "ric"
+                        | "lh"
+                        | "rlh"
+                        | "vw"
+                        | "vh"
+                        | "vi"
+                        | "vb"
+                        | "vmin"
+                        | "vmax"
+                        | "svw"
+                        | "svh"
+                        | "svi"
+                        | "svb"
+                        | "svmin"
+                        | "svmax"
+                        | "lvw"
+                        | "lvh"
+                        | "lvi"
+                        | "lvb"
+                        | "lvmin"
+                        | "lvmax"
+                        | "dvw"
+                        | "dvh"
+                        | "dvi"
+                        | "dvb"
+                        | "dvmin"
+                        | "dvmax"
+                        | "cqw"
+                        | "cqh"
+                        | "cqi"
+                        | "cqb"
+                        | "cqmin"
+                        | "cqmax"
+                ) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Computes the canonical value for a registered property, or `None` when
 /// `raw` does not match `syntax`.
 pub fn compute_value(syntax: &str, raw: &str, ctx: UnitContext) -> Option<String> {

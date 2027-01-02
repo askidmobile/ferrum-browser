@@ -290,8 +290,8 @@ struct RecordedGlyph {
     gy1: i32,
     glyph: Arc<RasterizedGlyph>,
     /// True when the source glyph bitmap is blitted rotated 90° clockwise
-    /// (vertical writing-mode sideways text).
-    rotate: bool,
+    /// 0 = upright, 1 = 90° clockwise, 2 = 90° counterclockwise (`sideways-lr`).
+    rotate: u8,
 }
 
 pub(crate) enum PaintOp {
@@ -2696,7 +2696,7 @@ impl Painter {
                             gx1,
                             gy1,
                             glyph: g,
-                            rotate: false,
+                            rotate: 0,
                         });
                         glyphs_count += 1;
                         min_y = min_y.min(cy0);
@@ -2778,7 +2778,8 @@ impl Painter {
 
     /// Draws one vertical writing-mode text run inside `[x, x + col_width)`.
     /// Rotated runs are shaped horizontally and blitted 90° clockwise so the
-    /// glyph tops face right; upright runs stack grapheme clusters vertically
+    /// glyph tops face right (or 90° counterclockwise for `sideways-lr` so the
+    /// tops face left); upright runs stack grapheme clusters vertically
     /// centered in the column. Returns the total inline advance in device px.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_vertical_styled_text(
@@ -2792,6 +2793,7 @@ impl Painter {
         zoom: f32,
         rgba: [u8; 4],
         rotated: bool,
+        counterclockwise: bool,
     ) -> f32 {
         let size = style.font_size * zoom;
         if rgba[3] == 0 || text.is_empty() || size <= 0.1 {
@@ -2844,8 +2846,12 @@ impl Painter {
         };
         // Mirror the horizontal row range `[0, col_width)` into pixel indices
         // `[x, x + col_width - 1]` so rotated glyphs stay inside the column box.
-        let base_x = x + col_width - asc - 1.0;
-        let base_x_i = base_x.round() as i32;
+        let base_x_i = if counterclockwise {
+            (x + asc).round() as i32
+        } else {
+            (x + col_width - asc - 1.0).round() as i32
+        };
+        let rot_mode = if counterclockwise { 2u8 } else { 1u8 };
         if self.recorder.is_some() {
             let mut glyphs_start = 0usize;
             let mut glyphs_count = 0usize;
@@ -2859,53 +2865,98 @@ impl Painter {
                 if g.width == 0 || g.height == 0 {
                     return;
                 }
-                let pen_y_i = (y + place.x).round() as i32;
                 let py = place.y.round() as i32;
                 let gh = g.height as i32;
                 let gw = g.width as i32;
-                let gx0 = base_x_i - (py + g.ymin + gh - 1);
-                let gy0 = pen_y_i + g.xmin;
+                let (gx0, gy0) = if counterclockwise {
+                    let pen_y_rel = place.x.round() as i32;
+                    (
+                        base_x_i + py + g.ymin,
+                        -pen_y_rel - g.xmin - gw + 1,
+                    )
+                } else {
+                    let pen_y_i = (y + place.x).round() as i32;
+                    (
+                        base_x_i - (py + g.ymin + gh - 1),
+                        pen_y_i + g.xmin,
+                    )
+                };
                 let gx1 = gx0 + gh;
                 let gy1 = gy0 + gw;
                 let cx0 = gx0.max(clip.x0);
-                let cy0 = gy0.max(clip.y0);
                 let cx1 = gx1.min(clip.x1);
-                let cy1 = gy1.min(clip.y1);
-                if cx1 > cx0 && cy1 > cy0 {
-                    let rec = self.recorder.as_mut().unwrap();
-                    if glyphs_count == 0 {
-                        glyphs_start = rec.glyph_arena.len();
+                if cx1 <= cx0 {
+                    return;
+                }
+                let rec = self.recorder.as_mut().unwrap();
+                if glyphs_count == 0 {
+                    glyphs_start = rec.glyph_arena.len();
+                }
+                rec.glyph_arena.push(RecordedGlyph {
+                    gx0,
+                    gy0,
+                    gx1,
+                    gy1,
+                    glyph: g,
+                    rotate: rot_mode,
+                });
+                glyphs_count += 1;
+                if !counterclockwise {
+                    let cy0 = gy0.max(clip.y0);
+                    let cy1 = gy1.min(clip.y1);
+                    if cy1 > cy0 {
+                        min_y = min_y.min(cy0);
+                        max_y = max_y.max(cy1);
                     }
-                    rec.glyph_arena.push(RecordedGlyph {
-                        gx0,
-                        gy0,
-                        gx1,
-                        gy1,
-                        glyph: g,
-                        rotate: true,
-                    });
-                    glyphs_count += 1;
-                    min_y = min_y.min(cy0);
-                    max_y = max_y.max(cy1);
                 }
             });
             if glyphs_count > 0 {
                 let rec = self.recorder.as_mut().unwrap();
-                rec.ops.push(PaintOp::GlyphRun {
-                    y0: min_y,
-                    y1: max_y,
-                    start: glyphs_start,
-                    len: glyphs_count,
-                    rgba,
-                });
+                if counterclockwise {
+                    let end_y_i = (y + width).round() as i32;
+                    let mut write_idx = glyphs_start;
+                    for read_idx in glyphs_start..glyphs_start + glyphs_count {
+                        let (cy0, cy1) = {
+                            let rg = &mut rec.glyph_arena[read_idx];
+                            rg.gy0 += end_y_i;
+                            rg.gy1 += end_y_i;
+                            (rg.gy0.max(clip.y0), rg.gy1.min(clip.y1))
+                        };
+                        if cy1 > cy0 {
+                            min_y = min_y.min(cy0);
+                            max_y = max_y.max(cy1);
+                            if write_idx != read_idx {
+                                rec.glyph_arena.swap(write_idx, read_idx);
+                            }
+                            write_idx += 1;
+                        }
+                    }
+                    rec.glyph_arena.truncate(write_idx);
+                    glyphs_count = write_idx - glyphs_start;
+                }
+                if glyphs_count > 0 {
+                    rec.ops.push(PaintOp::GlyphRun {
+                        y0: min_y,
+                        y1: max_y,
+                        start: glyphs_start,
+                        len: glyphs_count,
+                        rgba,
+                    });
+                }
             }
             return width;
         }
+        let end_y_i = if counterclockwise {
+            (y + fonts.measure_run_width(text, run)).round() as i32
+        } else {
+            0
+        };
         fonts.place(text, run, |store, place| {
             if !place.visible {
                 return;
             }
             let pen_y_i = (y + place.x).round() as i32;
+            let pen_y_rel = place.x.round() as i32;
             let py = place.y.round() as i32;
             place.with_raster(store, |g| {
                 if g.width == 0 || g.height == 0 {
@@ -2915,13 +2966,21 @@ impl Painter {
                 let gh = g.height as i32;
                 let src_w = gw as usize;
                 for sy in 0..gh {
-                    let dest_x = base_x_i - (py + g.ymin + sy);
+                    let dest_x = if counterclockwise {
+                        base_x_i + (py + g.ymin + sy)
+                    } else {
+                        base_x_i - (py + g.ymin + sy)
+                    };
                     if dest_x < clip.x0 || dest_x >= clip.x1 {
                         continue;
                     }
                     let row = sy as usize * src_w;
                     for sx in 0..gw {
-                        let dest_y = pen_y_i + g.xmin + sx;
+                        let dest_y = if counterclockwise {
+                            end_y_i - (pen_y_rel + g.xmin + sx)
+                        } else {
+                            pen_y_i + g.xmin + sx
+                        };
                         if dest_y < clip.y0 || dest_y >= clip.y1 {
                             continue;
                         }
@@ -2952,10 +3011,11 @@ impl Painter {
                 let g = &rg.glyph;
                 let gw = g.width as usize;
                 let gh = g.height as usize;
-                if rg.rotate {
+                if rg.rotate != 0 {
                     if gw == 0 || gh == 0 {
                         continue;
                     }
+                    let ccw = rg.rotate == 2;
                     for py in cy0..cy1 {
                         let dy = (py - rg.gy0) as usize;
                         if dy >= gw {
@@ -2966,8 +3026,11 @@ impl Painter {
                             if dx >= gh {
                                 continue;
                             }
-                            let sx = dy;
-                            let sy = gh - 1 - dx;
+                            let (sx, sy) = if ccw {
+                                (gw - 1 - dy, dx)
+                            } else {
+                                (dy, gh - 1 - dx)
+                            };
                             let cov = g.bitmap[sy * gw + sx];
                             if cov > 0 {
                                 let a = (((rgba[3] as u32) * (cov as u32) + 127) / 255) as u8;

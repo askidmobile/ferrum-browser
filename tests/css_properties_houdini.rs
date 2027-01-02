@@ -360,3 +360,64 @@ fn media_scoped_and_duplicate_property_rules() {
     );
     assert_eq!(result, "100px|20px");
 }
+
+#[test]
+fn rejects_dependent_initial_values_and_keeps_unregistered_discrete() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --dep { syntax: '<length>'; inherits: false; initial-value: 2em; }
+          @property --calcdep { syntax: '<length>'; inherits: false; initial-value: calc(10px + 1vw); }
+          @property --okstr { syntax: '<string>'; inherits: false; initial-value: "10em"; }
+          @property --star { syntax: '*'; inherits: false; initial-value: 2em; }
+          @property --typed { syntax: '<length>'; inherits: false; initial-value: 0px; }
+          #a { width: var(--dep, 100px); }
+          #b { width: var(--calcdep, 80px); }
+        </style></head><body><div id="a"></div><div id="b"></div><div id="anim"></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const regErr = (name, init) => {
+            try {
+                CSS.registerProperty({ name, syntax: '<length>', inherits: false, initialValue: init });
+                return 'ok';
+            } catch (e) {
+                return e.name;
+            }
+        };
+        const el = document.getElementById('anim');
+        const au = el.animate([{'--u': '0px'}, {'--u': '100px'}], {duration: 1000, fill: 'both'});
+        const as = el.animate([{'--star': '0px'}, {'--star': '100px'}], {duration: 1000, fill: 'both'});
+        const at = el.animate([{'--typed': '0px'}, {'--typed': '100px'}], {duration: 1000, fill: 'both'});
+        au.pause(); as.pause(); at.pause();
+        au.currentTime = 250; as.currentTime = 250; at.currentTime = 250;
+        const cs = id => getComputedStyle(document.getElementById(id));
+        const q25 = [
+            cs('anim').getPropertyValue('--u').trim(),
+            cs('anim').getPropertyValue('--star').trim(),
+            cs('anim').getPropertyValue('--typed').trim(),
+        ];
+        au.currentTime = 750; as.currentTime = 750; at.currentTime = 750;
+        const q75 = [
+            cs('anim').getPropertyValue('--u').trim(),
+            cs('anim').getPropertyValue('--star').trim(),
+            cs('anim').getPropertyValue('--typed').trim(),
+        ];
+        [
+            cs('a').width,
+            cs('b').width,
+            cs('a').getPropertyValue('--okstr').trim(),
+            regErr('--r1', '2em'),
+            regErr('--r2', '1rem'),
+            regErr('--r3', 'var(--x)'),
+            regErr('--r4', '10px'),
+            ...q25,
+            ...q75,
+        ].join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "100px|80px|\"10em\"|SyntaxError|SyntaxError|SyntaxError|ok|0px|0px|25px|100px|100px|75px"
+    );
+}

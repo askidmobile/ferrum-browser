@@ -368,8 +368,13 @@ fn parse_property_rule(header: &str, block: &str, media: Option<&str>) -> Option
         return None;
     }
     if let Some(value) = initial.as_deref()
-        && crate::registered::compute_value(&syntax, value, crate::values::UnitContext::default())
-            .is_none()
+        && (!crate::registered::is_computationally_independent(&syntax, value)
+            || crate::registered::compute_value(
+                &syntax,
+                value,
+                crate::values::UnitContext::default(),
+            )
+            .is_none())
     {
         return None;
     }
