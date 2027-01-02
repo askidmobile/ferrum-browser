@@ -638,3 +638,32 @@ fn math_sum_to_sum_converts_and_rejects_incompatible() {
     );
     assert_eq!(result, "1|px|true|TypeError|2|3|50");
 }
+
+#[test]
+fn to_sum_without_arguments_combines_compatible_units() {
+    let mut rt = make_rt("<!doctype html><body></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const errName = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };
+        const ser = v => v.toSum().values.map(String).join(',');
+        const cmPx = new CSSMathSum(CSS.cm(1), CSS.px(1)).toSum().values;
+        [
+            ser(CSS.px(10)),
+            ser(new CSSMathSum(CSS.px(1), CSS.px(2))),
+            cmPx.length,
+            cmPx[0].unit,
+            Math.abs(cmPx[0].value - (96 / 2.54 + 1)) < 1e-6,
+            ser(new CSSMathSum(CSS.px(10), CSS.percent(5))),
+            ser(new CSSMathSum(CSS.px(10), CSS.percent(5), CSS.px(2))),
+            ser(CSS.px(5).mul(2)),
+            errName(() => CSS.px(5).mul(CSS.px(2)).toSum()),
+            errName(() => new CSSMathMin(CSS.px(1), CSS.px(2)).toSum()),
+        ].join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "10px|3px|1|px|true|10px,5%|12px,5%|10px|TypeError|TypeError"
+    );
+}

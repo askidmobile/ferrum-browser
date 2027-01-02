@@ -695,3 +695,44 @@ fn vertical_grid_distributes_spanning_intrinsic_tracks() {
         g2.right(), f2.x, f2.right()
     );
 }
+
+#[test]
+fn inline_rtl_vertical_modes_place_items_bottom_to_top() {
+    let (doc, tree) = layout(
+        r#"<div id="slr"><span id="sb1"></span><span id="sb2"></span></div>
+           <div id="vrl"><span id="vb1"></span><span id="vb2"></span></div>
+           <div id="slr_text">one two</div>"#,
+        "body { margin: 0; } \
+         #slr { writing-mode: sideways-lr; direction: ltr; width: 100px; height: 200px; font-size: 16px; } \
+         #vrl { writing-mode: vertical-rl; direction: rtl; width: 100px; height: 200px; font-size: 16px; } \
+         #sb1, #sb2, #vb1, #vb2 { display: inline-block; width: 20px; height: 30px; } \
+         #slr_text { writing-mode: sideways-lr; direction: ltr; width: 100px; height: 200px; font-size: 16px; }",
+        300.0,
+        240.0,
+    );
+    let sb1 = node_of(&tree, &doc, "sb1").dims.border_box();
+    let sb2 = node_of(&tree, &doc, "sb2").dims.border_box();
+    assert!(
+        sb1.y > sb2.y + 20.0,
+        "sideways-lr must place first inline-block below second: sb1.y={}, sb2.y={}",
+        sb1.y,
+        sb2.y
+    );
+    let vb1 = node_of(&tree, &doc, "vb1").dims.border_box();
+    let vb2 = node_of(&tree, &doc, "vb2").dims.border_box();
+    assert!(
+        vb1.y > vb2.y + 20.0,
+        "vertical-rl direction:rtl must place first inline-block below second: vb1.y={}, vb2.y={}",
+        vb1.y,
+        vb2.y
+    );
+    let slr_text = node_of(&tree, &doc, "slr_text");
+    let one = slr_text.text_runs.iter().find(|r| r.text == "one").expect("run 'one'");
+    let two = slr_text.text_runs.iter().find(|r| r.text == "two").expect("run 'two'");
+    assert!(
+        one.rect.y > two.rect.y,
+        "sideways-lr must place word 'one' below word 'two': one.y={}, two.y={}",
+        one.rect.y,
+        two.rect.y
+    );
+}

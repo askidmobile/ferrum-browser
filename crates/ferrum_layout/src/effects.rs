@@ -30,6 +30,8 @@ struct DeferredBackdrop {
     filters: Filters,
     dest_clip: ClipRect,
     area: ClipRect,
+    /// Local-space sampling transform and border box for transformed layers.
+    local: Option<(Affine, f32, f32, f32, f32)>,
 }
 struct Layer {
     end: usize,
@@ -349,7 +351,146 @@ impl Layers {
                 .map(|r| r * z);
             let clip = rect(p.clip, z, vp, 0.).intersect(painter.current_clip());
             if !clip.is_empty() {
-                if !transformed && effects.is_none() {
+                if transformed {
+                    let forward = Affine {
+                        a: transform.a,
+                        b: transform.b,
+                        c: transform.c,
+                        d: transform.d,
+                        e: transform.a * area.x0 as f32
+                            + transform.c * area.y0 as f32
+                            + transform.e,
+                        f: transform.b * area.x0 as f32
+                            + transform.d * area.y0 as f32
+                            + transform.f,
+                    };
+                    let lx = layer_vp.x + rel.x * z;
+                    let ly = layer_vp.y + rel.y * z;
+                    let lw = rel.width * z;
+                    let lh = rel.height * z;
+                    if effects.is_none() {
+                        if painter.is_recording() {
+                            deferred_backdrop = Some(DeferredBackdrop {
+                                sx,
+                                sy,
+                                sw,
+                                sh,
+                                radii,
+                                filters: std::sync::Arc::clone(filters),
+                                dest_clip: clip,
+                                area,
+                                local: Some((forward, lx, ly, lw, lh)),
+                            });
+                        } else {
+                            painter.push_clip(
+                                clip.x0 as f32,
+                                clip.y0 as f32,
+                                (clip.x1 - clip.x0) as f32,
+                                (clip.y1 - clip.y0) as f32,
+                            );
+                            backdrop::apply_transformed(
+                                painter,
+                                &mut surface,
+                                (0, 0),
+                                forward,
+                                lx,
+                                ly,
+                                lw,
+                                lh,
+                                radii,
+                                filters,
+                                z,
+                            );
+                            painter.pop_clip();
+                        }
+                    } else {
+                        let tx0 = lx.floor() as i32;
+                        let ty0 = ly.floor() as i32;
+                        let tx1 = (lx + lw).ceil() as i32;
+                        let ty1 = (ly + lh).ceil() as i32;
+                        let tw = (tx1 - tx0).max(0) as u32;
+                        let th = (ty1 - ty0).max(0) as u32;
+                        let mut bg_inv = inverse;
+                        bg_inv.e -= tx0 as f32;
+                        bg_inv.f -= ty0 as f32;
+                        if tw > 0
+                            && th > 0
+                            && (tw as usize).saturating_mul(th as usize) <= (16 << 20)
+                        {
+                            if painter.is_recording() {
+                                let filters = std::sync::Arc::clone(filters);
+                                let bg_curves = curves.clone();
+                                let halo = backdrop::transformed_pad_px(&filters, z, forward);
+                                painter.record_custom_with_halo(
+                                    dest.y0,
+                                    dest.y1,
+                                    halo,
+                                    move |band, band_y0, band_y1| {
+                                        let sub = ClipRect {
+                                            x0: dest.x0,
+                                            x1: dest.x1,
+                                            y0: dest.y0.max(band_y0),
+                                            y1: dest.y1.min(band_y1),
+                                        };
+                                        if sub.is_empty() {
+                                            return;
+                                        }
+                                        let Some(mut bg) = Painter::transparent(tw, th) else {
+                                            return;
+                                        };
+                                        let c = clip.intersect(band.current_clip());
+                                        if c.is_empty() {
+                                            return;
+                                        }
+                                        band.push_clip(
+                                            c.x0 as f32,
+                                            c.y0 as f32,
+                                            (c.x1 - c.x0) as f32,
+                                            (c.y1 - c.y0) as f32,
+                                        );
+                                        backdrop::apply_transformed(
+                                            band,
+                                            &mut bg,
+                                            (-tx0, -ty0),
+                                            forward,
+                                            lx,
+                                            ly,
+                                            lw,
+                                            lh,
+                                            radii,
+                                            &filters,
+                                            z,
+                                        );
+                                        surface::composite(band, &bg, sub, bg_inv, 255, &bg_curves);
+                                        band.pop_clip();
+                                    },
+                                );
+                            } else if let Some(mut bg) = Painter::transparent(tw, th) {
+                                painter.push_clip(
+                                    clip.x0 as f32,
+                                    clip.y0 as f32,
+                                    (clip.x1 - clip.x0) as f32,
+                                    (clip.y1 - clip.y0) as f32,
+                                );
+                                backdrop::apply_transformed(
+                                    painter,
+                                    &mut bg,
+                                    (-tx0, -ty0),
+                                    forward,
+                                    lx,
+                                    ly,
+                                    lw,
+                                    lh,
+                                    radii,
+                                    filters,
+                                    z,
+                                );
+                                surface::composite(painter, &bg, dest, bg_inv, 255, &curves);
+                                painter.pop_clip();
+                            }
+                        }
+                    }
+                } else if effects.is_none() {
                     if painter.is_recording() {
                         deferred_backdrop = Some(DeferredBackdrop {
                             sx,
@@ -360,6 +501,7 @@ impl Layers {
                             filters: std::sync::Arc::clone(filters),
                             dest_clip: clip,
                             area,
+                            local: None,
                         });
                     } else {
                         painter.push_clip(
@@ -444,7 +586,11 @@ impl Layers {
                 let inverse = group.inverse;
                 let curves = group.curves;
                 if let Some(db) = group.deferred_backdrop {
-                    let pad = backdrop::pad_px(&db.filters, z);
+                    let pad = if let Some((fwd, _, _, _, _)) = db.local {
+                        backdrop::transformed_pad_px(&db.filters, z, fwd)
+                    } else {
+                        backdrop::pad_px(&db.filters, z)
+                    };
                     painter.record_custom_with_halo(
                         dest_rect.y0,
                         dest_rect.y1,
@@ -457,6 +603,48 @@ impl Layers {
                                 y1: dest_rect.y1.min(band_y1),
                             };
                             if sub.is_empty() {
+                                return;
+                            }
+                            if let Some((forward, lx, ly, lw, lh)) = db.local {
+                                let Some(mut scratch) =
+                                    Painter::transparent(src.width, src.height)
+                                else {
+                                    surface::composite(
+                                        band, &src, sub, inverse, alpha_u32, &curves,
+                                    );
+                                    return;
+                                };
+                                let c = db.dest_clip.intersect(band.current_clip());
+                                if !c.is_empty() {
+                                    band.push_clip(
+                                        c.x0 as f32,
+                                        c.y0 as f32,
+                                        (c.x1 - c.x0) as f32,
+                                        (c.y1 - c.y0) as f32,
+                                    );
+                                    backdrop::apply_transformed(
+                                        band,
+                                        &mut scratch,
+                                        (0, 0),
+                                        forward,
+                                        lx,
+                                        ly,
+                                        lw,
+                                        lh,
+                                        db.radii,
+                                        &db.filters,
+                                        z,
+                                    );
+                                    band.pop_clip();
+                                }
+                                for (dst, &fg) in scratch.pixels.iter_mut().zip(&src.pixels) {
+                                    if fg != 0 {
+                                        *dst = over(fg, *dst);
+                                    }
+                                }
+                                surface::composite(
+                                    band, &scratch, sub, inverse, alpha_u32, &curves,
+                                );
                                 return;
                             }
                             let bw = (sub.x1 - sub.x0) as u32;

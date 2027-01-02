@@ -802,3 +802,53 @@ fn view_timeline_out_of_range_respects_fill_mode() {
     assert!((parse_f32(ap[0]) - 1.0).abs() < 0.05, "fill:none above range must keep underlying 1, got {above}");
     assert!((parse_f32(ap[1]) - 0.2).abs() < 0.05, "fill:both above range must hold 0.2, got {above}");
 }
+
+#[test]
+fn document_element_overflow_drives_scroll_and_named_timelines() {
+    let html = r#"<!doctype html><style>
+        html {
+            overflow-y: scroll;
+            height: 2000px;
+            scroll-timeline-name: --rootsc;
+            scroll-timeline-axis: block;
+            animation: fade linear both;
+            animation-timeline: scroll(self);
+        }
+        body { margin: 0; }
+        #anon, #named, #named_fn {
+            position: fixed; left: 0; top: 0; width: 40px; height: 40px;
+            animation: fade linear both;
+        }
+        #anon { animation-timeline: scroll(); }
+        #named { animation-timeline: --rootsc; }
+        #named_fn { animation-timeline: scroll(--rootsc); }
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    </style><div id="anon"></div><div id="named"></div><div id="named_fn"></div>"#;
+    let mut h = Harness::open(html);
+    h.render();
+    let max = parse_f32(&h.eval(
+        "document.documentElement.scrollHeight - document.documentElement.clientHeight",
+    ));
+    assert!(max > 100.0, "expected scrollable root document, max={max}");
+    h.eval(&format!("window.scrollTo(0, {}); 0", max * 0.5));
+    h.render();
+    let res = h.eval(
+        "[getComputedStyle(document.getElementById('anon')).opacity, \
+          getComputedStyle(document.getElementById('named')).opacity, \
+          getComputedStyle(document.getElementById('named_fn')).opacity, \
+          getComputedStyle(document.documentElement).opacity].join('|')",
+    );
+    let p: Vec<&str> = res.split('|').collect();
+    for (label, raw) in [
+        ("scroll()", p[0]),
+        ("--rootsc", p[1]),
+        ("scroll(--rootsc)", p[2]),
+        ("scroll(self) on html", p[3]),
+    ] {
+        let v = parse_f32(raw);
+        assert!(
+            (v - 0.5).abs() < 0.06,
+            "{label} opacity at root midpoint expected ~0.5, got {v} (all={res})"
+        );
+    }
+}

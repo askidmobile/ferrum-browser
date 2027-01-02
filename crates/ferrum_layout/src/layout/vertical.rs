@@ -495,6 +495,7 @@ fn layout_vertical_atoms(
 
     for line in &lines {
         let y_base = line.y_origin + align_offset(line.inline_len);
+        let y_end = y_base + line.inline_len;
         for placed in &line.items {
             match &placed.kind {
                 VPlacedKind::Word {
@@ -507,7 +508,11 @@ fn layout_vertical_atoms(
                     inline_bg,
                     space_before,
                 } => {
-                    let top = y_base + placed.y_rel;
+                    let top = if inline_rtl {
+                        y_end - placed.y_rel - *advance
+                    } else {
+                        y_base + placed.y_rel
+                    };
                     parent.text_runs.push(TextRun {
                         text_node: *text_node,
                         style_node: *style_node,
@@ -537,7 +542,11 @@ fn layout_vertical_atoms(
                     let mut cloned = node.clone();
                     let mb = cloned.dims.margin_box();
                     let target_x = line.x_col + ((line.thickness - *width) * 0.5).max(0.0);
-                    let target_y = y_base + placed.y_rel;
+                    let target_y = if inline_rtl {
+                        y_end - placed.y_rel - mb.height
+                    } else {
+                        y_base + placed.y_rel
+                    };
                     cloned.translate_subtree(target_x - mb.x, target_y - mb.y);
                     parent.children.push(cloned);
                 }
@@ -554,7 +563,11 @@ fn layout_vertical_atoms(
         let line_len = line.map_or(0.0, |l| l.inline_len);
         let line_thick = line.map_or(thickness, |l| l.thickness);
         let line_top = y_origin + align_offset(line_len) - content.y;
-        let y_rel_abs = line_top + pen + lead_gap;
+        let y_rel_abs = if inline_rtl {
+            line_top + line_len - pen - lead_gap
+        } else {
+            line_top + pen + lead_gap
+        };
         let y_abs = content.y + y_rel_abs;
         match anchor {
             InlineAnchor::Empty(id) => {
@@ -606,13 +619,18 @@ fn layout_vertical_atoms(
             }
             InlineAnchor::Start(id) => {
                 starts.insert(id, line_idx);
+                let (span_y, span_h) = if inline_rtl {
+                    (line_top, (y_rel_abs - line_top).max(0.0))
+                } else {
+                    (y_rel_abs, (line_len - pen - lead_gap).max(0.0))
+                };
                 ctx.inline_containers.insert(
                     id,
                     Rect {
                         x: x_col - content.x,
-                        y: y_rel_abs,
+                        y: span_y,
                         width: line_thick,
-                        height: (line_len - pen - lead_gap).max(0.0),
+                        height: span_h,
                     },
                 );
             }
@@ -672,7 +690,13 @@ fn layout_vertical_atoms(
                     if let Some(first) = start_line
                         && first == line_idx
                     {
-                        rect.height = (y_rel_abs - rect.y).max(0.0);
+                        if inline_rtl {
+                            let bottom = rect.bottom();
+                            rect.y = y_rel_abs.min(bottom);
+                            rect.height = (bottom - y_rel_abs).max(0.0);
+                        } else {
+                            rect.height = (y_rel_abs - rect.y).max(0.0);
+                        }
                     } else if let Some(first) = start_line
                         && first < lines.len()
                     {

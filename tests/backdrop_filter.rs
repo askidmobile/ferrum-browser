@@ -427,3 +427,95 @@ fn backdrop_filter_respects_group_opacity() {
     let idx = 30 * 120 + 50;
     assert_eq!(replayed[idx], direct.pixels[idx], "banded replay must match opacity+backdrop");
 }
+
+#[test]
+fn transformed_backdrop_filter_clips_to_rotated_box() {
+    for extra in ["", ";filter:brightness(1)"] {
+        let html = format!(
+            r#"<!doctype html><html><body style="margin:0">
+            <div style="position:absolute;left:0;top:0;width:120px;height:80px;background:rgb(255,0,0)"></div>
+            <div style="position:absolute;left:40px;top:20px;width:40px;height:40px;transform:rotate(45deg);backdrop-filter:invert(1){extra}"></div>
+            </body></html>"#
+        );
+        let direct = render(&html).painter;
+        assert_eq!(
+            rgb(&direct, 60, 40),
+            [0, 255, 255],
+            "center of rotated box must be inverted (extra='{extra}')"
+        );
+        for (x, y) in [(35, 15), (85, 15), (35, 65), (85, 65)] {
+            assert_eq!(
+                rgb(&direct, x, y),
+                [255, 0, 0],
+                "AABB corner ({x},{y}) outside rotated box must stay uninverted (extra='{extra}')"
+            );
+        }
+        let doc = parse_html(&html);
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 120.,
+                height: 80.,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let layout = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 120.,
+            viewport_h: 80.,
+        });
+        let mut svg_cache = HashMap::new();
+        let list = Painter::record_display_list(120, 80, |painter| {
+            paint_webpage(
+                painter,
+                &mut fonts,
+                PaintWebpageParams {
+                    doc: &doc,
+                    layout: &layout,
+                    styles: &styles,
+                    images: &images,
+                    svg_cache: &mut svg_cache,
+                    frame_surfaces: None,
+                    viewport_rect: Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 120.,
+                        height: 80.,
+                    },
+                    scroll_x: 0.,
+                    scroll_y: 0.,
+                    zoom: 1.,
+                    animation_time_ms: 0.0,
+                    focused_node: None,
+                    caret_visible: false,
+                    caret_rect: None,
+                    search_matches: &[],
+                    active_match_idx: None,
+                    selection_rects: &[],
+                    inspected_node: None,
+                    elem_scroll_y: None,
+                },
+            );
+        })
+        .expect("display list");
+        let mut replayed = vec![0u32; 120 * 80];
+        let split = 40 * 120;
+        list.replay_band(0, &mut replayed[..split], 120, false);
+        list.replay_band(40, &mut replayed[split..], 120, false);
+        for (x, y) in [(60, 40), (35, 15), (85, 15), (35, 65), (85, 65)] {
+            let idx = y * 120 + x;
+            assert_eq!(
+                replayed[idx], direct.pixels[idx],
+                "banded replay mismatch at ({x},{y}) (extra='{extra}')"
+            );
+        }
+    }
+}

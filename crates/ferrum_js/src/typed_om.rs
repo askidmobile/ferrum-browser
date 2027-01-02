@@ -2416,6 +2416,100 @@ fn numeric_to(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, 
     Ok(to_js(rt, unit_value(converted, &target)))
 }
 
+fn canonical_sum_unit(unit: &str) -> (String, f64) {
+    match unit_factor(unit) {
+        Some(("length", factor)) => ("px".to_owned(), factor),
+        Some(("angle", factor)) => ("deg".to_owned(), factor),
+        Some(("time", factor)) => ("s".to_owned(), factor),
+        Some(("frequency", factor)) => ("hz".to_owned(), factor),
+        Some(("resolution", factor)) => ("dppx".to_owned(), factor),
+        Some((_, factor)) => (unit.to_owned(), factor),
+        None => (unit.to_owned(), 1.0),
+    }
+}
+
+fn collect_sum_terms(value: &StyleValue, out: &mut Vec<(String, f64)>) -> Option<()> {
+    match value {
+        StyleValue::Unit { value, unit } => {
+            if !value.is_finite() {
+                return None;
+            }
+            let (base_unit, factor) = canonical_sum_unit(unit);
+            let scaled = value * factor;
+            if !scaled.is_finite() {
+                return None;
+            }
+            out.push((base_unit, scaled));
+            Some(())
+        }
+        StyleValue::Math { kind, values } => match kind {
+            MathKind::Sum => {
+                if values.is_empty() {
+                    return None;
+                }
+                for v in values {
+                    collect_sum_terms(v, out)?;
+                }
+                Some(())
+            }
+            MathKind::Negate => {
+                let [inner] = values.as_slice() else {
+                    return None;
+                };
+                let start = out.len();
+                collect_sum_terms(inner, out)?;
+                for (_, amount) in &mut out[start..] {
+                    *amount = -*amount;
+                }
+                Some(())
+            }
+            MathKind::Product => {
+                let mut scalar = 1.0;
+                let mut terms: Option<Vec<(String, f64)>> = None;
+                for v in values {
+                    if let Some(n) = reduce_to_unit(v, "number").filter(|n| n.is_finite()) {
+                        scalar *= n;
+                    } else if terms.is_none() {
+                        let mut inner = Vec::new();
+                        collect_sum_terms(v, &mut inner)?;
+                        terms = Some(inner);
+                    } else {
+                        return None;
+                    }
+                }
+                if !scalar.is_finite() {
+                    return None;
+                }
+                if let Some(mut inner) = terms {
+                    for (_, amount) in &mut inner {
+                        *amount *= scalar;
+                        if !amount.is_finite() {
+                            return None;
+                        }
+                    }
+                    out.extend(inner);
+                } else {
+                    out.push(("number".to_owned(), scalar));
+                }
+                Some(())
+            }
+            MathKind::Invert => {
+                let [inner] = values.as_slice() else {
+                    return None;
+                };
+                let n = reduce_to_unit(inner, "number")?;
+                if n == 0.0 || !n.is_finite() {
+                    return None;
+                }
+                out.push(("number".to_owned(), 1.0 / n));
+                Some(())
+            }
+            MathKind::Min | MathKind::Max => None,
+        },
+        _ => None,
+    }
+}
+
 fn numeric_to_sum(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let value = take_numeric(rt, &this)?;
     let mut targets = Vec::with_capacity(args.len());
@@ -2427,9 +2521,30 @@ fn numeric_to_sum(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsV
         targets.push(unit);
     }
     if targets.is_empty() {
-        return Err(rt.throw_str(
-            "TypeError: Failed to execute 'toSum' on 'CSSNumericValue': at least 1 argument required",
-        ));
+        let mut raw_terms = Vec::new();
+        if collect_sum_terms(&value, &mut raw_terms).is_none() {
+            return Err(rt.throw_str(
+                "TypeError: Failed to execute 'toSum' on 'CSSNumericValue': Cannot create a sum value",
+            ));
+        }
+        let mut buckets: Vec<(String, f64)> = Vec::new();
+        for (unit, amount) in raw_terms {
+            if let Some((_, sum)) = buckets.iter_mut().find(|(u, _)| u == &unit) {
+                *sum += amount;
+                if !sum.is_finite() {
+                    return Err(rt.throw_str(
+                        "TypeError: Failed to execute 'toSum' on 'CSSNumericValue': Cannot create a sum value",
+                    ));
+                }
+            } else {
+                buckets.push((unit, amount));
+            }
+        }
+        let terms: Vec<StyleValue> = buckets
+            .into_iter()
+            .map(|(u, n)| unit_value(n, &u))
+            .collect();
+        return Ok(to_js(rt, StyleValue::Math { kind: MathKind::Sum, values: terms }));
     }
     for target in &targets {
         if let Some(converted) = reduce_to_unit(&value, target).filter(|n| n.is_finite()) {

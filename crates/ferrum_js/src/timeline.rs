@@ -49,6 +49,14 @@ fn scrollable_axis(style: &ComputedStyle, axis: TimelineAxis) -> bool {
     }
 }
 
+fn normalize_scroller(rt: &JsRuntime, node: NodeId) -> Option<NodeId> {
+    if rt.doc.document_element() == Some(node) {
+        None
+    } else {
+        Some(node)
+    }
+}
+
 fn nearest_scroller(rt: &JsRuntime, from: NodeId) -> Option<NodeId> {
     let mut cur = parent_of(rt, from);
     let mut steps = 0usize;
@@ -56,7 +64,7 @@ fn nearest_scroller(rt: &JsRuntime, from: NodeId) -> Option<NodeId> {
         if let Some(style) = rt.view.styles.get(&node)
             && (scrollable(style.overflow_x) || scrollable(style.overflow_y))
         {
-            return Some(node);
+            return normalize_scroller(rt, node);
         }
         steps += 1;
         if steps > 512 {
@@ -99,7 +107,7 @@ fn find_named(rt: &JsRuntime, target: NodeId, name: &str) -> ResolvedTimeline {
         if let Some(style) = rt.view.styles.get(&node) {
             if let Some(idx) = find_name_index(&style.scroll_timeline_names, name) {
                 return ResolvedTimeline::Scroll {
-                    scroller: Some(node),
+                    scroller: normalize_scroller(rt, node),
                     axis: cycle_axis(&style.scroll_timeline_axes, idx),
                 };
             }
@@ -147,9 +155,11 @@ fn resolve_scroller(
     use ferrum_css::timeline::ScrollScroller;
     Some(match scroller {
         ScrollScroller::Root => None,
-        ScrollScroller::SelfEl => Some(target),
+        ScrollScroller::SelfEl => normalize_scroller(rt, target),
         ScrollScroller::Auto | ScrollScroller::Nearest => nearest_scroller(rt, target),
-        ScrollScroller::Named(name) => Some(find_named_scroller(rt, target, name)?),
+        ScrollScroller::Named(name) => {
+            normalize_scroller(rt, find_named_scroller(rt, target, name)?)
+        }
     })
 }
 
@@ -219,6 +229,7 @@ fn scroll_metrics(
     scroller: Option<NodeId>,
     axis: TimelineAxis,
 ) -> Option<ScrollMetrics> {
+    let scroller = scroller.and_then(|id| normalize_scroller(rt, id));
     match scroller {
         None => {
             let vp = rt.viewport_size;
@@ -292,6 +303,7 @@ fn view_metrics(
     axis: TimelineAxis,
     inset: &ViewTimelineInset,
 ) -> Option<ViewMetrics> {
+    let scroller = scroller.and_then(|id| normalize_scroller(rt, id));
     let subject_rect = node_rect_in_viewport(rt, subject)?;
     let (origin_x, origin_y, port_w, port_h) = match scroller {
         None => {
