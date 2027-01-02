@@ -59,8 +59,9 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
         }
         ObjectKind::WasmGlobal(g) => {
             if let WasmVal::Ref(v) = *g.value.borrow() {
-                reference(v, &mut mark)
+                reference(v, &mut mark);
             }
+            g.trace_extern_refs(|slot| reference(Some(slot), &mut mark));
         }
         ObjectKind::WasmException(exn) => {
             for v in &exn.payload {
@@ -84,7 +85,7 @@ pub(super) fn exports(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     Err(rt.throw_str("TypeError: expected a WebAssembly.Instance"))
 }
 
-fn wasm_signature(rt: &JsRuntime, func: ObjId) -> Option<(u32, &[ferrum_wasm::SubType])> {
+pub(super) fn wasm_signature(rt: &JsRuntime, func: ObjId) -> Option<(u32, &[ferrum_wasm::SubType])> {
     if let ObjectKind::Function(JsFunction::WasmExport(w)) = &rt.heap[func.0].kind
         && let ObjectKind::WasmInstance(store) = &rt.heap[w.instance.0].kind
     {
@@ -116,10 +117,7 @@ fn imported_global(
     }
     let value = to_wasm(rt, ty.val_type, v)
         .map_err(|_| rt.throw_str("LinkError: invalid WebAssembly global import"))?;
-    let global = WasmGlobal {
-        ty,
-        value: Rc::new(RefCell::new(value)),
-    };
+    let global = WasmGlobal::new(ty, value);
     let id = rt.alloc_obj(
         Some(rt.dom_interfaces[objects::GLOBAL]),
         ObjectKind::WasmGlobal(global.clone()),

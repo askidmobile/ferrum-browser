@@ -113,15 +113,17 @@ impl<'a> Context<'a> {
         if sub.mutable != sup.mutable {
             return false;
         }
-        let storage_sub = match (sub.storage, sup.storage) {
+        match (sub.storage, sup.storage) {
             (StorageType::I8, StorageType::I8) | (StorageType::I16, StorageType::I16) => true,
-            (StorageType::Val(a), StorageType::Val(b)) => a.is_subtype_of(b, &self.m.type_defs),
+            (StorageType::Val(a), StorageType::Val(b)) => {
+                if sub.mutable {
+                    a.is_subtype_of(b, &self.m.type_defs)
+                        && b.is_subtype_of(a, &self.m.type_defs)
+                } else {
+                    a.is_subtype_of(b, &self.m.type_defs)
+                }
+            }
             _ => false,
-        };
-        if sub.mutable {
-            storage_sub && sub.storage == sup.storage
-        } else {
-            storage_sub
         }
     }
     fn check_tag_type(&self, tidx: u32) -> Check {

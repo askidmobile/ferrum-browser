@@ -1375,6 +1375,36 @@ impl WasmTable {
 pub struct WasmGlobal {
     pub ty: GlobalType,
     pub value: Rc<RefCell<WasmVal>>,
+    /// Ownership-aware backing entry for GC objects, tagged extern/func refs,
+    /// and instance-local `exnref` handles shared across instances.
+    pub gc_entry: Rc<RefCell<Option<GcFieldVal>>>,
+}
+
+impl WasmGlobal {
+    pub fn new(ty: GlobalType, value: WasmVal) -> Self {
+        Self::new_with_entry(ty, value, None)
+    }
+
+    pub fn new_with_entry(ty: GlobalType, value: WasmVal, entry: Option<GcFieldVal>) -> Self {
+        Self {
+            ty,
+            value: Rc::new(RefCell::new(value)),
+            gc_entry: Rc::new(RefCell::new(entry)),
+        }
+    }
+
+    /// Trace any embedder externref handles retained inside an ownership-aware
+    /// GC object stored in this global.
+    pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
+        let entry = self.gc_entry.borrow().clone();
+        if let Some(fv) = entry {
+            match fv {
+                GcFieldVal::Extern { slot, .. } => mark(slot),
+                GcFieldVal::Gc(rc) => trace_gc_graph(vec![rc], None, mark),
+                GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

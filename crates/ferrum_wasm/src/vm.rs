@@ -363,10 +363,8 @@ impl WasmInstance {
                 &mut gc_heap,
                 &mut gc_intern,
             )?;
-            globals.push(WasmGlobal {
-                ty: *gt,
-                value: Rc::new(RefCell::new(val)),
-            });
+            let fv = pack_field_val_init_opt(owner_id, val, &gc_heap)?;
+            globals.push(WasmGlobal::new_with_entry(*gt, val, fv));
         }
 
         // 3. Active element segments (initialize function tables)
@@ -854,6 +852,22 @@ impl WasmInstance {
     pub fn table_grow_val(&self, tbl: &WasmTable, delta: u32, val: WasmVal) -> Option<u32> {
         let fv = self.pack_field_val_opt(val).ok()?;
         tbl.grow_field(delta, val, fv)
+    }
+
+    pub fn global_get_val(&self, g: &WasmGlobal) -> Result<WasmVal, String> {
+        let entry = g.gc_entry.borrow().clone();
+        if let Some(fv) = entry {
+            self.unpack_field_val(&fv)
+        } else {
+            Ok(*g.value.borrow())
+        }
+    }
+
+    pub fn global_set_val(&self, g: &WasmGlobal, val: WasmVal) -> Result<(), String> {
+        let fv = self.pack_field_val_opt(val)?;
+        *g.value.borrow_mut() = val;
+        *g.gc_entry.borrow_mut() = fv;
+        Ok(())
     }
 
     fn unpack_field_val(&self, fv: &GcFieldVal) -> Result<WasmVal, String> {
@@ -1721,7 +1735,7 @@ impl WasmInstance {
                         .globals
                         .get(*idx as usize)
                         .ok_or("Invalid global.get")?;
-                    stack.push(*g.value.borrow());
+                    stack.push(self.global_get_val(g)?);
                 }
                 Instr::GlobalSet(idx) => {
                     let v = pop_val(&mut stack)?;
@@ -1729,7 +1743,7 @@ impl WasmInstance {
                         .globals
                         .get(*idx as usize)
                         .ok_or("Invalid global.set")?;
-                    *g.value.borrow_mut() = v;
+                    self.global_set_val(g, v)?;
                 }
                 Instr::TableGet(tidx) => {
                     let i = pop_val(&mut stack)?.as_i32()? as u32 as usize;
@@ -3186,20 +3200,30 @@ fn pack_field_val_init_opt(
     }
 }
 
+fn intern_gc_init(
+    rc: Rc<GcObject>,
+    gc_heap: &mut Vec<Rc<GcObject>>,
+    gc_intern: &mut HashMap<usize, u32>,
+) -> Result<u32, String> {
+    let ptr = Rc::as_ptr(&rc) as usize;
+    if let Some(&existing) = gc_intern.get(&ptr) {
+        return Ok(existing);
+    }
+    if gc_heap.len() >= MAX_GC_OBJECTS {
+        return Err("Wasm GC heap limit exceeded".into());
+    }
+    let id = gc_heap.len() as u32;
+    gc_heap.push(rc);
+    gc_intern.insert(ptr, id);
+    Ok(id)
+}
+
 fn push_gc_init(
     obj: GcObject,
     gc_heap: &mut Vec<Rc<GcObject>>,
     gc_intern: &mut HashMap<usize, u32>,
 ) -> Result<u32, String> {
-    if gc_heap.len() >= MAX_GC_OBJECTS {
-        return Err("Wasm GC heap limit exceeded".into());
-    }
-    let rc = Rc::new(obj);
-    let ptr = Rc::as_ptr(&rc) as usize;
-    let id = gc_heap.len() as u32;
-    gc_heap.push(rc);
-    gc_intern.insert(ptr, id);
-    Ok(id)
+    intern_gc_init(Rc::new(obj), gc_heap, gc_intern)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3229,7 +3253,37 @@ fn eval_const_expr(
                 let g = globals
                     .get(*idx as usize)
                     .ok_or("Invalid global in const expr")?;
-                stack.push(*g.value.borrow());
+                let entry = g.gc_entry.borrow().clone();
+                let val = if let Some(fv) = entry {
+                    match fv {
+                        GcFieldVal::Scalar(v) => v,
+                        GcFieldVal::Gc(rc) => {
+                            let id = intern_gc_init(rc, gc_heap, gc_intern)?;
+                            WasmVal::GcRef(Some(id))
+                        }
+                        GcFieldVal::Extern { owner_id: oid, slot } => {
+                            if oid == owner_id || refs.is_some() {
+                                WasmVal::Ref(Some(slot))
+                            } else {
+                                return Err(String::from(
+                                    "Foreign reference cannot be accessed in another standalone instance",
+                                ));
+                            }
+                        }
+                        GcFieldVal::LocalExn { owner_id: oid, id } => {
+                            if oid == owner_id {
+                                WasmVal::ExnRef(Some(id))
+                            } else {
+                                return Err(String::from(
+                                    "Foreign exception reference cannot be accessed in another instance",
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    *g.value.borrow()
+                };
+                stack.push(val);
             }
             Instr::I64Add => bin_i64(&mut stack, i64::wrapping_add)?,
             Instr::I64Sub => bin_i64(&mut stack, i64::wrapping_sub)?,
@@ -3373,18 +3427,8 @@ fn eval_const_expr(
                             match fv {
                                 GcFieldVal::Scalar(s) => s,
                                 GcFieldVal::Gc(rc) => {
-                                    let ptr = Rc::as_ptr(&rc) as usize;
-                                    if let Some(&existing) = gc_intern.get(&ptr) {
-                                        WasmVal::GcRef(Some(existing))
-                                    } else {
-                                        if gc_heap.len() >= MAX_GC_OBJECTS {
-                                            return Err("Wasm GC heap limit exceeded".into());
-                                        }
-                                        let new_id = gc_heap.len() as u32;
-                                        gc_heap.push(rc);
-                                        gc_intern.insert(ptr, new_id);
-                                        WasmVal::GcRef(Some(new_id))
-                                    }
+                                    let new_id = intern_gc_init(rc, gc_heap, gc_intern)?;
+                                    WasmVal::GcRef(Some(new_id))
                                 }
                                 GcFieldVal::Extern { owner_id: oid, slot } => {
                                     if oid == owner_id || refs.is_some() {

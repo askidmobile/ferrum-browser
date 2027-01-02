@@ -325,21 +325,56 @@ pub(super) fn to_wasm_in(
                     _ => WasmVal::GcRef(None),
                 });
             }
-            let is_func = match ht {
-                HeapType::Func => true,
+            let (is_func, expected_func_tidx) = match ht {
+                HeapType::Func => (true, None),
                 HeapType::NoFunc => {
                     return Err(rt.throw_str("TypeError: expected null for nofunc"));
                 }
-                HeapType::TypeIdx(t) => instance.is_some_and(|inst| {
-                    matches!(
-                        &rt.heap[inst.0].kind,
-                        ObjectKind::WasmInstance(store) if store.vm.is_func_type(t)
-                    )
-                }),
-                _ => false,
+                HeapType::TypeIdx(t) => {
+                    let is_fn = instance.is_some_and(|inst| {
+                        matches!(
+                            &rt.heap[inst.0].kind,
+                            ObjectKind::WasmInstance(store) if store.vm.is_func_type(t)
+                        )
+                    });
+                    (is_fn, is_fn.then_some(t))
+                }
+                _ => (false, None),
             };
             if is_func {
-                return Ok(WasmVal::Ref(reference(rt, ValType::FuncRef, Some(v))?));
+                let slot = reference(rt, ValType::FuncRef, Some(v))?;
+                if slot.is_none() && !nullable {
+                    return Err(rt.throw_str(
+                        "TypeError: expected a non-null WebAssembly function reference",
+                    ));
+                }
+                if let (Some(exp_tidx), Some(inst), Some(obj_slot)) =
+                    (expected_func_tidx, instance, slot)
+                {
+                    let func_obj = ObjId::new(obj_slot as usize);
+                    let Some((actual_tidx, actual_defs)) =
+                        super::link::wasm_signature(rt, func_obj)
+                    else {
+                        return Err(rt.throw_str(
+                            "TypeError: expected a matching WebAssembly function reference",
+                        ));
+                    };
+                    let expected_defs = match &rt.heap[inst.0].kind {
+                        ObjectKind::WasmInstance(store) => store.vm.type_defs(),
+                        _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+                    };
+                    if !ferrum_wasm::is_type_subtype_across(
+                        actual_tidx,
+                        actual_defs,
+                        exp_tidx,
+                        expected_defs,
+                    ) {
+                        return Err(rt.throw_str(
+                            "TypeError: incompatible WebAssembly function reference signature",
+                        ));
+                    }
+                }
+                return Ok(WasmVal::Ref(slot));
             }
             if matches!(ht, HeapType::Extern) {
                 if let Some(inst) = instance
@@ -516,10 +551,7 @@ fn make_global(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
         }
         Some(v) => to_wasm(rt, val_type, v)?,
     };
-    let g = WasmGlobal {
-        ty: GlobalType { val_type, mutable },
-        value: Rc::new(RefCell::new(v)),
-    };
+    let g = WasmGlobal::new(GlobalType { val_type, mutable }, v);
     Ok(JsVal::Object(rt.alloc_obj(
         Some(rt.dom_interfaces[GLOBAL]),
         ObjectKind::WasmGlobal(g),
@@ -548,8 +580,19 @@ fn global(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, WasmGlobal), JsVal> {
 fn global_value(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     let (oid, g) = global(rt, t)?;
     let owner = owner_instance(rt, oid);
-    let v = *g.value.borrow();
-    from_wasm_in(rt, owner, v)
+    let value = if let Some(inst) = owner {
+        let store = match &rt.heap[inst.0].kind {
+            ObjectKind::WasmInstance(store) => store.clone(),
+            _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+        };
+        store
+            .vm
+            .global_get_val(&g)
+            .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?
+    } else {
+        *g.value.borrow()
+    };
+    from_wasm_in(rt, owner, value)
 }
 
 fn set_global(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
@@ -564,7 +607,19 @@ fn set_global(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
         g.ty.val_type,
         args.first().unwrap_or(&JsVal::Undefined),
     )?;
-    *g.value.borrow_mut() = v;
+    if let Some(inst) = owner {
+        let store = match &rt.heap[inst.0].kind {
+            ObjectKind::WasmInstance(store) => store.clone(),
+            _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+        };
+        store
+            .vm
+            .global_set_val(&g, v)
+            .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?;
+    } else {
+        *g.value.borrow_mut() = v;
+        *g.gc_entry.borrow_mut() = None;
+    }
     Ok(JsVal::Undefined)
 }
 
