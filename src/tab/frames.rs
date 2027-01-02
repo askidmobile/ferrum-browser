@@ -1069,9 +1069,7 @@ impl Tab {
                 retired_children.push((prev_child.tab, was_mirror));
             }
             self.frames.surfaces.remove(&id);
-        if let Some(js) = self.js.as_mut() {
             js.frame_surfaces.remove(&id);
-        }
             if self.frames.focus == Some(id) {
                 self.frames.focus = None;
                 self.frames.mirror_focus_realm = None;
