@@ -332,7 +332,7 @@ impl PdfDocument {
 enum XrefEntry {
     Free,
     InFile(usize),
-    Compressed { stm_obj: u32, index: usize },
+    Compressed { stm_obj: u32 },
 }
 
 struct ObjLoader<'a> {
@@ -376,7 +376,7 @@ impl<'a> ObjLoader<'a> {
                 let obj = cur.parse_object_with_len(self, depth + 1)?;
                 obj
             }
-            XrefEntry::Compressed { stm_obj, index: _ } => {
+            XrefEntry::Compressed { stm_obj } => {
                 if !self.obj_stm_cache.contains_key(&stm_obj) {
                     let stm = self.get_indirect(stm_obj, depth + 1)?;
                     let map = parse_obj_stm(&stm)?;
@@ -945,16 +945,13 @@ fn parse_xref_stream(
                 read_be_uint(&decoded[pos..pos + w0])
             };
             let f1 = read_be_uint(&decoded[pos + w0..pos + w0 + w1]);
-            let f2 = read_be_uint(&decoded[pos + w0 + w1..pos + entry_size]);
+            let _f2 = read_be_uint(&decoded[pos + w0 + w1..pos + entry_size]);
             pos += entry_size;
             let obj_num = start.saturating_add(i);
             let entry = match f0 {
                 0 => XrefEntry::Free,
                 1 => XrefEntry::InFile(f1 as usize),
-                2 => XrefEntry::Compressed {
-                    stm_obj: f1 as u32,
-                    index: f2 as usize,
-                },
+                2 => XrefEntry::Compressed { stm_obj: f1 as u32 },
                 _ => continue,
             };
             entries.push((obj_num, entry));
