@@ -268,6 +268,9 @@ pub struct JsRuntime {
     buffer_limits: buffers::Registry,
     pub(crate) wasm_shared_buffers: FxHashMap<ObjId, (ObjId, usize)>,
     pub(crate) wasm_gc_wrappers: FxHashMap<usize, (std::rc::Weak<ferrum_wasm::GcObject>, ObjId)>,
+    pub(crate) wasm_js_exceptions:
+        FxHashMap<u32, (std::rc::Weak<ferrum_wasm::WasmException>, JsVal)>,
+    pub(crate) next_wasm_js_exn: u32,
     atomic_waits: Vec<atomics::Pending>,
     #[cfg(feature="conformance")]
     test_agent:Option<Box<test_agents::Agent>>,
@@ -843,6 +846,8 @@ impl JsRuntime {
             buffer_limits: Default::default(),
             wasm_shared_buffers: fx_hash_map(),
             wasm_gc_wrappers: fx_hash_map(),
+            wasm_js_exceptions: fx_hash_map(),
+            next_wasm_js_exn: 0,
             atomic_waits: Vec::new(),
             #[cfg(feature="conformance")]
             test_agent: None,
@@ -3555,7 +3560,9 @@ impl JsRuntime {
                     ObjectKind::WasmGlobal(_) | ObjectKind::WasmExtern(_) |
                     ObjectKind::WasmGcRef { .. } |
                     ObjectKind::WasmTag(_) | ObjectKind::WasmException(_) => {
-                        wasm::trace(&obj.kind,|id|mark_obj(id,&mut obj_marked,&mut obj_work));
+                        wasm::trace_with_js_exns(&obj.kind, &self.wasm_js_exceptions, |id| {
+                            mark_obj(id, &mut obj_marked, &mut obj_work);
+                        });
                     }
                     ObjectKind::Function(JsFunction::Bound(b)) => {
                         mark_obj(b.target, &mut obj_marked, &mut obj_work);
@@ -3599,6 +3606,13 @@ impl JsRuntime {
         self.wasm_shared_buffers.retain(|id, _| obj_marked[id.0]);
         self.wasm_gc_wrappers
             .retain(|_, (weak, id)| weak.strong_count() > 0 && obj_marked[id.0]);
+        self.wasm_js_exceptions.retain(|_, (weak, val)| {
+            weak.strong_count() > 0
+                && match val {
+                    JsVal::Object(id) => obj_marked[id.0],
+                    _ => true,
+                }
+        });
         self.continuations.retain(|id, _| obj_marked[id.0]);
         self.async_arrays.retain(|id, _| obj_marked[id.0]);
         self.requests.xhr.retain(|id, _| obj_marked[id.0]);

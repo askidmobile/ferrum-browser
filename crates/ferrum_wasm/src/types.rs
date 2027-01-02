@@ -630,28 +630,32 @@ impl WasmException {
     /// Trace any embedder externref handles retained inside ownership-aware
     /// GC objects carried by this exception's payload.
     pub fn trace_extern_refs(&self, mark: impl FnMut(u32)) {
-        let mut exn_work = Vec::new();
-        for v in &self.payload {
-            if let WasmVal::Ref(Some(slot)) = *v {
-                exn_work.push(slot);
-            }
+        self.trace_refs(mark, |_| {});
+    }
+
+    /// Trace both embedder externref slots and retained JS exception handles
+    /// reachable from this exception (including nested `exnref`/GC cycles).
+    pub fn trace_refs(&self, mut mark: impl FnMut(u32), mut mark_js_exn: impl FnMut(u32)) {
+        if let Some(h) = self.js_handle {
+            mark_js_exn(h);
         }
         let mut gc_work = Vec::new();
         let mut nested_exns = Vec::new();
+        for v in &self.payload {
+            if let WasmVal::Ref(Some(slot)) = *v {
+                mark(slot);
+            }
+        }
         for entry in self.gc_payload.iter().flatten() {
             match entry {
-                GcFieldVal::Extern { slot, .. } => exn_work.push(*slot),
+                GcFieldVal::Extern { slot, .. } => mark(*slot),
                 GcFieldVal::Gc(rc) => gc_work.push(Rc::clone(rc)),
                 GcFieldVal::LocalExn { exn, .. } => nested_exns.push(Rc::clone(exn)),
                 GcFieldVal::Scalar(_) => {}
             }
         }
-        let mut mark = mark;
-        for slot in exn_work {
-            mark(slot);
-        }
         if !gc_work.is_empty() || !nested_exns.is_empty() {
-            trace_graph_roots(gc_work, nested_exns, None, mark);
+            trace_graph_roots(gc_work, nested_exns, None, mark, mark_js_exn);
         }
     }
 }
@@ -737,8 +741,9 @@ pub(crate) fn trace_gc_graph(
     work: Vec<Rc<GcObject>>,
     owner_filter: Option<u64>,
     mark: impl FnMut(u32),
+    mark_js_exn: impl FnMut(u32),
 ) {
-    trace_graph_roots(work, Vec::new(), owner_filter, mark);
+    trace_graph_roots(work, Vec::new(), owner_filter, mark, mark_js_exn);
 }
 
 fn trace_graph_roots(
@@ -746,6 +751,7 @@ fn trace_graph_roots(
     mut exn_work: Vec<Rc<WasmException>>,
     owner_filter: Option<u64>,
     mut mark: impl FnMut(u32),
+    mut mark_js_exn: impl FnMut(u32),
 ) {
     let mut visited_gc = std::collections::HashSet::<usize>::new();
     let mut visited_exn = std::collections::HashSet::<usize>::new();
@@ -799,6 +805,9 @@ fn trace_graph_roots(
             let ptr = Rc::as_ptr(&exn) as usize;
             if !visited_exn.insert(ptr) {
                 continue;
+            }
+            if let Some(h) = exn.js_handle {
+                mark_js_exn(h);
             }
             for v in &exn.payload {
                 if let WasmVal::Ref(Some(slot)) = *v {
@@ -1443,7 +1452,11 @@ impl WasmTable {
 
     /// Trace any embedder externref handles retained inside ownership-aware
     /// GC objects stored in this table.
-    pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
+    pub fn trace_extern_refs(&self, mark: impl FnMut(u32)) {
+        self.trace_refs(mark, |_| {});
+    }
+
+    pub fn trace_refs(&self, mut mark: impl FnMut(u32), mark_js_exn: impl FnMut(u32)) {
         let mut work = Vec::new();
         let mut exn_work = Vec::new();
         for entry in self.gc_entries.borrow().iter().flatten() {
@@ -1455,7 +1468,7 @@ impl WasmTable {
             }
         }
         if !work.is_empty() || !exn_work.is_empty() {
-            trace_graph_roots(work, exn_work, None, mark);
+            trace_graph_roots(work, exn_work, None, mark, mark_js_exn);
         }
     }
 }
@@ -1465,8 +1478,11 @@ pub struct WasmGlobal {
     pub ty: GlobalType,
     pub value: Rc<RefCell<WasmVal>>,
     /// Ownership-aware backing entry for GC objects, tagged extern/func refs,
-    /// and instance-local `exnref` handles shared across instances.
+    /// and shared `exnref` values.
     pub gc_entry: Rc<RefCell<Option<GcFieldVal>>>,
+    /// Originating module's type definitions for canonical cross-module
+    /// comparison of concrete reference types (`None` for JS-created globals).
+    pub type_defs: Option<Rc<[SubType]>>,
 }
 
 impl WasmGlobal {
@@ -1479,18 +1495,111 @@ impl WasmGlobal {
             ty,
             value: Rc::new(RefCell::new(value)),
             gc_entry: Rc::new(RefCell::new(entry)),
+            type_defs: None,
+        }
+    }
+
+    pub fn new_with_types(
+        ty: GlobalType,
+        value: WasmVal,
+        entry: Option<GcFieldVal>,
+        type_defs: Rc<[SubType]>,
+    ) -> Self {
+        Self {
+            ty,
+            value: Rc::new(RefCell::new(value)),
+            gc_entry: Rc::new(RefCell::new(entry)),
+            type_defs: Some(type_defs),
+        }
+    }
+
+    /// Cross-module global import type check: invariant for mutable globals,
+    /// covariant (nullability + heap subtyping) for immutable globals.
+    pub fn matches_type_across(&self, expected: GlobalType, expected_defs: &[SubType]) -> bool {
+        if self.ty.mutable != expected.mutable {
+            return false;
+        }
+        let src_defs = self.type_defs.as_deref().unwrap_or(&[]);
+        match (self.ty.val_type.as_ref_type(), expected.val_type.as_ref_type()) {
+            (Some((h1, n1)), Some((h2, n2))) => {
+                if expected.mutable {
+                    if n1 != n2 {
+                        return false;
+                    }
+                    match (h1, h2) {
+                        (HeapType::TypeIdx(a), HeapType::TypeIdx(b)) => {
+                            canonical_type_eq_across(a, src_defs, b, expected_defs)
+                        }
+                        _ => h1 == h2,
+                    }
+                } else {
+                    if n1 && !n2 {
+                        return false;
+                    }
+                    match (h1, h2) {
+                        (HeapType::TypeIdx(a), HeapType::TypeIdx(b)) => {
+                            is_type_subtype_across(a, src_defs, b, expected_defs)
+                        }
+                        (HeapType::TypeIdx(a), HeapType::Struct) => matches!(
+                            src_defs.get(a as usize).map(|d| &d.composite),
+                            Some(CompositeType::Struct(_))
+                        ),
+                        (HeapType::TypeIdx(a), HeapType::Array) => matches!(
+                            src_defs.get(a as usize).map(|d| &d.composite),
+                            Some(CompositeType::Array(_))
+                        ),
+                        (HeapType::TypeIdx(a), HeapType::Func) => matches!(
+                            src_defs.get(a as usize).map(|d| &d.composite),
+                            Some(CompositeType::Func(_))
+                        ),
+                        (HeapType::TypeIdx(a), HeapType::Eq | HeapType::Any) => matches!(
+                            src_defs.get(a as usize).map(|d| &d.composite),
+                            Some(CompositeType::Struct(_) | CompositeType::Array(_))
+                        ),
+                        (HeapType::None, HeapType::TypeIdx(b)) => matches!(
+                            expected_defs.get(b as usize).map(|d| &d.composite),
+                            Some(CompositeType::Struct(_) | CompositeType::Array(_))
+                        ),
+                        (HeapType::None, dst) => matches!(
+                            dst,
+                            HeapType::Any
+                                | HeapType::Eq
+                                | HeapType::I31
+                                | HeapType::Struct
+                                | HeapType::Array
+                                | HeapType::None
+                        ),
+                        (HeapType::NoFunc, HeapType::TypeIdx(b)) => matches!(
+                            expected_defs.get(b as usize).map(|d| &d.composite),
+                            Some(CompositeType::Func(_))
+                        ),
+                        (HeapType::NoFunc, HeapType::Func | HeapType::NoFunc) => true,
+                        (HeapType::NoExtern, HeapType::Extern | HeapType::NoExtern) => true,
+                        (HeapType::NoExn, HeapType::Exn | HeapType::NoExn) => true,
+                        (HeapType::I31 | HeapType::Struct | HeapType::Array, HeapType::Eq | HeapType::Any) => true,
+                        (HeapType::Eq, HeapType::Any) => true,
+                        _ => h1 == h2,
+                    }
+                }
+            }
+            (None, None) => self.ty.val_type == expected.val_type,
+            _ => false,
         }
     }
 
     /// Trace any embedder externref handles retained inside an ownership-aware
     /// GC object stored in this global.
-    pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
+    pub fn trace_extern_refs(&self, mark: impl FnMut(u32)) {
+        self.trace_refs(mark, |_| {});
+    }
+
+    pub fn trace_refs(&self, mut mark: impl FnMut(u32), mark_js_exn: impl FnMut(u32)) {
         let entry = self.gc_entry.borrow().clone();
         if let Some(fv) = entry {
             match fv {
                 GcFieldVal::Extern { slot, .. } => mark(slot),
-                GcFieldVal::Gc(rc) => trace_gc_graph(vec![rc], None, mark),
-                GcFieldVal::LocalExn { exn, .. } => exn.trace_extern_refs(mark),
+                GcFieldVal::Gc(rc) => trace_gc_graph(vec![rc], None, mark, mark_js_exn),
+                GcFieldVal::LocalExn { exn, .. } => exn.trace_refs(mark, mark_js_exn),
                 GcFieldVal::Scalar(_) => {}
             }
         }

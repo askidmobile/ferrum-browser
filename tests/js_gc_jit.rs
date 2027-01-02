@@ -4,7 +4,7 @@ use ferrum_js::vm::jit::{
 };
 use ferrum_js::{IncrementalPhaseSnapshot, JsRuntime, JsVal};
 use ferrum_net::{HttpClient, Url};
-use ferrum_platform::jit_mem::{JitCode, JitMemError, MAX_JIT_REGION_BYTES, target_supports_wx};
+use ferrum_platform::jit_mem::{JitCode, JitMemError, MAX_JIT_REGION_BYTES};
 use ferrum_platform::js_vm::{
     BcInst, EXIT_BUDGET, EXIT_FINISHED, OP_ADD, OP_LOAD_CONST, OP_LOOP_END_LT, REGISTERS,
     VmExecCtx,
@@ -64,17 +64,10 @@ fn generational_stats_promotion_exact_roots_and_incremental_gc() {
 fn baseline_x64_jit_wx_contract_and_counted_loop_execution() {
     assert_eq!(JitCode::from_bytes(&[]).unwrap_err(), JitMemError::InvalidSize);
     let oversized = vec![0xC3u8; MAX_JIT_REGION_BYTES + 1];
-    if target_supports_wx() {
-        assert!(matches!(
-            JitCode::from_bytes(&oversized),
-            Err(JitMemError::TooLarge { .. })
-        ));
-    } else {
-        assert_eq!(
-            JitCode::from_bytes(&oversized).unwrap_err(),
-            JitMemError::Unsupported
-        );
-    }
+    assert!(matches!(
+        JitCode::from_bytes(&oversized),
+        Err(JitMemError::TooLarge { .. })
+    ));
 
     // Sum 0..1000 = 499500.
     let code = [

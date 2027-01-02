@@ -9,7 +9,7 @@ use ferrum_wasm::{
 mod link;
 mod objects;
 pub use link::Instance;
-pub(super) use link::{invoke, trace};
+pub(super) use link::{invoke, trace_with_js_exns};
 
 const MODULE: &str = "%WebAssembly.Module.prototype%";
 const INSTANCE: &str = "%WebAssembly.Instance.prototype%";

@@ -311,7 +311,7 @@ impl WasmInstance {
                 }
                 ImportKind::Global(gt) => {
                     let g = imports.globals.get(&key).ok_or("Missing global import")?;
-                    if gt.mutable != g.ty.mutable || gt.val_type != g.ty.val_type {
+                    if !g.matches_type_across(gt, &module.type_defs) {
                         return Err("Global import type mismatch".into());
                     }
                     globals.push(g.clone());
@@ -368,7 +368,12 @@ impl WasmInstance {
                 &mut gc_intern,
             )?;
             let fv = pack_field_val_init_opt(owner_id, val, &gc_heap)?;
-            globals.push(WasmGlobal::new_with_entry(*gt, val, fv));
+            globals.push(WasmGlobal::new_with_types(
+                *gt,
+                val,
+                fv,
+                Rc::clone(&type_defs_rc),
+            ));
         }
 
         // 3. Active element segments (initialize function tables)
@@ -741,21 +746,20 @@ impl WasmInstance {
 
     /// Trace any JS externref handles retained inside this instance's GC or exception heaps
     /// (including nested shared `GcObject` graphs not yet unpacked into this instance).
-    pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
+    pub fn trace_extern_refs(&self, mark: impl FnMut(u32)) {
+        self.trace_refs(mark, |_| {});
+    }
+
+    pub fn trace_refs(&self, mut mark: impl FnMut(u32), mut mark_js_exn: impl FnMut(u32)) {
         let owner_filter = if self.references.is_some() {
             None
         } else {
             Some(self.owner_id)
         };
         let work: Vec<Rc<GcObject>> = self.gc_heap.borrow().iter().cloned().collect();
-        trace_gc_graph(work, owner_filter, &mut mark);
+        trace_gc_graph(work, owner_filter, &mut mark, &mut mark_js_exn);
         for exn in self.exn_heap.borrow().iter() {
-            for v in &exn.payload {
-                if let WasmVal::Ref(Some(slot)) = *v {
-                    mark(slot);
-                }
-            }
-            exn.trace_extern_refs(&mut mark);
+            exn.trace_refs(&mut mark, &mut mark_js_exn);
         }
         let dropped = self.dropped_elements.borrow();
         for (idx, seg) in self.evaluated_elements.iter().enumerate() {
