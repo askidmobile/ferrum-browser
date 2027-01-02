@@ -48,6 +48,30 @@ struct VPlaced {
     kind: VPlacedKind,
 }
 
+fn is_strong_rtl_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0590..=0x08FF
+            | 0x200F
+            | 0xFB1D..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    )
+}
+
+fn word_strong_dir(text: &str) -> Option<u8> {
+    for ch in text.chars() {
+        if is_strong_rtl_char(ch) {
+            return Some(1);
+        }
+        if ch.is_alphabetic() {
+            return Some(2);
+        }
+    }
+    None
+}
+
 fn is_vertical_upright_char(ch: char) -> bool {
     is_cjk_breakable(ch)
         || matches!(
@@ -493,10 +517,81 @@ fn layout_vertical_atoms(
         _ => 0.0,
     };
 
+    let bidi_rtl = parent_style.direction_rtl
+        && !matches!(parent_style.writing_mode, ferrum_css::WritingMode::SidewaysLr);
+    let mut line_levels: Vec<Vec<u8>> = Vec::with_capacity(lines.len());
     for line in &lines {
         let y_base = line.y_origin + align_offset(line.inline_len);
         let y_end = y_base + line.inline_len;
+        let levels: Vec<u8> = if inline_rtl && bidi_rtl {
+            let mut raw: Vec<Option<u8>> = line
+                .items
+                .iter()
+                .map(|p| match &p.kind {
+                    VPlacedKind::Word { text, .. } => word_strong_dir(text),
+                    VPlacedKind::Atomic { .. } => None,
+                })
+                .collect();
+            let mut i = 0;
+            while i < raw.len() {
+                if raw[i].is_some() {
+                    i += 1;
+                    continue;
+                }
+                let prev = if i > 0 { raw[i - 1].unwrap_or(1) } else { 1 };
+                let mut j = i + 1;
+                while j < raw.len() && raw[j].is_none() {
+                    j += 1;
+                }
+                let next = if j < raw.len() { raw[j].unwrap_or(1) } else { 1 };
+                let resolved = if prev == 2 && next == 2 { 2 } else { 1 };
+                for slot in &mut raw[i..j] {
+                    *slot = Some(resolved);
+                }
+                i = j;
+            }
+            raw.into_iter().map(|v| v.unwrap_or(1)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut tops: Vec<f32> = Vec::with_capacity(line.items.len());
         for placed in &line.items {
+            let item_len = match &placed.kind {
+                VPlacedKind::Word { advance, .. } => *advance,
+                VPlacedKind::Atomic { node, .. } => node.dims.margin_box().height,
+            };
+            let top = if inline_rtl {
+                y_end - placed.y_rel - item_len
+            } else {
+                y_base + placed.y_rel
+            };
+            tops.push(top);
+        }
+        if inline_rtl && bidi_rtl {
+            let mut i = 0;
+            while i < levels.len() {
+                if levels[i] != 2 {
+                    i += 1;
+                    continue;
+                }
+                let lo = i;
+                while i < levels.len() && levels[i] == 2 {
+                    i += 1;
+                }
+                let hi = i;
+                let last_len = match &line.items[hi - 1].kind {
+                    VPlacedKind::Word { advance, .. } => *advance,
+                    VPlacedKind::Atomic { node, .. } => node.dims.margin_box().height,
+                };
+                let rel0 = line.items[lo].y_rel;
+                let span_start = y_end - (line.items[hi - 1].y_rel + last_len);
+                for k in lo..hi {
+                    tops[k] = span_start + (line.items[k].y_rel - rel0);
+                }
+            }
+        }
+        line_levels.push(levels);
+        for (placed, top) in line.items.iter().zip(tops) {
             match &placed.kind {
                 VPlacedKind::Word {
                     text_node,
@@ -508,11 +603,6 @@ fn layout_vertical_atoms(
                     inline_bg,
                     space_before,
                 } => {
-                    let top = if inline_rtl {
-                        y_end - placed.y_rel - *advance
-                    } else {
-                        y_base + placed.y_rel
-                    };
                     parent.text_runs.push(TextRun {
                         text_node: *text_node,
                         style_node: *style_node,
@@ -542,12 +632,7 @@ fn layout_vertical_atoms(
                     let mut cloned = node.clone();
                     let mb = cloned.dims.margin_box();
                     let target_x = line.x_col + ((line.thickness - *width) * 0.5).max(0.0);
-                    let target_y = if inline_rtl {
-                        y_end - placed.y_rel - mb.height
-                    } else {
-                        y_base + placed.y_rel
-                    };
-                    cloned.translate_subtree(target_x - mb.x, target_y - mb.y);
+                    cloned.translate_subtree(target_x - mb.x, top - mb.y);
                     parent.children.push(cloned);
                 }
             }
@@ -556,14 +641,23 @@ fn layout_vertical_atoms(
 
     let mut bounds_starts: HashMap<NodeId, (f32, f32)> = HashMap::new();
     let mut starts: HashMap<NodeId, usize> = HashMap::new();
-    for (anchor, line_idx, _item_idx, pen, lead_gap, follows_content) in anchors {
+    for (anchor, line_idx, item_idx, pen, lead_gap, follows_content) in anchors {
         let line = lines.get(line_idx);
         let x_col = line.map_or(content.x, |l| l.x_col);
         let y_origin = line.map_or(content.y, |l| l.y_origin);
         let line_len = line.map_or(0.0, |l| l.inline_len);
         let line_thick = line.map_or(thickness, |l| l.thickness);
         let line_top = y_origin + align_offset(line_len) - content.y;
-        let y_rel_abs = if inline_rtl {
+        let is_ltr_slice = bidi_rtl
+            && line_levels.get(line_idx).is_some_and(|lvls| {
+                if item_idx < lvls.len() {
+                    lvls[item_idx] == 2
+                } else {
+                    lvls.last().copied() == Some(2)
+                }
+            });
+        let anchor_rtl = inline_rtl && !is_ltr_slice;
+        let y_rel_abs = if anchor_rtl {
             line_top + line_len - pen - lead_gap
         } else {
             line_top + pen + lead_gap
@@ -619,7 +713,7 @@ fn layout_vertical_atoms(
             }
             InlineAnchor::Start(id) => {
                 starts.insert(id, line_idx);
-                let (span_y, span_h) = if inline_rtl {
+                let (span_y, span_h) = if anchor_rtl {
                     (line_top, (y_rel_abs - line_top).max(0.0))
                 } else {
                     (y_rel_abs, (line_len - pen - lead_gap).max(0.0))
@@ -690,7 +784,7 @@ fn layout_vertical_atoms(
                     if let Some(first) = start_line
                         && first == line_idx
                     {
-                        if inline_rtl {
+                        if anchor_rtl {
                             let bottom = rect.bottom();
                             rect.y = y_rel_abs.min(bottom);
                             rect.height = (bottom - y_rel_abs).max(0.0);

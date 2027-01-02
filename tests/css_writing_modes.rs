@@ -701,12 +701,14 @@ fn inline_rtl_vertical_modes_place_items_bottom_to_top() {
     let (doc, tree) = layout(
         r#"<div id="slr"><span id="sb1"></span><span id="sb2"></span></div>
            <div id="vrl"><span id="vb1"></span><span id="vb2"></span></div>
-           <div id="slr_text">one two</div>"#,
+           <div id="slr_text">one two</div>
+           <div id="vrl_ltr_text">XX YYYYY</div>"#,
         "body { margin: 0; } \
          #slr { writing-mode: sideways-lr; direction: ltr; width: 100px; height: 200px; font-size: 16px; } \
          #vrl { writing-mode: vertical-rl; direction: rtl; width: 100px; height: 200px; font-size: 16px; } \
          #sb1, #sb2, #vb1, #vb2 { display: inline-block; width: 20px; height: 30px; } \
-         #slr_text { writing-mode: sideways-lr; direction: ltr; width: 100px; height: 200px; font-size: 16px; }",
+         #slr_text { writing-mode: sideways-lr; direction: ltr; width: 100px; height: 200px; font-size: 16px; } \
+         #vrl_ltr_text { writing-mode: vertical-rl; direction: rtl; width: 100px; height: 200px; font-size: 16px; }",
         300.0,
         240.0,
     );
@@ -734,5 +736,14 @@ fn inline_rtl_vertical_modes_place_items_bottom_to_top() {
         "sideways-lr must place word 'one' below word 'two': one.y={}, two.y={}",
         one.rect.y,
         two.rect.y
+    );
+    let vrl_ltr = node_of(&tree, &doc, "vrl_ltr_text");
+    let xx = vrl_ltr.text_runs.iter().find(|r| r.text == "XX").expect("run 'XX'");
+    let yy = vrl_ltr.text_runs.iter().find(|r| r.text == "YYYYY").expect("run 'YYYYY'");
+    assert!(
+        xx.rect.y < yy.rect.y,
+        "vertical-rl direction:rtl must keep strong-LTR run top-to-bottom: xx.y={}, yy.y={}",
+        xx.rect.y,
+        yy.rect.y
     );
 }
