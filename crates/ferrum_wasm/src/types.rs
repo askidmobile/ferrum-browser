@@ -629,17 +629,29 @@ pub struct WasmException {
 impl WasmException {
     /// Trace any embedder externref handles retained inside ownership-aware
     /// GC objects carried by this exception's payload.
-    pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
-        let mut work = Vec::new();
-        for entry in self.gc_payload.iter().flatten() {
-            match entry {
-                GcFieldVal::Extern { slot, .. } => mark(*slot),
-                GcFieldVal::Gc(rc) => work.push(Rc::clone(rc)),
-                GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
+    pub fn trace_extern_refs(&self, mark: impl FnMut(u32)) {
+        let mut exn_work = Vec::new();
+        for v in &self.payload {
+            if let WasmVal::Ref(Some(slot)) = *v {
+                exn_work.push(slot);
             }
         }
-        if !work.is_empty() {
-            trace_gc_graph(work, None, mark);
+        let mut gc_work = Vec::new();
+        let mut nested_exns = Vec::new();
+        for entry in self.gc_payload.iter().flatten() {
+            match entry {
+                GcFieldVal::Extern { slot, .. } => exn_work.push(*slot),
+                GcFieldVal::Gc(rc) => gc_work.push(Rc::clone(rc)),
+                GcFieldVal::LocalExn { exn, .. } => nested_exns.push(Rc::clone(exn)),
+                GcFieldVal::Scalar(_) => {}
+            }
+        }
+        let mut mark = mark;
+        for slot in exn_work {
+            mark(slot);
+        }
+        if !gc_work.is_empty() || !nested_exns.is_empty() {
+            trace_graph_roots(gc_work, nested_exns, None, mark);
         }
     }
 }
@@ -687,10 +699,12 @@ pub enum GcFieldVal {
         owner_id: u64,
         slot: u32,
     },
-    /// Instance-local exception reference (`exnref`) handle.
+    /// Shared exception reference (`exnref`) retaining the underlying
+    /// `Rc<WasmException>` so globals, tables, and GC fields preserve it across instances.
     LocalExn {
         owner_id: u64,
         id: u32,
+        exn: Rc<WasmException>,
     },
 }
 
@@ -720,12 +734,25 @@ pub enum GcObject {
 }
 
 pub(crate) fn trace_gc_graph(
+    work: Vec<Rc<GcObject>>,
+    owner_filter: Option<u64>,
+    mark: impl FnMut(u32),
+) {
+    trace_graph_roots(work, Vec::new(), owner_filter, mark);
+}
+
+fn trace_graph_roots(
     mut work: Vec<Rc<GcObject>>,
+    mut exn_work: Vec<Rc<WasmException>>,
     owner_filter: Option<u64>,
     mut mark: impl FnMut(u32),
 ) {
-    let mut visited = std::collections::HashSet::<usize>::new();
-    let visit_field = |v: &GcFieldVal, work: &mut Vec<Rc<GcObject>>, mark: &mut dyn FnMut(u32)| {
+    let mut visited_gc = std::collections::HashSet::<usize>::new();
+    let mut visited_exn = std::collections::HashSet::<usize>::new();
+    let visit_field = |v: &GcFieldVal,
+                       work: &mut Vec<Rc<GcObject>>,
+                       exn_work: &mut Vec<Rc<WasmException>>,
+                       mark: &mut dyn FnMut(u32)| {
         match v {
             GcFieldVal::Extern { owner_id, slot } => {
                 if owner_filter.is_none_or(|o| *owner_id == o) {
@@ -733,34 +760,53 @@ pub(crate) fn trace_gc_graph(
                 }
             }
             GcFieldVal::Gc(child) => work.push(Rc::clone(child)),
-            GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
+            GcFieldVal::LocalExn { exn, .. } => exn_work.push(Rc::clone(exn)),
+            GcFieldVal::Scalar(_) => {}
         }
     };
-    while let Some(obj) = work.pop() {
-        let ptr = Rc::as_ptr(&obj) as usize;
-        if !visited.insert(ptr) {
-            continue;
+    while !work.is_empty() || !exn_work.is_empty() {
+        while let Some(obj) = work.pop() {
+            let ptr = Rc::as_ptr(&obj) as usize;
+            if !visited_gc.insert(ptr) {
+                continue;
+            }
+            match obj.as_ref() {
+                GcObject::ExternWrap {
+                    owner_id,
+                    slot: Some(slot),
+                } => {
+                    if owner_filter.is_none_or(|o| *owner_id == o) {
+                        mark(*slot);
+                    }
+                }
+                GcObject::ExternWrap { slot: None, .. } => {}
+                GcObject::ExternOfAny { val } => {
+                    visit_field(val, &mut work, &mut exn_work, &mut mark)
+                }
+                GcObject::Struct { fields, .. } => {
+                    for v in fields.borrow().iter() {
+                        visit_field(v, &mut work, &mut exn_work, &mut mark);
+                    }
+                }
+                GcObject::Array { elems, .. } => {
+                    for v in elems.borrow().iter() {
+                        visit_field(v, &mut work, &mut exn_work, &mut mark);
+                    }
+                }
+            }
         }
-        match obj.as_ref() {
-            GcObject::ExternWrap {
-                owner_id,
-                slot: Some(slot),
-            } => {
-                if owner_filter.is_none_or(|o| *owner_id == o) {
-                    mark(*slot);
+        while let Some(exn) = exn_work.pop() {
+            let ptr = Rc::as_ptr(&exn) as usize;
+            if !visited_exn.insert(ptr) {
+                continue;
+            }
+            for v in &exn.payload {
+                if let WasmVal::Ref(Some(slot)) = *v {
+                    mark(slot);
                 }
             }
-            GcObject::ExternWrap { slot: None, .. } => {}
-            GcObject::ExternOfAny { val } => visit_field(val, &mut work, &mut mark),
-            GcObject::Struct { fields, .. } => {
-                for v in fields.borrow().iter() {
-                    visit_field(v, &mut work, &mut mark);
-                }
-            }
-            GcObject::Array { elems, .. } => {
-                for v in elems.borrow().iter() {
-                    visit_field(v, &mut work, &mut mark);
-                }
+            for entry in exn.gc_payload.iter().flatten() {
+                visit_field(entry, &mut work, &mut exn_work, &mut mark);
             }
         }
     }
@@ -1399,15 +1445,17 @@ impl WasmTable {
     /// GC objects stored in this table.
     pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
         let mut work = Vec::new();
+        let mut exn_work = Vec::new();
         for entry in self.gc_entries.borrow().iter().flatten() {
             match entry {
                 GcFieldVal::Extern { slot, .. } => mark(*slot),
                 GcFieldVal::Gc(rc) => work.push(Rc::clone(rc)),
-                GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
+                GcFieldVal::LocalExn { exn, .. } => exn_work.push(Rc::clone(exn)),
+                GcFieldVal::Scalar(_) => {}
             }
         }
-        if !work.is_empty() {
-            trace_gc_graph(work, None, mark);
+        if !work.is_empty() || !exn_work.is_empty() {
+            trace_graph_roots(work, exn_work, None, mark);
         }
     }
 }
@@ -1442,7 +1490,8 @@ impl WasmGlobal {
             match fv {
                 GcFieldVal::Extern { slot, .. } => mark(slot),
                 GcFieldVal::Gc(rc) => trace_gc_graph(vec![rc], None, mark),
-                GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
+                GcFieldVal::LocalExn { exn, .. } => exn.trace_extern_refs(mark),
+                GcFieldVal::Scalar(_) => {}
             }
         }
     }

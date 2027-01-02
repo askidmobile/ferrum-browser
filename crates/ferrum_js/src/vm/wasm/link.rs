@@ -478,15 +478,13 @@ fn host(
         }
         return Ok(out);
     }
-    if sig
+    if let Some(msg) = sig
         .params
         .iter()
         .chain(&sig.results)
-        .any(|&ty| ty == ValType::V128)
+        .find_map(|&ty| objects::js_boundary_error(ty))
     {
-        return Err(WasmExecError::Trap(String::from(
-            "TypeError: v128 values cannot be converted at JS boundary",
-        )));
+        return Err(WasmExecError::Trap(String::from(msg)));
     }
     let mut js_args = Vec::with_capacity(args.len());
     for &v in args {
@@ -561,13 +559,13 @@ pub(in crate::vm) fn invoke(
         .vm
         .func_type(index)
         .ok_or_else(|| rt.throw_str("RuntimeError: invalid function"))?;
-    if sig
+    if let Some(msg) = sig
         .params
         .iter()
         .chain(&sig.results)
-        .any(|&ty| ty == ValType::V128)
+        .find_map(|&ty| objects::js_boundary_error(ty))
     {
-        return Err(rt.throw_str("TypeError: v128 values cannot be converted at JS boundary"));
+        return Err(rt.throw_str(msg));
     }
     let mut input = Vec::with_capacity(sig.params.len());
     for (n, &ty) in sig.params.iter().enumerate() {

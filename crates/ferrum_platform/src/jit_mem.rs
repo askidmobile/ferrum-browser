@@ -17,7 +17,6 @@ use std::fmt;
 /// Maximum executable region size for a single compiled function (16 MiB).
 pub const MAX_JIT_REGION_BYTES: usize = 16 * 1024 * 1024;
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 const PAGE_SIZE: usize = 4096;
 
 /// Error returned when sealing machine code into executable memory fails.
@@ -124,24 +123,8 @@ mod win64 {
         fn GetLastError() -> u32;
     }
 
-    pub(super) fn seal_bytes(bytes: &[u8]) -> Result<JitCode, JitMemError> {
+    pub(super) fn seal_bytes(bytes: &[u8], page_bytes: usize) -> Result<JitCode, JitMemError> {
         let len = bytes.len();
-        if len == 0 {
-            return Err(JitMemError::InvalidSize);
-        }
-        let page_bytes = len
-            .checked_add(PAGE_SIZE - 1)
-            .map(|n| n & !(PAGE_SIZE - 1))
-            .ok_or(JitMemError::TooLarge {
-                len,
-                cap: MAX_JIT_REGION_BYTES,
-            })?;
-        if page_bytes > MAX_JIT_REGION_BYTES {
-            return Err(JitMemError::TooLarge {
-                len: page_bytes,
-                cap: MAX_JIT_REGION_BYTES,
-            });
-        }
 
         // SAFETY: `page_bytes` is non-zero, page-aligned, and bounded by
         // `MAX_JIT_REGION_BYTES`. We strictly allocate RW (never RWX).
@@ -203,13 +186,30 @@ impl JitCode {
     /// to RX (`PAGE_EXECUTE_READ`), flushes the instruction cache, and returns
     /// an immutable handle that frees the pages on drop.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, JitMemError> {
+        let len = bytes.len();
+        if len == 0 {
+            return Err(JitMemError::InvalidSize);
+        }
+        let page_bytes = len
+            .checked_add(PAGE_SIZE - 1)
+            .map(|n| n & !(PAGE_SIZE - 1))
+            .ok_or(JitMemError::TooLarge {
+                len,
+                cap: MAX_JIT_REGION_BYTES,
+            })?;
+        if page_bytes > MAX_JIT_REGION_BYTES {
+            return Err(JitMemError::TooLarge {
+                len: page_bytes,
+                cap: MAX_JIT_REGION_BYTES,
+            });
+        }
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         {
-            win64::seal_bytes(bytes)
+            win64::seal_bytes(bytes, page_bytes)
         }
         #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
         {
-            let _ = bytes;
+            let _ = (bytes, page_bytes);
             Err(JitMemError::Unsupported)
         }
     }

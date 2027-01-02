@@ -857,10 +857,19 @@ impl WasmInstance {
                 owner_id: self.owner_id,
                 slot,
             }),
-            WasmVal::ExnRef(Some(id)) => Ok(GcFieldVal::LocalExn {
-                owner_id: self.owner_id,
-                id,
-            }),
+            WasmVal::ExnRef(Some(id)) => {
+                let exn = self
+                    .exn_heap
+                    .borrow()
+                    .get(id as usize)
+                    .cloned()
+                    .ok_or("Invalid WebAssembly exception reference")?;
+                Ok(GcFieldVal::LocalExn {
+                    owner_id: self.owner_id,
+                    id,
+                    exn,
+                })
+            }
             other => Ok(GcFieldVal::Scalar(other)),
         }
     }
@@ -974,7 +983,7 @@ impl WasmInstance {
                     .get(id as usize)
                     .cloned()
                     .ok_or("Invalid WebAssembly exception reference")?;
-                let local_id = self.store_exn(exn)?;
+                let local_id = self.intern_exn(exn)?;
                 Ok(WasmVal::ExnRef(Some(local_id)))
             }
             other => Ok(other),
@@ -994,16 +1003,27 @@ impl WasmInstance {
                     ))
                 }
             }
-            GcFieldVal::LocalExn { owner_id, id } => {
+            GcFieldVal::LocalExn { owner_id, id, exn } => {
                 if *owner_id == self.owner_id {
                     Ok(WasmVal::ExnRef(Some(*id)))
                 } else {
-                    Err(String::from(
-                        "Foreign exception reference cannot be accessed in another instance",
-                    ))
+                    let local_id = self.intern_exn(Rc::clone(exn))?;
+                    Ok(WasmVal::ExnRef(Some(local_id)))
                 }
             }
         }
+    }
+
+    fn intern_exn(&self, exn: Rc<WasmException>) -> Result<u32, String> {
+        if let Some(pos) = self
+            .exn_heap
+            .borrow()
+            .iter()
+            .position(|e| Rc::ptr_eq(e, &exn))
+        {
+            return Ok(pos as u32);
+        }
+        self.store_exn(exn)
     }
 
     fn store_exn(&self, exn: Rc<WasmException>) -> Result<u32, String> {
@@ -3314,7 +3334,9 @@ fn pack_field_val_init(
             Ok(GcFieldVal::Gc(rc))
         }
         WasmVal::Ref(Some(slot)) => Ok(GcFieldVal::Extern { owner_id, slot }),
-        WasmVal::ExnRef(Some(id)) => Ok(GcFieldVal::LocalExn { owner_id, id }),
+        WasmVal::ExnRef(Some(_)) => {
+            return Err("Cannot construct exception reference in const expr".into());
+        }
         other => Ok(GcFieldVal::Scalar(other)),
     }
 }
@@ -3402,12 +3424,12 @@ fn eval_const_expr(
                                 ));
                             }
                         }
-                        GcFieldVal::LocalExn { owner_id: oid, id } => {
+                        GcFieldVal::LocalExn { owner_id: oid, id, .. } => {
                             if oid == owner_id {
                                 WasmVal::ExnRef(Some(id))
                             } else {
                                 return Err(String::from(
-                                    "Foreign exception reference cannot be accessed in another instance",
+                                    "Foreign exception reference cannot be accessed in const expr",
                                 ));
                             }
                         }

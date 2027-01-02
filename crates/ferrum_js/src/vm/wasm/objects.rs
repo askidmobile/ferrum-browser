@@ -316,6 +316,16 @@ fn wrap_extern_special(
     None
 }
 
+pub(super) fn js_boundary_error(ty: ValType) -> Option<&'static str> {
+    match ty {
+        ValType::V128 => Some("TypeError: v128 values cannot be converted at JS boundary"),
+        ValType::Ref(HeapType::Exn | HeapType::NoExn, _) => {
+            Some("TypeError: exnref values cannot be converted at JS boundary")
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn register_wasm_func_meta(
     rt: &JsRuntime,
     vm: &ferrum_wasm::WasmInstance,
@@ -368,12 +378,8 @@ pub(super) fn to_wasm_in(
             }
             WasmVal::Ref(reference(rt, ty, Some(v))?)
         }
-        ValType::Ref(HeapType::Exn | HeapType::NoExn, nullable) => {
-            if matches!(v, JsVal::Null) && nullable {
-                WasmVal::ExnRef(None)
-            } else {
-                return Err(rt.throw_str("TypeError: expected exnref value"));
-            }
+        ValType::Ref(HeapType::Exn | HeapType::NoExn, _) => {
+            return Err(rt.throw_str("TypeError: exnref values cannot be converted at JS boundary"));
         }
         ValType::Ref(HeapType::I31, nullable) => {
             if matches!(v, JsVal::Null) && nullable {
@@ -531,7 +537,7 @@ pub(super) fn from_wasm_in(
         WasmVal::V128(_) => {
             return Err(rt.throw_str("TypeError: v128 values cannot be converted at JS boundary"));
         }
-        WasmVal::Ref(None) | WasmVal::GcRef(None) | WasmVal::ExnRef(None) => JsVal::Null,
+        WasmVal::Ref(None) | WasmVal::GcRef(None) => JsVal::Null,
         WasmVal::Ref(Some(UNDEFINED)) => JsVal::Undefined,
         WasmVal::Ref(Some(index)) => {
             let o = ObjId::new(index as usize);
@@ -592,10 +598,8 @@ pub(super) fn from_wasm_in(
             }
             JsVal::Object(oid)
         }
-        WasmVal::ExnRef(Some(_)) => {
-            return Err(rt.throw_str(
-                "TypeError: cannot expose raw WebAssembly exnref handle to JavaScript",
-            ));
+        WasmVal::ExnRef(_) => {
+            return Err(rt.throw_str("TypeError: exnref values cannot be converted at JS boundary"));
         }
         _ => JsVal::Number(v.to_f64_lossy()),
     })
@@ -631,6 +635,9 @@ fn make_global(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let desc = descriptor(rt, args)?;
     let mutable = rt.get_prop(&desc, "mutable")?.to_bool();
     let val_type = type_name(rt, &desc, false)?;
+    if let Some(msg) = js_boundary_error(val_type) {
+        return Err(rt.throw_str(msg));
+    }
     let v = match args.get(1) {
         None | Some(JsVal::Undefined) => {
             if val_type == ValType::ExternRef {
@@ -672,6 +679,9 @@ fn global(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, WasmGlobal), JsVal> {
 
 fn global_value(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
     let (oid, g) = global(rt, t)?;
+    if let Some(msg) = js_boundary_error(g.ty.val_type) {
+        return Err(rt.throw_str(msg));
+    }
     let owner = owner_instance(rt, oid);
     let value = if let Some(inst) = owner {
         let store = match &rt.heap[inst.0].kind {
@@ -720,6 +730,9 @@ fn set_global(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
 fn make_table(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let desc = descriptor(rt, args)?;
     let elem_type = type_name(rt, &desc, true)?;
+    if let Some(msg) = js_boundary_error(elem_type) {
+        return Err(rt.throw_str(msg));
+    }
     let limits = limits(rt, &desc, false)?;
     let table = WasmTable::new(TableType { elem_type, limits })
         .map_err(|e| rt.throw_str(format!("RangeError: {e}")))?;
@@ -762,6 +775,9 @@ fn table_length(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
 
 fn table_get(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     let (oid, tb) = table(rt, t)?;
+    if let Some(msg) = js_boundary_error(tb.elem_type) {
+        return Err(rt.throw_str(msg));
+    }
     let owner = owner_instance(rt, oid);
     let idx = u32_index(rt, args.first())?;
     if idx as usize >= tb.elements.borrow().len() {
