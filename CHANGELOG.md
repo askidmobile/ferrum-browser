@@ -65,6 +65,12 @@
   - `crates/ferrum_layout/src/{box_model,layout,layout/vertical,paint_and_hit}.rs`, `crates/ferrum_render/src/canvas.rs`: `TextRun::vertical_ccw` и `draw_vertical_styled_text(..., counterclockwise)` поворачивают глифы `sideways-lr` против часовой стрелки (`-90°`, сохранено в `RecordedGlyph::rotate`; тест `sideways_lr_rotates_glyphs_counterclockwise`).
   - `crates/ferrum_js/src/timeline.rs`: `view_metrics` разрешает `ViewInsetValue::Auto` из `scroll-padding` скроллера для именованных и анонимных `view()`-таймлайнов (тест `view_timeline_auto_inset_uses_scroll_padding`).
 - **Проверки (`11a3977a`, полная батарея `wave-a-r12`)**: `cargo check --workspace --locked`, `cargo test --workspace --locked --no-fail-fast` и `cargo build --locked --example page_probe --example test262` — **0 предупреждений компилятора**, **137 наборов, 3222 passed, 0 failed, 110 ignored** (`bfcache` 35/35 retried `--test-threads=4` за 2.08s); CSS reftests **60/60 точных**; Test262 **346/346 (`skipped: 0`)**.
+- **Исправления по ревью Codex r8 PR #203 (`16d77134`, 4 P2)**:
+  - `crates/ferrum_css/src/registered.rs`: `compute_atom("color", ...)` сохраняет `currentcolor` без преждевременного разрешения против `CssColor::BLACK` (Chrome 159: `rgb(255, 0, 0)`, `rgb(0, 128, 0)`).
+  - `crates/ferrum_js/src/view_transition.rs`: `ink_overflow_rect` расширяет `Participant::image_rect` за пределы border box (сохраняя внешние тени/переполнение в снимках при выравнивании группы по border box; тест `view_transition_snapshot_preserves_ink_overflow`).
+  - `crates/ferrum_css/src/style/reuse.rs`: `StyleCache::recompute_with_custom_props` восстанавливает цепочку flat-tree предков в `container::Context`, сохраняя `@container`-правила и единицы при анимации custom properties (тест `registered_currentcolor_and_container_queries_survive_custom_prop_animation`).
+  - `src/tab.rs`: завершение smooth wheel применяет направленное прилипание `snap_wheel_offset(..., true)` / `apply_root_snap(..., true, true)` с сохранённым `origin` (тест `smooth_wheel_impulse_advances_mandatory_snap_section`).
+- **Проверки (`16d77134`, полная батарея `wave-a-r13`)**: `cargo check --workspace --locked`, `cargo test --workspace --locked --no-fail-fast` и `cargo build --locked --example page_probe --example test262` — **0 предупреждений компилятора**, **137 наборов, 3225 passed, 0 failed, 110 ignored** (0 ретраев); CSS reftests **60/60 точных**; Test262 **346/346 (`skipped: 0`)**.
 
 ### CSS-30/CSS-31: same-document View Transitions и scroll-driven animations
 
