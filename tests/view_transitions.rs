@@ -320,8 +320,8 @@ fn view_transition_duplicate_names_errors_skip_and_transform() {
     );
     let (r, g, b) = h2.rgb_at(80.0, 80.0);
     assert!(
-        r < 80 && b > 160,
-        "live new page must show blue at the original box, got ({r}, {g}, {b})"
+        r > 200 && g > 200 && b > 200,
+        "participating #hero must be suppressed at its live box while animating, got ({r}, {g}, {b})"
     );
 }
 
@@ -660,6 +660,8 @@ fn view_transition_captures_iframe_surfaces_and_honors_display_visibility() {
         html, body { margin: 0; background: rgb(255, 255, 255); }
         #box { position: absolute; left: 20px; top: 20px; width: 80px; height: 80px;
                background: rgb(220, 30, 30); view-transition-name: box; }
+        #plain { position: absolute; left: 140px; top: 20px; width: 80px; height: 80px;
+                 background: rgb(30, 60, 220); }
         ::view-transition-group(*), ::view-transition-image-pair(*) {
             animation-duration: 4000ms; animation-timing-function: linear;
         }
@@ -667,7 +669,7 @@ fn view_transition_captures_iframe_surfaces_and_honors_display_visibility() {
         ::view-transition-old(root), ::view-transition-new(root) { opacity: 0; }
         ::view-transition-old(box) { display: none; opacity: 1; }
         ::view-transition-new(box) { visibility: hidden; opacity: 1; }
-    </style><div id="box"></div>"#;
+    </style><div id="box"></div><div id="plain"></div>"#;
     let mut h = Harness::open(html);
     h.eval(
         "window.__vt = document.startViewTransition(() => { \
@@ -677,8 +679,13 @@ fn view_transition_captures_iframe_surfaces_and_honors_display_visibility() {
     h.render();
     let (r, g, b) = h.rgb_at(60.0, 60.0);
     assert!(
-        g > 140 && r < 90 && b < 90,
-        "display:none old and visibility:hidden new must let live green #box show through, got ({r}, {g}, {b})"
+        r > 200 && g > 200 && b > 200,
+        "display:none old and visibility:hidden new must still suppress live #box, got ({r}, {g}, {b})"
+    );
+    let (pr, pg, pb) = h.rgb_at(180.0, 60.0);
+    assert!(
+        pb > 160 && pr < 90 && pg < 90,
+        "non-participating sibling #plain must stay visible live, got ({pr}, {pg}, {pb})"
     );
 
     let html2 = r#"<!doctype html><style>
@@ -715,5 +722,40 @@ fn view_transition_captures_iframe_surfaces_and_honors_display_visibility() {
     assert!(
         fr > 170 && fg < 90 && fb < 90,
         "root view-transition snapshot must capture loaded iframe surface, got ({fr}, {fg}, {fb})"
+    );
+}
+
+#[test]
+fn view_transition_root_none_suppresses_only_named_participants() {
+    let html = r#"<!doctype html><style>
+        :root { view-transition-name: none; background: rgb(255, 255, 255); }
+        body { margin: 0; }
+        #vtbox { position: absolute; left: 20px; top: 20px; width: 80px; height: 80px;
+                 background: rgb(220, 30, 30); view-transition-name: vtbox; }
+        #sibling { position: absolute; left: 140px; top: 20px; width: 80px; height: 80px;
+                   background: rgb(30, 60, 220); }
+        ::view-transition-group(*), ::view-transition-image-pair(*) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(*), ::view-transition-new(*) { animation-name: none; }
+        ::view-transition-old(vtbox) { display: none; opacity: 1; }
+        ::view-transition-new(vtbox) { visibility: hidden; opacity: 1; }
+    </style><div id="vtbox"></div><div id="sibling"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        "window.__vt = document.startViewTransition(() => { \
+            document.getElementById('vtbox').style.background = 'rgb(20, 180, 40)'; \
+        }); 0",
+    );
+    h.render();
+    let (r, g, b) = h.rgb_at(60.0, 60.0);
+    assert!(
+        r > 200 && g > 200 && b > 200,
+        "with :root none, participating #vtbox must stay suppressed (white), got ({r}, {g}, {b})"
+    );
+    let (sr, sg, sb) = h.rgb_at(180.0, 60.0);
+    assert!(
+        sb > 160 && sr < 90 && sg < 90,
+        "with :root none, non-participating #sibling must remain visible blue, got ({sr}, {sg}, {sb})"
     );
 }

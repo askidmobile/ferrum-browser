@@ -10852,14 +10852,22 @@ impl Tab {
             .js
             .as_ref()
             .is_some_and(|js| js.view_transition_needs_full_paint());
-        let (did_partial, blit_hit, dirty_pct) = self.paint_after_layout(
-            painter,
-            fonts,
-            vp_rect,
-            caret_visible,
-            if vt_active { None } else { dirty_rect },
-            prev_layout_ptr,
-        );
+        let vt_skip = self
+            .js
+            .as_ref()
+            .map(|js| js.view_transition_suppressed_nodes())
+            .unwrap_or_default();
+        let (did_partial, blit_hit, dirty_pct) =
+            ferrum_layout::with_paint_skip_nodes(&vt_skip, || {
+                self.paint_after_layout(
+                    painter,
+                    fonts,
+                    vp_rect,
+                    caret_visible,
+                    if vt_active { None } else { dirty_rect },
+                    prev_layout_ptr,
+                )
+            });
         if let Some(js) = &self.js {
             js.paint_view_transition(painter, vp_rect, self.zoom);
         }

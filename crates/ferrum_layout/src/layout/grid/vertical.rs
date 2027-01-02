@@ -86,6 +86,72 @@ fn resolve_axis_tracks(
     sizes
 }
 
+fn measure_vertical_item_inline(
+    ctx: &mut LayoutSession<'_, '_>,
+    id: NodeId,
+    height_basis: Option<f32>,
+    cw: f32,
+) -> f32 {
+    if ctx.depth >= 256 || ferrum_platform::stack_is_low() {
+        return 0.0;
+    }
+    let Some(st) = ctx.styles.get(&id).cloned() else {
+        return 0.0;
+    };
+    if st.display == Display::None {
+        return 0.0;
+    }
+    let basis = height_basis.unwrap_or(0.0);
+    let (pad, bdr, mar) = resolve_edges(&st, cw);
+    if let Some(h) = st.height.resolve(basis) {
+        let mut outer = if st.box_sizing == BoxSizing::BorderBox {
+            h.max(pad.vertical() + bdr.vertical())
+        } else {
+            h + pad.vertical() + bdr.vertical()
+        };
+        if let Some(min_h) = st.min_height.resolve(basis) {
+            let min_outer = if st.box_sizing == BoxSizing::BorderBox {
+                min_h
+            } else {
+                min_h + pad.vertical() + bdr.vertical()
+            };
+            outer = outer.max(min_outer);
+        }
+        if let Some(max_h) = st.max_height.resolve(basis) {
+            let max_outer = if st.box_sizing == BoxSizing::BorderBox {
+                max_h
+            } else {
+                max_h + pad.vertical() + bdr.vertical()
+            };
+            outer = outer.min(max_outer.max(pad.vertical() + bdr.vertical()));
+        }
+        return outer + mar.vertical();
+    }
+    let saved_static = std::mem::take(&mut ctx.static_positions);
+    let saved_containers = std::mem::take(&mut ctx.inline_containers);
+    let saved_pieces = std::mem::take(&mut ctx.inline_pieces);
+    let saved_positioned = std::mem::take(&mut ctx.positioned);
+    let saved_frags = ctx.fragment_count;
+    let saved_consumed = ctx.consumed_first_line;
+    let mut probe = LayoutNode::new(Some(id), st);
+    let trial_cb = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: cw,
+        height: basis,
+    };
+    ctx.depth += 1;
+    layout_box_internal(ctx, &mut probe, 0.0, 0.0, cw, trial_cb, None);
+    ctx.depth -= 1;
+    ctx.static_positions = saved_static;
+    ctx.inline_containers = saved_containers;
+    ctx.inline_pieces = saved_pieces;
+    ctx.positioned = saved_positioned;
+    ctx.fragment_count = saved_frags;
+    ctx.consumed_first_line = saved_consumed;
+    probe.dims.margin_box().height
+}
+
 pub(super) fn layout(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
@@ -141,10 +207,7 @@ pub(super) fn layout(
         let (bw, ih) = match &items[cell.item] {
             FlexChild::Node(id) => (
                 measure_intrinsic_width(ctx, *id),
-                ctx.styles
-                    .get(id)
-                    .and_then(|s| s.height.resolve(height.unwrap_or(0.)))
-                    .unwrap_or(0.),
+                measure_vertical_item_inline(ctx, *id, height, cw),
             ),
             _ => (0., 0.),
         };
@@ -213,25 +276,34 @@ pub(super) fn layout(
                 let mut cst = ctx.styles[id].clone();
                 let orig_w = cst.width.clone();
                 let orig_h = cst.height.clone();
-                let orig_bs = cst.box_sizing;
                 let align_block = cst.align_self.unwrap_or(parent_style.align_items);
                 let align_inline = cst.justify_self.unwrap_or(parent_style.justify_items);
-                let (_, _, mar) = resolve_edges(&cst, cw);
+                let (pad, bdr, mar) = resolve_edges(&cst, cw);
                 if align_block == AlignItems::Stretch
                     && cst.width.is_auto()
                     && !cst.margin_left.is_auto()
                     && !cst.margin_right.is_auto()
                 {
-                    cst.width = LengthVal::Px((cell_w - mar.horizontal()).max(0.));
-                    cst.box_sizing = BoxSizing::BorderBox;
+                    let outer = (cell_w - mar.horizontal()).max(0.);
+                    let target = if cst.box_sizing == BoxSizing::BorderBox {
+                        outer
+                    } else {
+                        (outer - pad.horizontal() - bdr.horizontal()).max(0.)
+                    };
+                    cst.width = LengthVal::Px(target);
                 }
                 if align_inline == AlignItems::Stretch
                     && cst.height.is_auto()
                     && !cst.margin_top.is_auto()
                     && !cst.margin_bottom.is_auto()
                 {
-                    cst.height = LengthVal::Px((cell_h - mar.vertical()).max(0.));
-                    cst.box_sizing = BoxSizing::BorderBox;
+                    let outer = (cell_h - mar.vertical()).max(0.);
+                    let target = if cst.box_sizing == BoxSizing::BorderBox {
+                        outer
+                    } else {
+                        (outer - pad.vertical() - bdr.vertical()).max(0.)
+                    };
+                    cst.height = LengthVal::Px(target);
                 }
                 let mut node = LayoutNode::new(Some(*id), cst);
                 let cell_cb = Rect {
@@ -243,7 +315,6 @@ pub(super) fn layout(
                 layout_box_internal(ctx, &mut node, cell_x, cell_y, cell_w, cell_cb, None);
                 node.style.width = orig_w;
                 node.style.height = orig_h;
-                node.style.box_sizing = orig_bs;
                 node
             }
             _ => layout_grid_child(

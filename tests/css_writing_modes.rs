@@ -747,3 +747,81 @@ fn inline_rtl_vertical_modes_place_items_bottom_to_top() {
         yy.rect.y
     );
 }
+
+#[test]
+fn vertical_grid_measures_intrinsic_inline_size_and_preserves_box_sizing() {
+    let (doc, tree) = layout(
+        r#"<div id="g"><div id="a">AAAA</div><div id="b">BBBB</div></div>
+           <div id="s"><div id="item"></div></div>"#,
+        "body { margin: 0; } \
+         #g { display: grid; writing-mode: vertical-rl; width: 120px; height: 240px; \
+              grid-template-columns: auto auto; justify-content: start; justify-items: start; font-size: 16px; } \
+         #s { display: grid; writing-mode: vertical-rl; width: 120px; height: 120px; \
+              grid-template-columns: 120px; grid-template-rows: 120px; } \
+         #item { box-sizing: content-box; width: 40px; padding: 10px; height: auto; }",
+        300.0,
+        300.0,
+    );
+    let a = node_of(&tree, &doc, "a").dims.border_box();
+    let b = node_of(&tree, &doc, "b").dims.border_box();
+    assert!(
+        a.height > 20.0 && b.height > 20.0 && b.y >= a.bottom() - 0.5,
+        "vertical auto grid columns must measure text height without overlap: a={a:?}, b={b:?}"
+    );
+    let item = node_of(&tree, &doc, "item").dims.border_box();
+    assert!(
+        (item.width - 60.0).abs() < 0.5 && (item.height - 120.0).abs() < 0.5,
+        "vertical grid stretch must preserve content-box on unstretched axis (expect 60x120), got {}x{}",
+        item.width,
+        item.height
+    );
+}
+
+#[test]
+fn vertical_content_editable_offset_and_caret_follow_inline_axis() {
+    let (doc, tree) = layout(
+        r#"<div id="ed" contenteditable="true">ABCDE</div>"#,
+        "body { margin: 0; } #ed { writing-mode: vertical-rl; width: 60px; height: 200px; font-size: 20px; }",
+        200.0,
+        240.0,
+    );
+    let ed = doc.get_element_by_id("ed").unwrap();
+    let text_node = doc.nodes[ed.0].children[0];
+    let run = &node_of(&tree, &doc, "ed").text_runs[0];
+    let mut fonts = FontSystem::new();
+    let mid_x = run.rect.x + run.rect.width * 0.5;
+    let (_, off_top) = ferrum_layout::content_editable_offset(
+        &tree,
+        &mut fonts,
+        &doc,
+        ed,
+        (mid_x, run.rect.y + 1.0),
+        1.0,
+    )
+    .expect("top hit");
+    let (_, off_bot) = ferrum_layout::content_editable_offset(
+        &tree,
+        &mut fonts,
+        &doc,
+        ed,
+        (mid_x, run.rect.y + run.rect.height - 1.0),
+        1.0,
+    )
+    .expect("bottom hit");
+    assert!(
+        off_top < off_bot,
+        "vertical top vs bottom click at same X must advance offset: top={off_top}, bot={off_bot}"
+    );
+    let start_caret = ferrum_layout::content_editable_caret_rect(
+        &tree, &mut fonts, &doc, text_node, 0, 1.0,
+    )
+    .expect("start caret");
+    let end_caret = ferrum_layout::content_editable_caret_rect(
+        &tree, &mut fonts, &doc, text_node, 5, 1.0,
+    )
+    .expect("end caret");
+    assert!(
+        end_caret.y > start_caret.y + 20.0 && end_caret.width > end_caret.height,
+        "vertical end caret must sit below start as a horizontal bar: start={start_caret:?}, end={end_caret:?}"
+    );
+}

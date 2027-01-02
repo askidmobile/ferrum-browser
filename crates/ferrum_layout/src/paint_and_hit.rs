@@ -151,6 +151,32 @@ pub fn paint_webpage_filtered(
     paint_webpage(painter, fonts, params);
 }
 
+/// Runs `f` while suppressing painting of `skip` subtrees (used during active
+/// View Transitions to hide live participating elements beneath the overlay).
+pub fn with_paint_skip_nodes<R>(
+    skip: &std::collections::HashSet<NodeId>,
+    f: impl FnOnce() -> R,
+) -> R {
+    if skip.is_empty() {
+        return f();
+    }
+    struct Restore(Option<PaintNodeFilter>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            NODE_FILTER.with(|cell| *cell.borrow_mut() = prev);
+        }
+    }
+    let prev = NODE_FILTER.with(|cell| {
+        cell.borrow_mut().replace(PaintNodeFilter {
+            skip: skip.clone(),
+            only_subtree: None,
+        })
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
 pub fn paint_with_sprites(
     sprites: Option<&ferrum_image::svg::SvgSprites>,
     painter: &mut Painter,

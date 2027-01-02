@@ -27,6 +27,7 @@ struct Participant {
 struct Captured {
     participants: HashMap<String, Participant>,
     order: Vec<String>,
+    named_nodes: HashSet<NodeId>,
     duplicate: bool,
 }
 
@@ -35,6 +36,7 @@ impl Captured {
         Self {
             participants: HashMap::new(),
             order: Vec::new(),
+            named_nodes: HashSet::new(),
             duplicate: false,
         }
     }
@@ -460,6 +462,7 @@ fn capture(rt: &mut JsRuntime) -> Captured {
     Captured {
         participants,
         order,
+        named_nodes,
         duplicate,
     }
 }
@@ -1013,6 +1016,22 @@ impl JsRuntime {
 
     pub fn clear_view_transition_full_paint(&mut self) {
         self.view_transition.full_paint_pending = false;
+    }
+
+    /// Returns DOM nodes participating in an active animating view transition
+    /// (excluding the root element when it holds the implicit `root` name) so
+    /// the host suppresses their live paint while the transition overlay runs.
+    pub fn view_transition_suppressed_nodes(&self) -> HashSet<NodeId> {
+        let mut out = HashSet::new();
+        for t in self.view_transition.transitions.values() {
+            if t.phase != Phase::Animating || !t.visuals || t.skipped {
+                continue;
+            }
+            if let Some(new) = &t.new {
+                out.extend(new.named_nodes.iter().copied());
+            }
+        }
+        out
     }
 
     /// Paints the active view-transition overlay above the already painted
