@@ -1073,12 +1073,13 @@ fn make_exception(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let mut payload = Vec::with_capacity(items.len());
     let mut gc_payload = Vec::with_capacity(items.len());
     let mut exn_owner: Option<ObjId> = None;
+    let expected_types = tag.type_defs.as_deref();
     for (&ty, item) in tag.func_type.params.iter().zip(&items) {
         let item_owner = gc_owner(rt, item);
         if exn_owner.is_none() {
             exn_owner = item_owner;
         }
-        let val = to_wasm_in(rt, item_owner, ty, item)?;
+        let val = to_wasm_with_types(rt, item_owner, expected_types, ty, item)?;
         let fv = gc_entry_for_val(rt, ty, item, val, item_owner)?;
         payload.push(val);
         gc_payload.push(fv);

@@ -299,13 +299,13 @@ impl WasmInstance {
                 }
                 ImportKind::Table(tt) => {
                     let table = imports.tables.get(&key).ok_or("Missing table import")?;
-                    if tt.elem_type != table.elem_type {
+                    if !table.matches_elem_type_across(tt.elem_type, &module.type_defs) {
                         return Err("Table import element type mismatch".into());
                     }
                     check_limits(
                         tt.limits,
                         table.elements.borrow().len() as u64,
-                        table.max.map(u64::from),
+                        table.meta.max.map(u64::from),
                     )?;
                     tables.push(table.clone());
                 }
@@ -341,7 +341,7 @@ impl WasmInstance {
                 .checked_add(min)
                 .filter(|n| *n <= MAX_TABLE_SLOTS)
                 .ok_or("WebAssembly instance table limit")?;
-            tables.push(WasmTable::new(tt)?);
+            tables.push(WasmTable::new_with_types(tt, Rc::clone(&type_defs_rc))?);
         }
         for &lim in &module.memories {
             memories.push(WasmMemory::new_with_limits(lim)?);

@@ -1285,18 +1285,35 @@ impl TableRefKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct WasmTableMeta {
+    pub max: Option<u32>,
+    /// Originating module's type definitions for canonical cross-module
+    /// comparison of concrete reference element types (`None` for JS-created tables).
+    pub type_defs: Option<Rc<[SubType]>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct WasmTable {
     pub elem_type: ValType,
-    pub max: Option<u32>,
     pub elements: Rc<RefCell<Vec<Option<u32>>>>,
     pub kinds: Rc<RefCell<Vec<TableRefKind>>>,
     /// Ownership-aware backing entries for GC objects, tagged extern/func refs,
     /// and instance-local `exnref` handles stored in shared tables.
     pub gc_entries: Rc<RefCell<Vec<Option<GcFieldVal>>>>,
+    /// Shared metadata kept out-of-line so `size_of::<WasmTable>()` stays <= 40 bytes.
+    pub meta: Rc<WasmTableMeta>,
 }
 
 impl WasmTable {
     pub fn new(tt: TableType) -> Result<Self, String> {
+        Self::new_inner(tt, None)
+    }
+
+    pub fn new_with_types(tt: TableType, type_defs: Rc<[SubType]>) -> Result<Self, String> {
+        Self::new_inner(tt, Some(type_defs))
+    }
+
+    fn new_inner(tt: TableType, type_defs: Option<Rc<[SubType]>>) -> Result<Self, String> {
         if tt.limits.min > MAX_TABLE_SLOTS as u64
             || tt.limits.max.is_some_and(|n| n < tt.limits.min || n > u32::MAX as u64)
         {
@@ -1323,11 +1340,34 @@ impl WasmTable {
         gc_entries.resize(n, None);
         Ok(Self {
             elem_type: tt.elem_type,
-            max: tt.limits.max.map(|m| m as u32),
             elements: Rc::new(RefCell::new(elements)),
             kinds: Rc::new(RefCell::new(kinds)),
             gc_entries: Rc::new(RefCell::new(gc_entries)),
+            meta: Rc::new(WasmTableMeta {
+                max: tt.limits.max.map(|m| m as u32),
+                type_defs,
+            }),
         })
+    }
+
+    /// Cross-module table import element type check (invariant because tables are mutable).
+    pub fn matches_elem_type_across(&self, expected: ValType, expected_defs: &[SubType]) -> bool {
+        let src_defs = self.meta.type_defs.as_deref().unwrap_or(&[]);
+        match (self.elem_type.as_ref_type(), expected.as_ref_type()) {
+            (Some((h1, n1)), Some((h2, n2))) => {
+                if n1 != n2 {
+                    return false;
+                }
+                match (h1, h2) {
+                    (HeapType::TypeIdx(a), HeapType::TypeIdx(b)) => {
+                        canonical_type_eq_across(a, src_defs, b, expected_defs)
+                    }
+                    _ => h1 == h2,
+                }
+            }
+            (None, None) => self.elem_type == expected,
+            _ => false,
+        }
     }
 
     pub fn get_val(&self, idx: usize) -> Option<WasmVal> {
@@ -1440,7 +1480,7 @@ impl WasmTable {
         let mut gc = self.gc_entries.borrow_mut();
         let old = elems.len() as u32;
         let n = old.checked_add(delta)?;
-        if n > MAX_TABLE_SLOTS || self.max.is_some_and(|max| n > max) {
+        if n > MAX_TABLE_SLOTS || self.meta.max.is_some_and(|max| n > max) {
             return None;
         }
         elems.try_reserve_exact(delta as usize).ok()?;
