@@ -3105,18 +3105,22 @@ fn append_rule_candidates<'s, 'm>(
 /// `CSS.registerProperty` registry; the script registry wins on conflicts.
 fn merged_registered<'a>(
     doc: &'a Document,
+    doc_root: NodeId,
     index: &'a RuleIndex,
 ) -> Vec<&'a ferrum_html::RegisteredProperty> {
-    if index.registered.is_empty() && doc.css_property_registry.is_empty() {
+    let script = doc.css_property_registry.get(&doc_root);
+    if index.registered.is_empty() && script.is_none_or(HashMap::is_empty) {
         return Vec::new();
     }
     let mut out: Vec<&ferrum_html::RegisteredProperty> = Vec::new();
     for reg in index.registered.values() {
-        if !doc.css_property_registry.contains_key(&reg.name) {
+        if !script.is_some_and(|map| map.contains_key(&reg.name)) {
             out.push(reg);
         }
     }
-    out.extend(doc.css_property_registry.values());
+    if let Some(map) = script {
+        out.extend(map.values());
+    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
@@ -3354,7 +3358,8 @@ fn compute_node_ex<'a, 'b>(
         viewport_h: viewport.height,
         container: Some(containers.units()),
     };
-    let registered = merged_registered(doc, rule_index);
+    let doc_root = doc.nodes.get(node.0).map_or(doc.root(), |n| n.owner_doc);
+    let registered = merged_registered(doc, doc_root, rule_index);
     prepare_registered_vars(&mut style.custom_props, &registered, parent_unit_ctx);
     cascade_vars(
         &mut style.custom_props,

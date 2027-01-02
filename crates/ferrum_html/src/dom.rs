@@ -1207,9 +1207,10 @@ pub struct Document {
     /// Set when `pending_images` reached its cap; the host then does one
     /// whole-arena pass to pick up images the bounded queue could not hold.
     pending_images_overflow: bool,
-    /// Custom properties registered through `CSS.registerProperty`.
+    /// Custom properties registered through `CSS.registerProperty`, scoped by
+    /// owning document root (`NodeId::ROOT` for top-level, iframe doc id for `srcdoc`).
     /// `@property` rules stay on their parsed stylesheets; the cascade merges both.
-    pub css_property_registry: HashMap<String, RegisteredProperty>,
+    pub css_property_registry: HashMap<NodeId, HashMap<String, RegisteredProperty>>,
 }
 
 /// Cap for `Document::pending_images`; keeps detached-probe churn bounded.

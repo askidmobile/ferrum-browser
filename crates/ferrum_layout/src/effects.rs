@@ -351,7 +351,7 @@ impl Layers {
                 .map(|r| r * z);
             let clip = rect(p.clip, z, vp, 0.).intersect(painter.current_clip());
             if !clip.is_empty() {
-                if transformed {
+                let local = transformed.then(|| {
                     let forward = Affine {
                         a: transform.a,
                         b: transform.b,
@@ -364,152 +364,36 @@ impl Layers {
                             + transform.d * area.y0 as f32
                             + transform.f,
                     };
-                    let lx = layer_vp.x + rel.x * z;
-                    let ly = layer_vp.y + rel.y * z;
-                    let lw = rel.width * z;
-                    let lh = rel.height * z;
-                    if effects.is_none() {
-                        if painter.is_recording() {
-                            deferred_backdrop = Some(DeferredBackdrop {
-                                sx,
-                                sy,
-                                sw,
-                                sh,
-                                radii,
-                                filters: std::sync::Arc::clone(filters),
-                                dest_clip: clip,
-                                area,
-                                local: Some((forward, lx, ly, lw, lh)),
-                            });
-                        } else {
-                            painter.push_clip(
-                                clip.x0 as f32,
-                                clip.y0 as f32,
-                                (clip.x1 - clip.x0) as f32,
-                                (clip.y1 - clip.y0) as f32,
-                            );
-                            backdrop::apply_transformed(
-                                painter,
-                                &mut surface,
-                                (0, 0),
-                                forward,
-                                lx,
-                                ly,
-                                lw,
-                                lh,
-                                radii,
-                                filters,
-                                z,
-                            );
-                            painter.pop_clip();
-                        }
-                    } else {
-                        let tx0 = lx.floor() as i32;
-                        let ty0 = ly.floor() as i32;
-                        let tx1 = (lx + lw).ceil() as i32;
-                        let ty1 = (ly + lh).ceil() as i32;
-                        let tw = (tx1 - tx0).max(0) as u32;
-                        let th = (ty1 - ty0).max(0) as u32;
-                        let mut bg_inv = inverse;
-                        bg_inv.e -= tx0 as f32;
-                        bg_inv.f -= ty0 as f32;
-                        if tw > 0
-                            && th > 0
-                            && (tw as usize).saturating_mul(th as usize) <= (16 << 20)
-                        {
-                            if painter.is_recording() {
-                                let filters = std::sync::Arc::clone(filters);
-                                let bg_curves = curves.clone();
-                                let halo = backdrop::transformed_pad_px(&filters, z, forward);
-                                painter.record_custom_with_halo(
-                                    dest.y0,
-                                    dest.y1,
-                                    halo,
-                                    move |band, band_y0, band_y1| {
-                                        let sub = ClipRect {
-                                            x0: dest.x0,
-                                            x1: dest.x1,
-                                            y0: dest.y0.max(band_y0),
-                                            y1: dest.y1.min(band_y1),
-                                        };
-                                        if sub.is_empty() {
-                                            return;
-                                        }
-                                        let Some(mut bg) = Painter::transparent(tw, th) else {
-                                            return;
-                                        };
-                                        let c = clip.intersect(band.current_clip());
-                                        if c.is_empty() {
-                                            return;
-                                        }
-                                        band.push_clip(
-                                            c.x0 as f32,
-                                            c.y0 as f32,
-                                            (c.x1 - c.x0) as f32,
-                                            (c.y1 - c.y0) as f32,
-                                        );
-                                        backdrop::apply_transformed(
-                                            band,
-                                            &mut bg,
-                                            (-tx0, -ty0),
-                                            forward,
-                                            lx,
-                                            ly,
-                                            lw,
-                                            lh,
-                                            radii,
-                                            &filters,
-                                            z,
-                                        );
-                                        surface::composite(band, &bg, sub, bg_inv, 255, &bg_curves);
-                                        band.pop_clip();
-                                    },
-                                );
-                            } else if let Some(mut bg) = Painter::transparent(tw, th) {
-                                painter.push_clip(
-                                    clip.x0 as f32,
-                                    clip.y0 as f32,
-                                    (clip.x1 - clip.x0) as f32,
-                                    (clip.y1 - clip.y0) as f32,
-                                );
-                                backdrop::apply_transformed(
-                                    painter,
-                                    &mut bg,
-                                    (-tx0, -ty0),
-                                    forward,
-                                    lx,
-                                    ly,
-                                    lw,
-                                    lh,
-                                    radii,
-                                    filters,
-                                    z,
-                                );
-                                surface::composite(painter, &bg, dest, bg_inv, 255, &curves);
-                                painter.pop_clip();
-                            }
-                        }
-                    }
-                } else if effects.is_none() {
-                    if painter.is_recording() {
-                        deferred_backdrop = Some(DeferredBackdrop {
-                            sx,
-                            sy,
-                            sw,
-                            sh,
+                    (
+                        forward,
+                        layer_vp.x + rel.x * z,
+                        layer_vp.y + rel.y * z,
+                        rel.width * z,
+                        rel.height * z,
+                    )
+                });
+                if !painter.is_recording() && effects.is_none() {
+                    painter.push_clip(
+                        clip.x0 as f32,
+                        clip.y0 as f32,
+                        (clip.x1 - clip.x0) as f32,
+                        (clip.y1 - clip.y0) as f32,
+                    );
+                    if let Some((forward, lx, ly, lw, lh)) = local {
+                        backdrop::apply_transformed(
+                            painter,
+                            &mut surface,
+                            (0, 0),
+                            forward,
+                            lx,
+                            ly,
+                            lw,
+                            lh,
                             radii,
-                            filters: std::sync::Arc::clone(filters),
-                            dest_clip: clip,
-                            area,
-                            local: None,
-                        });
-                    } else {
-                        painter.push_clip(
-                            clip.x0 as f32,
-                            clip.y0 as f32,
-                            (clip.x1 - clip.x0) as f32,
-                            (clip.y1 - clip.y0) as f32,
+                            filters,
+                            z,
                         );
+                    } else {
                         backdrop::apply_region(
                             painter,
                             &mut surface,
@@ -522,17 +406,24 @@ impl Layers {
                             filters,
                             z,
                         );
-                        painter.pop_clip();
                     }
-                } else {
-                    painter.push_clip(
-                        clip.x0 as f32,
-                        clip.y0 as f32,
-                        (clip.x1 - clip.x0) as f32,
-                        (clip.y1 - clip.y0) as f32,
-                    );
-                    backdrop::apply(painter, sx, sy, sw, sh, radii, filters, z);
                     painter.pop_clip();
+                } else {
+                    // Defer backdrop composition until `finish` so the
+                    // element's own `filter` applies only to its foreground,
+                    // while `clip-path`, `mask` and `opacity` affect the
+                    // combined backdrop + foreground layer (matching Chrome).
+                    deferred_backdrop = Some(DeferredBackdrop {
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        radii,
+                        filters: std::sync::Arc::clone(filters),
+                        dest_clip: clip,
+                        area,
+                        local,
+                    });
                 }
             }
             backdrop_applied = true;
@@ -570,22 +461,20 @@ impl Layers {
             let group = self.stack.pop().unwrap();
             let mut src = std::mem::replace(painter, group.parent);
             self.pixels -= src.pixels.len();
-            let width = src.width as usize;
-            if let Some(filters) = group.effects {
-                filter::apply(&mut src.pixels, width, width, &filters, z);
-            }
-            if let Some(shape) = group.self_clip_shape {
-                apply_clip_shape(&mut src, &shape);
-            }
-            if let Some((bounds, gradients)) = group.mask {
-                apply_gradient_mask(&mut src, bounds, group.vp, z, &gradients);
-            }
             let alpha_u32 = (group.opacity * 255.).round() as u32;
-            if painter.is_recording() {
-                let dest_rect = group.dest;
-                let inverse = group.inverse;
-                let curves = group.curves;
-                if let Some(db) = group.deferred_backdrop {
+            let Layer {
+                dest: dest_rect,
+                inverse,
+                curves,
+                self_clip_shape,
+                mask,
+                effects,
+                deferred_backdrop,
+                vp: group_vp,
+                ..
+            } = group;
+            if let Some(db) = deferred_backdrop {
+                if painter.is_recording() {
                     let pad = if let Some((fwd, _, _, _, _)) = db.local {
                         backdrop::transformed_pad_px(&db.filters, z, fwd)
                     } else {
@@ -605,7 +494,11 @@ impl Layers {
                             if sub.is_empty() {
                                 return;
                             }
-                            if let Some((forward, lx, ly, lw, lh)) = db.local {
+                            let needs_full = db.local.is_some()
+                                || effects.is_some()
+                                || self_clip_shape.is_some()
+                                || mask.is_some();
+                            if needs_full {
                                 let Some(mut scratch) =
                                     Painter::transparent(src.width, src.height)
                                 else {
@@ -622,25 +515,56 @@ impl Layers {
                                         (c.x1 - c.x0) as f32,
                                         (c.y1 - c.y0) as f32,
                                     );
-                                    backdrop::apply_transformed(
-                                        band,
-                                        &mut scratch,
-                                        (0, 0),
-                                        forward,
-                                        lx,
-                                        ly,
-                                        lw,
-                                        lh,
-                                        db.radii,
-                                        &db.filters,
-                                        z,
-                                    );
+                                    if let Some((forward, lx, ly, lw, lh)) = db.local {
+                                        backdrop::apply_transformed(
+                                            band,
+                                            &mut scratch,
+                                            (0, 0),
+                                            forward,
+                                            lx,
+                                            ly,
+                                            lw,
+                                            lh,
+                                            db.radii,
+                                            &db.filters,
+                                            z,
+                                        );
+                                    } else {
+                                        backdrop::apply_region(
+                                            band,
+                                            &mut scratch,
+                                            (-db.area.x0, -db.area.y0),
+                                            db.sx,
+                                            db.sy,
+                                            db.sw,
+                                            db.sh,
+                                            db.radii,
+                                            &db.filters,
+                                            z,
+                                        );
+                                    }
                                     band.pop_clip();
                                 }
                                 for (dst, &fg) in scratch.pixels.iter_mut().zip(&src.pixels) {
                                     if fg != 0 {
                                         *dst = over(fg, *dst);
                                     }
+                                }
+                                if let Some(filters) = &effects {
+                                    let w = scratch.width as usize;
+                                    filter::apply(&mut scratch.pixels, w, w, filters, z);
+                                }
+                                if let Some(shape) = &self_clip_shape {
+                                    apply_clip_shape(&mut scratch, shape);
+                                }
+                                if let Some((bounds, gradients)) = &mask {
+                                    apply_gradient_mask(
+                                        &mut scratch,
+                                        *bounds,
+                                        group_vp,
+                                        z,
+                                        gradients,
+                                    );
                                 }
                                 surface::composite(
                                     band, &scratch, sub, inverse, alpha_u32, &curves,
@@ -704,26 +628,96 @@ impl Layers {
                         },
                     );
                 } else {
-                    painter.record_custom(dest_rect.y0, dest_rect.y1, move |band, band_y0, band_y1| {
-                        let sub = ClipRect {
-                            x0: dest_rect.x0,
-                            x1: dest_rect.x1,
-                            y0: dest_rect.y0.max(band_y0),
-                            y1: dest_rect.y1.min(band_y1),
-                        };
-                        if !sub.is_empty() {
-                            surface::composite(band, &src, sub, inverse, alpha_u32, &curves);
+                    if let Some(mut scratch) = Painter::transparent(src.width, src.height) {
+                        let c = db.dest_clip.intersect(painter.current_clip());
+                        if !c.is_empty() {
+                            painter.push_clip(
+                                c.x0 as f32,
+                                c.y0 as f32,
+                                (c.x1 - c.x0) as f32,
+                                (c.y1 - c.y0) as f32,
+                            );
+                            if let Some((forward, lx, ly, lw, lh)) = db.local {
+                                backdrop::apply_transformed(
+                                    painter,
+                                    &mut scratch,
+                                    (0, 0),
+                                    forward,
+                                    lx,
+                                    ly,
+                                    lw,
+                                    lh,
+                                    db.radii,
+                                    &db.filters,
+                                    z,
+                                );
+                            } else {
+                                backdrop::apply_region(
+                                    painter,
+                                    &mut scratch,
+                                    (-db.area.x0, -db.area.y0),
+                                    db.sx,
+                                    db.sy,
+                                    db.sw,
+                                    db.sh,
+                                    db.radii,
+                                    &db.filters,
+                                    z,
+                                );
+                            }
+                            painter.pop_clip();
                         }
-                    });
+                        for (dst, &fg) in scratch.pixels.iter_mut().zip(&src.pixels) {
+                            if fg != 0 {
+                                *dst = over(fg, *dst);
+                            }
+                        }
+                        src = scratch;
+                    }
+                    let width = src.width as usize;
+                    if let Some(filters) = effects {
+                        filter::apply(&mut src.pixels, width, width, &filters, z);
+                    }
+                    if let Some(shape) = self_clip_shape {
+                        apply_clip_shape(&mut src, &shape);
+                    }
+                    if let Some((bounds, gradients)) = mask {
+                        apply_gradient_mask(&mut src, bounds, group_vp, z, &gradients);
+                    }
+                    surface::composite(painter, &src, dest_rect, inverse, alpha_u32, &curves);
                 }
+                continue;
+            }
+            let width = src.width as usize;
+            if let Some(filters) = effects {
+                filter::apply(&mut src.pixels, width, width, &filters, z);
+            }
+            if let Some(shape) = self_clip_shape {
+                apply_clip_shape(&mut src, &shape);
+            }
+            if let Some((bounds, gradients)) = mask {
+                apply_gradient_mask(&mut src, bounds, group_vp, z, &gradients);
+            }
+            if painter.is_recording() {
+                painter.record_custom(dest_rect.y0, dest_rect.y1, move |band, band_y0, band_y1| {
+                    let sub = ClipRect {
+                        x0: dest_rect.x0,
+                        x1: dest_rect.x1,
+                        y0: dest_rect.y0.max(band_y0),
+                        y1: dest_rect.y1.min(band_y1),
+                    };
+                    if !sub.is_empty() {
+                        surface::composite(band, &src, sub, inverse, alpha_u32, &curves);
+                    }
+                });
             } else {
                 surface::composite(
                     painter,
                     &src,
-                    group.dest,
-                    group.inverse,
+                    dest_rect,
+                    inverse,
                     alpha_u32,
-                    &group.curves,
+                    &curves,
                 );
             }
         }

@@ -963,6 +963,64 @@ pub(super) fn layout_vertical_block_children(
                 let mut cbox = LayoutNode::new(Some(id), cst.clone());
                 cbox.is_fixed = cst.position == ferrum_css::Position::Fixed;
                 layout_block_in_slot(ctx, &mut cbox, cx, cy, cw, cw, pos_cb);
+                if cst.width.is_auto()
+                    && cst.writing_mode.is_vertical()
+                    && !matches!(
+                        cst.display,
+                        Display::Flex
+                            | Display::Grid
+                            | Display::Table
+                            | Display::InlineFlex
+                            | Display::InlineGrid
+                            | Display::InlineTable
+                    )
+                {
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    for r in &cbox.text_runs {
+                        min_x = min_x.min(r.rect.x);
+                        max_x = max_x.max(r.rect.right());
+                    }
+                    for ch in &cbox.children {
+                        let ch_mb = ch.dims.margin_box();
+                        min_x = min_x.min(ch_mb.x);
+                        max_x = max_x.max(ch_mb.right());
+                    }
+                    let used_block = if max_x > min_x { max_x - min_x } else { 0.0 };
+                    let pad_bdr_h = cbox.dims.padding.horizontal() + cbox.dims.border.horizontal();
+                    let mut used_w = used_block;
+                    if let Some(mn) = cst.min_width.resolve(cw) {
+                        let mn = if cst.box_sizing == BoxSizing::BorderBox {
+                            (mn - pad_bdr_h).max(0.0)
+                        } else {
+                            mn
+                        };
+                        used_w = used_w.max(mn);
+                    }
+                    if let Some(mx) = cst.max_width.resolve(cw) {
+                        let mx = if cst.box_sizing == BoxSizing::BorderBox {
+                            (mx - pad_bdr_h).max(0.0)
+                        } else {
+                            mx
+                        };
+                        used_w = used_w.min(mx);
+                    }
+                    if max_x > min_x {
+                        let shift_x = cbox.dims.content.x - min_x;
+                        if shift_x.abs() > 0.01 {
+                            for r in &mut cbox.text_runs {
+                                r.rect.x += shift_x;
+                            }
+                            if let Some(tb) = &mut cbox.text_bounds {
+                                tb.x += shift_x;
+                            }
+                            for ch in &mut cbox.children {
+                                ch.translate_subtree(shift_x, 0.0);
+                            }
+                        }
+                    }
+                    cbox.dims.content.width = used_w;
+                }
                 let mb = cbox.dims.margin_box();
                 let target_left = if block_rtl {
                     cursor - mb.width

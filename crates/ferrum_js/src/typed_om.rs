@@ -1700,15 +1700,12 @@ fn split_list_values<'a>(prop: &str, text: &'a str) -> Vec<&'a str> {
     if !is_list_property(prop) {
         return vec![text];
     }
+    if prop == "filter" {
+        let spaces = ferrum_css::values::split_top_level_spaces(text);
+        return if spaces.is_empty() { vec![text] } else { spaces };
+    }
     let commas = ferrum_css::values::split_top_level_commas(text);
-    if commas.len() > 1 {
-        return commas;
-    }
-    let spaces = ferrum_css::values::split_top_level_spaces(text);
-    if spaces.len() > 1 {
-        return spaces;
-    }
-    vec![text]
+    if commas.is_empty() { vec![text] } else { commas }
 }
 
 fn computed_registered_value(reg: &RegisteredProperty, text: &str) -> StyleValue {
@@ -1741,7 +1738,13 @@ fn computed_registered_value(reg: &RegisteredProperty, text: &str) -> StyleValue
 }
 
 fn registered_for(rt: &mut JsRuntime, prop: &str) -> Option<RegisteredProperty> {
-    if let Some(reg) = rt.doc.css_property_registry.get(prop) {
+    let doc_root = rt.current_doc_root();
+    if let Some(reg) = rt
+        .doc
+        .css_property_registry
+        .get(&doc_root)
+        .and_then(|map| map.get(prop))
+    {
         return Some(reg.clone());
     }
     rt.view.cascade.registered_property(prop)
@@ -3469,17 +3472,27 @@ fn register_property(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsV
             "The initial value provided does not parse for the given syntax.",
         ));
     }
-    if rt.doc.css_property_registry.contains_key(&name) {
+    let doc_root = rt.current_doc_root();
+    if rt
+        .doc
+        .css_property_registry
+        .get(&doc_root)
+        .is_some_and(|map| map.contains_key(&name))
+    {
         return Err(dom_error(
             rt,
             "InvalidModificationError",
             "The name provided has already been registered.",
         ));
     }
-    rt.doc.css_property_registry.insert(
-        name.clone(),
-        RegisteredProperty { name, syntax, inherits, initial_value: initial },
-    );
+    rt.doc
+        .css_property_registry
+        .entry(doc_root)
+        .or_default()
+        .insert(
+            name.clone(),
+            RegisteredProperty { name, syntax, inherits, initial_value: initial },
+        );
     rt.doc.mark_dirty();
     rt.view.cascade.invalidate_property_registry();
     rt.view.fallback_styles.clear();

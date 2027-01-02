@@ -799,12 +799,14 @@ impl SmoothWheelAnimator {
         dy: f32,
         now: std::time::Instant,
     ) -> (f32, f32) {
-        self.add_for_target(vp_rect, screen_x, screen_y, None, dx, dy, now)
+        let (sx, sy, _) = self.add_for_target(vp_rect, screen_x, screen_y, None, dx, dy, now);
+        (sx, sy)
     }
 
     /// Adds a new wheel impulse bound to a specific scroll target (`Some(node_id)`
     /// for an inner overflow container or `None` for the document root) so residual
     /// travel on one container never bleeds onto another when the pointer moves.
+    /// Returns `(step_x, step_y, finished_immediately)`.
     #[allow(clippy::too_many_arguments)]
     pub fn add_for_target(
         &mut self,
@@ -815,7 +817,7 @@ impl SmoothWheelAnimator {
         dx: f32,
         dy: f32,
         now: std::time::Instant,
-    ) -> (f32, f32) {
+    ) -> (f32, f32, bool) {
         let idx = if let Some(pos) = self.entries.iter().position(|e| e.target == target) {
             pos
         } else {
@@ -860,7 +862,7 @@ impl SmoothWheelAnimator {
         if !active {
             self.entries.remove(idx);
         }
-        (sx, sy)
+        (sx, sy, !active)
     }
 
     fn set_origin_if_unset(&mut self, target: Option<NodeId>, x: f32, y: f32) {
@@ -10341,6 +10343,7 @@ impl Tab {
             && !self.reduced_motion
             && dx == 0.0
             && dy != 0.0;
+        let mut smooth_finished = false;
         let precomputed_targets = if smoothing {
             let resolved = precomputed_targets.or_else(|| {
                 self.layout.as_ref().map(|layout| {
@@ -10367,7 +10370,7 @@ impl Tab {
                 let z = self.zoom.max(0.1);
                 (self.scroll_x / z, self.scroll_y / z)
             };
-            let (sx, sy) = self.smooth_scroll.add_for_target(
+            let (sx, sy, done_now) = self.smooth_scroll.add_for_target(
                 vp_rect,
                 screen_x,
                 screen_y,
@@ -10380,10 +10383,12 @@ impl Tab {
                 .set_origin_if_unset(smooth_target, origin_x, origin_y);
             dx = sx;
             dy = sy;
+            smooth_finished = done_now;
             None
         } else {
             precomputed_targets
         };
+        let snap_now = !smoothing || smooth_finished;
         if let Some(layout) = &self.layout {
             let targets = precomputed_targets.unwrap_or_else(|| {
                 layout.wheel_targets(
@@ -10409,7 +10414,7 @@ impl Tab {
                     &mut self.elem_scroll_y
                 };
                 let current = map.get(&id).copied().unwrap_or_default();
-                let next = if smoothing || !snap_enabled {
+                let next = if !snap_now || !snap_enabled {
                     next
                 } else {
                     layout.snap_wheel_offset(
@@ -10450,7 +10455,7 @@ impl Tab {
         if dx != 0. || dy != 0. {
             let prev_scroll = (self.scroll_x, self.scroll_y);
             self.scroll_by_internal(dx, dy);
-            if !smoothing {
+            if snap_now {
                 let z = self.zoom.max(0.1);
                 self.apply_root_snap(
                     prev_scroll.0 / z,

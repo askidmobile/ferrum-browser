@@ -519,3 +519,98 @@ fn transformed_backdrop_filter_clips_to_rotated_box() {
         }
     }
 }
+
+#[test]
+fn backdrop_filter_participates_in_element_filter_and_opacity_layer() {
+    let cases = [
+        (
+            "backdrop-filter:brightness(0);filter:brightness(1);opacity:0.5",
+            [128u8, 128, 128],
+        ),
+        (
+            "backdrop-filter:brightness(0);filter:invert(1)",
+            [255u8, 255, 255],
+        ),
+        (
+            "transform:rotate(45deg);backdrop-filter:brightness(0);filter:invert(1)",
+            [255u8, 255, 255],
+        ),
+    ];
+    for (style, want) in cases {
+        let html = format!(
+            r#"<!doctype html><html><body style="margin:0;background:rgb(255,255,255)">
+            <div style="position:absolute;left:40px;top:20px;width:40px;height:40px;{style}"></div>
+            </body></html>"#
+        );
+        let direct = render(&html).painter;
+        let got = rgb(&direct, 60, 40);
+        for i in 0..3 {
+            assert!(
+                (got[i] as i32 - want[i] as i32).abs() <= 2,
+                "style='{style}': expected ~{want:?}, got {got:?}"
+            );
+        }
+        let doc = parse_html(&html);
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 120.,
+                height: 80.,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let layout = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 120.,
+            viewport_h: 80.,
+        });
+        let mut svg_cache = HashMap::new();
+        let list = Painter::record_display_list(120, 80, |painter| {
+            paint_webpage(
+                painter,
+                &mut fonts,
+                PaintWebpageParams {
+                    doc: &doc,
+                    layout: &layout,
+                    styles: &styles,
+                    images: &images,
+                    svg_cache: &mut svg_cache,
+                    frame_surfaces: None,
+                    viewport_rect: Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 120.,
+                        height: 80.,
+                    },
+                    scroll_x: 0.,
+                    scroll_y: 0.,
+                    zoom: 1.,
+                    animation_time_ms: 0.0,
+                    focused_node: None,
+                    caret_visible: false,
+                    caret_rect: None,
+                    search_matches: &[],
+                    active_match_idx: None,
+                    selection_rects: &[],
+                    inspected_node: None,
+                    elem_scroll_y: None,
+                },
+            );
+        })
+        .expect("display list");
+        let mut replayed = vec![0u32; 120 * 80];
+        let split = 40 * 120;
+        list.replay_band(0, &mut replayed[..split], 120, false);
+        list.replay_band(40, &mut replayed[split..], 120, false);
+        let idx = 40 * 120 + 60;
+        assert_eq!(replayed[idx], direct.pixels[idx], "banded replay mismatch for '{style}'");
+    }
+}

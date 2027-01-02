@@ -2775,10 +2775,12 @@ impl JsRuntime {
         ctx: UnitContext,
     ) -> Option<(String, ferrum_css::motion::CustomInterp)> {
         use ferrum_css::motion::CustomInterp;
+        let doc_root = self.current_doc_root();
         let reg = self
             .doc
             .css_property_registry
-            .get(name)
+            .get(&doc_root)
+            .and_then(|map| map.get(name))
             .cloned()
             .or_else(|| self.view.cascade.registered_property(name));
         match reg {
@@ -2795,10 +2797,12 @@ impl JsRuntime {
     }
 
     fn custom_prop_inherits(&self, name: &str) -> bool {
+        let doc_root = self.current_doc_root();
         let reg = self
             .doc
             .css_property_registry
-            .get(name)
+            .get(&doc_root)
+            .and_then(|map| map.get(name))
             .cloned()
             .or_else(|| self.view.cascade.registered_property(name));
         reg.is_none_or(|reg| reg.inherits)

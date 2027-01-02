@@ -825,3 +825,39 @@ fn vertical_content_editable_offset_and_caret_follow_inline_axis() {
         "vertical end caret must sit below start as a horizontal bar: start={start_caret:?}, end={end_caret:?}"
     );
 }
+
+#[test]
+fn vertical_block_children_size_along_logical_block_axis() {
+    let (doc, tree) = layout(
+        r#"<div id="vp"><div id="va">a</div><div id="vb">b</div><div id="vc">c</div></div>
+           <div id="vplr"><div id="vd">d</div><div id="ve">e</div></div>"#,
+        "body { margin: 0; } \
+         #vp { writing-mode: vertical-rl; width: 200px; height: 100px; line-height: 20px; font-size: 16px; } \
+         #vplr { writing-mode: vertical-lr; width: 200px; height: 100px; line-height: 20px; font-size: 16px; } \
+         #va, #vb, #vc, #vd, #ve { height: 100px; } \
+         #vc { width: 50px; }",
+        300.0,
+        240.0,
+    );
+    let va = node_of(&tree, &doc, "va").dims.border_box();
+    let vb = node_of(&tree, &doc, "vb").dims.border_box();
+    let vc = node_of(&tree, &doc, "vc").dims.border_box();
+    assert!(
+        (va.width - 20.0).abs() < 0.5
+            && (va.x - 180.0).abs() < 0.5
+            && (vb.width - 20.0).abs() < 0.5
+            && (vb.x - 160.0).abs() < 0.5
+            && (vc.width - 50.0).abs() < 0.5
+            && (vc.x - 110.0).abs() < 0.5,
+        "vertical-rl auto-width children must shrink to line thickness: va={va:?}, vb={vb:?}, vc={vc:?}"
+    );
+    let vd = node_of(&tree, &doc, "vd").dims.border_box();
+    let ve = node_of(&tree, &doc, "ve").dims.border_box();
+    assert!(
+        (vd.width - 20.0).abs() < 0.5
+            && vd.x.abs() < 0.5
+            && (ve.width - 20.0).abs() < 0.5
+            && (ve.x - 20.0).abs() < 0.5,
+        "vertical-lr auto-width children must shrink to line thickness: vd={vd:?}, ve={ve:?}"
+    );
+}

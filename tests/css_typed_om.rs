@@ -735,3 +735,28 @@ fn transform_components_preserve_live_numeric_references() {
         "true|translate(50px, 0px)|50|translate(50px, 0px)|true|true|scale(3, 2)|true|rotate(90deg)|true|skew(20deg, 5deg)|true|perspective(200px)"
     );
 }
+
+#[test]
+fn comma_separated_list_properties_preserve_internal_whitespace() {
+    let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const el = document.getElementById('box');
+        el.style.backgroundSize = '10px 20px';
+        el.style.boxShadow = '1px 2px 3px red';
+        el.style.fontFamily = 'Times New Roman';
+        el.style.animationName = 'a, b';
+        const map = el.attributeStyleMap;
+        [
+            map.getAll('background-size').length,
+            String(map.get('background-size')),
+            map.getAll('box-shadow').length,
+            map.getAll('font-family').length,
+            String(map.get('font-family')),
+            map.getAll('animation-name').length,
+        ].join('|')
+        "#,
+    );
+    assert_eq!(result, "1|10px 20px|1|1|Times New Roman|2");
+}

@@ -131,27 +131,16 @@ pub fn is_computationally_independent(syntax: &str, raw: &str) -> bool {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        // Reject var(...) and env(...) function calls.
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'-' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
-                i += 1;
-            }
-            if bytes.get(i) == Some(&b'(') {
-                let name = &raw[start..i];
-                if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env") {
-                    return false;
-                }
-            }
-            continue;
-        }
-        // Reject relative dimension tokens (number immediately followed by a unit).
-        let starts_number = b.is_ascii_digit()
-            || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit));
+        // Reject relative dimension tokens (including signed values like `-1em`
+        // or `+.5rem`) before scanning identifiers so a leading `-` does not
+        // swallow the entire dimension token.
+        let sign_len = usize::from(matches!(b, b'+' | b'-'));
+        let starts_number = bytes.get(i + sign_len).is_some_and(|&c| {
+            c.is_ascii_digit()
+                || (c == b'.' && bytes.get(i + sign_len + 1).is_some_and(u8::is_ascii_digit))
+        });
         if starts_number {
+            i += sign_len;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
@@ -225,6 +214,23 @@ pub fn is_computationally_independent(syntax: &str, raw: &str) -> bool {
                         | "cqmin"
                         | "cqmax"
                 ) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        // Reject var(...) and env(...) function calls.
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'-' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'(') {
+                let name = &raw[start..i];
+                if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env") {
                     return false;
                 }
             }

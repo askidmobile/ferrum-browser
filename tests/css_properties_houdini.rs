@@ -511,3 +511,63 @@ fn inheriting_animation_stops_at_explicit_override_and_rounds_integer() {
     );
     assert_eq!(result, "50px|0px|0px|2");
 }
+
+#[test]
+fn rejects_signed_relative_dimensions_and_scopes_registry_per_document() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --bad-neg-em { syntax: '<length>'; inherits: false; initial-value: -1em; }
+          @property --bad-pos-em { syntax: '<length>'; inherits: false; initial-value: +1em; }
+          @property --bad-calc { syntax: '<length>'; inherits: false; initial-value: calc(10px - 1em); }
+          @property --ok-neg-px { syntax: '<length>'; inherits: false; initial-value: -10px; }
+          #el { width: var(--bad-neg-em, 40px); }
+        </style></head><body><div id="el"></div><iframe id="f"></iframe></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const reg = (name, syntax, init) => {
+            try {
+                CSS.registerProperty({ name, syntax, inherits: false, initialValue: init });
+                return 'ok';
+            } catch (e) {
+                return e.name;
+            }
+        };
+        const signed = [
+            reg('--sn1', '<length>', '-1em'),
+            reg('--sn2', '<length>', '+1em'),
+            reg('--sn3', '<length>', '-1rem'),
+            reg('--sn4', '<length>', '-1ch'),
+            reg('--sn5', '<length>', '1cqw'),
+            reg('--sn6', '<length>', 'calc(10px - 1em)'),
+            reg('--sn7', '<length>', '-10px'),
+            getComputedStyle(document.getElementById('el')).getPropertyValue('--bad-neg-em').trim(),
+            getComputedStyle(document.getElementById('el')).getPropertyValue('--ok-neg-px').trim(),
+        ];
+        CSS.registerProperty({ name: '--shared-p', syntax: '<color>', inherits: false, initialValue: 'rgb(10, 20, 30)' });
+        const cw = document.getElementById('f').contentWindow;
+        const cdoc = cw.document;
+        const beforeInIframe = cw.getComputedStyle(cdoc.documentElement).getPropertyValue('--shared-p').trim();
+        let iframeFirst = 'ok';
+        try {
+            cw.CSS.registerProperty({ name: '--shared-p', syntax: '<color>', inherits: false, initialValue: 'rgb(40, 50, 60)' });
+        } catch (e) {
+            iframeFirst = e.name;
+        }
+        let iframeDup = 'ok';
+        try {
+            cw.CSS.registerProperty({ name: '--shared-p', syntax: '<color>', inherits: false, initialValue: 'rgb(70, 80, 90)' });
+        } catch (e) {
+            iframeDup = e.name;
+        }
+        const afterInIframe = cw.getComputedStyle(cdoc.documentElement).getPropertyValue('--shared-p').trim();
+        const parentVal = getComputedStyle(document.documentElement).getPropertyValue('--shared-p').trim();
+        signed.concat([beforeInIframe, iframeFirst, iframeDup, afterInIframe, parentVal]).join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|ok||-10px||ok|InvalidModificationError|rgb(40, 50, 60)|rgb(10, 20, 30)"
+    );
+}
