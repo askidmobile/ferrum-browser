@@ -52,7 +52,7 @@ enum Node {
     FileList(Vec<usize>),
     DomError(Box<crate::value::DomError>),
     FileSystem(crate::indexed::files::Locator),
-    WasmMemory(usize, u32),
+    WasmMemory(usize, u64, bool),
     WasmModule(usize),
     CryptoKey(crate::webcrypto::SerializedCryptoKey),
     TransferredPort(usize),
@@ -293,7 +293,7 @@ impl Encoder {
                 let idx = self.buffers.len();
                 self.shared.insert(idx, (block.clone(), None));
                 self.buffers.push((Vec::new(), (None, false)));
-                Node::WasmMemory(idx, mem.max_pages.unwrap_or(ferrum_wasm::MAX_MEMORY_PAGES))
+                Node::WasmMemory(idx, mem.max_pages.unwrap_or(ferrum_wasm::MAX_MEMORY_PAGES as u64), mem.memory64)
             }
             ObjectKind::WasmModule(module) => {
                 if !self.allow_shared {
@@ -459,12 +459,12 @@ impl Snapshot {
                     },
                 ),
                 Node::Boxed(v) => rt.box_primitive(v.decode(&[])),
-                Node::WasmMemory(idx, max_pages) => {
+                Node::WasmMemory(idx, max_pages, memory64) => {
                     let block = self.shared[idx].0.clone();
                     rt.alloc_obj(
                         rt.dom_interfaces.get("%WebAssembly.Memory.prototype%").copied(),
                         ObjectKind::WasmMemory(ferrum_wasm::WasmMemory::from_shared_block(
-                            block, *max_pages,
+                            block, *max_pages, *memory64,
                         )),
                     )
                 }

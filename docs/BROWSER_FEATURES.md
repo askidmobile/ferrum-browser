@@ -24,7 +24,7 @@
 | JS-01 | ECMAScript 2024+ и новые builtins (`Float16Array`, `Math.sumPrecise`, Set-методы, `Object/Map.groupBy`, `Iterator.zipKeyed`, `using`/`await using`, `RegExp.escape`, `Promise.try`) | ✅ есть | `tests/js_numeric.rs`, `js_scopes.rs`, `js_iterators.rs`, `js_resources.rs` |
 | JS-02 | ESM, `import()`, import maps, top-level await, import attributes | ✅ есть | `tests/javascript_modules.rs` |
 | JS-03 | `import.meta.url` | ✅ есть | `crates/ferrum_js/src/vm/modules.rs` |
-| JS-04 | `import.meta.resolve()` | ❌ нет | в `import.meta` только `url` |
+| JS-04 | `import.meta.resolve()` | ✅ есть | `crates/ferrum_js/src/vm/modules.rs` (`import_meta_resolve`), использует URL/realm модуля и активные import maps, `TypeError` на неразрешённые/заблокированные/пустые/Symbol-спецификаторы, non-constructible, `name="resolve"`, `length=1`; тест `tests/javascript_modules.rs::import_meta_resolve_supports_relative_absolute_import_maps_and_errors` |
 | JS-05 | `async/await`, генераторы, async-генераторы, `for await`, Promise-комбинаторы | ✅ есть | `tests/js_async_iterators.rs`, `tests/js_promises.rs` |
 | JS-06 | Классы, private fields, static blocks, decorators, auto-accessors | ✅ есть | `tests/js_classes.rs`, `docs/JS_WASM_WEBGL.md` |
 | JS-07 | Proxy/Reflect, Symbol, BigInt | ✅ есть | `tests/ecma_conformance.rs`, `js_iterators.rs` |
@@ -36,9 +36,9 @@
 | JS-13 | `Error.cause`, AggregateError, SuppressedError, `Error.isError`, JSON, `structuredClone` | ✅ есть | `tests/js_promises.rs`, `crates/ferrum_js/src/errors.rs` |
 | JS-14 | Iterator helpers, `Array.fromAsync`, resource management | ✅ есть | `tests/js_iterators.rs`, `js_resources.rs` |
 | JS-15 | AST → quick bytecode → numeric-loop VM; v2 register bytecode за `FERRUM_V2=on` | ✅ есть | `docs/ARCHITECTURE.md`, `crates/ferrum_js/src/vm/` |
-| JS-16 | JIT / оптимизирующий компилятор | ❌ нет | только план `docs/JS_ENGINE_V2_PLAN.md` |
+| JS-16 | JIT / оптимизирующий компилятор | 🟡 частично | `ferrum_platform::jit_mem::JitCode` (W^X RW→RX, обработка ACG `ERROR_DYNAMIC_CODE_BLOCKED`), `vm/jit.rs` (чистый Rust x86-64 baseline-эмиттер для числового байткода `BcInst`, leaf Win64 ABI, без `asm!` в `ferrum_js`, fallback на `exec_bytecode_portable`); в `v2` добавлены `Ternary`, `&&`/`||`/`??` (+ `&&=`/`||=`/`??=`), `throw`, `try`/`catch`, `switch` и постоянные `MemberIc`-слоты на `GetProp`/`SetProp`/`UpdProp`. Остаются: `finally`, замыкания/классы в `v2`, автоподключение baseline JIT по горячим функциям и оптимизирующий tier (`docs/JS_ENGINE_V2_PLAN.md`) |
 | JS-17 | GC: mark-and-sweep, paged heap, weak/finalization, deferred reclaim | ✅ есть | `vm/reclaim.rs`, `docs/ARCHITECTURE.md`; stop-the-world, не собирает при `call_depth > 0` |
-| JS-18 | Поколенческий/инкрементальный GC, точные stack maps | ❌ нет | план `docs/JS_ENGINE_V2_PLAN.md` |
+| JS-18 | Поколенческий/инкрементальный GC, точные stack maps | 🟡 частично | `vm/reclaim/generational.rs`: поколения `Young`/`Old` с возрастом и промоушеном, `CardTable` (1 Б / 64 слота) + remembered set, `ExactRootStack` + `StackMapEntry`, трёхцветный `IncrementalMarker` с барьерами Dijkstra и SATB, `collect_minor` (для куч с полным покрытием барьерами) и `JsRuntime::{begin,step,finish}_incremental_gc`. Автоматический `maybe_collect_garbage` пока оставляет полный mark-and-sweep и сборку только при `call_depth == 0` до покрытия барьерами всех прямых мутаций `Array`/`Map`/`Set`/`Env` и стековых кадров AST/quick |
 | JS-19 | Бюджет памяти, AST-бюджет, step budget, дедлайны, прерывания | ✅ есть | `src/tab.rs`, `crates/ferrum_js/src/vm.rs`, `interrupt.rs` |
 | JS-20 | Test262 (официальный прогон) | 🟡 частично | `docs/BENCHMARKS.md`: 65 484 / 65 951 (99,29%), 20 базовых разделов; 311 файлов с `$262.*` и `staging/` не прогонялись |
 | JS-21 | WPT-наборы JS/Web API (`tools/wpt.py`) | 🟡 частично | 15 наборов: 10 на 100%, частичные xhr/fetch/streams; TLS/workers-варианты вне охвата |
@@ -196,9 +196,9 @@
 | MED-17 | Media Session / Media Capabilities | ✅ есть | `media_session.rs`, `tests/media_web_apis.rs` |
 | MED-18 | WebAssembly 1.0 Core (декодер, валидатор, VM) | ✅ есть | `crates/ferrum_wasm`; лимит 4096 страниц = 256 МиБ |
 | MED-19 | Wasm Threads/Atomics, shared memory | ✅ есть | `ferrum_wasm/src/shared.rs`, `tests/js_webassembly.rs` |
-| MED-20 | Wasm reference types / externref | 🟡 частично | `FuncRef/ExternRef`; полного GC/funcref-подтипирования нет |
-| MED-21 | Wasm SIMD, GC, exceptions, tail calls, memory64, multi-memory | ❌ нет | `types.rs`/`decoder.rs` отклоняют |
-| MED-22 | JS API WebAssembly (`Module/Instance/Memory/Table/Global`, streaming) | ✅ есть | `vm/wasm/`, `tests/js_webassembly.rs`; нет `Tag/Exception/JSPI` |
+| MED-20 | Wasm reference types / externref / typed funcref | ✅ есть | `FuncRef/ExternRef`, `any/eq/i31/struct/array/exn`, `ref.null`/`ref.is_null`/`ref.func`/`ref.eq`/`ref.as_non_null`, `br_on_null`/`br_on_non_null`, `call_ref`/`return_call_ref`, полное подтипирование в `validate.rs` |
+| MED-21 | Wasm SIMD, GC, exceptions, tail calls, memory64, multi-memory | 🟡 частично | `crates/ferrum_wasm` + `simd.rs`: реализованы декодер, валидатор и интерпретатор для tail calls (`return_call`/`return_call_indirect`/`return_call_ref`), multi-memory (индексы памяти и кросс-копирование), memory64 (64-битные адреса/limits/data-offset, JS BigInt API), exception handling (`tag`-секция, `try_table`/`throw`/`throw_ref`, legacy `try`/`catch`/`catch_all`/`delegate`/`rethrow`), SIMD (`v128`, 0xFD), GC (`rec`/`sub`, `struct`/`array`/`i31`, `ref.test`/`ref.cast`/`br_on_cast*`, `any.convert_extern`/`extern.convert_any`); Wasm JIT отсутствует |
+| MED-22 | JS API WebAssembly (`Module/Instance/Memory/Table/Global/Tag/Exception`, streaming) | ✅ есть | `vm/wasm/`, `tests/js_webassembly.rs`; добавлены `WebAssembly.Tag`, `WebAssembly.Exception` (`is`/`getArg`/`stack`), двусторонний проброс исключений, `address: "i64"` в `Memory`; JSPI отсутствует |
 | MED-23 | MathML | ❌ нет | только namespace |
 | MED-24 | WebRTC / ORTC | ❌ нет | не найдено; см. раздел 7 |
 
@@ -360,15 +360,15 @@
 
 ### P0 — фундамент полноценного браузера
 
-- [ ] **P0-01 JIT и оптимизирующие tiers** (JS-16) — план `docs/JS_ENGINE_V2_PLAN.md`; сейчас только AST/quick bytecode/numeric VM.
-- [ ] **P0-02 Поколенческий/инкрементальный GC и точные stack maps** (JS-18).
+- [ ] **P0-01 JIT и оптимизирующие tiers** (JS-16) — частично: есть W^X `JitCode` (`ferrum_platform/src/jit_mem.rs`), x86-64 baseline-эмиттер для `BcInst` (`vm/jit.rs`), расширение байткода `v2` (`Ternary`, `&&`/`||`/`??`, `throw`, `try`/`catch`, `switch`) и постоянные `MemberIc`; остаются `finally`/замыкания в `v2`, автоподключение JIT и оптимизирующий tier (`docs/JS_ENGINE_V2_PLAN.md`).
+- [ ] **P0-02 Поколенческий/инкрементальный GC и точные stack maps** (JS-18) — частично: реализованы `GenerationalState`, `CardTable`, remembered set, `ExactRootStack`/`StackMapEntry`, `IncrementalMarker` (Dijkstra/SATB) и `collect_minor` в `vm/reclaim/generational.rs`; остаются барьеры для всех прямых мутаций контейнеров, автоматический minor-only GC и сборка при `call_depth > 0`.
 - [ ] **P0-03 Service Worker + Push + Background Sync** (NET-21, DEV-03) — есть CacheStorage/IndexedDB/OPFS; без ServiceWorker нет PWA/offline.
 - [ ] **P0-04 OOPIF/site isolation и bfcache в production-пути Windows** (APP-09, APP-10).
 - [ ] **P0-05 Полноценный DevTools debugger** (APP-11).
 - [ ] **P0-06 WebRTC / ORTC** (NET-08, MED-14) — `RTCPeerConnection`, `RTCDataChannel`, `RTCCertificate`, ICE/DTLS/SRTP, tracks; крупная отдельная подсистема.
 - [ ] **P0-07 Захват и запись медиа** (MED-13, MED-14, MED-15) — getUserMedia/getDisplayMedia/MediaRecorder/PiP.
 - [ ] **P0-08 WebGL 2 / WebGPU / GPU-растеризация** (MED-04, MED-06).
-- [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21).
+- [ ] **P0-09 Wasm-предложения: SIMD, GC, exceptions, tail calls, memory64, multi-memory; Wasm JIT** (MED-21) — интерпретатор/декодер/валидатор предложений и `WebAssembly.Tag`/`Exception`/Memory64 реализованы; остаётся Wasm JIT.
 - [ ] **P0-10 Менеджер паролей, autofill, WebAuthn/passkeys** (FORM-19, SEC-03, SEC-04).
 - [ ] **P0-11 Safe Browsing** (APP-13, SEC-17).
 - [ ] **P0-12 Расширения/WebExtensions и userscripts** (APP-21, APP-22).

@@ -4,7 +4,7 @@
 use crate::ast::FunctionAst;
 use ferrum_html::NodeId;
 use ferrum_render::PaintStyle;
-use ferrum_wasm::{WasmGlobal, WasmMemory, WasmModule, WasmTable};
+use ferrum_wasm::{WasmException, WasmGlobal, WasmMemory, WasmModule, WasmTable, WasmTag};
 mod backing;
 pub use backing::Storage;
 pub(crate) use backing::SharedBlock;
@@ -656,9 +656,12 @@ pub enum ObjectKind {
     WasmModule(Rc<WasmModule>),
     WasmInstance(Rc<crate::vm::wasm::Instance>),
     WasmExtern(JsVal),
+    WasmGcRef { instance: ObjId, id: u32 },
     WasmMemory(WasmMemory),
     WasmGlobal(WasmGlobal),
-    WasmTable(WasmTable),
+    WasmTable(Box<WasmTable>),
+    WasmTag(Rc<WasmTag>),
+    WasmException(Rc<WasmException>),
     Crypto(Option<ObjId>),
     SubtleCrypto,
     CryptoKey {

@@ -549,6 +549,10 @@ fn capture_trace(rt: &JsRuntime, skip_until: Option<ObjId>) -> std::rc::Rc<Trace
     })
 }
 
+pub(crate) fn capture_stack_string(rt: &JsRuntime) -> String {
+    capture_trace(rt, None).render().to_owned()
+}
+
 fn capture_stack_trace(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let Some(JsVal::Object(target_id)) = args.first().cloned() else {
         return Err(rt.throw_str("TypeError: Error.captureStackTrace requires an object"));

@@ -7,6 +7,11 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
+pub mod generational;
+
+pub use generational::{
+    GenerationalGcStats, GenerationalState, IncrementalPhaseSnapshot, MinorGcStats,
+};
 
 const MIN_DEAD: usize = 8192;
 const MAX_BUFFERS: usize = 65_536;

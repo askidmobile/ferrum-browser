@@ -11,6 +11,7 @@ pub mod files;
 pub mod gamepad;
 pub mod headless;
 pub mod ipc;
+pub mod jit_mem;
 pub mod js_kernels;
 pub mod js_vm;
 pub mod media;

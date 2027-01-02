@@ -430,6 +430,38 @@ fn shared_wasm_memory_and_module_synchronize_with_dedicated_worker() {
 }
 
 #[test]
+fn shared_memory64_preserves_address_type_across_worker_postmessage() {
+    let mut rt = isolated();
+    let wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x02, 0x09, 0x01, 0x01, b'e', 0x01, b'm', 0x02, 0x07, 0x01, 0x02,
+    ];
+    let bytes = wasm.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    run(
+        &mut rt,
+        &format!(
+            r#"
+        var result = "";
+        const mem = new WebAssembly.Memory({{ address: 'i64', initial: 1n, maximum: 2n, shared: true }});
+        const mod = new WebAssembly.Module(new Uint8Array([{bytes}]));
+        const w = new Worker(URL.createObjectURL(new Blob([`
+            onmessage = e => {{
+                const {{ mem, mod }} = e.data;
+                new WebAssembly.Instance(mod, {{ e: {{ m: mem }} }});
+                const prev = mem.grow(1n);
+                postMessage((typeof prev) + '/' + (prev === 1n) + '/' + mem.buffer.byteLength);
+                close();
+            }};
+        `], {{ type: 'application/javascript' }})));
+        w.onmessage = e => result = e.data;
+        w.postMessage({{ mem, mod }});
+    "#
+        ),
+    );
+    wait(&mut rt, "bigint/true/131072");
+}
+
+#[test]
 fn blob_worker_accepts_empty_mime_and_uses_worker_task_budget() {
     let mut rt = runtime("https://workers.test");
     run(

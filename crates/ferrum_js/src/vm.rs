@@ -36,6 +36,7 @@ mod buffers;
 pub(crate) mod bigints;
 mod numeric_vm;
 pub use numeric_vm::uses_native_vm;
+pub mod jit;
 pub(crate) mod numeric_loop;
 pub(crate) mod numeric_fn;
 mod math;
@@ -92,6 +93,7 @@ pub use quick::profile::{CompileProfile, FallbackReason, FunctionCost, FunctionP
 pub use quick::{QuickMode, quick_mode};
 use quick::profile::Path as DispatchPath;
 mod reclaim;
+pub use reclaim::{GenerationalGcStats, IncrementalPhaseSnapshot, MinorGcStats};
 pub(crate) mod array;
 
 use crate::ast::*;
@@ -265,6 +267,10 @@ pub struct JsRuntime {
     buffer_objects: binary::Buffers,
     buffer_limits: buffers::Registry,
     pub(crate) wasm_shared_buffers: FxHashMap<ObjId, (ObjId, usize)>,
+    pub(crate) wasm_gc_wrappers: FxHashMap<usize, (std::rc::Weak<ferrum_wasm::GcObject>, ObjId)>,
+    pub(crate) wasm_js_exceptions:
+        FxHashMap<u32, (std::rc::Weak<ferrum_wasm::WasmException>, JsVal)>,
+    pub(crate) next_wasm_js_exn: u32,
     atomic_waits: Vec<atomics::Pending>,
     #[cfg(feature="conformance")]
     test_agent:Option<Box<test_agents::Agent>>,
@@ -538,6 +544,7 @@ pub struct JsRuntime {
     gc_env_work: Vec<EnvId>,
     gc_temp_roots: Vec<ObjId>,
     gc_reclaim: reclaim::Queue,
+    gc_gen: reclaim::GenerationalState,
     pub(crate) kept_objects: Vec<ObjId>,
     gc_last_time: Option<Instant>,
     gc_last_live: usize,
@@ -838,6 +845,9 @@ impl JsRuntime {
             buffer_objects: HashMap::new(),
             buffer_limits: Default::default(),
             wasm_shared_buffers: fx_hash_map(),
+            wasm_gc_wrappers: fx_hash_map(),
+            wasm_js_exceptions: fx_hash_map(),
+            next_wasm_js_exn: 0,
             atomic_waits: Vec::new(),
             #[cfg(feature="conformance")]
             test_agent: None,
@@ -1035,6 +1045,7 @@ impl JsRuntime {
             gc_env_work: Vec::new(),
             gc_temp_roots: Vec::new(),
             gc_reclaim: reclaim::Queue::default(),
+            gc_gen: reclaim::GenerationalState::new(),
             kept_objects: Vec::new(),
             gc_last_time: None,
             gc_last_live: 0,
@@ -1740,6 +1751,7 @@ impl JsRuntime {
         if let Some(key) = backing {
             self.buffer_objects.insert(key, id);
         }
+        self.gc_gen.record_alloc(id);
         id
     }
 
@@ -1970,6 +1982,243 @@ impl JsRuntime {
     /// and the exact heap-accounting snapshot recorded after the last cycle).
     pub fn gc_stats(&self) -> GcStats {
         self.gc_stats
+    }
+
+    /// Snapshot of generational & incremental GC telemetry (`JS-18` / `P0-02`).
+    pub fn generational_gc_stats(&self) -> GenerationalGcStats {
+        self.gc_gen.stats()
+    }
+
+    /// Opens an exact root-stack scope for scoped rooting across GC cycles.
+    pub fn push_root_scope(&mut self, tag: &'static str, stack_map_id: Option<u32>) -> usize {
+        self.gc_gen.roots.push_frame(tag, stack_map_id)
+    }
+
+    /// Closes an exact root-stack scope previously opened by [`Self::push_root_scope`].
+    pub fn pop_root_scope(&mut self, depth: usize) {
+        self.gc_gen.roots.pop_frame(depth);
+    }
+
+    /// Pushes an exact object root into the active root scope.
+    pub fn push_root_obj(&mut self, id: ObjId) {
+        self.gc_gen.roots.push_obj(id);
+    }
+
+    /// Pushes an exact lexical environment root into the active root scope.
+    pub fn push_root_env(&mut self, id: EnvId) {
+        self.gc_gen.roots.push_env(id);
+    }
+
+    /// Starts a bounded tri-color incremental mark cycle at top level (`call_depth == 0`).
+    /// Returns `false` if active JS frames are on the stack (same root-set safety rule
+    /// as `collect_garbage`).
+    pub fn begin_incremental_gc(&mut self) -> bool {
+        if self.call_depth != 0 {
+            return false;
+        }
+        self.gc_gen.marker.begin(self.heap.len(), self.envs.len());
+        for root_o in [
+            self.global_obj,
+            self.object_proto,
+            self.function_proto,
+            self.array_proto,
+            self.string_proto,
+            self.boolean_proto,
+            self.regexp_ctor,
+            self.regexp_proto,
+            self.regexp_exec,
+            self.regexp_iterator,
+            self.symbol_proto,
+            self.string_iterator_proto,
+            self.array_iterator_proto,
+            self.array_next,
+            self.array_values,
+            self.location,
+            self.number_proto,
+            self.bigint_proto,
+            self.promise_proto,
+            self.promise_ctor,
+            self.typed_array_proto,
+            self.dataview_proto,
+            self.map_proto,
+            self.set_proto,
+            self.dom_proto,
+            self.canvas2d_proto,
+            self.webgl_proto,
+        ] {
+            self.gc_gen.marker.mark_obj_gray(root_o);
+        }
+        for &root_o in self.gc_temp_roots.iter().chain(&self.kept_objects) {
+            self.gc_gen.marker.mark_obj_gray(root_o);
+        }
+        for &proto in self.dom_interfaces.values() {
+            self.gc_gen.marker.mark_obj_gray(proto);
+        }
+        self.gc_gen.marker.mark_env_gray(self.global_env);
+        {
+            use crate::v2::value::V2Value;
+            for frame in &self.v2.frames {
+                self.gc_gen.marker.mark_obj_gray(frame.fn_obj);
+                self.gc_gen.marker.mark_env_gray(frame.closure);
+                for value in frame
+                    .regs
+                    .iter()
+                    .chain(&frame.consts)
+                    .chain(std::iter::once(&frame.this))
+                {
+                    if let Some((idx, _)) = value.as_object() {
+                        self.gc_gen.marker.mark_obj_gray(ObjId::new(idx));
+                    }
+                }
+            }
+        }
+        let mut root_objs = Vec::new();
+        let mut root_envs = Vec::new();
+        self.gc_gen.roots.trace(
+            |obj| root_objs.push(obj),
+            |env| root_envs.push(env),
+            |_| {},
+        );
+        for obj in root_objs {
+            self.gc_gen.marker.mark_obj_gray(obj);
+        }
+        for env in root_envs {
+            self.gc_gen.marker.mark_env_gray(env);
+        }
+        true
+    }
+
+    /// Advances an active tri-color incremental mark cycle by at most `work_budget`
+    /// popped objects/environments. Returns `true` when marking completes (or idle).
+    pub fn step_incremental_gc(&mut self, work_budget: usize) -> bool {
+        if self.call_depth != 0 {
+            return false;
+        }
+        let heap = &self.heap;
+        let envs = &self.envs;
+        self.gc_gen.marker.step(
+            work_budget,
+            |oid, mark_o, mark_e| {
+                let cid = oid.0 >> CHUNK_SHIFT;
+                let off = oid.0 & (CHUNK_SIZE - 1);
+                let Some(chunk) = heap.chunk(cid) else { return };
+                let obj = &chunk.slots[off];
+                if !obj.alive {
+                    return;
+                }
+                if let Some(p) = obj.proto() {
+                    mark_o(p);
+                }
+                obj.props.for_each_entry(|_, slot| {
+                    if let JsVal::Object(v) = slot.value {
+                        mark_o(v);
+                    }
+                    if slot.accessor {
+                        if let Some(g) = slot.getter() {
+                            mark_o(g);
+                        }
+                        if let Some(s) = slot.setter() {
+                            mark_o(s);
+                        }
+                    }
+                });
+                match &obj.kind {
+                    ObjectKind::Array(ArrayPayload::Values(values)) => {
+                        for item in values {
+                            if let JsVal::Object(v) = *item {
+                                mark_o(v);
+                            }
+                        }
+                    }
+                    ObjectKind::Map(entries) | ObjectKind::Set(entries) => {
+                        for (k, v) in entries.iter() {
+                            if let JsVal::Object(ko) = *k {
+                                mark_o(ko);
+                            }
+                            if let JsVal::Object(vo) = *v {
+                                mark_o(vo);
+                            }
+                        }
+                    }
+                    ObjectKind::Proxy { target, handler } => {
+                        mark_o(*target);
+                        mark_o(*handler);
+                    }
+                    ObjectKind::Promise(promise) => {
+                        match &promise.state {
+                            PromiseState::Fulfilled(JsVal::Object(v))
+                            | PromiseState::Rejected(JsVal::Object(v)) => mark_o(*v),
+                            _ => {}
+                        }
+                        for r in &promise.reactions {
+                            if let Some(f) = r.on_fulfilled {
+                                mark_o(f);
+                            }
+                            if let Some(f) = r.on_rejected {
+                                mark_o(f);
+                            }
+                            for id in r.target.roots() {
+                                mark_o(id);
+                            }
+                        }
+                    }
+                    ObjectKind::Function(JsFunction::User { closure, extra, .. }) => {
+                        mark_e(*closure);
+                        if let Some(extra) = extra {
+                            if let Some(JsVal::Object(t)) = extra.lexical_this {
+                                mark_o(t);
+                            }
+                            if let Some(sc) = extra.home {
+                                mark_o(sc);
+                            }
+                        }
+                    }
+                    ObjectKind::Function(JsFunction::Bound(b)) => {
+                        mark_o(b.target);
+                        if let JsVal::Object(t) = b.bound_this {
+                            mark_o(t);
+                        }
+                        for a in &b.bound_args {
+                            if let JsVal::Object(ao) = *a {
+                                mark_o(ao);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            },
+            |eid, mark_o, mark_e| {
+                let Some(env) = envs.get(eid.0) else { return };
+                if !env.live {
+                    return;
+                }
+                if let Some(p) = env.parent {
+                    mark_e(p);
+                }
+                if let Some(id) = env.resources {
+                    mark_o(id);
+                }
+                env.bindings.for_each_entry(|_, entry| {
+                    if let JsVal::Object(v) = entry.val {
+                        mark_o(v);
+                    }
+                });
+            },
+        )
+    }
+
+    /// Completes an active incremental mark cycle by exporting its mark summary
+    /// and running the authoritative full sweep (preserving ephemerons, detached
+    /// DOM trees, and host subsystems until full write-barrier coverage lands).
+    pub fn finish_incremental_gc(&mut self) -> Option<(usize, usize)> {
+        if self.call_depth != 0 || !self.gc_gen.marker.is_active() {
+            return None;
+        }
+        let (obj_marked, env_marked) = self.gc_gen.marker.finish(self.heap.len(), self.envs.len());
+        let marked_objs = obj_marked.iter().filter(|&&m| m).count();
+        let marked_envs = env_marked.iter().filter(|&&m| m).count();
+        self.collect_garbage();
+        Some((marked_objs, marked_envs))
     }
 
     /// Current heap accounting: objects, pages/slots, out-of-line
@@ -2701,6 +2950,11 @@ impl JsRuntime {
         for &root_o in self.gc_temp_roots.iter().chain(&self.kept_objects) {
             mark_obj(root_o, &mut obj_marked, &mut obj_work);
         }
+        self.gc_gen.roots.trace(
+            |obj| mark_obj(obj, &mut obj_marked, &mut obj_work),
+            |env| mark_env(env, &mut env_marked, &mut env_work),
+            |desc| self.v2.heap.mark(desc),
+        );
         for frame in &self.active_calls {
             if let Some(fn_id) = frame.fn_obj {
                 mark_obj(fn_id, &mut obj_marked, &mut obj_work);
@@ -3303,8 +3557,17 @@ impl JsRuntime {
                     ObjectKind::Function(JsFunction::WasmExport(w)) =>
                         mark_obj(w.instance, &mut obj_marked, &mut obj_work),
                     ObjectKind::WasmInstance(_) | ObjectKind::WasmTable(_) |
-                    ObjectKind::WasmGlobal(_) | ObjectKind::WasmExtern(_) => {
-                        wasm::trace(&obj.kind,|id|mark_obj(id,&mut obj_marked,&mut obj_work));
+                    ObjectKind::WasmGlobal(_) | ObjectKind::WasmExtern(_) |
+                    ObjectKind::WasmGcRef { .. } |
+                    ObjectKind::WasmTag(_) | ObjectKind::WasmException(_) => {
+                        wasm::trace_with_js_exns(
+                            &obj.kind,
+                            &self.wasm_js_exceptions,
+                            &self.wasm_gc_wrappers,
+                            |id| {
+                                mark_obj(id, &mut obj_marked, &mut obj_work);
+                            },
+                        );
                     }
                     ObjectKind::Function(JsFunction::Bound(b)) => {
                         mark_obj(b.target, &mut obj_marked, &mut obj_work);
@@ -3346,6 +3609,15 @@ impl JsRuntime {
         self.buffer_objects.retain(|_, id| obj_marked[id.0]);
         self.buffer_limits.retain(|id,_| obj_marked[id.0]);
         self.wasm_shared_buffers.retain(|id, _| obj_marked[id.0]);
+        self.wasm_gc_wrappers
+            .retain(|_, (weak, id)| weak.strong_count() > 0 && obj_marked[id.0]);
+        self.wasm_js_exceptions.retain(|_, (weak, val)| {
+            weak.strong_count() > 0
+                && match val {
+                    JsVal::Object(id) => obj_marked[id.0],
+                    _ => true,
+                }
+        });
         self.continuations.retain(|id, _| obj_marked[id.0]);
         self.async_arrays.retain(|id, _| obj_marked[id.0]);
         self.requests.xhr.retain(|id, _| obj_marked[id.0]);
@@ -3523,6 +3795,9 @@ impl JsRuntime {
         // v2 descriptor table: everything a live v2 frame marked survives;
         // unreachable strings/symbols/bigints free their slots for reuse.
         self.v2.sweep_heap();
+
+        // Update generational metadata, survivor ages, tenuring, and card table.
+        self.gc_gen.finish_major(&obj_marked, new_heap_len);
 
         obj_marked.truncate(new_heap_len);
         Self::shrink_scratch(&mut obj_marked, new_heap_len, 4096);
@@ -3830,6 +4105,7 @@ impl JsRuntime {
     // is an ordinary property. Only predefined function prototypes have
     // the special non-configurable descriptor.
     fn write_data(&mut self, obj:ObjId, key:&str, val:JsVal, builtin:bool){
+        self.gc_gen.record_obj_write(obj, &val);
         if self.heap[obj.0].dom_proto {
             self.dom_version = self.dom_version.wrapping_add(1);
         }
@@ -3877,6 +4153,7 @@ impl JsRuntime {
     }
 
     pub(crate) fn set_hidden(&mut self, obj: ObjId, key: &str, value: JsVal) {
+        self.gc_gen.record_obj_write(obj, &value);
         let mut slot = PropSlot::data(value);
         slot.enumerable = false;
         self.heap[obj.0].put(key, slot);
@@ -3900,6 +4177,7 @@ impl JsRuntime {
 
     pub fn set_global(&mut self, name: &str, val: JsVal) {
         let g = self.global_obj;
+        self.gc_gen.record_env_write(self.global_env, &val);
         self.set_prop_raw(g, name, val.clone());
         self.envs[self.global_env.0].bindings.insert(
             JsString::from(name),
@@ -7004,6 +7282,7 @@ impl JsRuntime {
             && self.history.object != Some(oid)
             && !crate::events::is_event(self, oid)
         {
+            self.gc_gen.record_obj_write(oid, &val);
             if self.heap[oid.0].dom_proto {
                 self.dom_version = self.dom_version.wrapping_add(1);
             }
@@ -7946,7 +8225,7 @@ impl JsRuntime {
                 if fn_obj==self.regexp_ctor && new_target.is_some(){return patterns::construct(self,args,false)}
                 if new_target.is_none()
                     && name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
-                    && (crate::temporal::constructor_name(name) || matches!(name,"AsyncDisposableStack"|"DisposableStack"|"Locale"|"Segmenter"|"DisplayNames"|"DurationFormat"|"PluralRules"|"ListFormat"|"RelativeTimeFormat"|"Worker"|"StorageEvent"|"FileSystemObserver"|"Module"|"Instance"|"Memory"|"Table"|"Global"|"Proxy"|"DataView"|"ArrayBuffer"|"SharedArrayBuffer"|"Promise"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Iterator") || matches!(name,"Request"|"Response"|"Headers"|"URLSearchParams"|"FormData"|"XMLHttpRequest"|"ProgressEvent"|"TextEncoder"|"TextDecoder") || crate::streams::constructor(name) || (name!="Array" && name.ends_with("Array") && self.dom_interfaces.contains_key(name))) {
+                    && (crate::temporal::constructor_name(name) || matches!(name,"AsyncDisposableStack"|"DisposableStack"|"Locale"|"Segmenter"|"DisplayNames"|"DurationFormat"|"PluralRules"|"ListFormat"|"RelativeTimeFormat"|"Worker"|"StorageEvent"|"FileSystemObserver"|"Module"|"Instance"|"Memory"|"Table"|"Global"|"Tag"|"Exception"|"Proxy"|"DataView"|"ArrayBuffer"|"SharedArrayBuffer"|"Promise"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Iterator") || matches!(name,"Request"|"Response"|"Headers"|"URLSearchParams"|"FormData"|"XMLHttpRequest"|"ProgressEvent"|"TextEncoder"|"TextDecoder") || crate::streams::constructor(name) || (name!="Array" && name.ends_with("Array") && self.dom_interfaces.contains_key(name))) {
                     return Err(self.throw_str(format!("TypeError: {name} requires new")));
                 }
                 let receiver = if (new_target.is_some() && matches!(name,"NumberFormat"|"DateTimeFormat")) || (new_target.is_none() && name=="Date") {

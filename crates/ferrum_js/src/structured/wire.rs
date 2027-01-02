@@ -16,7 +16,7 @@ wire_enum!(Node {
     0=>Record(p),1=>Array(length,p),2=>Map(items),3=>Set(items),4=>Regex(pattern,flags),5=>Date(ms),
     6=>Error(name,message),7=>File(bytes,mime,file),8=>Bytes(index),9=>Typed(i,kind,off,len),
     10=>View(i,off,len),11=>Boxed(v),12=>Geometry(g),13=>Image(w,h,i),14=>FileList(files),15=>DomError(detail),16=>FileSystem(handle),
-    17=>WasmMemory(index,max_pages),18=>WasmModule(index),19=>DomQuad(p1,p2,p3,p4),20=>CryptoKey(key),
+    17=>WasmMemory(index,max_pages,memory64),18=>WasmModule(index),19=>DomQuad(p1,p2,p3,p4),20=>CryptoKey(key),
     21=>TransferredPort(index)
 });
 

@@ -611,3 +611,91 @@ fn name_hints_match_the_ast_errors() {
         run_both(src);
     }
 }
+
+#[test]
+fn expanded_syntax_runs_on_v2_and_matches_ast() {
+    let cases = [
+        // Ternary conditional
+        "function pick(a,b,c){return a?b:c} [pick(1,'y','n'),pick(0,'y','n'),pick('',1,2)].join()",
+        // Short-circuit logical operators (value preservation + laziness)
+        "var hits=0;function step(b){hits+=1;return b} function lg(a,b){hits=0;return [a&&step(b),a||step(b),a??step(b),hits].join()} [lg(0,5),lg(1,5),lg(null,5),lg(undefined,5)].join('|')",
+        // Compound logical assignment (const short-circuit must NOT throw)
+        "function la(a){let x=a;let y=a;let z=a;x&&=9;y||=7;z??=3;return [x,y,z].join()} function constsc(){const c=0;c&&=1;const d=5;d||=2;const e=7;e??=3;return [c,d,e].join()} [la(0),la(2),la(null),la(''),constsc()].join('|')",
+        // Throw + try/catch (with and without binding, nested handlers)
+        "function tc(x){try{try{if(x>0)throw 'boom:'+x;return 'ok'}catch(e){if(x===2)throw e+'!';return 'in:'+e}}catch(outer){return 'out:'+outer}} [tc(0),tc(1),tc(2)].join('|')",
+        "function opt(x){try{if(x)throw 1;return 2}catch{return 3}} [opt(0),opt(1)].join()",
+        // Cross-frame v2 -> v2 exception unwinding
+        "function leaf(x){if(x)throw 'deep';return 42} function mid(x){return leaf(x)} function top(x){try{return mid(x)}catch(e){return 'caught:'+e}} [top(false),top(true)].join()",
+        // Switch: strict equality, fallthrough, default in the middle, shared let, break/continue
+        "function sw(v){let out='';switch(v){case 1:out+='a';case '1':out+='b';break;default:out+='d';break;case 2:out+='c';}return out} [sw(1),sw('1'),sw(2),sw(9)].join('|')",
+        "function swloop(n){let s=0;for(let i=0;i<n;i++){switch(i){case 1:continue;case 3:break;default:s+=i;}s+=10}return s} swloop(5)",
+        "function swlabel(){let s=0;outer:switch(2){case 2:s=1;break outer;s=9}return s} swlabel()",
+        // Codex r4-5: rejected const writes (incl. ||=) leave original binding intact; TDZ ReferenceError beats TypeError
+        "function ckeep(){const x=0;try{x||=2}catch{} return x} function cassign(){const x=0;try{x=5}catch{} return x} function ctdz(){let k='';try{x=1}catch(e){k=e.name} const x=2; return k+':'+x} [ckeep(),cassign(),ctdz()].join('|')",
+    ];
+    for src in cases {
+        run_both_on_v2(src);
+    }
+}
+
+#[test]
+fn member_ic_slots_populate_on_v2_property_access() {
+    let mut rt = runtime_with(true);
+    rt.eval_script(
+        "function step(o){o.x = o.x + 1; o.x++; return o.x} var box = { x: 10 };",
+    )
+    .expect("setup");
+    for _ in 0..3 {
+        let _ = rt.eval_script("step(box)").expect("call");
+    }
+    let val = rt.eval_script("box.x").expect("read");
+    assert_eq!(rt.val_to_string(&val), "16");
+
+    let step_fn = match rt.lookup_ident(rt.global_env, "step").expect("step") {
+        JsVal::Object(id) => id,
+        other => panic!("expected function, got {other:?}"),
+    };
+    let ObjectKind::Function(JsFunction::User { ast, .. }) = &rt.heap[step_fn.0].kind else {
+        panic!("expected user function");
+    };
+    let code = match ast.v2.get() {
+        Some(Ok(code)) => Arc::clone(code),
+        other => panic!("expected compiled v2 function, got {other:?}"),
+    };
+    assert!(
+        !code.member_ics.is_empty(),
+        "property access sites must allocate persistent MemberIc slots"
+    );
+    assert!(
+        code.member_ics.iter().any(|ic| ic.load() != 0),
+        "at least one MemberIc slot must populate after repeated shaped accesses"
+    );
+}
+
+#[test]
+fn strict_tail_calls_in_conditional_and_logical_positions_decline_v2() {
+    for src in [
+        "function f(n){'use strict';return n===0?0:f(n-1)} f(10000)",
+        "function f(n){'use strict';return n>0&&f(n-1)} f(10000)",
+        "function f(n){'use strict';return n===0||f(n-1)} f(10000)",
+        "function f(n){'use strict';return (n===0?0:null)??f(n-1)} f(10000)",
+    ] {
+        let mut rt = runtime_with(true);
+        let val = rt.eval_script(src).expect("strict tail call must not overflow");
+        assert!(
+            matches!(val, JsVal::Number(0.0) | JsVal::Bool(false) | JsVal::Bool(true)),
+            "unexpected result for {src}: {val:?}"
+        );
+    }
+}
+
+#[test]
+fn v2_catch_receives_recovery_budget_after_exhaustion() {
+    let stmts = parse_script("function f(){try{for(;;){}}catch(e){return 'caught'}} f()")
+        .expect("parses");
+    let mut rt = runtime_with(true);
+    let val = rt
+        .eval_parsed(&stmts, 4096)
+        .expect("catch grace must let recovery body execute");
+    assert_eq!(rt.val_to_string(&val), "caught");
+}

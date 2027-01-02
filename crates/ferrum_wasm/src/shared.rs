@@ -238,13 +238,13 @@ impl SharedBlock {
         true
     }
 
-    pub fn grow_pages(&self, delta_pages: u32, max_pages: u32) -> i32 {
+    pub fn grow_pages(&self, delta_pages: u64, max_pages: u64) -> i64 {
         let _guard = self.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let cur_pages = (self.len.load(SeqCst) / WASM_PAGE_SIZE) as u32;
+        let cur_pages = (self.len.load(SeqCst) / WASM_PAGE_SIZE) as u64;
         let Some(new_pages) = cur_pages.checked_add(delta_pages) else {
             return -1;
         };
-        if new_pages > max_pages || new_pages > MAX_MEMORY_PAGES {
+        if new_pages > max_pages || new_pages > MAX_MEMORY_PAGES as u64 {
             return -1;
         }
         let new_bytes = new_pages as usize * WASM_PAGE_SIZE;
@@ -252,7 +252,7 @@ impl SharedBlock {
             return -1;
         }
         self.len.store(new_bytes, SeqCst);
-        cur_pages as i32
+        cur_pages as i64
     }
 
     #[inline]

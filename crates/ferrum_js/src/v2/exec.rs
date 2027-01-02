@@ -103,6 +103,8 @@ fn blank_code() -> Arc<V2Function> {
                 code: Vec::new(),
                 nums: Vec::new(),
                 strs: Vec::new(),
+                member_ics: Vec::new(),
+                exc_handlers: Vec::new(),
                 num_registers: 0,
                 num_params: 0,
                 num_lexical: 0,
@@ -508,10 +510,35 @@ fn run_loop(rt: &mut crate::vm::JsRuntime, base: usize) -> Result<JsVal, JsVal> 
                 cf.regs[call.a() as usize] = v;
             }
             Err(err) => {
-                // Set each unwound frame's position for the error stack
-                // before dropping its active-call mirror, down to this
-                // activation's base (the entry frame included).
+                // Search for an enclosing `try`/`catch` handler from the
+                // throwing frame down to this activation's base, unwinding
+                // callee frames that lack a matching handler.
+                let mut caught = false;
                 while rt.v2.frames.len() > base {
+                    let match_h = {
+                        let f = rt.v2.frames.last().unwrap();
+                        let err_pc = f.pc.wrapping_sub(1);
+                        f.code
+                            .exc_handlers
+                            .iter()
+                            .find(|h| (h.start as u32) <= err_pc && err_pc < (h.end as u32))
+                            .copied()
+                    };
+                    if let Some(h) = match_h {
+                        rt.grant_catch_grace();
+                        let caught_v2 = to_v2(&mut rt.v2.heap, &err);
+                        let f = rt.v2.frames.last_mut().unwrap();
+                        f.refs.clear();
+                        if h.catch_reg != u8::MAX {
+                            if h.clear_tdz {
+                                tdz_clear(f, h.catch_reg);
+                            }
+                            f.regs[h.catch_reg as usize] = caught_v2;
+                        }
+                        f.pc = h.target as u32;
+                        caught = true;
+                        break;
+                    }
                     {
                         let f = rt.v2.frames.last().unwrap();
                         let pos = f.code.pos_for(f.pc.wrapping_sub(1));
@@ -524,7 +551,9 @@ fn run_loop(rt: &mut crate::vm::JsRuntime, base: usize) -> Result<JsVal, JsVal> 
                     }
                     recycle_frame(rt, f);
                 }
-                return Err(err);
+                if !caught {
+                    return Err(err);
+                }
             }
         }
     }
@@ -740,6 +769,13 @@ fn step(
             }
             Ok(Flow::Continue)
         }
+        Op::JmpIfNotNullish => {
+            let v = reg!(inst.a());
+            if !v.is_undefined() && !v.is_null() {
+                rt.v2.frames[fi].pc = inst.w() as u32;
+            }
+            Ok(Flow::Continue)
+        }
         Op::JmpBack => {
             rt.check_budget()?;
             maybe_sweep_descriptors(rt);
@@ -766,28 +802,48 @@ fn step(
         Op::Call => call(rt, inst),
         Op::GetProp => {
             let obj = reg!(inst.b());
-            let key = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
+            let code = Arc::clone(&rt.v2.frames[fi].code);
+            let key = code.strs[inst.w() as usize].clone();
+            let pos = code.pos_for(rt.v2.frames[fi].pc - 1);
+            let ic_idx = inst.x() as usize;
             let obj_js = {
                 let heap = &rt.v2.heap;
                 to_js(heap, obj)
             };
             rt.set_frame_pos(pos);
-            let out = rt.get_member_ic(&obj_js, &key, &MemberIc::new())?;
+            let fallback_ic;
+            let ic = if let Some(slot) = code.member_ics.get(ic_idx) {
+                slot
+            } else {
+                fallback_ic = MemberIc::new();
+                &fallback_ic
+            };
+            let out = rt.get_member_ic(&obj_js, &key, ic)?;
             reg!(inst.a()) = to_v2(&mut rt.v2.heap, &out);
             Ok(Flow::Continue)
         }
         Op::SetProp => {
             let (obj, value) = (reg!(inst.b()), reg!(inst.c()));
-            let key = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
+            let code = Arc::clone(&rt.v2.frames[fi].code);
+            let key = code.strs[inst.w() as usize].clone();
+            let pos = code.pos_for(rt.v2.frames[fi].pc - 1);
             let strict = inst.flag_g();
+            let ic_idx = inst.f() as usize;
             let (obj_js, value_js) = {
                 let heap = &rt.v2.heap;
                 (to_js(heap, obj), to_js(heap, value))
             };
             rt.set_frame_pos(pos);
-            rt.set_member_ic(&obj_js, &key, value_js, strict, &MemberIc::new())?;
+            let fallback_ic;
+            let ic = if ic_idx != u8::MAX as usize
+                && let Some(slot) = code.member_ics.get(ic_idx)
+            {
+                slot
+            } else {
+                fallback_ic = MemberIc::new();
+                &fallback_ic
+            };
+            rt.set_member_ic(&obj_js, &key, value_js, strict, ic)?;
             let v = reg!(inst.c());
             reg!(inst.a()) = v;
             Ok(Flow::Continue)
@@ -862,19 +918,28 @@ fn step(
         }
         Op::UpdProp => {
             let obj = reg!(inst.b());
-            let key = rt.v2.frames[fi].code.strs[inst.w() as usize].clone();
-            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
+            let code = Arc::clone(&rt.v2.frames[fi].code);
+            let key = code.strs[inst.w() as usize].clone();
+            let pos = code.pos_for(rt.v2.frames[fi].pc - 1);
             let flags = inst.c();
             let strict = flags & 4 != 0;
+            let ic_idx = inst.x() as usize;
             let obj_js = {
                 let heap = &rt.v2.heap;
                 to_js(heap, obj)
             };
             rt.set_frame_pos(pos);
-            let old = rt.get_member_ic(&obj_js, &key, &MemberIc::new())?;
+            let fallback_ic;
+            let ic = if let Some(slot) = code.member_ics.get(ic_idx) {
+                slot
+            } else {
+                fallback_ic = MemberIc::new();
+                &fallback_ic
+            };
+            let old = rt.get_member_ic(&obj_js, &key, ic)?;
             let delta = if flags & 2 != 0 { -1.0 } else { 1.0 };
             let (old_v, new_v) = rt.increment(&old, delta)?;
-            rt.set_member_ic(&obj_js, &key, new_v.clone(), strict, &MemberIc::new())?;
+            rt.set_member_ic(&obj_js, &key, new_v.clone(), strict, ic)?;
             let result = if flags & 1 != 0 {
                 to_v2(&mut rt.v2.heap, &new_v)
             } else {
@@ -1016,6 +1081,9 @@ fn step(
         Op::CheckConst => {
             let reg_i = inst.a();
             if rt.v2.frames[fi].code.is_const_reg(reg_i) {
+                if rt.v2.frames[fi].code.needs_tdz() && tdz_is_set(&rt.v2.frames[fi], reg_i) {
+                    return Err(rt.throw_str(TDZ_ERROR));
+                }
                 let name = rt.v2.frames[fi]
                     .code
                     .strs
@@ -1060,7 +1128,16 @@ fn step(
             reg!(inst.a()) = v;
             Ok(Flow::Continue)
         }
-        Op::Throw => unreachable!("throw compiles in the control-flow PR"),
+        Op::Throw => {
+            let v = reg!(inst.a());
+            let pos = rt.v2.frames[fi].code.pos_for(rt.v2.frames[fi].pc - 1);
+            let val_js = {
+                let heap = &rt.v2.heap;
+                to_js(heap, v)
+            };
+            rt.set_frame_pos(pos);
+            Err(val_js)
+        }
     }
 }
 
