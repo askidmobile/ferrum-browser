@@ -786,7 +786,7 @@ fn vertical_content_editable_offset_and_caret_follow_inline_axis() {
         240.0,
     );
     let ed = doc.get_element_by_id("ed").unwrap();
-    let text_node = doc.nodes[ed.0].children[0];
+    let text_node = doc.nodes[ed.0].first_child.expect("text child");
     let run = &node_of(&tree, &doc, "ed").text_runs[0];
     let mut fonts = FontSystem::new();
     let mid_x = run.rect.x + run.rect.width * 0.5;
