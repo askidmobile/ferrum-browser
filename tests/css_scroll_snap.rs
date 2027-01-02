@@ -783,7 +783,7 @@ fn smooth_wheel_first_step_finish_snaps_and_rtl_gutter_sets_client_left() {
     <div id="both_ltr"><div style="height:50px"></div></div>
     <div id="both_rtl"><div style="height:50px"></div></div>"#;
     let mut page = Page::open(html, 500, 200);
-    page.app.cur_tab_mut().smooth_wheel_enabled = true;
+    page.app.cur_tab_mut().set_smooth_wheel_enabled(true);
     // A 1px smooth wheel impulse finishes immediately on step 1; it must still snap back to 0.
     page.wheel(50.0, 50.0, 1.0);
     page.pump();
