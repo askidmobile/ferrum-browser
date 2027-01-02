@@ -1132,6 +1132,33 @@ pub fn paint_browser_chrome(
     }
 
     // 9. Плавающая панель поиска по странице (Ctrl+F)
+    if let Some(label) = state.password_prompt_label.or(state.autofill_prompt_label) {
+        let is_save = state.password_prompt_label.is_some();
+        let br = layout.autofill_bar_rect;
+        painter.draw_box_shadow(br.x, br.y, br.width, br.height, [10.0; 4], 0.0, 4.0, 10.0, 0.0, [0, 0, 0, 80]);
+        painter.fill_rounded_rect(br.x, br.y, br.width, br.height, [10.0; 4], pal.panel_bg);
+        painter.stroke_rounded_border(br.x, br.y, br.width, br.height, [10.0; 4], [1.0; 4], [pal.border; 4]);
+        let max_tw = (layout.autofill_accept_btn.x - br.x - 16.0).max(40.0);
+        let fitted = address::elide(label, false, |t| fonts.measure_text(t, FONT_UI, 12.0, 600, false, 0.0) <= max_tw);
+        painter.draw_text(fonts, br.x + 12.0, item_center_y(br, 12.0), &fitted, FONT_UI, 12.0, 600, false, 0.0, pal.text);
+        let ok_r = layout.autofill_accept_btn;
+        let ok_txt = if is_save {
+            if lang == crate::i18n::Language::Ru { "Сохр." } else { "Save" }
+        } else if lang == crate::i18n::Language::Ru {
+            "Встав."
+        } else {
+            "Fill"
+        };
+        painter.fill_rounded_rect(ok_r.x, ok_r.y, ok_r.width, ok_r.height, [6.0; 4], pal.accent);
+        let otw = fonts.measure_text(ok_txt, FONT_UI, 11.5, 600, false, 0.0);
+        painter.draw_text(fonts, ok_r.x + ((ok_r.width - otw) * 0.5).max(3.0), item_center_y(ok_r, 11.5), ok_txt, FONT_UI, 11.5, 600, false, 0.0, [255, 255, 255, 255]);
+        let no_r = layout.autofill_dismiss_btn;
+        let no_txt = if lang == crate::i18n::Language::Ru { "Нет" } else { "Skip" };
+        painter.fill_rounded_rect(no_r.x, no_r.y, no_r.width, no_r.height, [6.0; 4], pal.omnibox_bg);
+        let ntw = fonts.measure_text(no_txt, FONT_UI, 11.5, 600, false, 0.0);
+        painter.draw_text(fonts, no_r.x + ((no_r.width - ntw) * 0.5).max(3.0), item_center_y(no_r, 11.5), no_txt, FONT_UI, 11.5, 600, false, 0.0, pal.text);
+    }
+
     if state.show_find {
         let fb = layout.find_box_rect;
         painter.draw_box_shadow(

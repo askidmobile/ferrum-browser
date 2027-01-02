@@ -45,19 +45,13 @@ fn main() {
     };
 
     let _remote_debug = opts.remote_debugging_port.and_then(|port| {
-        let handler = Box::new(ferrum_browser::remote_debug::SharedSnapshotHandler {
-            state: std::sync::Arc::new(std::sync::Mutex::new(
-                ferrum_browser::remote_debug::StaticDebugSnapshot {
-                    targets: vec![ferrum_browser::remote_debug::DebugTargetInfo {
-                        id: String::from("tab-1"),
-                        title: app.window_title(),
-                        url: app.cur_tab().url.to_string(),
-                    }],
-                    ..Default::default()
-                },
-            )),
+        let bridge = ferrum_browser::remote_debug::LiveDebugBridge::new();
+        let handler = Box::new(ferrum_browser::remote_debug::LiveDebugHandler {
+            bridge: bridge.clone(),
         });
-        ferrum_browser::remote_debug::RemoteDebugServer::start(port, handler).ok()
+        let srv = ferrum_browser::remote_debug::RemoteDebugServer::start(port, handler).ok()?;
+        app.attach_remote_debug(bridge);
+        Some(srv)
     });
 
     app.attach_waker(window.waker());
@@ -71,7 +65,9 @@ fn main() {
             if app.should_quit {return;}
         }
 
+        app.drain_remote_debug_commands(&mut window);
         app.tick(&mut window);
+        app.sync_remote_debug_targets();
 
         if app.needs_redraw || ferrum_browser::ui::has_active_ui_animation() {
             app.render_and_present(&mut window);

@@ -166,6 +166,9 @@ pub struct BrowserApp {
     pub devtools_sources: crate::ui::sources::DevToolsSourcesStore,
     pub devtools_app: crate::ui::application::DevToolsAppStore,
     pub devtools_a11y: crate::ui::a11y_panel::DevToolsA11yStore,
+    pub remote_debug: Option<crate::remote_debug::LiveDebugBridge>,
+    pub pending_password_prompt: Option<crate::storage::passwords::PasswordPrompt>,
+    pub autofill_suggestion: Option<(String, String)>,
 
     pub mouse_pos: (f32, f32),
     pub dragging_scrollbar: Option<f32>,
@@ -365,6 +368,9 @@ impl BrowserApp {
             devtools_sources: crate::ui::sources::DevToolsSourcesStore::default(),
             devtools_app: crate::ui::application::DevToolsAppStore::default(),
             devtools_a11y: crate::ui::a11y_panel::DevToolsA11yStore::default(),
+            remote_debug: None,
+            pending_password_prompt: None,
+            autofill_suggestion: None,
             mouse_pos: (-1000.0, -1000.0),
             dragging_scrollbar: None,
             dragging_console_scrollbar: None,
@@ -1930,6 +1936,178 @@ impl BrowserApp {
         self.needs_redraw = true;
     }
 
+    pub fn attach_remote_debug(&mut self, bridge: crate::remote_debug::LiveDebugBridge) {
+        self.remote_debug = Some(bridge);
+        self.sync_remote_debug_targets();
+    }
+
+    pub fn sync_remote_debug_targets(&self) {
+        let Some(bridge) = &self.remote_debug else {
+            return;
+        };
+        let targets: Vec<crate::remote_debug::DebugTargetInfo> = self
+            .tabs
+            .iter()
+            .map(|t| crate::remote_debug::DebugTargetInfo {
+                id: format!("tab-{}", t.id),
+                title: t.title.clone(),
+                url: t.url.to_string(),
+            })
+            .collect();
+        let cur = self.cur_tab();
+        let nav_entries = vec![(cur.url.to_string(), cur.title.clone())];
+        let mut a11y_json = String::from(r#"{"nodes":[]}"#);
+        let mut dom_json = String::new();
+        if let Some(doc) = cur.doc() {
+            if let Some(layout) = cur.layout.as_deref() {
+                let tree = ferrum_layout::a11y::build_a11y_tree(doc, layout, cur.interaction.focused);
+                let items: Vec<String> = tree
+                    .nodes
+                    .iter()
+                    .take(128)
+                    .map(|n| {
+                        format!(
+                            r#"{{"nodeId":{},"role":"{:?}","name":"{}"}}"#,
+                            n.id,
+                            n.role,
+                            crate::remote_debug::json_escape(&n.name)
+                        )
+                    })
+                    .collect();
+                a11y_json = format!(r#"{{"nodes":[{}]}}"#, items.join(","));
+            }
+            dom_json = format!(
+                r#"{{"root":{{"nodeId":0,"nodeType":9,"childNodeCount":{}}}}}"#,
+                doc.children(doc.root()).len()
+            );
+        }
+        bridge.update_targets(targets, nav_entries, a11y_json, dom_json);
+    }
+
+    pub fn drain_remote_debug_commands(&mut self, window: &mut PlatformWindow) {
+        let Some(bridge) = self.remote_debug.clone() else {
+            return;
+        };
+        let cmds = bridge.drain_commands();
+        if cmds.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            match cmd {
+                crate::remote_debug::CdpCommand::RuntimeEvaluate { id, expression } => {
+                    let reply = if let Some(js) = self.cur_tab_mut().js.as_mut() {
+                        match js.eval_script_with_url(&expression, Some("cdp://runtime-evaluate")) {
+                            Ok(val) => {
+                                let text = js.format_console_val(&val, 0);
+                                Ok(format!(
+                                    r#"{{"result":{{"type":"string","value":"{}"}}}}"#,
+                                    crate::remote_debug::json_escape(&text)
+                                ))
+                            }
+                            Err(err) => Err((-32000, err)),
+                        }
+                    } else {
+                        Err((-32000, String::from("No active JS runtime in tab")))
+                    };
+                    bridge.complete_command(id, reply);
+                }
+                crate::remote_debug::CdpCommand::PageNavigate { id, url } => {
+                    self.navigate_active_from_string(&url, window);
+                    bridge.complete_command(id, Ok(format!(r#"{{"frameId":"tab-{}"}}"#, self.cur_tab().id)));
+                }
+                crate::remote_debug::CdpCommand::DomGetDocument { id } => {
+                    let count = self
+                        .cur_tab()
+                        .doc()
+                        .map(|d| d.children(d.root()).len())
+                        .unwrap_or(0);
+                    bridge.complete_command(
+                        id,
+                        Ok(format!(r#"{{"root":{{"nodeId":0,"nodeType":9,"childNodeCount":{count}}}}}"#)),
+                    );
+                }
+                crate::remote_debug::CdpCommand::DebuggerEnable { id } => {
+                    if let Some(js) = self.cur_tab_mut().js.as_mut() {
+                        js.debugger.set_enabled(true);
+                    }
+                    bridge.complete_command(id, Ok(String::from(r#"{"debuggerId":"ferrum-vm-1"}"#)));
+                }
+                crate::remote_debug::CdpCommand::DebuggerDisable { id } => {
+                    if let Some(js) = self.cur_tab_mut().js.as_mut() {
+                        js.debugger.set_enabled(false);
+                    }
+                    bridge.complete_command(id, Ok(String::from("{}")));
+                }
+                crate::remote_debug::CdpCommand::DebuggerSetBreakpointByUrl { id, url, line } => {
+                    let bp_id = if let Some(js) = self.cur_tab_mut().js.as_mut() {
+                        js.debugger.set_breakpoint(&url, line)
+                    } else {
+                        0
+                    };
+                    bridge.complete_command(
+                        id,
+                        Ok(format!(
+                            r#"{{"breakpointId":"bp-{bp_id}","locations":[{{"lineNumber":{},"columnNumber":0}}]}}"#,
+                            line.saturating_sub(1)
+                        )),
+                    );
+                }
+                crate::remote_debug::CdpCommand::DebuggerResume { id } => {
+                    self.cur_tab_mut().debug_command(1);
+                    bridge.complete_command(id, Ok(String::from("{}")));
+                }
+                crate::remote_debug::CdpCommand::DebuggerPause { id } => {
+                    self.cur_tab_mut().debug_command(0);
+                    bridge.complete_command(id, Ok(String::from("{}")));
+                }
+                crate::remote_debug::CdpCommand::DebuggerStepOver { id } => {
+                    self.cur_tab_mut().debug_command(2);
+                    bridge.complete_command(id, Ok(String::from("{}")));
+                }
+            }
+        }
+        self.sync_remote_debug_targets();
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    pub fn offer_password_prompt(&mut self, prompt: crate::storage::passwords::PasswordPrompt) {
+        if self.storage.incognito {
+            return;
+        }
+        self.pending_password_prompt = Some(prompt);
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    pub fn accept_password_prompt(&mut self) -> Result<(), String> {
+        let Some(prompt) = self.pending_password_prompt.take() else {
+            return Ok(());
+        };
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+        self.storage.passwords.accept_prompt(prompt)
+    }
+
+    pub fn dismiss_password_prompt(&mut self) {
+        if let Some(prompt) = self.pending_password_prompt.take() {
+            self.storage.passwords.dismiss_prompt(prompt);
+            self.top_chrome_dirty = true;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn trigger_autofill_suggestion(&mut self) -> crate::storage::passwords::AutofillResult {
+        let Some((_, username)) = self.autofill_suggestion.take() else {
+            return crate::storage::passwords::AutofillResult::NoCredentials;
+        };
+        let idx = self.active_tab;
+        let res = self.tabs[idx].autofill_saved_credentials(&self.storage, Some(&username));
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+        res
+    }
+
     fn toggle_devtools(&mut self) {
         self.show_devtools = !self.show_devtools;
         self.cancel_console_drags();
@@ -3139,7 +3317,29 @@ impl BrowserApp {
             return;
         }
 
-        // 7. Floating Find Bar clicks
+        // 7. Inline Password Save / Autofill bar & Floating Find Bar clicks
+        if (self.pending_password_prompt.is_some() || self.autofill_suggestion.is_some())
+            && self.chrome_layout.autofill_bar_rect.contains(x, y)
+        {
+            if self.chrome_layout.autofill_accept_btn.contains(x, y) {
+                if self.pending_password_prompt.is_some() {
+                    let _ = self.accept_password_prompt();
+                } else if let Some((_, username)) = self.autofill_suggestion.take() {
+                    let storage = &self.storage;
+                    let idx = self.active_tab;
+                    self.tabs[idx].autofill_saved_credentials(storage, Some(&username));
+                }
+            } else if self.chrome_layout.autofill_dismiss_btn.contains(x, y) {
+                if self.pending_password_prompt.is_some() {
+                    self.dismiss_password_prompt();
+                } else {
+                    self.autofill_suggestion = None;
+                }
+            }
+            self.top_chrome_dirty = true;
+            self.needs_redraw = true;
+            return;
+        }
         if self.show_find && self.chrome_layout.find_box_rect.contains(x, y) {
             if self.chrome_layout.find_prev_btn.contains(x, y) {
                 self.cur_tab_mut().step_find_match(false);
@@ -4530,6 +4730,17 @@ impl BrowserApp {
 
             let anim_phase = self.start_time.elapsed().as_secs_f32();
             let is_maximized = window.is_maximized();
+            let pw_label = self
+                .pending_password_prompt
+                .as_ref()
+                .map(|p| format!("Save {} ({})?", p.origin, p.username));
+            let af_label = if pw_label.is_none() {
+                self.autofill_suggestion
+                    .as_ref()
+                    .map(|(_, u)| format!("Fill login {u}?"))
+            } else {
+                None
+            };
             paint_browser_chrome(
                 &mut self.painter,
                 &mut self.fonts,
@@ -4557,6 +4768,8 @@ impl BrowserApp {
                     sources_view: self.devtools_sources.get(self.tabs[self.active_tab].id),
                     app_view: self.devtools_app.get(self.tabs[self.active_tab].id),
                     a11y_view: self.devtools_a11y.get(self.tabs[self.active_tab].id),
+                    password_prompt_label: pw_label.as_deref(),
+                    autofill_prompt_label: af_label.as_deref(),
                     mouse_pos: self.mouse_pos,
                     anim_phase,
                     caret_visible: caret_on,

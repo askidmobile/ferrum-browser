@@ -426,6 +426,62 @@ pub fn stage_verified_update(
     Ok(final_path)
 }
 
+/// Fetches a signed update manifest over HTTPS, verifies its signature and
+/// policy, downloads the update package over HTTPS, checks size + SHA-256, and
+/// stages it atomically into `staging_dir`. Returns honest errors on any
+/// network, TLS, signature, downgrade, or digest failure.
+pub fn download_and_stage_update(
+    config: &UpdaterConfig,
+    manifest_url: &str,
+    http: &ferrum_net::HttpClient,
+    staging_dir: &Path,
+) -> Result<(UpdateCheckResult, Option<PathBuf>), String> {
+    if !manifest_url.starts_with("https://") {
+        return Err(String::from("Update manifest URL must use https://"));
+    }
+    let m_url = ferrum_net::Url::parse(manifest_url)
+        .map_err(|e| format!("Invalid manifest URL: {e}"))?;
+    let m_resp = http.fetch_url(&m_url)?;
+    if !(200..300).contains(&m_resp.status) {
+        return Err(format!("Manifest fetch failed with HTTP {}", m_resp.status));
+    }
+    let check = evaluate_manifest(config, &m_resp.text());
+    match &check {
+        UpdateCheckResult::UpdateAvailable(manifest) => {
+            if !manifest.url.starts_with("https://") {
+                return Err(String::from("Update package URL must use https://"));
+            }
+            let p_url = ferrum_net::Url::parse(&manifest.url)
+                .map_err(|e| format!("Invalid package URL: {e}"))?;
+            let p_resp = http.fetch_url(&p_url)?;
+            if !(200..300).contains(&p_resp.status) {
+                return Err(format!("Package download failed with HTTP {}", p_resp.status));
+            }
+            let staged = stage_verified_update(
+                manifest,
+                &config.pinned_pubkeys_sec1,
+                &p_resp.body,
+                staging_dir,
+            )?;
+            Ok((check, Some(staged)))
+        }
+        _ => Ok((check, None)),
+    }
+}
+
+/// Re-verifies signature, exact size, and SHA-256 digest of a staged package
+/// before applying an update.
+pub fn verify_staged_package(
+    manifest: &UpdateManifest,
+    pinned_pubkeys: &[Vec<u8>],
+    staged_path: &Path,
+) -> Result<(), String> {
+    verify_manifest_signature(manifest, pinned_pubkeys)?;
+    let bytes = fs::read(staged_path)
+        .map_err(|e| format!("Failed to read staged update package: {e}"))?;
+    verify_package_bytes(manifest, &bytes)
+}
+
 /// Reads persisted release channel (`update_channel.txt`) from `data_dir`.
 pub fn load_channel(data_dir: &Path) -> ReleaseChannel {
     fs::read_to_string(data_dir.join("update_channel.txt"))

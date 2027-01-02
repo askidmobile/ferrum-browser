@@ -498,6 +498,9 @@ pub struct ChromeLayout {
     pub devtools_a11y_hits: a11y_panel::A11yHitRects,
     pub vertical_tabs: bool,
     pub vertical_sidebar_rect: Rect,
+    pub autofill_bar_rect: Rect,
+    pub autofill_accept_btn: Rect,
+    pub autofill_dismiss_btn: Rect,
     pub webpage_viewport: Rect,
 }
 
@@ -749,6 +752,25 @@ impl ChromeLayout {
             y: content_y,
             width: SCROLLBAR_W,
             height: content_h,
+        };
+        let bar_w = 340.0_f32.min((page_area_w - 24.0).max(160.0));
+        cl.autofill_bar_rect = Rect {
+            x: (page_area_w - bar_w - 16.0).max(8.0),
+            y: content_y + 8.0,
+            width: bar_w,
+            height: 44.0,
+        };
+        cl.autofill_accept_btn = Rect {
+            x: cl.autofill_bar_rect.right() - 132.0,
+            y: cl.autofill_bar_rect.y + 9.0,
+            width: 62.0,
+            height: 26.0,
+        };
+        cl.autofill_dismiss_btn = Rect {
+            x: cl.autofill_bar_rect.right() - 64.0,
+            y: cl.autofill_bar_rect.y + 9.0,
+            width: 54.0,
+            height: 26.0,
         };
 
         // 5. Floating Omnibox Autocomplete Suggestions
@@ -1023,6 +1045,8 @@ pub struct ChromeRenderState<'a> {
     pub sources_view: Option<&'a sources::SourcesViewState>,
     pub app_view: Option<&'a application::AppViewState>,
     pub a11y_view: Option<&'a a11y_panel::A11yViewState>,
+    pub password_prompt_label: Option<&'a str>,
+    pub autofill_prompt_label: Option<&'a str>,
     pub mouse_pos: (f32, f32),
     pub anim_phase: f32,
     pub caret_visible: bool,
@@ -1246,6 +1270,8 @@ mod tests {
                 sources_view: None,
                 app_view: None,
                 a11y_view: None,
+                password_prompt_label: None,
+                autofill_prompt_label: None,
                 mouse_pos: (0.0, 0.0),
                 anim_phase: 0.0,
                 caret_visible: false,

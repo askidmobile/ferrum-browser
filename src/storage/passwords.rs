@@ -821,3 +821,75 @@ pub fn autofill_login_form(
         password_filled,
     }
 }
+
+/// Non-sensitive profile autofill contact data (never stores passwords or card CVVs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileAutofillData {
+    pub full_name: String,
+    pub email: String,
+    pub tel: String,
+    pub street_address: String,
+    pub postal_code: String,
+    pub city: String,
+    pub country: String,
+}
+
+impl ProfileAutofillData {
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('\t') else { continue };
+            match k {
+                "name" => out.full_name = v.to_owned(),
+                "email" => out.email = v.to_owned(),
+                "tel" => out.tel = v.to_owned(),
+                "street-address" => out.street_address = v.to_owned(),
+                "postal-code" => out.postal_code = v.to_owned(),
+                "city" => out.city = v.to_owned(),
+                "country" => out.country = v.to_owned(),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+        let body = format!(
+            "name\t{}\nemail\t{}\ntel\t{}\nstreet-address\t{}\npostal-code\t{}\ncity\t{}\ncountry\t{}\n",
+            clean(&self.full_name),
+            clean(&self.email),
+            clean(&self.tel),
+            clean(&self.street_address),
+            clean(&self.postal_code),
+            clean(&self.city),
+            clean(&self.country),
+        );
+        let tmp = path.with_extension("tsv.tmp");
+        fs::write(&tmp, body).map_err(|e| format!("Failed to write autofill.tsv: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to finalize autofill.tsv: {e}")
+        })
+    }
+
+    pub fn value_for_autocomplete(&self, token: &str) -> Option<&str> {
+        let val = match token.trim().to_ascii_lowercase().as_str() {
+            "name" => &self.full_name,
+            "email" => &self.email,
+            "tel" => &self.tel,
+            "street-address" => &self.street_address,
+            "postal-code" => &self.postal_code,
+            "address-level2" | "city" => &self.city,
+            "country" | "country-name" => &self.country,
+            _ => return None,
+        };
+        (!val.is_empty()).then_some(val.as_str())
+    }
+}

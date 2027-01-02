@@ -22,6 +22,8 @@ pub struct UserscriptMeta {
     pub grants: Vec<String>,
     pub noframes: bool,
     pub requires: Vec<String>,
+    pub update_url: Option<String>,
+    pub download_url: Option<String>,
 }
 
 impl UserscriptMeta {
@@ -41,6 +43,8 @@ impl UserscriptMeta {
         let mut grants = Vec::new();
         let mut noframes = false;
         let mut requires = Vec::new();
+        let mut update_url = None;
+        let mut download_url = None;
 
         for line in source.lines() {
             let trimmed = line.trim();
@@ -82,6 +86,10 @@ impl UserscriptMeta {
                 "grant" if !val.is_empty() => grants.push(val.to_owned()),
                 "noframes" => noframes = true,
                 "require" if !val.is_empty() => requires.push(val.to_owned()),
+                "updateURL" | "update-url" if !val.is_empty() => update_url = Some(val.to_owned()),
+                "downloadURL" | "download-url" if !val.is_empty() => {
+                    download_url = Some(val.to_owned())
+                }
                 _ => {}
             }
         }
@@ -104,7 +112,25 @@ impl UserscriptMeta {
             grants,
             noframes,
             requires,
+            update_url,
+            download_url,
         })
+    }
+
+    /// Validates that `@updateURL` uses HTTPS without embedded credentials.
+    pub fn validated_update_url(&self) -> Result<&str, String> {
+        let Some(url) = self.update_url.as_deref() else {
+            return Err(String::from("Userscript has no @updateURL"));
+        };
+        if !url.starts_with("https://") {
+            return Err(String::from("Userscript @updateURL must use https://"));
+        }
+        let after_scheme = &url["https://".len()..];
+        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        if authority.contains('@') {
+            return Err(String::from("Userscript @updateURL must not contain credentials"));
+        }
+        Ok(url)
     }
 
     pub fn matches_url(&self, url: &str) -> bool {
@@ -152,6 +178,32 @@ pub struct UserscriptManager {
 impl UserscriptManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Loads userscripts scoped to a profile directory (`<profile_dir>/userscripts/`).
+    pub fn load_for_profile(profile_dir: &Path) -> Self {
+        Self::load_from_dir(&profile_dir.join("userscripts"))
+    }
+
+    /// Checks a userscript's HTTPS `@updateURL` over the real `HttpClient`,
+    /// returning `Ok(Some(new_version))` when a newer metadata block is served.
+    pub fn check_remote_update(
+        meta: &UserscriptMeta,
+        http: &ferrum_net::HttpClient,
+    ) -> Result<Option<String>, String> {
+        let raw_url = meta.validated_update_url()?;
+        let url = ferrum_net::Url::parse(raw_url)
+            .map_err(|e| format!("Invalid @updateURL: {e}"))?;
+        let resp = http.fetch_url(&url)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("@updateURL returned HTTP {}", resp.status));
+        }
+        let remote = UserscriptMeta::parse(&resp.text())?;
+        if remote.version != meta.version {
+            Ok(Some(remote.version))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn load_from_dir(dir: &Path) -> Self {

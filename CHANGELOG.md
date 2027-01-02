@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### Phase 4 Shell Polish (`APP-11`, `APP-14`, `APP-20`/`FORM-19`, `APP-21`, `APP-22`)
+
+- **Живой loopback CDP (`APP-11`, `src/remote_debug.rs`, `src/app.rs`, `src/main.rs`)**: статический снимок заменён на `LiveDebugBridge` + `LiveDebugHandler` с живым реестром вкладок, обновлением DOM/A11y/навигации и потокобезопасной очередью команд (`Runtime.evaluate`, `Page.navigate` только `http(s)`/`about:`, `DOM.getDocument`, `Debugger.{enable,disable,setBreakpointByUrl,resume,pause,stepOver}`).
+- **UI паролей и автозаполнения (`APP-20`/`FORM-19`, `src/ui.rs`, `src/ui/paint.rs`, `src/app.rs`, `src/storage/passwords.rs`)**: добавлен inline-баннер «Save/Fill» (никогда не выводит открытый пароль), кнопки Accept/Skip, методы `offer_password_prompt`/`accept_password_prompt`/`dismiss_password_prompt`/`trigger_autofill_suggestion` и несекретное хранилище профиля `ProfileAutofillData` (`autofill.tsv`).
+- **WebExtensions и userscripts (`APP-21`/`APP-22`, `src/extensions/{mod,userscripts}.rs`)**: добавлены `ExtensionBackgroundBus` (двусторонняя маршрутизация `runtime.sendMessage`/`onMessage`), профильная изоляция `load_for_profile`, `sync_storage_from_js` для `chrome.storage.local`, разбор `@updateURL`/`@downloadURL` и строгая HTTPS-проверка обновлений `check_remote_update` без учётных данных в URL.
+- **Updater (`APP-14`, `src/updater/mod.rs`)**: добавлены `download_and_stage_update` (HTTPS-only загрузка манифеста и пакета, Ed25519/ECDSA P-256, размер/SHA-256, атомарный staging) и `verify_staged_package`.
+- **Честность матрицы (`#313`)**: статусы `P0-05` и `P0-12` переведены в `[ ]` в соответствии с `🟡 частично` в `APP-11`/`APP-21`/`APP-22`, обновлены `P1-24` и строки `APP-11`/`14`/`20`/`21`/`22`/`FORM-19`.
+- **Тесты**: добавлен `tests/phase4_shell_polish.rs`. Статический аудит пройден; сборка и `cargo test` делегируются `@pr-shepherd`.
+
 ### Phase 3 Shell & App Parity (`APP-11`, `APP-14`, `APP-20`, `APP-21`, `APP-24`, `APP-27`)
 
 - **Вертикальные вкладки (`APP-27`)**: добавлено персистентное поле `BrowserSettings::vertical_tabs` (`src/storage.rs`, `src/storage/preferences.rs`), метод `ChromeLayout::apply_vertical_tabs` (`src/ui.rs`), отрисовка боковой панели (`src/ui/paint.rs`), `BrowserApp::toggle_vertical_tabs` (`src/app.rs`) и строка состояния в `about:settings`.

@@ -10,11 +10,13 @@
 //! - Bounded request/frame sizes (max 1 MiB) and zero external crates.
 
 use ferrum_net::realtime::websocket_accept;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
@@ -31,7 +33,238 @@ pub trait DebugHandler: Send + 'static {
     fn handle_cdp_method(&mut self, method: &str, params_json: &str) -> Result<String, (i32, String)>;
 }
 
-/// Default read-only metadata snapshot handler used when attached from the shell.
+/// Queued live CDP command delivered from the WebSocket thread to `BrowserApp`.
+#[derive(Debug, Clone)]
+pub enum CdpCommand {
+    RuntimeEvaluate { id: u64, expression: String },
+    PageNavigate { id: u64, url: String },
+    DomGetDocument { id: u64 },
+    DebuggerEnable { id: u64 },
+    DebuggerDisable { id: u64 },
+    DebuggerSetBreakpointByUrl { id: u64, url: String, line: u32 },
+    DebuggerResume { id: u64 },
+    DebuggerPause { id: u64 },
+    DebuggerStepOver { id: u64 },
+}
+
+impl CdpCommand {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::RuntimeEvaluate { id, .. }
+            | Self::PageNavigate { id, .. }
+            | Self::DomGetDocument { id }
+            | Self::DebuggerEnable { id }
+            | Self::DebuggerDisable { id }
+            | Self::DebuggerSetBreakpointByUrl { id, .. }
+            | Self::DebuggerResume { id }
+            | Self::DebuggerPause { id }
+            | Self::DebuggerStepOver { id } => *id,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LiveDebugState {
+    pub targets: Vec<DebugTargetInfo>,
+    pub nav_entries: Vec<(String, String)>,
+    pub a11y_json: String,
+    pub dom_summary_json: String,
+    pub breakpoints: Vec<(String, u32)>,
+    next_cmd_id: u64,
+    cmd_queue: VecDeque<CdpCommand>,
+    replies: HashMap<u64, Result<String, (i32, String)>>,
+}
+
+/// Thread-safe live target registry & command queue shared between `BrowserApp`
+/// and the loopback-only `RemoteDebugServer` worker thread.
+#[derive(Clone, Default)]
+pub struct LiveDebugBridge {
+    inner: Arc<(Mutex<LiveDebugState>, Condvar)>,
+}
+
+impl LiveDebugBridge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update_targets(
+        &self,
+        targets: Vec<DebugTargetInfo>,
+        nav_entries: Vec<(String, String)>,
+        a11y_json: String,
+        dom_summary_json: String,
+    ) {
+        let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.targets = targets;
+        st.nav_entries = nav_entries;
+        st.a11y_json = a11y_json;
+        st.dom_summary_json = dom_summary_json;
+    }
+
+    pub fn enqueue_and_wait(
+        &self,
+        make_cmd: impl FnOnce(u64) -> CdpCommand,
+        timeout: Duration,
+    ) -> Result<String, (i32, String)> {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.next_cmd_id = st.next_cmd_id.wrapping_add(1).max(1);
+        let id = st.next_cmd_id;
+        st.cmd_queue.push_back(make_cmd(id));
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(reply) = st.replies.remove(&id) {
+                return reply;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err((-32000, String::from("CDP command timed out waiting for active tab")));
+            }
+            let (guard, timeout_res) = cvar
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if timeout_res.timed_out()
+                && !st.replies.contains_key(&id)
+            {
+                return Err((-32000, String::from("CDP command timed out waiting for active tab")));
+            }
+        }
+    }
+
+    pub fn drain_commands(&self) -> Vec<CdpCommand> {
+        let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.cmd_queue.drain(..).collect()
+    }
+
+    pub fn complete_command(&self, id: u64, reply: Result<String, (i32, String)>) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.replies.insert(id, reply);
+        cvar.notify_all();
+    }
+
+    pub fn list_targets(&self) -> Vec<DebugTargetInfo> {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .targets
+            .clone()
+    }
+}
+
+pub struct LiveDebugHandler {
+    pub bridge: LiveDebugBridge,
+}
+
+impl DebugHandler for LiveDebugHandler {
+    fn list_targets(&mut self) -> Vec<DebugTargetInfo> {
+        self.bridge.list_targets()
+    }
+
+    fn handle_cdp_method(
+        &mut self,
+        method: &str,
+        params_json: &str,
+    ) -> Result<String, (i32, String)> {
+        let wait = Duration::from_millis(1500);
+        match method {
+            "Browser.getVersion" => Ok(format!(
+                r#"{{"protocolVersion":"1.3","product":"Ferrum/{}","userAgent":"Ferrum/{}"}}"#,
+                crate::pages::VERSION,
+                crate::pages::VERSION
+            )),
+            "Target.getTargets" => {
+                let targets = self.bridge.list_targets();
+                let items: Vec<String> = targets
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            r#"{{"targetId":"{}","type":"page","title":"{}","url":"{}"}}"#,
+                            json_escape(&t.id),
+                            json_escape(&t.title),
+                            json_escape(&t.url)
+                        )
+                    })
+                    .collect();
+                Ok(format!(r#"{{"targetInfos":[{}]}}"#, items.join(",")))
+            }
+            "Page.getNavigationHistory" => {
+                let st = self.bridge.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+                let items: Vec<String> = st
+                    .nav_entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (url, title))| {
+                        format!(
+                            r#"{{"id":{},"url":"{}","title":"{}"}}"#,
+                            i + 1,
+                            json_escape(url),
+                            json_escape(title)
+                        )
+                    })
+                    .collect();
+                let cur = st.nav_entries.len().saturating_sub(1);
+                Ok(format!(r#"{{"currentIndex":{cur},"entries":[{}]}}"#, items.join(",")))
+            }
+            "Accessibility.getFullAXTree" => {
+                let st = self.bridge.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+                if st.a11y_json.is_empty() {
+                    Ok(String::from(r#"{"nodes":[]}"#))
+                } else {
+                    Ok(st.a11y_json.clone())
+                }
+            }
+            "Runtime.evaluate" => {
+                let expression = extract_json_str(params_json, "expression").unwrap_or_default();
+                if expression.is_empty() {
+                    return Err((-32602, String::from("Runtime.evaluate requires 'expression'")));
+                }
+                self.bridge.enqueue_and_wait(|id| CdpCommand::RuntimeEvaluate { id, expression }, wait)
+            }
+            "Page.navigate" => {
+                let url = extract_json_str(params_json, "url").unwrap_or_default();
+                let allowed = url.starts_with("https://")
+                    || url.starts_with("http://")
+                    || url.starts_with("about:");
+                if !allowed {
+                    return Err((-32602, String::from("Page.navigate permits only http(s):// or about:")));
+                }
+                self.bridge.enqueue_and_wait(|id| CdpCommand::PageNavigate { id, url }, wait)
+            }
+            "DOM.getDocument" => {
+                self.bridge.enqueue_and_wait(|id| CdpCommand::DomGetDocument { id }, wait)
+            }
+            "Debugger.enable" => {
+                self.bridge.enqueue_and_wait(|id| CdpCommand::DebuggerEnable { id }, wait)
+            }
+            "Debugger.disable" => {
+                self.bridge.enqueue_and_wait(|id| CdpCommand::DebuggerDisable { id }, wait)
+            }
+            "Debugger.setBreakpointByUrl" => {
+                let url = extract_json_str(params_json, "url").unwrap_or_default();
+                let line = extract_json_u64(params_json, "lineNumber").unwrap_or(0) as u32 + 1;
+                self.bridge.enqueue_and_wait(
+                    |id| CdpCommand::DebuggerSetBreakpointByUrl { id, url, line },
+                    wait,
+                )
+            }
+            "Debugger.resume" => {
+                self.bridge.enqueue_and_wait(|id| CdpCommand::DebuggerResume { id }, wait)
+            }
+            "Debugger.pause" => {
+                self.bridge.enqueue_and_wait(|id| CdpCommand::DebuggerPause { id }, wait)
+            }
+            "Debugger.stepOver" => {
+                self.bridge.enqueue_and_wait(|id| CdpCommand::DebuggerStepOver { id }, wait)
+            }
+            other => Err((-32601, format!("Method '{other}' is not implemented"))),
+        }
+    }
+}
+
+/// Default read-only metadata snapshot handler used by standalone tests.
 #[derive(Debug, Clone, Default)]
 pub struct StaticDebugSnapshot {
     pub targets: Vec<DebugTargetInfo>,

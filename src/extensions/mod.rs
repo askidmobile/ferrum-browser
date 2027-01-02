@@ -37,9 +37,76 @@ pub struct ExtensionManager {
     root_dir: Option<PathBuf>,
 }
 
+pub type BackgroundMessageHandler = Box<dyn FnMut(&str, &str) -> Result<String, String> + Send>;
+
+/// Host-side two-way message bus connecting MV3 content scripts and extension
+/// background listeners (`chrome.runtime.sendMessage` / `onMessage`).
+#[derive(Default)]
+pub struct ExtensionBackgroundBus {
+    handlers: BTreeMap<String, BackgroundMessageHandler>,
+}
+
+impl ExtensionBackgroundBus {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &mut self,
+        ext_id: &str,
+        handler: impl FnMut(&str, &str) -> Result<String, String> + Send + 'static,
+    ) {
+        self.handlers.insert(ext_id.to_owned(), Box::new(handler));
+    }
+
+    pub fn unregister(&mut self, ext_id: &str) {
+        self.handlers.remove(ext_id);
+    }
+
+    pub fn dispatch(&mut self, ext_id: &str, message_json: &str) -> Result<String, String> {
+        let Some(handler) = self.handlers.get_mut(ext_id) else {
+            return Err(String::from(
+                "Could not establish connection. Receiving end does not exist.",
+            ));
+        };
+        handler(ext_id, message_json)
+    }
+}
+
 impl ExtensionManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Loads unpacked MV3 extensions scoped strictly to one profile directory
+    /// (`<profile_dir>/extensions/`) so `chrome.storage.local` never leaks across profiles.
+    pub fn load_for_profile(profile_dir: &Path) -> Self {
+        Self::load_from_dir(&profile_dir.join("extensions"))
+    }
+
+    /// Persists key-value updates synced back from a content script's
+    /// `chrome.storage.local.set(...)` calls (strictly gated by `storage` permission).
+    pub fn sync_storage_from_js(&mut self, id: &str, json_object: &str) -> Result<usize, String> {
+        let map = parse_json_object(json_object)?;
+        let Some(ext) = self.extensions.iter_mut().find(|e| e.id == id) else {
+            return Err(format!("Unknown extension '{id}'"));
+        };
+        if !ext.manifest.has_permission(&ExtensionPermission::Storage) {
+            return Err(format!("Extension '{id}' lacks 'storage' permission"));
+        }
+        let mut applied = 0usize;
+        for (k, v) in map {
+            if let Some(s) = v.as_str() {
+                ext.storage.insert(k, s.to_owned());
+                applied += 1;
+            }
+        }
+        if applied > 0
+            && let Some(root) = &self.root_dir
+        {
+            save_ext_storage(root, id, &ext.storage);
+        }
+        Ok(applied)
     }
 
     /// Loads unpacked Manifest V3 extensions from `<root_dir>/<id>/manifest.json`.
