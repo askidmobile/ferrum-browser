@@ -67,7 +67,10 @@ fn origin_normalization_and_login_form_safety_checks() {
         credential_origin(&url("https://example.com:8443/login")).as_deref(),
         Some("https://example.com:8443")
     );
-    assert!(credential_origin(&url("https://user:pass@example.com/")).is_none());
+    assert!(
+        credential_origin(&Url::parse_web("https://user:pass@example.com/", None).unwrap())
+            .is_none()
+    );
     assert!(credential_origin(&url("data:text/html,<input type=password>")).is_none());
     assert!(credential_origin(&url("file:///C:/login.html")).is_none());
 
