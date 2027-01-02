@@ -744,3 +744,41 @@ fn view_timeline_auto_inset_uses_scroll_padding() {
         "view(block) with scroll-padding 50px at scrollTop=200 must reach 1, got {end}"
     );
 }
+
+#[test]
+fn view_timeline_out_of_range_respects_fill_mode() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; padding: 0; }
+        #sc { width: 200px; height: 200px; overflow: auto; }
+        #spacer { width: 200px; height: 300px; }
+        #none, #both {
+            width: 200px; height: 100px; opacity: 1;
+            animation-name: fade;
+            animation-timing-function: linear;
+            animation-timeline: view(block);
+        }
+        #none { animation-fill-mode: none; }
+        #both { animation-fill-mode: both; }
+        #tail { width: 200px; height: 600px; }
+        @keyframes fade { from { opacity: 0; } to { opacity: 0.2; } }
+    </style><div id="sc"><div id="spacer"></div><div id="none"></div><div id="both"></div><div id="tail"></div></div>"#;
+    let mut h = Harness::open(html);
+    h.render();
+    let below = h.eval(
+        "[getComputedStyle(document.getElementById('none')).opacity, \
+          getComputedStyle(document.getElementById('both')).opacity].join('|')",
+    );
+    let bp: Vec<&str> = below.split('|').collect();
+    assert!((parse_f32(bp[0]) - 1.0).abs() < 0.05, "fill:none below range must keep underlying 1, got {below}");
+    assert!(parse_f32(bp[1]) < 0.05, "fill:both below range must hold 0, got {below}");
+
+    h.eval("document.getElementById('sc').scrollTop = 700; 0");
+    h.render();
+    let above = h.eval(
+        "[getComputedStyle(document.getElementById('none')).opacity, \
+          getComputedStyle(document.getElementById('both')).opacity].join('|')",
+    );
+    let ap: Vec<&str> = above.split('|').collect();
+    assert!((parse_f32(ap[0]) - 1.0).abs() < 0.05, "fill:none above range must keep underlying 1, got {above}");
+    assert!((parse_f32(ap[1]) - 0.2).abs() < 0.05, "fill:both above range must hold 0.2, got {above}");
+}

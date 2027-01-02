@@ -8846,37 +8846,41 @@ pub fn compute_view_transition_styles(
     );
     let mut groups = HashMap::new();
     for name in names {
+        let group = compute_vt_pseudo(
+            &sheets,
+            viewport,
+            &root,
+            PseudoElement::ViewTransitionGroup,
+            name,
+        );
+        let image_pair = compute_vt_pseudo(
+            &sheets,
+            viewport,
+            &group,
+            PseudoElement::ViewTransitionImagePair,
+            name,
+        );
+        let old = compute_vt_pseudo(
+            &sheets,
+            viewport,
+            &image_pair,
+            PseudoElement::ViewTransitionOld,
+            name,
+        );
+        let new = compute_vt_pseudo(
+            &sheets,
+            viewport,
+            &image_pair,
+            PseudoElement::ViewTransitionNew,
+            name,
+        );
         groups.insert(
             name.clone(),
             ViewTransitionPseudoStyles {
-                group: compute_vt_pseudo(
-                    &sheets,
-                    viewport,
-                    root_style,
-                    PseudoElement::ViewTransitionGroup,
-                    name,
-                ),
-                image_pair: compute_vt_pseudo(
-                    &sheets,
-                    viewport,
-                    root_style,
-                    PseudoElement::ViewTransitionImagePair,
-                    name,
-                ),
-                old: compute_vt_pseudo(
-                    &sheets,
-                    viewport,
-                    root_style,
-                    PseudoElement::ViewTransitionOld,
-                    name,
-                ),
-                new: compute_vt_pseudo(
-                    &sheets,
-                    viewport,
-                    root_style,
-                    PseudoElement::ViewTransitionNew,
-                    name,
-                ),
+                group,
+                image_pair,
+                old,
+                new,
             },
         );
     }

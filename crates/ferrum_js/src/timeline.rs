@@ -381,7 +381,7 @@ fn view_metrics(
     if distance <= 0.0 {
         return None;
     }
-    let fraction = ((effective - subject_rel) / distance).clamp(0.0, 1.0);
+    let fraction = (effective - subject_rel) / distance;
     Some(ViewMetrics { fraction, geometry })
 }
 

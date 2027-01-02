@@ -2431,32 +2431,47 @@ fn numeric_to_sum(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsV
             "TypeError: Failed to execute 'toSum' on 'CSSNumericValue': at least 1 argument required",
         ));
     }
-    match value {
-        StyleValue::Unit { value: number, unit } => {
+    for target in &targets {
+        if let Some(converted) = reduce_to_unit(&value, target).filter(|n| n.is_finite()) {
+            return Ok(to_js(
+                rt,
+                StyleValue::Math {
+                    kind: MathKind::Sum,
+                    values: vec![unit_value(converted, target)],
+                },
+            ));
+        }
+    }
+    if let StyleValue::Math { kind: MathKind::Sum, values } = value {
+        let mut buckets: Vec<(String, f64)> = Vec::new();
+        for term in &values {
+            let mut matched = None;
             for target in &targets {
-                if let Some(converted) = convert_unit(number, &unit, target) {
-                    return Ok(to_js(
-                        rt,
-                        StyleValue::Math {
-                            kind: MathKind::Sum,
-                            values: vec![unit_value(converted, target)],
-                        },
-                    ));
+                if let Some(converted) = reduce_to_unit(term, target).filter(|n| n.is_finite()) {
+                    matched = Some((target.clone(), converted));
+                    break;
                 }
             }
-            Err(rt.throw_str(
-                "TypeError: Failed to execute 'toSum' on 'CSSNumericValue': Cannot convert to any of the units",
-            ))
+            let Some((unit, amount)) = matched else {
+                return Err(rt.throw_str(
+                    "TypeError: Failed to execute 'toSum' on 'CSSNumericValue': Cannot convert to any of the units",
+                ));
+            };
+            if let Some((_, sum)) = buckets.iter_mut().find(|(u, _)| u == &unit) {
+                *sum += amount;
+            } else {
+                buckets.push((unit, amount));
+            }
         }
-        StyleValue::Math { kind: MathKind::Sum, values } => Ok(to_js(
-            rt,
-            StyleValue::Math { kind: MathKind::Sum, values },
-        )),
-        other => Ok(to_js(
-            rt,
-            StyleValue::Math { kind: MathKind::Sum, values: vec![other] },
-        )),
+        let terms: Vec<StyleValue> = buckets
+            .into_iter()
+            .map(|(u, n)| unit_value(n, &u))
+            .collect();
+        return Ok(to_js(rt, StyleValue::Math { kind: MathKind::Sum, values: terms }));
     }
+    Err(rt.throw_str(
+        "TypeError: Failed to execute 'toSum' on 'CSSNumericValue': Cannot convert to any of the units",
+    ))
 }
 
 fn numeric_minmax(

@@ -661,3 +661,37 @@ fn vertical_line_box_expands_for_wide_inline_blocks() {
         b.right()
     );
 }
+
+#[test]
+fn vertical_grid_distributes_spanning_intrinsic_tracks() {
+    let (doc, tree) = layout(
+        r#"<div id="g"><div id="span"></div><div id="r1"></div><div id="r2"></div></div>
+           <div id="g2"><div id="span2"></div><div id="f2"></div></div>"#,
+        "body { margin: 0; } \
+         #g, #g2 { display: grid; writing-mode: vertical-rl; width: 300px; height: 100px; \
+                   align-content: start; grid-template-columns: 100px; } \
+         #g { grid-template-rows: auto auto; } \
+         #g2 { grid-template-rows: auto 30px; } \
+         #span, #span2 { grid-row: 1 / 3; width: 80px; height: 20px; } \
+         #r1 { grid-row: 1; width: 10px; height: 20px; } \
+         #r2 { grid-row: 2; width: 10px; height: 20px; } \
+         #f2 { grid-row: 2; width: 30px; height: 20px; }",
+        400.0,
+        300.0,
+    );
+    let r1 = node_of(&tree, &doc, "r1").dims.border_box();
+    let r2 = node_of(&tree, &doc, "r2").dims.border_box();
+    let span = node_of(&tree, &doc, "span").dims.border_box();
+    assert!(
+        (span.width - 80.0).abs() < 0.5 && (r1.right() - r2.right() - 40.0).abs() < 0.5,
+        "auto auto grid with 80px span must allocate 40px+40px: r1={}..{}, r2={}..{}, span={}..{}",
+        r1.x, r1.right(), r2.x, r2.right(), span.x, span.right()
+    );
+    let g2 = node_of(&tree, &doc, "g2").dims.content;
+    let f2 = node_of(&tree, &doc, "f2").dims.border_box();
+    assert!(
+        (g2.right() - f2.right() - 50.0).abs() < 0.5,
+        "auto 30px grid with 80px span must allocate 50px+30px: g2.right={}, f2={}..{}",
+        g2.right(), f2.x, f2.right()
+    );
+}

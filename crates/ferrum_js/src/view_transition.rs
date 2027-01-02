@@ -321,7 +321,7 @@ fn capture(rt: &mut JsRuntime) -> Captured {
             layout: &tree,
             styles: &rt.view.styles,
             images: &rt.images,
-            frame_surfaces: None,
+            frame_surfaces: (!rt.frame_surfaces.is_empty()).then_some(&rt.frame_surfaces),
             svg_cache: &mut svg_cache,
             viewport_rect: Rect {
                 x: 0.0,
@@ -405,7 +405,7 @@ fn capture(rt: &mut JsRuntime) -> Captured {
                 layout: &tree,
                 styles: &rt.view.styles,
                 images: &rt.images,
-                frame_surfaces: None,
+                frame_surfaces: (!rt.frame_surfaces.is_empty()).then_some(&rt.frame_surfaces),
                 svg_cache: &mut svg_cache,
                 viewport_rect: Rect {
                     x: 0.0,
@@ -902,6 +902,9 @@ fn paint_transition(
     let elapsed = (now_ms - t.start_ms).max(0.0);
     let keyframes = &styles.keyframes;
     let root_style = sample_pseudo(&styles.root, keyframes, elapsed, t.viewport);
+    if root_style.display == Display::None {
+        return;
+    }
     let root_alpha = root_style.opacity.clamp(0.0, 1.0);
     let bg = root_style.background_color.to_rgba_array();
     if bg[3] > 0 && root_alpha > 0.001 {
@@ -937,6 +940,9 @@ fn paint_transition(
         }
         let group_style = sample_pseudo(&pseudo.group, keyframes, elapsed, t.viewport);
         let pair_style = sample_pseudo(&pseudo.image_pair, keyframes, elapsed, t.viewport);
+        if group_style.display == Display::None || pair_style.display == Display::None {
+            continue;
+        }
         let old_style = sample_pseudo(&pseudo.old, keyframes, elapsed, t.viewport);
         let new_style = sample_pseudo(&pseudo.new, keyframes, elapsed, t.viewport);
         let group_m = transforms_affine(&group_style, base_rect.width, base_rect.height);
@@ -954,24 +960,28 @@ fn paint_transition(
                 height: p.image_rect.height * sy,
             }
         };
-        let old_layer = old_p.map(|p| {
-            let old_m = transforms_affine(&old_style, base_rect.width, base_rect.height);
-            (
-                p.image.as_ref(),
-                mapped_dest(p),
-                group_m * pair_m * old_m,
-                old_style.opacity.clamp(0.0, 1.0),
-            )
-        });
-        let new_layer = new_p.map(|p| {
-            let new_m = transforms_affine(&new_style, base_rect.width, base_rect.height);
-            (
-                p.image.as_ref(),
-                mapped_dest(p),
-                group_m * pair_m * new_m,
-                new_style.opacity.clamp(0.0, 1.0),
-            )
-        });
+        let old_layer = old_p
+            .filter(|_| old_style.display != Display::None && !old_style.visibility_hidden)
+            .map(|p| {
+                let old_m = transforms_affine(&old_style, base_rect.width, base_rect.height);
+                (
+                    p.image.as_ref(),
+                    mapped_dest(p),
+                    group_m * pair_m * old_m,
+                    old_style.opacity.clamp(0.0, 1.0),
+                )
+            });
+        let new_layer = new_p
+            .filter(|_| new_style.display != Display::None && !new_style.visibility_hidden)
+            .map(|p| {
+                let new_m = transforms_affine(&new_style, base_rect.width, base_rect.height);
+                (
+                    p.image.as_ref(),
+                    mapped_dest(p),
+                    group_m * pair_m * new_m,
+                    new_style.opacity.clamp(0.0, 1.0),
+                )
+            });
         draw_image_pair_cross_fade(
             painter,
             vp_rect,

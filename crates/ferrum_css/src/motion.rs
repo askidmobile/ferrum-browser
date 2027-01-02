@@ -296,7 +296,14 @@ fn format_custom_number(value: f64) -> String {
     }
 }
 
-fn interpolate_custom(a: &str, b: &str, p: f32) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomInterp {
+    Discrete,
+    Continuous,
+    Integer,
+}
+
+fn interpolate_custom(a: &str, b: &str, p: f32, integer: bool) -> String {
     if p <= 0.0 {
         return a.to_owned();
     }
@@ -306,7 +313,11 @@ fn interpolate_custom(a: &str, b: &str, p: f32) -> String {
     if let (Some((x, ux)), Some((y, uy))) = (split_custom_number(a), split_custom_number(b))
         && ux.eq_ignore_ascii_case(uy)
     {
-        return format!("{}{ux}", format_custom_number(x + (y - x) * p as f64));
+        let mut mixed = x + (y - x) * p as f64;
+        if integer && ux.is_empty() {
+            mixed = mixed.round();
+        }
+        return format!("{}{ux}", format_custom_number(mixed));
     }
     if let (Some(ca), Some(cb)) = (
         parse_color(a, CssColor::BLACK),
@@ -835,7 +846,7 @@ impl Value {
             (Self::ClipPath(a), Self::ClipPath(b)) => Self::ClipPath(mix_clip_path(a, b, p)),
             (Self::Transform(a), Self::Transform(b)) => Self::Transform(a.interpolate(&b, p)),
             (Self::Hidden(x), Self::Hidden(y)) => Self::Hidden(x && y),
-            (Self::Custom(a), Self::Custom(b)) => Self::Custom(interpolate_custom(&a, &b, p)),
+            (Self::Custom(a), Self::Custom(b)) => Self::Custom(interpolate_custom(&a, &b, p, false)),
             (Self::Display(a), Self::Display(b)) => {
                 if a == crate::Display::None && b != crate::Display::None {
                     if p > 0.0 {
@@ -1021,24 +1032,26 @@ impl Value {
 }
 fn insert_frame_property<'a>(
     frame_vals: &mut std::collections::BTreeMap<&'a str, Value>,
-    custom_interpolable: &mut std::collections::BTreeMap<&'a str, bool>,
+    custom_interp: &mut std::collections::BTreeMap<&'a str, CustomInterp>,
     name: &'a str,
     raw: &str,
     style: &ComputedStyle,
     ctx: UnitContext,
-    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<(String, bool)>>,
+    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<(String, CustomInterp)>>,
 ) {
     let resolved = style.custom_props.substitute(raw);
     if name.starts_with("--") {
-        let (computed, interpolable) = match resolve_custom {
+        let (computed, mode) = match resolve_custom {
             Some(resolve) => match resolve(name, &resolved, ctx) {
                 Some(pair) => pair,
                 None => return,
             },
-            None => (resolved.into_owned(), false),
+            None => (resolved.into_owned(), CustomInterp::Discrete),
         };
-        let entry = custom_interpolable.entry(name).or_insert(false);
-        *entry |= interpolable;
+        let entry = custom_interp.entry(name).or_insert(CustomInterp::Discrete);
+        if *entry == CustomInterp::Discrete || mode == CustomInterp::Integer {
+            *entry = mode;
+        }
         frame_vals.insert(name, Value::Custom(computed));
         return;
     }
@@ -1121,10 +1134,10 @@ pub fn sample_with_registry(
     style: &ComputedStyle,
     ctx: UnitContext,
     default_easing: Option<&str>,
-    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<(String, bool)>>,
+    resolve_custom: Option<&dyn Fn(&str, &str, UnitContext) -> Option<(String, CustomInterp)>>,
 ) -> Vec<(String, Value)> {
     let mut tracks = std::collections::BTreeMap::<&str, Vec<(f64, Value, &str)>>::new();
-    let mut custom_interpolable = std::collections::BTreeMap::<&str, bool>::new();
+    let mut custom_interp = std::collections::BTreeMap::<&str, CustomInterp>::new();
     for f in frames {
         let easing = if f.easing == "linear" {
             default_easing.unwrap_or("linear")
@@ -1135,7 +1148,7 @@ pub fn sample_with_registry(
         for (name, raw) in &f.values {
             insert_frame_property(
                 &mut frame_vals,
-                &mut custom_interpolable,
+                &mut custom_interp,
                 name,
                 raw,
                 style,
@@ -1184,10 +1197,19 @@ pub fn sample_with_registry(
             (progress - start) / (end - start)
         };
         let t = Easing::parse(easing).unwrap_or_default().at(ratio) as f32;
-        let value = if name.starts_with("--")
-            && !custom_interpolable.get(name).copied().unwrap_or(false)
-        {
-            if t < 0.5 { a } else { b }
+        let value = if name.starts_with("--") {
+            match custom_interp.get(name).copied().unwrap_or(CustomInterp::Discrete) {
+                CustomInterp::Discrete => {
+                    if t < 0.5 { a } else { b }
+                }
+                CustomInterp::Integer => match (&a, &b) {
+                    (Value::Custom(sa), Value::Custom(sb)) => {
+                        Value::Custom(interpolate_custom(sa, sb, t, true))
+                    }
+                    _ => a.interpolate(b, t),
+                },
+                CustomInterp::Continuous => a.interpolate(b, t),
+            }
         } else {
             a.interpolate(b, t)
         };

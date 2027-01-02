@@ -614,3 +614,27 @@ fn numeric_to_reduces_convertible_math_expressions() {
     );
     assert_eq!(result, "3|true|-5|10|TypeError|TypeError");
 }
+
+#[test]
+fn math_sum_to_sum_converts_and_rejects_incompatible() {
+    let mut rt = make_rt("<!doctype html><body></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const errName = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };
+        const s = new CSSMathSum(CSS.cm(1), CSS.px(1)).toSum('px');
+        const bad = errName(() => new CSSMathSum(CSS.cm(1), CSS.px(1)).toSum('s'));
+        const mixed = new CSSMathSum(CSS.px(1), CSS.px(2), CSS.percent(50)).toSum('px', 'percent');
+        [
+            s.values.length,
+            s.values[0].unit,
+            Math.abs(s.values[0].value - (1 + 96 / 2.54)) < 1e-6,
+            bad,
+            mixed.values.length,
+            mixed.values[0].value,
+            mixed.values[1].value,
+        ].join('|')
+        "#,
+    );
+    assert_eq!(result, "1|px|true|TypeError|2|3|50");
+}

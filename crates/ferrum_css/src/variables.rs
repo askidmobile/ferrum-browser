@@ -93,6 +93,24 @@ impl CustomProperties {
         None
     }
 
+    /// True when `key` is set directly in `self`'s scope chain strictly
+    /// below `ancestor`.
+    pub fn has_own_since(&self, key: &str, ancestor: &CustomProperties) -> bool {
+        let mut head = self;
+        while let Some(frame) = &head.0 {
+            if let Some(anc_frame) = &ancestor.0
+                && Arc::ptr_eq(frame, anc_frame)
+            {
+                break;
+            }
+            if frame.values.contains_key(key) {
+                return true;
+            }
+            head = &frame.inherited;
+        }
+        false
+    }
+
     /// All custom property names visible in this scope chain.
     pub fn keys(&self) -> Vec<&str> {
         let mut out = Vec::new();

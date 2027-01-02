@@ -29,9 +29,38 @@ fn resolve_axis_tracks(
             fr[i] = *k;
         }
     }
+    let mut multi: Vec<(usize, usize, f32)> = Vec::new();
     for (idx, &(s, e)) in spans.iter().enumerate() {
+        let need = measured.get(idx).copied().unwrap_or(0.);
         if e == s + 1 && !locked[s] && intrinsic[s] {
-            sizes[s] = sizes[s].max(measured.get(idx).copied().unwrap_or(0.));
+            sizes[s] = sizes[s].max(need);
+        } else if e > s + 1 {
+            multi.push((s, e, need));
+        }
+    }
+    multi.sort_unstable_by_key(|&(s, e, _)| e - s);
+    for group in multi.chunk_by(|a, b| (a.1 - a.0) == (b.1 - b.0)) {
+        let mut inc = vec![0.0f32; defs.len()];
+        for &(s, e, need) in group {
+            let gap_sum = gap * (e - s - 1) as f32;
+            let cur_sum: f32 = sizes[s..e].iter().sum();
+            let extra = need - gap_sum - cur_sum;
+            if extra <= 0.0 {
+                continue;
+            }
+            let eligible: Vec<usize> = (s..e)
+                .filter(|&i| !locked[i] && intrinsic[i])
+                .collect();
+            if eligible.is_empty() {
+                continue;
+            }
+            let share = extra / eligible.len() as f32;
+            for i in eligible {
+                inc[i] = inc[i].max(share);
+            }
+        }
+        for i in 0..defs.len() {
+            sizes[i] += inc[i];
         }
     }
     if let (Some(limit), Some(basis)) = (available, avail) {

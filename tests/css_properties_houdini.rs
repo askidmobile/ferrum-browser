@@ -478,3 +478,36 @@ fn custom_property_css_transition_recomputes_dependent_declarations() {
     );
     assert_eq!(mid, "true|60px|60px");
 }
+
+#[test]
+fn inheriting_animation_stops_at_explicit_override_and_rounds_integer() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --inh { syntax: '<length>'; inherits: true; initial-value: 0px; }
+          @property --num { syntax: '<integer>'; inherits: false; initial-value: 0; }
+          #anc { --inh: 0px; }
+          #mid { --inh: 0px; }
+          #gc { width: var(--inh); }
+        </style></head><body><div id="anc"><div id="mid"><div id="gc"></div></div></div><div id="intbox"></div></body></html>"#,
+    );
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const anc = document.getElementById('anc');
+        const a1 = anc.animate([{ '--inh': '0px' }, { '--inh': '100px' }], { duration: 1000, fill: 'both' });
+        a1.pause();
+        a1.currentTime = 500;
+        const ib = document.getElementById('intbox');
+        const a2 = ib.animate([{ '--num': '0' }, { '--num': '3' }], { duration: 1000, fill: 'both' });
+        a2.pause();
+        a2.currentTime = 500;
+        [
+            getComputedStyle(anc).getPropertyValue('--inh').trim(),
+            getComputedStyle(document.getElementById('mid')).getPropertyValue('--inh').trim(),
+            getComputedStyle(document.getElementById('gc')).width,
+            getComputedStyle(ib).getPropertyValue('--num').trim(),
+        ].join('|')
+        "#,
+    );
+    assert_eq!(result, "50px|0px|0px|2");
+}

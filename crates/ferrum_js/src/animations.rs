@@ -2773,7 +2773,8 @@ impl JsRuntime {
         name: &str,
         raw: &str,
         ctx: UnitContext,
-    ) -> Option<(String, bool)> {
+    ) -> Option<(String, ferrum_css::motion::CustomInterp)> {
+        use ferrum_css::motion::CustomInterp;
         let reg = self
             .doc
             .css_property_registry
@@ -2781,11 +2782,15 @@ impl JsRuntime {
             .cloned()
             .or_else(|| self.view.cascade.registered_property(name));
         match reg {
+            Some(reg) if reg.syntax.trim() == "<integer>" => {
+                ferrum_css::registered::compute_value(&reg.syntax, raw, ctx)
+                    .map(|val| (val, CustomInterp::Integer))
+            }
             Some(reg) if reg.syntax.trim() != "*" => {
                 ferrum_css::registered::compute_value(&reg.syntax, raw, ctx)
-                    .map(|val| (val, true))
+                    .map(|val| (val, CustomInterp::Continuous))
             }
-            _ => Some((raw.to_owned(), false)),
+            _ => Some((raw.to_owned(), CustomInterp::Discrete)),
         }
     }
 
@@ -2952,7 +2957,6 @@ impl JsRuntime {
         // Pass 1: sample custom properties (resolving registered syntax values
         // against each element's font context) and record own overrides.
         let mut node_overrides: HashMap<NodeId, Vec<(String, String)>> = HashMap::new();
-        let mut old_prop_values: HashMap<(NodeId, String), Option<String>> = HashMap::new();
         let mut non_custom: Vec<(NodeId, PseudoTarget, String, ferrum_css::motion::Value)> =
             Vec::new();
         for &id in &self.animations.active {
@@ -3008,9 +3012,6 @@ impl JsRuntime {
                     if e.pseudo == PseudoTarget::None
                         && let ferrum_css::motion::Value::Custom(ref text) = val
                     {
-                        old_prop_values
-                            .entry((target, key.clone()))
-                            .or_insert_with(|| style.custom_props.get(&key).map(str::to_owned));
                         let entry = node_overrides.entry(target).or_default();
                         if let Some(slot) = entry.iter_mut().find(|(k, _)| k == &key) {
                             slot.1 = text.clone();
@@ -3078,17 +3079,33 @@ impl JsRuntime {
                             if desc_own.iter().any(|(dk, _)| dk == k) {
                                 return false;
                             }
-                            let old_parent = old_prop_values
-                                .get(&(node, k.clone()))
-                                .and_then(Option::as_deref);
-                            let desc_parent = self.doc.nodes.get(desc.0).and_then(|n| n.parent);
-                            let cur_parent_val = desc_parent
-                                .and_then(|p| styles.get(&p))
-                                .and_then(|st| st.custom_props.get(k));
-                            cur_parent_val == old_parent
-                                || inheritable
-                                    .iter()
-                                    .any(|(ik, iv)| ik == k && cur_parent_val == Some(iv.as_str()))
+                            let mut cur = desc;
+                            let mut steps = 0usize;
+                            while cur != node {
+                                if node_overrides
+                                    .get(&cur)
+                                    .is_some_and(|ov| ov.iter().any(|(dk, _)| dk == k))
+                                {
+                                    return false;
+                                }
+                                let cur_parent = self.doc.nodes.get(cur.0).and_then(|n| n.parent);
+                                if let (Some(cst), Some(pst)) = (
+                                    self.view.styles.get(&cur),
+                                    cur_parent.and_then(|p| self.view.styles.get(&p)),
+                                ) && cst.custom_props.has_own_since(k, &pst.custom_props)
+                                {
+                                    return false;
+                                }
+                                let Some(p) = cur_parent else {
+                                    break;
+                                };
+                                cur = p;
+                                steps += 1;
+                                if steps > 512 {
+                                    break;
+                                }
+                            }
+                            true
                         })
                         .cloned()
                         .collect();

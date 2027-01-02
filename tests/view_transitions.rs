@@ -653,3 +653,67 @@ fn view_transition_respects_root_name_none_and_thenable_callback() {
     );
     assert_eq!(h2.eval("window.__rej.join('|')"), "done:Error|ready:Error|fin:Error");
 }
+
+#[test]
+fn view_transition_captures_iframe_surfaces_and_honors_display_visibility() {
+    let html = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #box { position: absolute; left: 20px; top: 20px; width: 80px; height: 80px;
+               background: rgb(220, 30, 30); view-transition-name: box; }
+        ::view-transition-group(*), ::view-transition-image-pair(*) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(*), ::view-transition-new(*) { animation-name: none; }
+        ::view-transition-old(root), ::view-transition-new(root) { opacity: 0; }
+        ::view-transition-old(box) { display: none; opacity: 1; }
+        ::view-transition-new(box) { visibility: hidden; opacity: 1; }
+    </style><div id="box"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        "window.__vt = document.startViewTransition(() => { \
+            document.getElementById('box').style.background = 'rgb(20, 180, 40)'; \
+        }); 0",
+    );
+    h.render();
+    let (r, g, b) = h.rgb_at(60.0, 60.0);
+    assert!(
+        g > 140 && r < 90 && b < 90,
+        "display:none old and visibility:hidden new must let live green #box show through, got ({r}, {g}, {b})"
+    );
+
+    let html2 = r#"<!doctype html><style>
+        html, body { margin: 0; background: rgb(255, 255, 255); }
+        #f { position: absolute; left: 20px; top: 20px; width: 80px; height: 80px; border: 0; }
+        ::view-transition-group(root), ::view-transition-image-pair(root) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(root) { animation-name: none; opacity: 1; }
+        ::view-transition-new(root) { animation-name: none; opacity: 0; }
+    </style><iframe id="f"></iframe>"#;
+    let mut h2 = Harness::open(html2);
+    let fid = h2
+        .app
+        .cur_tab()
+        .doc()
+        .expect("document")
+        .get_element_by_id("f")
+        .expect("iframe");
+    let mut surf = ferrum_image::RgbaImage::new(80, 80);
+    for px in surf.data.chunks_exact_mut(4) {
+        px.copy_from_slice(&[220, 30, 30, 255]);
+    }
+    if let Some(js) = h2.app.cur_tab_mut().js.as_mut() {
+        js.frame_surfaces.insert(fid, surf);
+    }
+    h2.eval(
+        "window.__vt = document.startViewTransition(() => { \
+            document.getElementById('f').style.display = 'none'; \
+        }); 0",
+    );
+    h2.render();
+    let (fr, fg, fb) = h2.rgb_at(60.0, 60.0);
+    assert!(
+        fr > 170 && fg < 90 && fb < 90,
+        "root view-transition snapshot must capture loaded iframe surface, got ({fr}, {fg}, {fb})"
+    );
+}
