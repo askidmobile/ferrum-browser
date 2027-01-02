@@ -1771,3 +1771,116 @@ fn codex_r16_canonical_table_link_and_exn_tag_func_type() {
         "1/LinkError/LinkError/true/true/TypeError/true"
     );
 }
+
+#[test]
+fn codex_r17_imported_func_subtype_nonnull_anyref_and_arraylike_exn() {
+    let mut rt = runtime();
+    let fmt = |b: &[u8]| b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+
+    let mod_a: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x10, 0x02, 0x50, 0x00, 0x60, 0x01, 0x6D,
+        0x01, 0x7F, 0x50, 0x01, 0x00, 0x60, 0x01, 0x6E, 0x01, 0x7F, 0x03, 0x02, 0x01, 0x01, 0x07, 0x05,
+        0x01, 0x01, 0x66, 0x00, 0x00, 0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x07, 0x0B,
+    ];
+    let mod_b: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x14, 0x03, 0x50, 0x00, 0x60, 0x01, 0x6D,
+        0x01, 0x7F, 0x50, 0x01, 0x00, 0x60, 0x01, 0x6E, 0x01, 0x7F, 0x60, 0x00, 0x01, 0x7F, 0x02, 0x07,
+        0x01, 0x01, 0x6D, 0x01, 0x66, 0x00, 0x00, 0x03, 0x04, 0x03, 0x02, 0x02, 0x02, 0x07, 0x16, 0x03,
+        0x04, 0x74, 0x73, 0x75, 0x62, 0x00, 0x01, 0x04, 0x74, 0x73, 0x75, 0x70, 0x00, 0x02, 0x04, 0x63,
+        0x73, 0x75, 0x62, 0x00, 0x03, 0x09, 0x05, 0x01, 0x03, 0x00, 0x01, 0x00, 0x0A, 0x1D, 0x03, 0x07,
+        0x00, 0xD2, 0x00, 0xFB, 0x14, 0x01, 0x0B, 0x07, 0x00, 0xD2, 0x00, 0xFB, 0x14, 0x00, 0x0B, 0x0B,
+        0x00, 0xD0, 0x71, 0xD2, 0x00, 0xFB, 0x16, 0x01, 0x14, 0x01, 0x0B,
+    ];
+    let mod_ref: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x1F, 0x06, 0x60, 0x01, 0x64, 0x6E, 0x01,
+        0x7F, 0x60, 0x01, 0x64, 0x6F, 0x01, 0x7F, 0x60, 0x00, 0x01, 0x7F, 0x60, 0x00, 0x01, 0x64, 0x6E,
+        0x60, 0x00, 0x01, 0x64, 0x6F, 0x60, 0x00, 0x01, 0x6E, 0x02, 0x28, 0x05, 0x01, 0x65, 0x02, 0x67,
+        0x61, 0x03, 0x6E, 0x00, 0x01, 0x65, 0x02, 0x67, 0x6D, 0x03, 0x6E, 0x01, 0x01, 0x65, 0x02, 0x74,
+        0x62, 0x01, 0x6E, 0x00, 0x01, 0x01, 0x65, 0x02, 0x72, 0x61, 0x00, 0x03, 0x01, 0x65, 0x02, 0x72,
+        0x65, 0x00, 0x04, 0x03, 0x0A, 0x09, 0x00, 0x01, 0x02, 0x02, 0x02, 0x02, 0x05, 0x02, 0x02, 0x07,
+        0x2F, 0x09, 0x02, 0x74, 0x61, 0x00, 0x02, 0x02, 0x74, 0x65, 0x00, 0x03, 0x02, 0x74, 0x67, 0x00,
+        0x04, 0x03, 0x74, 0x67, 0x65, 0x00, 0x05, 0x02, 0x74, 0x74, 0x00, 0x06, 0x02, 0x74, 0x6D, 0x00,
+        0x07, 0x02, 0x67, 0x67, 0x00, 0x08, 0x02, 0x63, 0x61, 0x00, 0x09, 0x02, 0x63, 0x65, 0x00, 0x0A,
+        0x0A, 0x40, 0x09, 0x05, 0x00, 0x20, 0x00, 0xD1, 0x0B, 0x05, 0x00, 0x20, 0x00, 0xD1, 0x0B, 0x07,
+        0x00, 0x23, 0x00, 0xFB, 0x14, 0x6E, 0x0B, 0x07, 0x00, 0x23, 0x00, 0xFB, 0x14, 0x6D, 0x0B, 0x09,
+        0x00, 0x41, 0x00, 0x25, 0x00, 0xFB, 0x14, 0x6E, 0x0B, 0x07, 0x00, 0x23, 0x01, 0xFB, 0x14, 0x6E,
+        0x0B, 0x04, 0x00, 0x23, 0x00, 0x0B, 0x05, 0x00, 0x10, 0x00, 0xD1, 0x0B, 0x05, 0x00, 0x10, 0x01,
+        0xD1, 0x0B,
+    ];
+
+    assert_eq!(
+        eval(
+            &mut rt,
+            &format!(
+                r#"
+                const err = (fn) => {{ try {{ fn(); return 'ok'; }} catch (e) {{ return e.name; }} }};
+                // 1. Dynamic subtype of imported function reference
+                const ia = new W.Instance(new W.Module(new Uint8Array([{}]))).exports;
+                const ib = new W.Instance(new W.Module(new Uint8Array([{}])), {{ m: {{ f: ia.f }} }}).exports;
+                const funcRes = [ib.tsub(), ib.tsup(), ib.csub()].join(',');
+
+                // 2 & 3. Non-nullable (ref any)/(ref extern) reject null, accept undefined; ownerless anyref
+                const jsObj = {{ k: 17 }};
+                const gm = new W.Global({{ value: 'anyref', mutable: true }}, jsObj);
+                const gu = new W.Global({{ value: 'anyref', mutable: true }}, undefined);
+                const tb = new W.Table({{ element: 'anyref', initial: 1 }}, jsObj);
+                let retNull = true;
+                const ir = new W.Instance(new W.Module(new Uint8Array([{}])), {{
+                    e: {{
+                        ga: jsObj,
+                        gm,
+                        tb,
+                        ra: () => (retNull ? null : undefined),
+                        re: () => (retNull ? null : undefined),
+                    }}
+                }}).exports;
+                const nullA = err(() => ir.ta(null));
+                const nullE = err(() => ir.te(null));
+                const retNullA = err(() => ir.ca());
+                const retNullE = err(() => ir.ce());
+                retNull = false;
+                const undefOk = [ir.ta(undefined), ir.te(undefined), ir.ca(), ir.ce()].join(',');
+                const anyRes = [ir.tg(), ir.tge(), ir.tt(), ir.tm(), ir.gg() === jsObj, gu.value === undefined].join(',');
+                // Verify JS-created anyref global holding undefined is non-null in Wasm
+                const irU = new W.Instance(new W.Module(new Uint8Array([{}])), {{
+                    e: {{ ga: undefined, gm: gu, tb, ra: () => undefined, re: () => undefined }}
+                }}).exports;
+                const undefAnyTest = irU.tg() + ',' + irU.tm();
+
+                // 4. WebAssembly.Tag / WebAssembly.Exception read array-like values (no Symbol.iterator)
+                let iterCalls = 0;
+                const tLog = [];
+                const tParams = new Proxy({{ length: 1, 0: 'i32', [Symbol.iterator]() {{ iterCalls++; return {{ next: () => ({{ value: 'f64', done: false }}) }}; }} }}, {{
+                    get(t, p) {{ tLog.push(String(p)); return t[p]; }}
+                }});
+                const tag1 = new W.Tag({{ parameters: tParams }});
+                const eLog = [];
+                const eVals = new Proxy({{ length: 1, 0: 42, [Symbol.iterator]() {{ iterCalls++; return {{ next: () => ({{ value: 99, done: false }}) }}; }} }}, {{
+                    get(t, p) {{ eLog.push(String(p)); return t[p]; }}
+                }});
+                const ex1 = new W.Exception(tag1, eVals);
+                const exStrLen = new W.Exception(tag1, {{ length: '1', 0: 7 }}).getArg(tag1, 0);
+                const exSparse = new W.Exception(tag1, {{ length: 1 }}).getArg(tag1, 0);
+                const tagFn = new W.Tag({{ parameters: () => {{}} }}).type().parameters.length;
+                const badArrLike = [
+                    err(() => new W.Exception(tag1, new Set([77]))),
+                    err(() => new W.Tag({{ parameters: new Set(['f64']) }})),
+                    err(() => new W.Exception(tag1, {{}})),
+                    err(() => new W.Exception(tag1, {{ length: undefined }})),
+                    err(() => new W.Exception(tag1, {{ length: -1 }})),
+                    err(() => new W.Exception(tag1, {{ length: NaN }})),
+                    err(() => new W.Exception(tag1, {{ length: 1.9 }})),
+                    err(() => new W.Exception(tag1, null)),
+                    err(() => new W.Exception(tag1, '7')),
+                ].every(x => x === 'TypeError');
+                [funcRes, nullA, nullE, retNullA, retNullE, undefOk, anyRes, undefAnyTest, iterCalls, tLog.join(','), eLog.join(','), ex1.getArg(tag1, 0), exStrLen, exSparse, tagFn, badArrLike].join('|')
+                "#,
+                fmt(mod_a),
+                fmt(mod_b),
+                fmt(mod_ref),
+                fmt(mod_ref),
+            )
+        ),
+        "1,1,7|TypeError|TypeError|TypeError|TypeError|0,0,0,0|1,0,1,1,true,true|1,1|0|length,0|length,0|42|7|0|0|true"
+    );
+}

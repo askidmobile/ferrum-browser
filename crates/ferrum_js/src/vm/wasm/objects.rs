@@ -256,6 +256,12 @@ pub(super) fn gc_entry_for_val(
                 slot,
             })
         }
+        (WasmVal::Ref(Some(slot)), None) if matches!(ty, ValType::Ref(HeapType::Any, _)) => {
+            Some(GcFieldVal::Gc(Rc::new(GcObject::ExternWrap {
+                owner_id: 0,
+                slot: Some(slot),
+            })))
+        }
         _ => extern_i31_entry(ty, v),
     })
 }
@@ -496,15 +502,21 @@ pub(super) fn to_wasm_with_types(
                 }
                 _ => (false, None),
             };
-            if matches!(v, JsVal::Null) && nullable {
-                return Ok(match ht {
-                    HeapType::Func | HeapType::NoFunc | HeapType::Extern | HeapType::NoExtern => {
-                        WasmVal::Ref(None)
-                    }
-                    HeapType::Exn | HeapType::NoExn => WasmVal::ExnRef(None),
-                    HeapType::TypeIdx(_) if is_func => WasmVal::Ref(None),
-                    _ => WasmVal::GcRef(None),
-                });
+            if matches!(v, JsVal::Null) {
+                if nullable {
+                    return Ok(match ht {
+                        HeapType::Func
+                        | HeapType::NoFunc
+                        | HeapType::Extern
+                        | HeapType::NoExtern => WasmVal::Ref(None),
+                        HeapType::Exn | HeapType::NoExn => WasmVal::ExnRef(None),
+                        HeapType::TypeIdx(_) if is_func => WasmVal::Ref(None),
+                        _ => WasmVal::GcRef(None),
+                    });
+                }
+                return Err(rt.throw_str(
+                    "TypeError: null is not allowed for non-nullable WebAssembly reference",
+                ));
             }
             if is_func {
                 let slot = reference(rt, ValType::FuncRef, Some(v))?;
@@ -751,13 +763,18 @@ fn make_global(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
         return Err(rt.throw_str(msg));
     }
     let (v, entry) = match args.get(1) {
-        None | Some(JsVal::Undefined) => {
+        None => {
             let def = if val_type == ValType::ExternRef {
                 WasmVal::Ref(Some(UNDEFINED))
             } else {
                 WasmVal::default_for(val_type)
             };
             (def, None)
+        }
+        Some(JsVal::Undefined)
+            if !matches!(val_type, ValType::ExternRef | ValType::Ref(HeapType::Any | HeapType::Extern, _)) =>
+        {
+            (WasmVal::default_for(val_type), None)
         }
         Some(arg) => {
             let item_owner = gc_owner(rt, arg);
@@ -1000,10 +1017,50 @@ fn table_grow(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
     Ok(JsVal::Number(old as f64))
 }
 
+fn read_array_like(
+    rt: &mut JsRuntime,
+    val: &JsVal,
+    expected_len: Option<usize>,
+) -> Result<Vec<JsVal>, JsVal> {
+    if !matches!(val, JsVal::Object(_)) {
+        return Err(rt.throw_str("TypeError: WebAssembly sequence value must be an object"));
+    }
+    let len_val = rt.get_prop(val, "length")?;
+    if matches!(len_val, JsVal::Undefined) {
+        return Err(rt.throw_str("TypeError: WebAssembly sequence object has no 'length' property"));
+    }
+    let len_num = rt.number_checked(&len_val)?;
+    if !len_num.is_finite()
+        || len_num < 0.0
+        || len_num.fract() != 0.0
+        || len_num > u32::MAX as f64
+    {
+        return Err(rt.throw_str(
+            "TypeError: WebAssembly sequence length must be a non-negative integer",
+        ));
+    }
+    let len = len_num as usize;
+    if let Some(expected) = expected_len
+        && len != expected
+    {
+        return Err(rt.throw_str(
+            "TypeError: WebAssembly.Exception payload length does not match tag parameters",
+        ));
+    }
+    if len > 1_000_000 {
+        return Err(rt.throw_str("RangeError: WebAssembly sequence length limit exceeded"));
+    }
+    let mut items = Vec::with_capacity(len);
+    for i in 0..len {
+        items.push(rt.get_prop(val, &i.to_string())?);
+    }
+    Ok(items)
+}
+
 fn make_tag(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let desc = descriptor(rt, args)?;
     let params_val = rt.get_prop(&desc, "parameters")?;
-    let items = rt.iterable_to_vec(&params_val)?;
+    let items = read_array_like(rt, &params_val, None)?;
     let mut params = Vec::with_capacity(items.len());
     for item in &items {
         let name = rt.checked_text(item)?;
@@ -1064,12 +1121,7 @@ pub(super) fn alloc_exception(
 fn make_exception(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let tag = tag(rt, args.first())?;
     let values_val = args.get(1).cloned().unwrap_or(JsVal::Undefined);
-    let items = rt.iterable_to_vec(&values_val)?;
-    if items.len() != tag.func_type.params.len() {
-        return Err(rt.throw_str(
-            "TypeError: WebAssembly.Exception payload length does not match tag parameters",
-        ));
-    }
+    let items = read_array_like(rt, &values_val, Some(tag.func_type.params.len()))?;
     let mut payload = Vec::with_capacity(items.len());
     let mut gc_payload = Vec::with_capacity(items.len());
     let mut exn_owner: Option<ObjId> = None;

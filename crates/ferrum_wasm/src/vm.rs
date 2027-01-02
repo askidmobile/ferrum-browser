@@ -588,10 +588,23 @@ impl WasmInstance {
     }
 
     pub fn copy_func_meta_from(&self, source: &WasmInstance, addr: u32) {
-        if self.resolve_func_idx_for_ref(addr).is_some() {
+        let meta = source.foreign_funcs.borrow().get(&addr).cloned();
+        if let Some(entry) = meta {
+            self.foreign_funcs.borrow_mut().insert(addr, entry);
+            return;
+        }
+        let is_own_defined = self
+            .resolve_func_idx_for_ref(addr)
+            .and_then(|fidx| self.funcs.get(fidx as usize))
+            .is_some_and(|f| matches!(f, RuntimeFunc::Defined { .. }));
+        if is_own_defined {
             return;
         }
         if let Some(fidx) = source.resolve_func_idx_for_ref(addr)
+            && matches!(
+                source.funcs.get(fidx as usize),
+                Some(RuntimeFunc::Defined { .. })
+            )
             && let Some(tidx) = source.func_type_idx(fidx)
         {
             self.foreign_funcs
@@ -599,9 +612,13 @@ impl WasmInstance {
                 .insert(addr, (source.type_defs_rc(), tidx));
             return;
         }
-        let meta = source.foreign_funcs.borrow().get(&addr).cloned();
-        if let Some(entry) = meta {
-            self.foreign_funcs.borrow_mut().insert(addr, entry);
+        if self.resolve_func_idx_for_ref(addr).is_none()
+            && let Some(fidx) = source.resolve_func_idx_for_ref(addr)
+            && let Some(tidx) = source.func_type_idx(fidx)
+        {
+            self.foreign_funcs
+                .borrow_mut()
+                .insert(addr, (source.type_defs_rc(), tidx));
         }
     }
 
@@ -1095,15 +1112,6 @@ impl WasmInstance {
                         || self.foreign_funcs.borrow().contains_key(&addr)
                 }
                 HeapType::TypeIdx(sup) => {
-                    if let Some(fidx) = self.resolve_func_idx_for_ref(addr) {
-                        if let Some(actual_tidx) = self.func_type_idx(fidx) {
-                            return is_heap_subtype(
-                                HeapType::TypeIdx(actual_tidx),
-                                HeapType::TypeIdx(sup),
-                                &self.module.type_defs,
-                            );
-                        }
-                    }
                     if let Some((src_defs, src_tidx)) =
                         self.foreign_funcs.borrow().get(&addr).cloned()
                     {
@@ -1113,6 +1121,15 @@ impl WasmInstance {
                             sup,
                             &self.module.type_defs,
                         );
+                    }
+                    if let Some(fidx) = self.resolve_func_idx_for_ref(addr) {
+                        if let Some(actual_tidx) = self.func_type_idx(fidx) {
+                            return is_heap_subtype(
+                                HeapType::TypeIdx(actual_tidx),
+                                HeapType::TypeIdx(sup),
+                                &self.module.type_defs,
+                            );
+                        }
                     }
                     false
                 }
@@ -1691,7 +1708,7 @@ impl WasmInstance {
                 } => {
                     let is_tail = matches!(ins, Instr::ReturnCallIndirect { .. });
                     let elem_idx = pop_val(&mut stack)?.as_i32()? as u32 as usize;
-                    let callee = {
+                    let elem_addr = {
                         let tbl = self
                             .tables
                             .get(*table_idx as usize)
@@ -1719,8 +1736,8 @@ impl WasmInstance {
                         locals.truncate(frame.local);
                     }
                     let callee = if self.references.is_none() {
-                        callee
-                    } else if let Some(&i) = self.indices.get(&callee) {
+                        elem_addr
+                    } else if let Some(&i) = self.indices.get(&elem_addr) {
                         i
                     } else {
                         let base = stack
@@ -1764,14 +1781,26 @@ impl WasmInstance {
                             }
                         }
                     };
-                    let actual_tidx = self
-                        .func_type_idx(callee)
-                        .ok_or("Invalid indirect function")?;
-                    if !is_heap_subtype(
-                        HeapType::TypeIdx(actual_tidx),
-                        HeapType::TypeIdx(*exp_tidx),
-                        &self.module.type_defs,
-                    ) {
+                    let sig_ok = if let Some((src_defs, src_tidx)) =
+                        self.foreign_funcs.borrow().get(&elem_addr).cloned()
+                    {
+                        is_type_subtype_across(
+                            src_tidx,
+                            &src_defs,
+                            *exp_tidx,
+                            &self.module.type_defs,
+                        )
+                    } else {
+                        let actual_tidx = self
+                            .func_type_idx(callee)
+                            .ok_or("Invalid indirect function")?;
+                        is_heap_subtype(
+                            HeapType::TypeIdx(actual_tidx),
+                            HeapType::TypeIdx(*exp_tidx),
+                            &self.module.type_defs,
+                        )
+                    };
+                    if !sig_ok {
                         return Err(WasmExecError::Trap(
                             "Wasm trap: indirect call signature mismatch".into(),
                         ));

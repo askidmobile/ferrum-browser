@@ -151,6 +151,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
     let mut globals = Vec::new();
     let mut tags = Vec::new();
     let mut functions = HashMap::<u32, ObjId>::new();
+    let mut imported_funcs = Vec::<ObjId>::new();
     let mut types = Vec::new();
     for (i, e) in m.imports.iter().enumerate() {
         let JsVal::Object(_) = imports.unwrap_or(&JsVal::Undefined) else {
@@ -177,6 +178,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
                         return Err(rt.throw_str("LinkError: incompatible function signature"));
                     }
                     functions.insert(types.len() as u32, o);
+                    imported_funcs.push(o);
                 }
                 types.push(t);
                 roots.push(o);
@@ -283,6 +285,9 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         };
         rt.throw_str(format!("{kind}: {message}"))
     })?;
+    for &f_id in &imported_funcs {
+        objects::register_wasm_func_meta(rt, &vm, f_id.0 as u32);
+    }
     for &t_id in &tables {
         if let ObjectKind::WasmTable(tab) = &rt.heap[t_id.0].kind {
             let slots: Vec<u32> = tab.elements.borrow().iter().copied().flatten().collect();
