@@ -879,7 +879,7 @@ fn make_table(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     }
     Ok(JsVal::Object(rt.alloc_obj(
         Some(rt.dom_interfaces[TABLE]),
-        ObjectKind::WasmTable(table),
+        ObjectKind::WasmTable(Box::new(table)),
     )))
 }
 
@@ -887,7 +887,7 @@ fn table(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, WasmTable), JsVal> {
     if let JsVal::Object(o) = t
         && let ObjectKind::WasmTable(tb) = &rt.heap[o.0].kind
     {
-        return Ok((o, tb.clone()));
+        return Ok((o, tb.as_ref().clone()));
     }
     Err(rt.throw_str("TypeError: expected a WebAssembly.Table"))
 }

@@ -659,7 +659,7 @@ pub enum ObjectKind {
     WasmGcRef { instance: ObjId, id: u32 },
     WasmMemory(WasmMemory),
     WasmGlobal(WasmGlobal),
-    WasmTable(WasmTable),
+    WasmTable(Box<WasmTable>),
     WasmTag(Rc<WasmTag>),
     WasmException(Rc<WasmException>),
     Crypto(Option<ObjId>),

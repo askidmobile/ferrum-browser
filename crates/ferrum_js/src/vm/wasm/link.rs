@@ -196,7 +196,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
                 let ObjectKind::WasmTable(tab) = &rt.heap[o.0].kind else {
                     return Err(rt.throw_str("LinkError: expected a WebAssembly.Table"));
                 };
-                inputs.tables.insert(key, tab.clone());
+                inputs.tables.insert(key, tab.as_ref().clone());
                 tables.push(o);
             }
             (ImportKind::Global(ty), v) => {
@@ -307,7 +307,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
     for table in &vm.tables[tables.len()..] {
         let obj = rt.alloc_obj(
             Some(rt.dom_interfaces[objects::TABLE]),
-            ObjectKind::WasmTable(table.clone()),
+            ObjectKind::WasmTable(Box::new(table.clone())),
         );
         rt.set_hidden(obj, "%wasm_instance%", JsVal::Object(instance));
         tables.push(obj);
