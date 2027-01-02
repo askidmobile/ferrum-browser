@@ -316,6 +316,31 @@ fn wrap_extern_special(
     None
 }
 
+pub(super) fn register_wasm_func_meta(
+    rt: &JsRuntime,
+    vm: &ferrum_wasm::WasmInstance,
+    obj_slot: u32,
+) {
+    if obj_slot == UNDEFINED || (obj_slot as usize) >= rt.heap.len() {
+        return;
+    }
+    if let ObjectKind::Function(JsFunction::WasmExport(w)) = &rt.heap[obj_slot as usize].kind
+        && let ObjectKind::WasmInstance(src_store) = &rt.heap[w.instance.0].kind
+        && let Some(tidx) = src_store.vm.func_type_idx(w.index)
+    {
+        vm.register_foreign_func(obj_slot, src_store.vm.type_defs_rc(), tidx);
+    }
+}
+
+fn register_func_ref(rt: &JsRuntime, instance: Option<ObjId>, slot: Option<u32>) {
+    let (Some(inst), Some(obj_slot)) = (instance, slot) else {
+        return;
+    };
+    if let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind {
+        register_wasm_func_meta(rt, &store.vm, obj_slot);
+    }
+}
+
 pub(super) fn to_wasm_in(
     rt: &mut JsRuntime,
     instance: Option<ObjId>,
@@ -330,7 +355,11 @@ pub(super) fn to_wasm_in(
         ValType::V128 => {
             return Err(rt.throw_str("TypeError: v128 values cannot be converted at JS boundary"));
         }
-        ValType::FuncRef => WasmVal::Ref(reference(rt, ty, Some(v))?),
+        ValType::FuncRef => {
+            let slot = reference(rt, ty, Some(v))?;
+            register_func_ref(rt, instance, slot);
+            WasmVal::Ref(slot)
+        }
         ValType::ExternRef => {
             if let Some(inst) = instance
                 && let Some(res) = wrap_extern_special(rt, inst, v)
@@ -425,6 +454,7 @@ pub(super) fn to_wasm_in(
                         ));
                     }
                 }
+                register_func_ref(rt, instance, slot);
                 return Ok(WasmVal::Ref(slot));
             }
             if matches!(ht, HeapType::Extern) {
@@ -884,8 +914,40 @@ fn make_exception(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
         ));
     }
     let mut payload = Vec::with_capacity(items.len());
+    let mut gc_payload = Vec::with_capacity(items.len());
+    let mut exn_owner: Option<ObjId> = None;
     for (&ty, item) in tag.func_type.params.iter().zip(&items) {
-        payload.push(to_wasm(rt, ty, item)?);
+        let item_owner = if let JsVal::Object(oid) = item
+            && let ObjectKind::WasmGcRef { instance, .. } = rt.heap[oid.0].kind
+        {
+            Some(instance)
+        } else {
+            None
+        };
+        if exn_owner.is_none() {
+            exn_owner = item_owner;
+        }
+        let val = to_wasm_in(rt, item_owner, ty, item)?;
+        let fv = match (val, item_owner) {
+            (WasmVal::GcRef(Some(id)), Some(inst)) => {
+                let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind else {
+                    return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
+                };
+                store.vm.gc_rc(id).map(GcFieldVal::Gc)
+            }
+            (WasmVal::Ref(Some(slot)), Some(inst)) => {
+                let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind else {
+                    return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
+                };
+                Some(GcFieldVal::Extern {
+                    owner_id: store.vm.owner_id(),
+                    slot,
+                })
+            }
+            _ => extern_i31_entry(ty, item),
+        };
+        payload.push(val);
+        gc_payload.push(fv);
     }
     let trace_stack = match args.get(2) {
         Some(opts @ JsVal::Object(_)) => rt.get_prop(opts, "traceStack")?.to_bool(),
@@ -900,10 +962,10 @@ fn make_exception(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let exn = Rc::new(WasmException {
         tag,
         payload,
-        gc_payload: Vec::new(),
+        gc_payload,
         js_handle: None,
     });
-    Ok(JsVal::Object(alloc_exception(rt, exn, stack, None)))
+    Ok(JsVal::Object(alloc_exception(rt, exn, stack, exn_owner)))
 }
 
 fn exception(rt: &mut JsRuntime, t: JsVal) -> Result<(ObjId, Rc<WasmException>), JsVal> {

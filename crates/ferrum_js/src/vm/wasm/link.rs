@@ -266,6 +266,21 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         };
         rt.throw_str(format!("{kind}: {message}"))
     })?;
+    for &t_id in &tables {
+        if let ObjectKind::WasmTable(tab) = &rt.heap[t_id.0].kind {
+            let slots: Vec<u32> = tab.elements.borrow().iter().copied().flatten().collect();
+            for slot in slots {
+                objects::register_wasm_func_meta(rt, &vm, slot);
+            }
+        }
+    }
+    for &g_id in &globals {
+        if let ObjectKind::WasmGlobal(g) = &rt.heap[g_id.0].kind
+            && let WasmVal::Ref(Some(slot)) = *g.value.borrow()
+        {
+            objects::register_wasm_func_meta(rt, &vm, slot);
+        }
+    }
     for mem in &vm.memories[memories.len()..] {
         memories.push(rt.alloc_obj(
             Some(rt.dom_interfaces[objects::MEMORY]),
@@ -415,6 +430,9 @@ fn host(
         })?;
         let mut translated = Vec::with_capacity(args.len());
         for (&val, &expected_ty) in args.iter().zip(&callee_sig.params) {
+            if let WasmVal::Ref(Some(addr)) = val {
+                callee_store.vm.copy_func_meta_from(&caller_store.vm, addr);
+            }
             translated.push(
                 callee_store
                     .vm
@@ -448,6 +466,9 @@ fn host(
         };
         let mut out = Vec::with_capacity(ret.len());
         for (&val, &expected_ty) in ret.iter().zip(&sig.results) {
+            if let WasmVal::Ref(Some(addr)) = val {
+                caller_store.vm.copy_func_meta_from(&callee_store.vm, addr);
+            }
             out.push(
                 caller_store
                     .vm

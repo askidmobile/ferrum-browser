@@ -225,6 +225,7 @@ pub struct WasmInstance {
     funcs: Vec<RuntimeFunc>,
     references: Option<HashMap<u32, u32>>,
     indices: HashMap<u32, u32>,
+    foreign_funcs: RefCell<HashMap<u32, (Rc<[SubType]>, u32)>>,
     pub memories: Vec<WasmMemory>,
     pub tables: Vec<WasmTable>,
     pub globals: Vec<WasmGlobal>,
@@ -530,6 +531,7 @@ impl WasmInstance {
             funcs,
             references,
             indices,
+            foreign_funcs: RefCell::new(HashMap::new()),
             memories,
             tables,
             globals,
@@ -564,6 +566,38 @@ impl WasmInstance {
     /// preserve JS wrapper identity across instances sharing GC references.
     pub fn gc_rc(&self, id: u32) -> Option<Rc<GcObject>> {
         self.gc_heap.borrow().get(id as usize).cloned()
+    }
+
+    pub fn owner_id(&self) -> u64 {
+        self.owner_id
+    }
+
+    pub fn type_defs_rc(&self) -> Rc<[SubType]> {
+        Rc::clone(&self.type_defs_rc)
+    }
+
+    pub fn register_foreign_func(&self, addr: u32, type_defs: Rc<[SubType]>, type_idx: u32) {
+        self.foreign_funcs
+            .borrow_mut()
+            .insert(addr, (type_defs, type_idx));
+    }
+
+    pub fn copy_func_meta_from(&self, source: &WasmInstance, addr: u32) {
+        if self.resolve_func_idx_for_ref(addr).is_some() {
+            return;
+        }
+        if let Some(fidx) = source.resolve_func_idx_for_ref(addr)
+            && let Some(tidx) = source.func_type_idx(fidx)
+        {
+            self.foreign_funcs
+                .borrow_mut()
+                .insert(addr, (source.type_defs_rc(), tidx));
+            return;
+        }
+        let meta = source.foreign_funcs.borrow().get(&addr).cloned();
+        if let Some(entry) = meta {
+            self.foreign_funcs.borrow_mut().insert(addr, entry);
+        }
     }
 
     pub fn unwrap_extern_ref(&self, id: u32) -> Option<Option<u32>> {
@@ -1028,8 +1062,14 @@ impl WasmInstance {
             }
             WasmVal::ExnRef(Some(_)) => matches!(ht, HeapType::Exn),
             WasmVal::Ref(Some(addr)) => match ht {
-                HeapType::Extern => self.resolve_func_idx_for_ref(addr).is_none(),
-                HeapType::Func => self.resolve_func_idx_for_ref(addr).is_some(),
+                HeapType::Extern => {
+                    self.resolve_func_idx_for_ref(addr).is_none()
+                        && !self.foreign_funcs.borrow().contains_key(&addr)
+                }
+                HeapType::Func => {
+                    self.resolve_func_idx_for_ref(addr).is_some()
+                        || self.foreign_funcs.borrow().contains_key(&addr)
+                }
                 HeapType::TypeIdx(sup) => {
                     if let Some(fidx) = self.resolve_func_idx_for_ref(addr) {
                         if let Some(actual_tidx) = self.func_type_idx(fidx) {
@@ -1039,6 +1079,16 @@ impl WasmInstance {
                                 &self.module.type_defs,
                             );
                         }
+                    }
+                    if let Some((src_defs, src_tidx)) =
+                        self.foreign_funcs.borrow().get(&addr).cloned()
+                    {
+                        return is_type_subtype_across(
+                            src_tidx,
+                            &src_defs,
+                            sup,
+                            &self.module.type_defs,
+                        );
                     }
                     false
                 }
