@@ -2098,7 +2098,7 @@ impl Declarations {
                         let boundary = if is_start {
                             start
                         } else {
-                            end.unwrap_or(crate::timeline::RangeBoundary::Normal)
+                            end.unwrap_or_else(|| default_range_end(&start))
                         };
                         out.push(boundary.css_text(is_start));
                     }
@@ -2182,10 +2182,8 @@ impl Declarations {
                     ctx,
                 )
                 .map(|(start, end)| {
-                    (
-                        start,
-                        end.unwrap_or(crate::timeline::RangeBoundary::Normal),
-                    )
+                    let resolved_end = end.unwrap_or_else(|| default_range_end(&start));
+                    (start, resolved_end)
                 })
                 .unwrap_or((
                     crate::timeline::RangeBoundary::Normal,
@@ -2219,6 +2217,18 @@ impl Declarations {
             }));
         }
         out
+    }
+}
+
+fn default_range_end(start: &crate::timeline::RangeBoundary) -> crate::timeline::RangeBoundary {
+    match start {
+        crate::timeline::RangeBoundary::Named { name, .. } => {
+            crate::timeline::RangeBoundary::Named {
+                name: *name,
+                offset: None,
+            }
+        }
+        _ => crate::timeline::RangeBoundary::Normal,
     }
 }
 

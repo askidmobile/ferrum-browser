@@ -667,3 +667,71 @@ fn to_sum_without_arguments_combines_compatible_units() {
         "10px|3px|1|px|true|10px,5%|12px,5%|10px|TypeError|TypeError"
     );
 }
+
+#[test]
+fn to_matrix_rejects_relative_and_contextual_units() {
+    let mut rt = make_rt("<!doctype html><body></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const check = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };
+        [
+            check(() => new CSSTranslate(CSS.em(1), CSS.px(0)).toMatrix()),
+            check(() => new CSSTranslate(CSS.rem(1), CSS.px(0)).toMatrix()),
+            check(() => new CSSTranslate(CSS.vw(10), CSS.px(0)).toMatrix()),
+            check(() => new CSSTranslate(CSS.px(0), CSS.vh(10)).toMatrix()),
+            check(() => new CSSTranslate(CSS.cqw(10), CSS.px(0)).toMatrix()),
+            check(() => new CSSPerspective(CSS.em(10)).toMatrix()),
+            check(() => new CSSTranslate(CSS.percent(50), CSS.px(0)).toMatrix()),
+        ].join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError"
+    );
+}
+
+#[test]
+fn transform_components_preserve_live_numeric_references() {
+    let mut rt = make_rt("<!doctype html><body><div id='box'></div></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const el = document.getElementById('box');
+        const tx = CSS.px(10);
+        const t = new CSSTranslate(tx, CSS.px(0));
+        const sameX = t.x === tx;
+        const tv = new CSSTransformValue([t]);
+        t.x.value = 50;
+        const strAfter = tv.toString();
+        const m41 = tv.toMatrix().m41;
+        el.attributeStyleMap.set('transform', tv);
+        const attrStyle = el.style.transform;
+        const sx = CSS.number(2);
+        const sc = new CSSScale(sx);
+        const sameSx = sc.x === sx;
+        const diffSy = sc.y !== sx;
+        sc.x.value = 3;
+        const scStr = sc.toString();
+        const ang = CSS.deg(45);
+        const rot = new CSSRotate(ang);
+        const sameAng = rot.angle === ang;
+        rot.angle.value = 90;
+        const rotStr = rot.toString();
+        const ax = CSS.deg(10);
+        const sk = new CSSSkew(ax, CSS.deg(5));
+        const sameAx = sk.ax === ax;
+        ax.value = 20;
+        const pLen = CSS.px(100);
+        const persp = new CSSPerspective(pLen);
+        const sameP = persp.length === pLen;
+        pLen.value = 200;
+        [sameX, strAfter, m41, attrStyle, sameSx, diffSy, scStr, sameAng, rotStr, sameAx, sk.toString(), sameP, persp.toString()].join('|')
+        "#,
+    );
+    assert_eq!(
+        result,
+        "true|translate(50px, 0px)|50|translate(50px, 0px)|true|true|scale(3, 2)|true|rotate(90deg)|true|skew(20deg, 5deg)|true|perspective(200px)"
+    );
+}

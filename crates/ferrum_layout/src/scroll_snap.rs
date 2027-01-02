@@ -6,6 +6,7 @@
 //! clamping a proposed offset to the achievable scroll range.
 
 use crate::box_model::{LayoutNode, LayoutTree, Rect};
+use ferrum_css::matrix::Affine;
 use ferrum_css::style::{ScrollSnapAlign, SnapStrictness};
 use ferrum_css::{ComputedStyle, LengthVal};
 use ferrum_html::NodeId;
@@ -26,15 +27,33 @@ fn is_scroll_container(style: &ComputedStyle) -> bool {
     style.overflow_hidden || style.overflow_y_scrollable
 }
 
-fn collect_snap_areas<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
+fn node_local_transform(node: &LayoutNode) -> Affine {
+    if !node.style.transforms.active() {
+        return Affine::IDENTITY;
+    }
+    let bb = node.dims.border_box();
+    let m = node.style.transforms.resolve(bb.width, bb.height);
+    if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 {
+        return Affine::IDENTITY;
+    }
+    let (ox, oy) = node.style.transforms.pivot(bb.width, bb.height);
+    Affine { e: 0.0, f: 0.0, ..m }.in_space(bb.x + ox, bb.y + oy, 1.0)
+}
+
+fn collect_snap_areas<'a>(
+    node: &'a LayoutNode,
+    parent_world: Affine,
+    out: &mut Vec<(&'a LayoutNode, Affine)>,
+) {
     for child in &node.children {
-        out.push(child);
+        let world = parent_world * node_local_transform(child);
+        out.push((child, world));
         if is_scroll_container(&child.style) {
             // Descendants of a nested scrollport belong to that scrollport's
             // own snap context, not to the enclosing container.
             continue;
         }
-        collect_snap_areas(child, out);
+        collect_snap_areas(child, world, out);
     }
 }
 
@@ -187,17 +206,17 @@ impl LayoutTree {
 
         let container_vertical = style.writing_mode.is_vertical();
         let mut areas = Vec::new();
-        collect_snap_areas(container_node, &mut areas);
+        collect_snap_areas(container_node, Affine::IDENTITY, &mut areas);
         let mut candidates: Vec<(f32, bool)> = Vec::with_capacity(areas.len());
         let mut cover_ranges: Vec<(f32, f32)> = Vec::new();
-        for area in areas {
+        for (area, world) in areas {
             let align = area
                 .style
                 .scroll_snap_align_on_axis(axis, container_vertical);
             if align == ScrollSnapAlign::None {
                 continue;
             }
-            let bb = area.dims.border_box();
+            let bb = crate::stacking::mapped(area.dims.border_box(), world);
             let (area_start, area_end) = if axis == 0 {
                 (
                     bb.x - area.style.scroll_margin_left,

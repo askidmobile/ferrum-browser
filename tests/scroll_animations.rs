@@ -852,3 +852,21 @@ fn document_element_overflow_drives_scroll_and_named_timelines() {
         );
     }
 }
+
+#[test]
+fn animation_range_shorthand_omitted_end_defaults_to_same_named_range() {
+    let html = r#"<!doctype html><style>
+        #a { animation-name: fade; animation-timeline: view(); animation-range: entry; }
+        #b { animation-name: fade; animation-timeline: view(); animation-range: entry 20%; }
+        #c { animation-name: fade; animation-timeline: view(); animation-range: 50%; }
+        #d { animation-name: fade; animation-timeline: view(); animation-range: contain 10%; }
+        @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    </style><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>"#;
+    let mut h = Harness::open(html);
+    h.render();
+    let res = h.eval(
+        "['a','b','c','d'].map(id => { const cs = getComputedStyle(document.getElementById(id)); \
+          return cs.animationRangeStart + ',' + cs.animationRangeEnd; }).join('|')",
+    );
+    assert_eq!(res, "entry,entry|entry 20%,entry|50%,normal|contain 10%,contain");
+}

@@ -135,22 +135,8 @@ fn convert_unit(value: f64, from: &str, to: &str) -> Option<f64> {
 }
 
 fn resolve_length_px(value: f64, unit: &str) -> Option<f64> {
-    if let Some((group, factor)) = unit_factor(unit) {
-        return (group == "length").then_some(value * factor);
-    }
-    match unit {
-        "em" | "rem" | "ex" | "ch" | "cap" | "rch" | "rcap" | "rex" | "ric" | "ic" | "lh"
-        | "rlh" => Some(value * 16.0),
-        "vw" | "vi" | "svw" | "svi" | "lvw" | "lvi" | "dvw" | "dvi" | "cqi" | "cqw" => {
-            Some(value * 12.8)
-        }
-        "vh" | "vb" | "svh" | "svb" | "lvh" | "lvb" | "dvh" | "dvb" | "cqb" | "cqh" => {
-            Some(value * 8.0)
-        }
-        "vmin" | "vmax" | "svmin" | "svmax" | "lvmin" | "lvmax" | "dvmin" | "dvmax" | "cqmin"
-        | "cqmax" => Some(value * 8.0),
-        _ => None,
-    }
+    let (group, factor) = unit_factor(unit)?;
+    (group == "length").then_some(value * factor)
 }
 
 fn format_number(value: f64) -> String {
@@ -414,17 +400,118 @@ pub(crate) fn transform_component_id(
     Err(rt.throw_str(err))
 }
 
+fn component_slot_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "x" => "%css_x%",
+        "y" => "%css_y%",
+        "z" => "%css_z%",
+        "angle" => "%css_angle%",
+        "ax" => "%css_ax%",
+        "ay" => "%css_ay%",
+        "length" => "%css_length%",
+        _ => return None,
+    })
+}
+
+fn bind_component_slot(rt: &mut JsRuntime, obj: ObjId, key: &str, num_id: ObjId) {
+    if let Some(hkey) = component_slot_key(key) {
+        rt.set_hidden(obj, hkey, JsVal::Object(num_id));
+    }
+}
+
+fn slot_style_value(rt: &JsRuntime, id: ObjId, key: &str, fallback: &StyleValue) -> StyleValue {
+    if let Some(hkey) = component_slot_key(key)
+        && let Some(JsVal::Object(num_id)) = rt.get_hidden(id, hkey)
+        && let ObjectKind::StyleValue(sv) = &rt.heap[num_id.0].kind
+        && is_numeric(sv)
+    {
+        return (**sv).clone();
+    }
+    fallback.clone()
+}
+
+fn live_component_value(rt: &JsRuntime, id: ObjId, base: &StyleValue) -> StyleValue {
+    match base {
+        StyleValue::Translate { x, y, z } => StyleValue::Translate {
+            x: Box::new(slot_style_value(rt, id, "x", x)),
+            y: Box::new(slot_style_value(rt, id, "y", y)),
+            z: Box::new(slot_style_value(rt, id, "z", z)),
+        },
+        StyleValue::Rotate { x, y, z, angle } => StyleValue::Rotate {
+            x: Box::new(slot_style_value(rt, id, "x", x)),
+            y: Box::new(slot_style_value(rt, id, "y", y)),
+            z: Box::new(slot_style_value(rt, id, "z", z)),
+            angle: Box::new(slot_style_value(rt, id, "angle", angle)),
+        },
+        StyleValue::Scale { x, y, z } => StyleValue::Scale {
+            x: Box::new(slot_style_value(rt, id, "x", x)),
+            y: Box::new(slot_style_value(rt, id, "y", y)),
+            z: Box::new(slot_style_value(rt, id, "z", z)),
+        },
+        StyleValue::Skew { ax, ay } => StyleValue::Skew {
+            ax: Box::new(slot_style_value(rt, id, "ax", ax)),
+            ay: Box::new(slot_style_value(rt, id, "ay", ay)),
+        },
+        StyleValue::Perspective { length } => StyleValue::Perspective {
+            length: Box::new(slot_style_value(rt, id, "length", length)),
+        },
+        _ => base.clone(),
+    }
+}
+
+fn alloc_numeric_obj(rt: &mut JsRuntime, value: StyleValue) -> (ObjId, StyleValue) {
+    let proto = rt
+        .dom_interfaces
+        .get(proto_name(&value))
+        .copied()
+        .unwrap_or(rt.object_proto);
+    let id = rt.alloc_obj(Some(proto), ObjectKind::StyleValue(Box::new(value.clone())));
+    (id, value)
+}
+
+fn ensure_numeric_obj(
+    rt: &mut JsRuntime,
+    arg: Option<&JsVal>,
+    default: StyleValue,
+    strict: bool,
+) -> Result<(ObjId, StyleValue), JsVal> {
+    match arg {
+        None | Some(JsVal::Undefined) => Ok(alloc_numeric_obj(rt, default)),
+        Some(value) => {
+            if let JsVal::Object(id) = value
+                && let Some(sv) = value_clone(rt, value)
+                && is_numeric(&sv)
+            {
+                return Ok((*id, sv));
+            }
+            if let Some(sv) = value_clone(rt, value) {
+                if !is_numeric(&sv) {
+                    return Err(rt.throw_str("TypeError: CSSNumericValue required"));
+                }
+            }
+            if strict {
+                return Err(rt.throw_str("TypeError: CSSNumericValue required"));
+            }
+            let n = rt.number_checked(value)?;
+            if !n.is_finite() {
+                return Err(rt.throw_str("TypeError: The provided double value is non-finite."));
+            }
+            Ok(alloc_numeric_obj(rt, unit_value(n, "number")))
+        }
+    }
+}
+
 fn value_clone(rt: &JsRuntime, this: &JsVal) -> Option<StyleValue> {
     let JsVal::Object(id) = this else {
         return None;
     };
     match &rt.heap[id.0].kind {
-        ObjectKind::StyleValue(value) => Some((**value).clone()),
+        ObjectKind::StyleValue(value) => Some(live_component_value(rt, *id, value)),
         ObjectKind::TransformValue(ids) => {
             let mut items = Vec::with_capacity(ids.len());
             for &cid in ids {
                 if let ObjectKind::StyleValue(v) = &rt.heap[cid.0].kind {
-                    items.push((**v).clone());
+                    items.push(live_component_value(rt, cid, v));
                 }
             }
             Some(StyleValue::TransformList(items))
@@ -1960,63 +2047,39 @@ fn css_position_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsV
     Ok(to_js(rt, StyleValue::Position { x: Box::new(x), y: Box::new(y) }))
 }
 
-fn optional_numeric(
-    rt: &mut JsRuntime,
-    args: &[JsVal],
-    index: usize,
-    default: StyleValue,
-    strict: bool,
-) -> Result<StyleValue, JsVal> {
-    match args.get(index) {
-        None | Some(JsVal::Undefined) => Ok(default),
-        Some(value) => {
-            if strict {
-                strict_numeric_from_js(rt, value)
-            } else {
-                numeric_from_js(rt, value)
-            }
-        }
-    }
-}
-
 fn css_translate_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     require_new(rt, "CSSTranslate")?;
-    let Some(x) = args.first() else {
+    let Some(x_arg) = args.first() else {
         return Err(rt.throw_str("TypeError: 2 arguments required, but only 0 present."));
     };
-    let x = numeric_from_js(rt, x)?;
-    let y = optional_numeric(rt, args, 1, unit_value(0.0, "px"), false)?;
-    let z = optional_numeric(rt, args, 2, unit_value(0.0, "px"), false)?;
-    Ok(to_js(
+    let (x_id, x) = ensure_numeric_obj(rt, Some(x_arg), unit_value(0.0, "px"), false)?;
+    let (y_id, y) = ensure_numeric_obj(rt, args.get(1), unit_value(0.0, "px"), false)?;
+    let (z_id, z) = ensure_numeric_obj(rt, args.get(2), unit_value(0.0, "px"), false)?;
+    let js = to_js(
         rt,
         StyleValue::Translate {
             x: Box::new(x),
             y: Box::new(y),
             z: Box::new(z),
         },
-    ))
+    );
+    if let JsVal::Object(obj_id) = js {
+        bind_component_slot(rt, obj_id, "x", x_id);
+        bind_component_slot(rt, obj_id, "y", y_id);
+        bind_component_slot(rt, obj_id, "z", z_id);
+    }
+    Ok(js)
 }
 
 fn css_rotate_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     require_new(rt, "CSSRotate")?;
     if args.len() == 1 {
-        let angle = strict_numeric_from_js(rt, &args[0])?;
-        return Ok(to_js(
-            rt,
-            StyleValue::Rotate {
-                x: Box::new(unit_value(0.0, "number")),
-                y: Box::new(unit_value(0.0, "number")),
-                z: Box::new(unit_value(1.0, "number")),
-                angle: Box::new(angle),
-            },
-        ));
-    }
-    if args.len() >= 4 {
-        let x = numeric_from_js(rt, &args[0])?;
-        let y = numeric_from_js(rt, &args[1])?;
-        let z = numeric_from_js(rt, &args[2])?;
-        let angle = strict_numeric_from_js(rt, &args[3])?;
-        return Ok(to_js(
+        let (angle_id, angle) =
+            ensure_numeric_obj(rt, args.first(), unit_value(0.0, "deg"), true)?;
+        let (x_id, x) = alloc_numeric_obj(rt, unit_value(0.0, "number"));
+        let (y_id, y) = alloc_numeric_obj(rt, unit_value(0.0, "number"));
+        let (z_id, z) = alloc_numeric_obj(rt, unit_value(1.0, "number"));
+        let js = to_js(
             rt,
             StyleValue::Rotate {
                 x: Box::new(x),
@@ -2024,7 +2087,37 @@ fn css_rotate_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal
                 z: Box::new(z),
                 angle: Box::new(angle),
             },
-        ));
+        );
+        if let JsVal::Object(obj_id) = js {
+            bind_component_slot(rt, obj_id, "x", x_id);
+            bind_component_slot(rt, obj_id, "y", y_id);
+            bind_component_slot(rt, obj_id, "z", z_id);
+            bind_component_slot(rt, obj_id, "angle", angle_id);
+        }
+        return Ok(js);
+    }
+    if args.len() >= 4 {
+        let (x_id, x) = ensure_numeric_obj(rt, args.first(), unit_value(0.0, "number"), false)?;
+        let (y_id, y) = ensure_numeric_obj(rt, args.get(1), unit_value(0.0, "number"), false)?;
+        let (z_id, z) = ensure_numeric_obj(rt, args.get(2), unit_value(1.0, "number"), false)?;
+        let (angle_id, angle) =
+            ensure_numeric_obj(rt, args.get(3), unit_value(0.0, "deg"), true)?;
+        let js = to_js(
+            rt,
+            StyleValue::Rotate {
+                x: Box::new(x),
+                y: Box::new(y),
+                z: Box::new(z),
+                angle: Box::new(angle),
+            },
+        );
+        if let JsVal::Object(obj_id) = js {
+            bind_component_slot(rt, obj_id, "x", x_id);
+            bind_component_slot(rt, obj_id, "y", y_id);
+            bind_component_slot(rt, obj_id, "z", z_id);
+            bind_component_slot(rt, obj_id, "angle", angle_id);
+        }
+        return Ok(js);
     }
     Err(rt.throw_str(
         "TypeError: Failed to construct 'CSSRotate': Overload resolution failed.",
@@ -2033,44 +2126,60 @@ fn css_rotate_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal
 
 fn css_scale_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     require_new(rt, "CSSScale")?;
-    let Some(x) = args.first() else {
+    let Some(x_arg) = args.first() else {
         return Err(rt.throw_str("TypeError: 2 arguments required, but only 0 present."));
     };
-    let x = numeric_from_js(rt, x)?;
-    let y = match args.get(1) {
-        None | Some(JsVal::Undefined) => x.clone(),
-        Some(value) => numeric_from_js(rt, value)?,
+    let (x_id, x) = ensure_numeric_obj(rt, Some(x_arg), unit_value(1.0, "number"), false)?;
+    let (y_id, y) = match args.get(1) {
+        None | Some(JsVal::Undefined) => alloc_numeric_obj(rt, x.clone()),
+        Some(value) => ensure_numeric_obj(rt, Some(value), x.clone(), false)?,
     };
-    let z = optional_numeric(rt, args, 2, unit_value(1.0, "number"), false)?;
-    Ok(to_js(
+    let (z_id, z) = ensure_numeric_obj(rt, args.get(2), unit_value(1.0, "number"), false)?;
+    let js = to_js(
         rt,
         StyleValue::Scale { x: Box::new(x), y: Box::new(y), z: Box::new(z) },
-    ))
+    );
+    if let JsVal::Object(obj_id) = js {
+        bind_component_slot(rt, obj_id, "x", x_id);
+        bind_component_slot(rt, obj_id, "y", y_id);
+        bind_component_slot(rt, obj_id, "z", z_id);
+    }
+    Ok(js)
 }
 
 fn css_skew_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     require_new(rt, "CSSSkew")?;
-    let Some(ax) = args.first() else {
+    let Some(ax_arg) = args.first() else {
         return Err(rt.throw_str("TypeError: 2 arguments required, but only 0 present."));
     };
-    let ax = numeric_from_js(rt, ax)?;
-    let ay = optional_numeric(rt, args, 1, unit_value(0.0, "deg"), false)?;
-    Ok(to_js(
+    let (ax_id, ax) = ensure_numeric_obj(rt, Some(ax_arg), unit_value(0.0, "deg"), false)?;
+    let (ay_id, ay) = ensure_numeric_obj(rt, args.get(1), unit_value(0.0, "deg"), false)?;
+    let js = to_js(
         rt,
         StyleValue::Skew { ax: Box::new(ax), ay: Box::new(ay) },
-    ))
+    );
+    if let JsVal::Object(obj_id) = js {
+        bind_component_slot(rt, obj_id, "ax", ax_id);
+        bind_component_slot(rt, obj_id, "ay", ay_id);
+    }
+    Ok(js)
 }
 
 fn css_perspective_ctor(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     require_new(rt, "CSSPerspective")?;
-    let Some(length) = args.first() else {
+    let Some(length_arg) = args.first() else {
         return Err(rt.throw_str("TypeError: 1 argument required, but only 0 present."));
     };
-    let length = numeric_from_js(rt, length)?;
-    Ok(to_js(
+    let (length_id, length) =
+        ensure_numeric_obj(rt, Some(length_arg), unit_value(0.0, "px"), false)?;
+    let js = to_js(
         rt,
         StyleValue::Perspective { length: Box::new(length) },
-    ))
+    );
+    if let JsVal::Object(obj_id) = js {
+        bind_component_slot(rt, obj_id, "length", length_id);
+    }
+    Ok(js)
 }
 
 fn geometry_matrix_arg(rt: &mut JsRuntime, value: &JsVal) -> Result<Matrix, JsVal> {
@@ -2900,6 +3009,18 @@ fn component_property_get(rt: &mut JsRuntime, this: JsVal, key: &str) -> Result<
         }
         _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
     };
+    if let JsVal::Object(obj_id) = this {
+        if let Some(hkey) = component_slot_key(key)
+            && let Some(slot_val) = rt.get_hidden(obj_id, hkey)
+        {
+            return Ok(slot_val);
+        }
+        let js = to_js(rt, out);
+        if let JsVal::Object(num_id) = js {
+            bind_component_slot(rt, obj_id, key, num_id);
+        }
+        return Ok(js);
+    }
     Ok(to_js(rt, out))
 }
 
@@ -2922,11 +3043,12 @@ fn component_property_set(
         )?;
         return Ok(JsVal::Undefined);
     }
-    let value = if key == "angle" {
-        strict_numeric_from_js(rt, raw)?
-    } else {
-        numeric_from_js(rt, raw)?
-    };
+    let (num_id, value) = ensure_numeric_obj(
+        rt,
+        Some(raw),
+        unit_value(0.0, "number"),
+        key == "angle",
+    )?;
     let next = match (current, key) {
         (StyleValue::Translate { y, z, .. }, "x") => StyleValue::Translate { x: Box::new(value), y, z },
         (StyleValue::Translate { x, z, .. }, "y") => StyleValue::Translate { x, y: Box::new(value), z },
@@ -2944,6 +3066,9 @@ fn component_property_set(
         _ => return Err(rt.throw_str("TypeError: Illegal invocation")),
     };
     set_value_slot(rt, &this, next)?;
+    if let JsVal::Object(obj_id) = this {
+        bind_component_slot(rt, obj_id, key, num_id);
+    }
     Ok(JsVal::Undefined)
 }
 

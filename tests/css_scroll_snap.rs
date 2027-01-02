@@ -680,3 +680,75 @@ fn snap_align_uses_container_writing_mode_not_area_writing_mode() {
         "vertical-rl child with 'start none' in horizontal y-mandatory scroller must snap to 200, got {snapped}"
     );
 }
+
+#[test]
+fn transformed_snap_target_uses_post_transform_bounds() {
+    let css = r#"
+        html, body { margin: 0; padding: 0; }
+        #sc {
+            position: relative; width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        #t {
+            position: absolute; left: 0; top: 200px; width: 200px; height: 100px;
+            transform: scaleY(2); transform-origin: center;
+            scroll-snap-align: start;
+        }
+        #tail { height: 600px; }
+        #anc_sc {
+            position: relative; width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        #wrap {
+            position: absolute; left: 0; top: 200px; width: 200px; height: 100px;
+            transform: scaleY(2); transform-origin: center;
+        }
+        #inner {
+            width: 200px; height: 50px;
+            scroll-snap-align: start;
+        }
+        #anc_tail { height: 600px; }
+    "#;
+    let html = format!(
+        r#"<!doctype html><html><head><style>{css}</style></head><body>
+        <div id="sc"><div id="t"></div><div id="tail"></div></div>
+        <div id="anc_sc"><div id="wrap"><div id="inner"></div></div><div id="anc_tail"></div></div>
+        </body></html>"#
+    );
+    let doc = parse_html(&html);
+    let sheet = parse_stylesheet(css);
+    let styles = compute_styles(
+        &doc,
+        &[sheet],
+        MediaViewport {
+            width: 400.0,
+            height: 600.0,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let images = HashMap::new();
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &images,
+        viewport_w: 400.0,
+        viewport_h: 600.0,
+    });
+    let sc = doc.get_element_by_id("sc").unwrap();
+    // 100px target at top:200 scaled 2x around center (y=250) occupies 150..350.
+    let snapped = tree.snap_scroll_offset(Some(sc), 1, 180.0, 0.0, 1.0, false);
+    assert!(
+        (snapped - 150.0).abs() < 0.5,
+        "scaleY(2) snap target must snap to 150, got {snapped}"
+    );
+    let anc_sc = doc.get_element_by_id("anc_sc").unwrap();
+    let anc_snapped = tree.snap_scroll_offset(Some(anc_sc), 1, 180.0, 0.0, 1.0, false);
+    assert!(
+        (anc_snapped - 150.0).abs() < 0.5,
+        "ancestor scaleY(2) must transform child snap target to 150, got {anc_snapped}"
+    );
+}
