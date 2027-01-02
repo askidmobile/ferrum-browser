@@ -1,7 +1,7 @@
 //! Module linkage and host calls. An instance is traced from each exported
 //! function. References stored by WebAssembly are handles into the same
 //! managed heap, never raw Rust pointers.
-use super::objects::{self, from_wasm_in, to_wasm_in};
+use super::objects::{self, from_wasm_in, to_wasm_in, to_wasm_with_types};
 use super::*;
 use ferrum_wasm::{TableRefKind, WasmImports, WasmInstance};
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ pub struct Instance {
 pub(in crate::vm) fn trace_with_js_exns(
     kind: &ObjectKind,
     js_exns: &FxHashMap<u32, (std::rc::Weak<WasmException>, JsVal)>,
+    gc_wrappers: &FxHashMap<usize, (std::rc::Weak<ferrum_wasm::GcObject>, ObjId)>,
     mark: impl FnMut(ObjId),
 ) {
     let mark = RefCell::new(mark);
@@ -30,6 +31,13 @@ pub(in crate::vm) fn trace_with_js_exns(
     };
     let mark_exn = |h: u32| {
         if let Some((_, JsVal::Object(oid))) = js_exns.get(&h) {
+            mark_one(*oid);
+        }
+    };
+    let mark_gc = |ptr: usize| {
+        if let Some((weak, oid)) = gc_wrappers.get(&ptr)
+            && weak.strong_count() > 0
+        {
             mark_one(*oid);
         }
     };
@@ -56,13 +64,13 @@ pub(in crate::vm) fn trace_with_js_exns(
                     reference(v);
                 }
             }
-            t.trace_refs(|slot| reference(Some(slot)), mark_exn);
+            t.trace_refs_with_gc(|slot| reference(Some(slot)), mark_exn, mark_gc);
         }
         ObjectKind::WasmGlobal(g) => {
             if let WasmVal::Ref(v) = *g.value.borrow() {
                 reference(v);
             }
-            g.trace_refs(|slot| reference(Some(slot)), mark_exn);
+            g.trace_refs_with_gc(|slot| reference(Some(slot)), mark_exn, mark_gc);
         }
         ObjectKind::WasmException(exn) => {
             exn.trace_refs(|slot| reference(Some(slot)), mark_exn);
@@ -113,33 +121,10 @@ fn imported_global(
     {
         return Err(rt.throw_str("LinkError: incompatible WebAssembly global import"));
     }
-    let item_owner = if let JsVal::Object(oid) = v
-        && let ObjectKind::WasmGcRef { instance, .. } = rt.heap[oid.0].kind
-    {
-        Some(instance)
-    } else {
-        None
-    };
-    let value = to_wasm_in(rt, item_owner, ty.val_type, v)
+    let item_owner = objects::gc_owner(rt, v);
+    let value = to_wasm_with_types(rt, item_owner, Some(module_types), ty.val_type, v)
         .map_err(|_| rt.throw_str("LinkError: invalid WebAssembly global import"))?;
-    let entry = match (value, item_owner) {
-        (WasmVal::GcRef(Some(id)), Some(inst)) => {
-            let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind else {
-                return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
-            };
-            store.vm.gc_rc(id).map(ferrum_wasm::GcFieldVal::Gc)
-        }
-        (WasmVal::Ref(Some(slot)), Some(inst)) => {
-            let ObjectKind::WasmInstance(store) = &rt.heap[inst.0].kind else {
-                return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance"));
-            };
-            Some(ferrum_wasm::GcFieldVal::Extern {
-                owner_id: store.vm.owner_id(),
-                slot,
-            })
-        }
-        _ => objects::extern_i31_entry(ty.val_type, v),
-    };
+    let entry = objects::gc_entry_for_val(rt, ty.val_type, v, value, item_owner)?;
     let global = if matches!(
         ty.val_type,
         ValType::Ref(ferrum_wasm::HeapType::TypeIdx(_), _)

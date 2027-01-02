@@ -655,7 +655,7 @@ impl WasmException {
             }
         }
         if !gc_work.is_empty() || !nested_exns.is_empty() {
-            trace_graph_roots(gc_work, nested_exns, None, mark, mark_js_exn);
+            trace_graph_roots(gc_work, nested_exns, None, mark, mark_js_exn, |_| {});
         }
     }
 }
@@ -743,7 +743,7 @@ pub(crate) fn trace_gc_graph(
     mark: impl FnMut(u32),
     mark_js_exn: impl FnMut(u32),
 ) {
-    trace_graph_roots(work, Vec::new(), owner_filter, mark, mark_js_exn);
+    trace_graph_roots(work, Vec::new(), owner_filter, mark, mark_js_exn, |_| {});
 }
 
 fn trace_graph_roots(
@@ -752,6 +752,7 @@ fn trace_graph_roots(
     owner_filter: Option<u64>,
     mut mark: impl FnMut(u32),
     mut mark_js_exn: impl FnMut(u32),
+    mut mark_gc: impl FnMut(usize),
 ) {
     let mut visited_gc = std::collections::HashSet::<usize>::new();
     let mut visited_exn = std::collections::HashSet::<usize>::new();
@@ -776,6 +777,7 @@ fn trace_graph_roots(
             if !visited_gc.insert(ptr) {
                 continue;
             }
+            mark_gc(ptr);
             match obj.as_ref() {
                 GcObject::ExternWrap {
                     owner_id,
@@ -1456,7 +1458,16 @@ impl WasmTable {
         self.trace_refs(mark, |_| {});
     }
 
-    pub fn trace_refs(&self, mut mark: impl FnMut(u32), mark_js_exn: impl FnMut(u32)) {
+    pub fn trace_refs(&self, mark: impl FnMut(u32), mark_js_exn: impl FnMut(u32)) {
+        self.trace_refs_with_gc(mark, mark_js_exn, |_| {});
+    }
+
+    pub fn trace_refs_with_gc(
+        &self,
+        mut mark: impl FnMut(u32),
+        mark_js_exn: impl FnMut(u32),
+        mark_gc: impl FnMut(usize),
+    ) {
         let mut work = Vec::new();
         let mut exn_work = Vec::new();
         for entry in self.gc_entries.borrow().iter().flatten() {
@@ -1468,7 +1479,7 @@ impl WasmTable {
             }
         }
         if !work.is_empty() || !exn_work.is_empty() {
-            trace_graph_roots(work, exn_work, None, mark, mark_js_exn);
+            trace_graph_roots(work, exn_work, None, mark, mark_js_exn, mark_gc);
         }
     }
 }
@@ -1596,13 +1607,26 @@ impl WasmGlobal {
         self.trace_refs(mark, |_| {});
     }
 
-    pub fn trace_refs(&self, mut mark: impl FnMut(u32), mark_js_exn: impl FnMut(u32)) {
+    pub fn trace_refs(&self, mark: impl FnMut(u32), mark_js_exn: impl FnMut(u32)) {
+        self.trace_refs_with_gc(mark, mark_js_exn, |_| {});
+    }
+
+    pub fn trace_refs_with_gc(
+        &self,
+        mut mark: impl FnMut(u32),
+        mark_js_exn: impl FnMut(u32),
+        mark_gc: impl FnMut(usize),
+    ) {
         let entry = self.gc_entry.borrow().clone();
         if let Some(fv) = entry {
             match fv {
                 GcFieldVal::Extern { slot, .. } => mark(slot),
-                GcFieldVal::Gc(rc) => trace_gc_graph(vec![rc], None, mark, mark_js_exn),
-                GcFieldVal::LocalExn { exn, .. } => exn.trace_refs(mark, mark_js_exn),
+                GcFieldVal::Gc(rc) => {
+                    trace_graph_roots(vec![rc], Vec::new(), None, mark, mark_js_exn, mark_gc)
+                }
+                GcFieldVal::LocalExn { exn, .. } => {
+                    trace_graph_roots(Vec::new(), vec![exn], None, mark, mark_js_exn, mark_gc)
+                }
                 GcFieldVal::Scalar(_) => {}
             }
         }

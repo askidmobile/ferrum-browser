@@ -3560,9 +3560,14 @@ impl JsRuntime {
                     ObjectKind::WasmGlobal(_) | ObjectKind::WasmExtern(_) |
                     ObjectKind::WasmGcRef { .. } |
                     ObjectKind::WasmTag(_) | ObjectKind::WasmException(_) => {
-                        wasm::trace_with_js_exns(&obj.kind, &self.wasm_js_exceptions, |id| {
-                            mark_obj(id, &mut obj_marked, &mut obj_work);
-                        });
+                        wasm::trace_with_js_exns(
+                            &obj.kind,
+                            &self.wasm_js_exceptions,
+                            &self.wasm_gc_wrappers,
+                            |id| {
+                                mark_obj(id, &mut obj_marked, &mut obj_work);
+                            },
+                        );
                     }
                     ObjectKind::Function(JsFunction::Bound(b)) => {
                         mark_obj(b.target, &mut obj_marked, &mut obj_work);
