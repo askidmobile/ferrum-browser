@@ -108,6 +108,8 @@ pub struct BrowserSettings {
     pub reduced_motion: ReducedMotionPreference,
     /// Opt in to pointer effects on the start page while other pages follow the OS.
     pub allow_home_motion: bool,
+    /// Show tabs in a collapsible left sidebar instead of the horizontal top strip.
+    pub vertical_tabs: bool,
 }
 
 impl Default for BrowserSettings {
@@ -123,6 +125,7 @@ impl Default for BrowserSettings {
             language: Language::En,
             reduced_motion: ReducedMotionPreference::Auto,
             allow_home_motion: false,
+            vertical_tabs: false,
         }
     }
 }

@@ -320,6 +320,8 @@ pub struct LaunchOptions {
     pub url: Option<String>,
     pub profile: Option<String>,
     pub incognito: bool,
+    /// Opt-in loopback-only CDP/RDP debug port (`--remote-debugging-port=<port>`).
+    pub remote_debugging_port: Option<u16>,
 }
 
 impl LaunchOptions {
@@ -344,6 +346,16 @@ impl LaunchOptions {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     opts.profile = Some(trimmed.to_owned());
+                }
+            } else if arg == "--remote-debugging-port" {
+                if let Some(val) = iter.next()
+                    && let Ok(port) = val.trim().parse::<u16>()
+                {
+                    opts.remote_debugging_port = Some(port);
+                }
+            } else if let Some(val) = arg.strip_prefix("--remote-debugging-port=") {
+                if let Ok(port) = val.trim().parse::<u16>() {
+                    opts.remote_debugging_port = Some(port);
                 }
             } else if !arg.starts_with("--") && opts.url.is_none() && !arg.trim().is_empty() {
                 opts.url = Some(arg);

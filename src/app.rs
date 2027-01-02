@@ -165,6 +165,7 @@ pub struct BrowserApp {
     pub perf_state: crate::ui::perf::AppPerfState,
     pub devtools_sources: crate::ui::sources::DevToolsSourcesStore,
     pub devtools_app: crate::ui::application::DevToolsAppStore,
+    pub devtools_a11y: crate::ui::a11y_panel::DevToolsA11yStore,
 
     pub mouse_pos: (f32, f32),
     pub dragging_scrollbar: Option<f32>,
@@ -363,6 +364,7 @@ impl BrowserApp {
             perf_state: crate::ui::perf::AppPerfState::default(),
             devtools_sources: crate::ui::sources::DevToolsSourcesStore::default(),
             devtools_app: crate::ui::application::DevToolsAppStore::default(),
+            devtools_a11y: crate::ui::a11y_panel::DevToolsA11yStore::default(),
             mouse_pos: (-1000.0, -1000.0),
             dragging_scrollbar: None,
             dragging_console_scrollbar: None,
@@ -1895,6 +1897,15 @@ impl BrowserApp {
             self.storage.incognito,
             &mut self.fonts,
         );
+        if self.storage.settings.vertical_tabs {
+            self.chrome_layout.apply_vertical_tabs(
+                self.painter.width as f32,
+                self.painter.height as f32,
+                self.storage.settings.show_bookmark_bar,
+                &self.tabs,
+                &self.tab_groups,
+            );
+        }
         let vp = self.chrome_layout.webpage_viewport;
         let dark = self.storage.settings.dark_mode;
         self.tabs[self.active_tab].set_viewport(vp.width, vp.height, dark);
@@ -1909,6 +1920,14 @@ impl BrowserApp {
         let focused = visible && self.window_focused && self.focus == ActiveFocus::Page;
         let panel = (visible && self.show_devtools).then_some(self.devtools_tab);
         self.tabs[self.active_tab].prepare_panel(visible, focused, panel);
+    }
+
+    pub fn toggle_vertical_tabs(&mut self) {
+        self.storage.settings.vertical_tabs = !self.storage.settings.vertical_tabs;
+        self.storage.save_settings();
+        self.sync_active_viewport();
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
     }
 
     fn toggle_devtools(&mut self) {
@@ -2606,6 +2625,21 @@ impl BrowserApp {
                                     self.needs_redraw = true;
                                 }
                             }
+                            DevToolsTab::Accessibility => {
+                                let tab_id = self.cur_tab().id;
+                                let max_scroll = self.chrome_layout.devtools_a11y_hits.max_scroll;
+                                let v = self.devtools_a11y.get_or_default_mut(tab_id);
+                                let next = if delta_y > 0.0 {
+                                    v.scroll.saturating_sub(3)
+                                } else {
+                                    (v.scroll + 3).min(max_scroll)
+                                };
+                                if next != v.scroll {
+                                    v.scroll = next;
+                                    self.top_chrome_dirty = true;
+                                    self.needs_redraw = true;
+                                }
+                            }
                             DevToolsTab::Elements => {}
                         }
                     }
@@ -3154,6 +3188,7 @@ impl BrowserApp {
                 DevToolsTab::Performance,
                 DevToolsTab::Sources,
                 DevToolsTab::Application,
+                DevToolsTab::Accessibility,
             ]
             .into_iter()
             .enumerate()
@@ -3276,7 +3311,9 @@ impl BrowserApp {
                 }
                 return;
             }
-            if self.devtools_tab == DevToolsTab::Application {
+            if self.devtools_tab == DevToolsTab::Application
+                || self.devtools_tab == DevToolsTab::Accessibility
+            {
                 return;
             }
             if self.devtools_tab == DevToolsTab::Console {
@@ -4269,6 +4306,15 @@ impl BrowserApp {
             self.storage.incognito,
             &mut self.fonts,
         );
+        if self.storage.settings.vertical_tabs {
+            self.chrome_layout.apply_vertical_tabs(
+                win_w as f32,
+                win_h as f32,
+                self.storage.settings.show_bookmark_bar,
+                &self.tabs,
+                &self.tab_groups,
+            );
+        }
         self.sync_console_view();
 
         window.set_caption_drag_region(
@@ -4510,6 +4556,7 @@ impl BrowserApp {
                     perf_state: Some(&self.perf_state),
                     sources_view: self.devtools_sources.get(self.tabs[self.active_tab].id),
                     app_view: self.devtools_app.get(self.tabs[self.active_tab].id),
+                    a11y_view: self.devtools_a11y.get(self.tabs[self.active_tab].id),
                     mouse_pos: self.mouse_pos,
                     anim_phase,
                     caret_visible: caret_on,

@@ -44,6 +44,22 @@ fn main() {
         }
     };
 
+    let _remote_debug = opts.remote_debugging_port.and_then(|port| {
+        let handler = Box::new(ferrum_browser::remote_debug::SharedSnapshotHandler {
+            state: std::sync::Arc::new(std::sync::Mutex::new(
+                ferrum_browser::remote_debug::StaticDebugSnapshot {
+                    targets: vec![ferrum_browser::remote_debug::DebugTargetInfo {
+                        id: String::from("tab-1"),
+                        title: app.window_title(),
+                        url: app.cur_tab().url.to_string(),
+                    }],
+                    ..Default::default()
+                },
+            )),
+        });
+        ferrum_browser::remote_debug::RemoteDebugServer::start(port, handler).ok()
+    });
+
     app.attach_waker(window.waker());
     app.set_gpu_video_overlay(window.supports_gpu_video_overlay());
     app.render_and_present(&mut window);

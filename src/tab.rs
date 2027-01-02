@@ -2451,6 +2451,91 @@ impl Tab {
         self.select_images(new_imgs);
     }
 
+    fn inject_extensions_for_run_at(
+        js: &mut JsRuntime,
+        url: &Url,
+        is_subframe: bool,
+        run_at: crate::extensions::RunAt,
+    ) {
+        let ext_dir = std::path::Path::new("browser_data/extensions");
+        let us_dir = std::path::Path::new("browser_data/userscripts");
+        if !ext_dir.is_dir() && !us_dir.is_dir() {
+            return;
+        }
+        let page_url = url.to_string();
+        if ext_dir.is_dir() {
+            let mgr = crate::extensions::ExtensionManager::load_from_dir(ext_dir);
+            for payload in mgr.collect_scripts_for_url(&page_url, run_at, is_subframe) {
+                for css in payload.css {
+                    let inject = format!(
+                        "(function(){{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s);}})();",
+                        crate::extensions::js_str(&css)
+                    );
+                    let _ = js.eval_script_with_url(
+                        &inject,
+                        Some(&format!("ferrum-extension://{}/style.css", payload.extension_id)),
+                    );
+                }
+                for code in payload.js {
+                    let _ = js.eval_script_with_url(
+                        &code,
+                        Some(&format!("ferrum-extension://{}/content.js", payload.extension_id)),
+                    );
+                }
+            }
+        }
+        if us_dir.is_dir() {
+            let mgr = crate::extensions::UserscriptManager::load_from_dir(us_dir);
+            for (id, code) in mgr.collect_for_url(&page_url, run_at, is_subframe) {
+                let _ = js.eval_script_with_url(
+                    &code,
+                    Some(&format!("ferrum-userscript://{id}.user.js")),
+                );
+            }
+        }
+    }
+
+    pub fn extract_password_prompt_for_form(
+        &self,
+        form_node: NodeId,
+        storage: &BrowserStorage,
+    ) -> Option<crate::storage::passwords::PasswordPrompt> {
+        if storage.incognito {
+            return None;
+        }
+        let doc = self.doc()?;
+        crate::storage::passwords::extract_submitted_credential(
+            doc,
+            form_node,
+            &self.url,
+            &storage.passwords,
+        )
+    }
+
+    pub fn autofill_saved_credentials(
+        &mut self,
+        storage: &BrowserStorage,
+        selected_username: Option<&str>,
+    ) -> crate::storage::passwords::AutofillResult {
+        if storage.incognito {
+            return crate::storage::passwords::AutofillResult::NoCredentials;
+        }
+        let Some(js) = &mut self.js else {
+            return crate::storage::passwords::AutofillResult::NoLoginForm;
+        };
+        let res = crate::storage::passwords::autofill_login_form(
+            &mut js.doc,
+            &self.url,
+            &storage.passwords,
+            selected_username,
+        );
+        if matches!(res, crate::storage::passwords::AutofillResult::Filled { .. }) {
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
+        }
+        res
+    }
+
     pub fn doc(&self) -> Option<&Document> {
         self.js.as_ref().map(|j| &j.doc)
     }
@@ -3403,23 +3488,36 @@ impl Tab {
         // 1. Internal `about:*` pages
         if url.scheme == "about" {
             if let Some(opaque) = url.opaque.as_deref()
+                && let Some(query) = opaque.strip_prefix("updates?")
+                && !storage.incognito
+            {
+                for pair in query.split('&') {
+                    if let Some(("channel", val)) = pair.split_once('=')
+                        && let Some(ch) = crate::updater::ReleaseChannel::parse(val)
+                    {
+                        let _ = crate::updater::save_channel(&storage.profile_dir, ch);
+                    }
+                }
+            }
+            if let Some(opaque) = url.opaque.as_deref()
                 && (opaque == "pdf" || opaque.starts_with("pdf?"))
                 && let Some((src_url, pdf, cur_page, cur_zoom)) = self.pdf_doc.as_mut()
             {
-                let (req_page, req_zoom) = if opaque.contains('?') {
-                    crate::pdf::parse_pdf_query(opaque)
+                let (req_page, req_zoom, search_q) = if opaque.contains('?') {
+                    crate::pdf::parse_pdf_query_full(opaque)
                 } else {
-                    (*cur_page, *cur_zoom)
+                    (*cur_page, *cur_zoom, None)
                 };
                 let page_idx = req_page.min(pdf.page_count().saturating_sub(1));
                 *cur_page = page_idx;
                 *cur_zoom = req_zoom;
                 let mut fonts = FontSystem::new();
-                let html = crate::pdf::build_viewer_html(
+                let html = crate::pdf::build_viewer_html_with_query(
                     pdf,
                     src_url,
                     page_idx,
                     req_zoom,
+                    search_q.as_deref(),
                     self.dark_mode,
                     &mut fonts,
                 )
@@ -4945,6 +5043,12 @@ impl Tab {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, &top);
         }
         rt.debugger.track_sources = true;
+        Self::inject_extensions_for_run_at(
+            &mut rt,
+            &self.url,
+            opaque_frame,
+            crate::extensions::RunAt::DocumentStart,
+        );
         rt.connect_initial_blank_iframes();
 
         // Start parser-inserted `<link rel="preload">` fetches before stylesheets
@@ -9970,34 +10074,12 @@ impl Tab {
                 return;
             }
             self.dom_load_events_fired = true;
-            // Inject matching MV3 content scripts and userscripts (only reads disk if folders exist).
-            let ext_dir = std::path::Path::new("browser_data/extensions");
-            let us_dir = std::path::Path::new("browser_data/userscripts");
-            if ext_dir.is_dir() || us_dir.is_dir() {
-                let page_url = self.url.to_string();
-                let is_subframe = self.frames.context.is_some();
-                if ext_dir.is_dir() {
-                    let mgr = crate::extensions::ExtensionManager::load_from_dir(ext_dir);
-                    for payload in mgr.collect_scripts_for_url(&page_url, crate::extensions::RunAt::DocumentEnd, is_subframe) {
-                        for css in payload.css {
-                            let inject = format!(
-                                "(function(){{const s=document.createElement('style');s.textContent={};(document.head||document.documentElement).appendChild(s);}})();",
-                                crate::extensions::js_str(&css)
-                            );
-                            let _ = js.eval_script_with_url(&inject, Some(&format!("ferrum-extension://{}/style.css", payload.extension_id)));
-                        }
-                        for code in payload.js {
-                            let _ = js.eval_script_with_url(&code, Some(&format!("ferrum-extension://{}/content.js", payload.extension_id)));
-                        }
-                    }
-                }
-                if us_dir.is_dir() {
-                    let mgr = crate::extensions::UserscriptManager::load_from_dir(us_dir);
-                    for (id, code) in mgr.collect_for_url(&page_url, crate::extensions::RunAt::DocumentEnd, is_subframe) {
-                        let _ = js.eval_script_with_url(&code, Some(&format!("ferrum-userscript://{id}.user.js")));
-                    }
-                }
-            }
+            Self::inject_extensions_for_run_at(
+                js,
+                &self.url,
+                self.frames.context.is_some(),
+                crate::extensions::RunAt::DocumentEnd,
+            );
             js.navigation_event("domContentLoadedEventStart");
             let doc_root = js.doc.root();
             let _ = dispatch_dom_event(
@@ -10042,6 +10124,12 @@ impl Tab {
                 }
             }
             self.window_load_fired = true;
+            Self::inject_extensions_for_run_at(
+                js,
+                &self.url,
+                self.frames.context.is_some(),
+                crate::extensions::RunAt::DocumentIdle,
+            );
             // loadEventStart measures the load event itself, so it is
             // recorded immediately before dispatching it, after any
             // deferred checkpoint passes.

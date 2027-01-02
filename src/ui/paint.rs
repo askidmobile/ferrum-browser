@@ -479,6 +479,12 @@ pub fn paint_browser_chrome(
     };
     painter.fill_rect(0.0, 0.0, win_w, TAB_BAR_H, strip_bg);
 
+    if layout.vertical_tabs {
+        let sb = layout.vertical_sidebar_rect;
+        painter.fill_rect(sb.x, sb.y, sb.width, sb.height, strip_bg);
+        painter.fill_rect(sb.right() - 1.0, sb.y, 1.0, sb.height, pal.border);
+    }
+
     for &(gid, pill) in &layout.tab_group_pills {
         if let Some(group) = state.tab_groups.iter().find(|g| g.id == gid) {
             let gcol = group.color.rgba(dark);
@@ -1492,18 +1498,19 @@ fn paint_devtools_panel(
     } else {
         std::borrow::Cow::Borrowed(s.devtools_network)
     };
-    let (sources_lbl, app_lbl) = if lang == crate::i18n::Language::Ru {
-        ("Код", "Данн.")
+    let (sources_lbl, app_lbl, a11y_lbl) = if lang == crate::i18n::Language::Ru {
+        ("Код", "Данн.", "Дост.")
     } else {
-        ("Sources", "App")
+        ("Sources", "App", "A11y")
     };
-    let tabs: [(DevToolsTab, std::borrow::Cow<'_, str>); 6] = [
+    let tabs: [(DevToolsTab, std::borrow::Cow<'_, str>); 7] = [
         (DevToolsTab::Elements, std::borrow::Cow::Borrowed(s.devtools_elements)),
         (DevToolsTab::Console, std::borrow::Cow::Borrowed(s.devtools_console)),
         (DevToolsTab::Network, net_tab_label),
         (DevToolsTab::Performance, std::borrow::Cow::Borrowed(s.devtools_perf)),
         (DevToolsTab::Sources, std::borrow::Cow::Borrowed(sources_lbl)),
         (DevToolsTab::Application, std::borrow::Cow::Borrowed(app_lbl)),
+        (DevToolsTab::Accessibility, std::borrow::Cow::Borrowed(a11y_lbl)),
     ];
     for (i, (kind, label)) in tabs.iter().enumerate() {
         let br = layout.devtools_tab_btns[i];
@@ -1764,6 +1771,21 @@ fn paint_devtools_panel(
                 site_usage,
                 state.app_view,
                 &mut layout.devtools_app_hits,
+                pal,
+                lang,
+            );
+            painter.pop_clip();
+        }
+        DevToolsTab::Accessibility => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
+            let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
+            a11y_panel::paint(
+                painter,
+                fonts,
+                body,
+                &info.a11y_rows,
+                state.a11y_view,
+                &mut layout.devtools_a11y_hits,
                 pal,
                 lang,
             );

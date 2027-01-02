@@ -292,11 +292,23 @@ fn preferences(storage: &BrowserStorage, dark: bool, lang: Language) -> String {
         },
         true,
     ));
+    result.push_str(&value(
+        "Vertical tabs",
+        if s.vertical_tabs {
+            t.settings_enabled
+        } else {
+            t.settings_disabled
+        },
+        false,
+    ));
     let _ = write!(
         result,
         "</section><h2>{}</h2><section class=\"panel\">",
         esc(t.settings_section_profile)
     );
+    result.push_str(&link("Passwords", "passwords", t.settings_action_open, lang));
+    result.push_str(&link("Extensions", "extensions", t.settings_action_open, lang));
+    result.push_str(&link("Updates", "updates", t.settings_action_open, lang));
     result.push_str(&link(t.settings_link_cache, "cache", t.settings_action_open, lang));
     result.push_str(&link(t.browsing_history, "history", t.settings_action_open, lang));
     result.push_str(&link(

@@ -1,15 +1,40 @@
 //! Signed update manifest verification, SemVer 2.0 comparison, release channel
 //! management, and atomic package staging (`APP-14`).
 //!
-//! Uses Ferrum's existing pure-Rust NIST P-256 ECDSA-SHA256 (`ferrum_js::p256_verify`)
-//! and FIPS 180-4 SHA-256 (`ferrum_net::Sha2::Sha256`) — zero external crates.
-//! No remote update endpoint is contacted unless explicitly configured with an
-//! HTTPS URL and pinned SEC1 public key(s).
+//! Supports both NIST P-256 ECDSA-SHA256 (`ferrum_js::p256_verify`) and RFC 8032
+//! Ed25519 (`ed25519_verify`, reusing `ferrum_net::Sha2::Sha512`) — zero external crates.
+
+pub mod ed25519;
+pub use ed25519::ed25519_verify;
 
 use ferrum_net::{Sha2, base64};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SignatureAlg {
+    #[default]
+    EcdsaP256,
+    Ed25519,
+}
+
+impl SignatureAlg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EcdsaP256 => "ecdsa-p256",
+            Self::Ed25519 => "ed25519",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ecdsa-p256" | "p256" => Ok(Self::EcdsaP256),
+            "ed25519" => Ok(Self::Ed25519),
+            other => Err(format!("Unsupported signature algorithm '{other}'")),
+        }
+    }
+}
 
 /// Release track for Ferrum Browser builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -161,6 +186,7 @@ pub struct UpdateManifest {
     pub sha256_hex: String,
     pub size_bytes: u64,
     pub notes: String,
+    pub signature_alg: SignatureAlg,
     pub signature_b64: String,
     pub min_current_version: Option<SemVer>,
 }
@@ -169,7 +195,7 @@ impl UpdateManifest {
     /// Canonical domain-separated message signed by the release authority.
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
         format!(
-            "ferrum-update-v1\n{}\n{}\n{}\n{}\n{}\n{}",
+            "ferrum-update-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.channel.as_str(),
             self.version.to_version_string(),
             self.url,
@@ -178,7 +204,8 @@ impl UpdateManifest {
             self.min_current_version
                 .as_ref()
                 .map(SemVer::to_version_string)
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            self.signature_alg.as_str()
         )
         .into_bytes()
     }
@@ -227,6 +254,10 @@ impl UpdateManifest {
             .chars()
             .take(4096)
             .collect();
+        let signature_alg = match obj.get("signature_alg").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() => SignatureAlg::parse(s)?,
+            _ => SignatureAlg::EcdsaP256,
+        };
         let signature_b64 = obj
             .get("signature")
             .and_then(|v| v.as_str())
@@ -244,6 +275,7 @@ impl UpdateManifest {
             sha256_hex,
             size_bytes,
             notes,
+            signature_alg,
             signature_b64,
             min_current_version,
         })
@@ -278,24 +310,32 @@ pub enum UpdateCheckResult {
     Rejected { reason: String },
 }
 
-/// Verifies a manifest's raw IEEE P1363 ECDSA P-256 signature against pinned SEC1 keys.
+/// Verifies a manifest signature (ECDSA P-256 or Ed25519) against pinned public keys.
 pub fn verify_manifest_signature(
     manifest: &UpdateManifest,
-    pinned_pubkeys_sec1: &[Vec<u8>],
+    pinned_pubkeys: &[Vec<u8>],
 ) -> Result<(), String> {
-    if pinned_pubkeys_sec1.is_empty() {
+    if pinned_pubkeys.is_empty() {
         return Err(String::from("No pinned release signing public keys configured"));
     }
     let sig = base64::decode(&manifest.signature_b64)
         .map_err(|_| String::from("Update manifest signature is not valid base64"))?;
     let payload = manifest.canonical_signing_payload();
-    if pinned_pubkeys_sec1
-        .iter()
-        .any(|pk| ferrum_js::p256_verify(pk, &payload, &sig))
-    {
+    let ok = match manifest.signature_alg {
+        SignatureAlg::EcdsaP256 => pinned_pubkeys
+            .iter()
+            .any(|pk| ferrum_js::p256_verify(pk, &payload, &sig)),
+        SignatureAlg::Ed25519 => pinned_pubkeys
+            .iter()
+            .any(|pk| ed25519_verify(pk, &payload, &sig)),
+    };
+    if ok {
         Ok(())
     } else {
-        Err(String::from("Update manifest ECDSA P-256 signature verification failed"))
+        Err(format!(
+            "Update manifest {} signature verification failed",
+            manifest.signature_alg.as_str()
+        ))
     }
 }
 
@@ -414,15 +454,30 @@ pub fn format_updates_page(data_dir: &Path, dark_mode: bool) -> (String, String)
     let muted = if dark_mode { "#aeb3bd" } else { "#4b5563" };
     let card = if dark_mode { "#1d1f24" } else { "#ffffff" };
     let border = if dark_mode { "#343946" } else { "#d1d5db" };
+    let mut channels_html = String::new();
+    for ch in [ReleaseChannel::Stable, ReleaseChannel::Beta, ReleaseChannel::Nightly] {
+        let active = if ch == channel {
+            " style=\"font-weight:700;border-color:#de103e\""
+        } else {
+            ""
+        };
+        channels_html.push_str(&format!(
+            r#"<a class="ch" href="about:updates?channel={}"{active}>{}</a> "#,
+            ch.as_str(),
+            ch.as_str()
+        ));
+    }
     let html = format!(
         r#"<!doctype html><html lang="ru"><meta charset="utf-8"><title>Обновления — Ferrum</title>
 <style>body{{margin:8% auto;max-width:640px;padding:24px;background:{bg};color:{fg};font:15px/1.6 system-ui,sans-serif;}}
 .card{{background:{card};border:1px solid {border};border-radius:10px;padding:18px;}}
-.muted{{color:{muted};}}code{{background:rgba(128,128,128,.15);padding:2px 6px;border-radius:4px;}}</style>
+.muted{{color:{muted};}}code{{background:rgba(128,128,128,.15);padding:2px 6px;border-radius:4px;}}
+a.ch{{display:inline-block;padding:4px 10px;border:1px solid {border};border-radius:6px;color:{fg};text-decoration:none;margin-right:6px;}}</style>
 <div class="card"><h1>Обновления Ferrum Browser</h1>
 <p>Текущая версия: <strong>{ver}</strong></p>
 <p>Канал обновлений: <code>{ch}</code></p>
-<p class="muted">Проверка подписей ECDSA P-256 (SHA-256) и атомарная подготовка пакетов активны. Удалённый сервер автообновлений не настроен — пакеты проверяются и устанавливаются только при явной передаче подписанного манифеста с закреплённым ключом.</p>
+<p>{channels_html}</p>
+<p class="muted">Поддерживается проверка подписей Ed25519 (RFC 8032) и ECDSA P-256 (SHA-256) с защитой от отката, проверкой HTTPS и атомарной подготовкой пакетов. Удалённый сервер автообновлений не настроен — пакеты принимаются только при явной передаче подписанного манифеста с закреплённым ключом.</p>
 <p><a href="about:home">На главную</a></p></div></html>"#,
         ver = crate::pages::escape_html(&ver),
         ch = channel.as_str(),

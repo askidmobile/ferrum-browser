@@ -221,10 +221,32 @@ fn wrap_content_script(ext: &LoadedExtension, code: &str) -> String {
     } else {
         "storage: undefined"
     };
+    let has_tabs = ext.manifest.has_permission(&ExtensionPermission::Tabs)
+        || ext.manifest.has_permission(&ExtensionPermission::ActiveTab);
+    let tabs_api = if has_tabs {
+        r#"tabs: {
+  query: (_q) => Promise.resolve([{ id: 1, active: true, url: String(location.href || ''), title: String(document.title || '') }]),
+  create: (opts) => {
+    const u = opts && typeof opts.url === 'string' ? opts.url.trim() : '';
+    if (!/^https?:\/\//i.test(u)) return Promise.reject(new Error('Refused non-http(s) tab URL'));
+    __extCalls.push({ api: 'tabs.create', url: u });
+    return Promise.resolve({ id: -1, url: u });
+  },
+  update: (_id, opts) => {
+    const u = opts && typeof opts.url === 'string' ? opts.url.trim() : '';
+    if (u && !/^https?:\/\//i.test(u)) return Promise.reject(new Error('Refused non-http(s) tab URL'));
+    __extCalls.push({ api: 'tabs.update', url: u });
+    return Promise.resolve({ id: 1, url: u });
+  }
+}"#
+    } else {
+        "tabs: undefined"
+    };
     format!(
-        "(function() {{\n'use strict';\n{store_init}\
-const chrome = {{ runtime: {{ id: {id}, getManifest: () => ({{ manifest_version: 3, name: {name}, version: {ver} }}) }}, {storage_api} }};\n\
+        "(function() {{\n'use strict';\nconst __extCalls = [];\n{store_init}\
+const chrome = {{ runtime: {{ id: {id}, getManifest: () => ({{ manifest_version: 3, name: {name}, version: {ver} }}), sendMessage: (m) => {{ __extCalls.push({{ api: 'runtime.sendMessage', msg: m }}); return Promise.resolve({{ ok: true }}); }} }}, {storage_api}, {tabs_api} }};\n\
 const browser = chrome;\n\
+if (typeof globalThis !== 'undefined') globalThis.__ferrumExtCalls = __extCalls;\n\
 {code}\n}})();",
         id = js_str(&ext.id),
         name = js_str(&ext.manifest.name),

@@ -6,8 +6,8 @@ use ferrum_browser::extensions::{
     UserscriptManager, UserscriptMeta, glob_match, validate_rel_path,
 };
 use ferrum_browser::updater::{
-    ReleaseChannel, SemVer, UpdateCheckResult, UpdateManifest, UpdaterConfig, evaluate_manifest,
-    load_channel, save_channel, stage_verified_update, verify_package_bytes,
+    ReleaseChannel, SemVer, SignatureAlg, UpdateCheckResult, UpdateManifest, UpdaterConfig,
+    evaluate_manifest, load_channel, save_channel, stage_verified_update, verify_package_bytes,
 };
 use ferrum_html::parse_html;
 use ferrum_js::{JsRuntime, p256_public_key_from_d, p256_sign_with_d};
@@ -278,6 +278,7 @@ fn updater_verifies_ecdsa_p256_signatures_sha256_and_stages_atomically() {
         sha256_hex: sha_hex.clone(),
         size_bytes: payload.len() as u64,
         notes: String::from("Release 0.4.0"),
+        signature_alg: SignatureAlg::EcdsaP256,
         signature_b64: String::new(),
         min_current_version: Some(SemVer::stable(0, 3, 0)),
     };

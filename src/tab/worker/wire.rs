@@ -165,7 +165,7 @@ wire_fields!(Init {
     resource_cache_scope,
     ephemeral_scope_base
 });
-wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance,4=>Sources,5=>Application});
+wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network,3=>Performance,4=>Sources,5=>Application,6=>Accessibility});
 wire_enum!(NetReqState{0=>Queued,1=>Pending,2=>Streaming,3=>Done,4=>Failed,5=>Canceled,6=>Opaque});
 wire_enum!(NetInitiatorKind{
     0=>Document,1=>Style,2=>Script,3=>Module,4=>Fetch,5=>Xhr,6=>Beacon,
@@ -318,6 +318,14 @@ wire_fields!(crate::tab::inspector::ApplicationSnapshot {
     cache_api_bytes,
     opfs_bytes
 });
+wire_fields!(crate::tab::inspector::A11ySummaryRow {
+    depth,
+    dom_node,
+    role,
+    name,
+    states,
+    bounds
+});
 wire_fields!(Inspector {
     rows,
     node,
@@ -329,7 +337,8 @@ wire_fields!(Inspector {
     sources,
     breakpoints,
     pause_state,
-    application
+    application,
+    a11y_rows
 });
 wire_fields!(crate::storage::DownloadItem {
     filename,
@@ -518,6 +527,7 @@ impl Update {
                         || a.session_storage.len() > crate::tab::inspector::MAX_INSPECTOR_STORAGE_ROWS
                         || a.cookie_preview.len() > 1024
                 })
+                || panel.a11y_rows.len() > crate::tab::inspector::MAX_INSPECTOR_A11Y_ROWS
                 || panel
                     .rows
                     .iter()

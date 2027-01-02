@@ -1,7 +1,7 @@
 //! Pure-Rust PDF content-stream interpreter, vector path rasterizer, text
 //! extractor, and uncompressed 24-bit BMP encoder.
 
-use super::parser::{Cursor, PdfDocument, PdfFont, PdfObj, PdfPage, is_delim, is_ws};
+use super::parser::{Cursor, PdfDocument, PdfFont, PdfObj, PdfPage, PdfXObject, is_delim, is_ws};
 use ferrum_image::RgbaImage;
 use ferrum_render::{FontSystem, Painter};
 
@@ -209,6 +209,9 @@ pub fn render_page_with_fonts(
         cur_pt: None,
         extracted: None,
         last_text_y: None,
+        xobject_depth: 0,
+        active_fonts: &page.fonts,
+        active_xobjects: &page.xobjects,
     };
     ctx.run(&page.contents);
 
@@ -233,9 +236,29 @@ pub fn extract_text(doc: &PdfDocument, page_index: usize) -> String {
         cur_pt: None,
         extracted: Some(&mut out),
         last_text_y: None,
+        xobject_depth: 0,
+        active_fonts: &page.fonts,
+        active_xobjects: &page.xobjects,
     };
     ctx.run(&page.contents);
     out
+}
+
+/// Case-insensitive text search across all PDF pages; returns `(page_index_0based, hit_count)`.
+pub fn search_text(doc: &PdfDocument, query: &str) -> Vec<(usize, usize)> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for idx in 0..doc.page_count() {
+        let hay = extract_text(doc, idx).to_lowercase();
+        let count = hay.matches(&needle).count();
+        if count > 0 {
+            hits.push((idx, count));
+        }
+    }
+    hits
 }
 
 fn build_page_transform(page: &PdfPage, scale: f64) -> Matrix {
@@ -307,6 +330,9 @@ struct Interpreter<'a> {
     cur_pt: Option<(f64, f64)>,
     extracted: Option<&'a mut String>,
     last_text_y: Option<f64>,
+    xobject_depth: usize,
+    active_fonts: &'a std::collections::HashMap<String, PdfFont>,
+    active_xobjects: &'a std::collections::HashMap<String, PdfXObject>,
 }
 
 impl<'a> Interpreter<'a> {
@@ -620,24 +646,124 @@ impl<'a> Interpreter<'a> {
                     let _ = font;
                 }
             }
+            "Do" if !args.is_empty() && self.xobject_depth < 6 => {
+                if let Some(name) = args.last().and_then(PdfObj::as_name)
+                    && let Some(xo) = self.active_xobjects.get(name).cloned()
+                {
+                    match xo {
+                        PdfXObject::Image { width, height, rgba } => {
+                            self.draw_xobject_image(width, height, &rgba);
+                        }
+                        PdfXObject::Form {
+                            bbox: _,
+                            matrix,
+                            contents,
+                            fonts: form_fonts,
+                            xobjects: form_xobjects,
+                        } => {
+                            let saved_state = self.gstate.clone();
+                            let saved_tm = self.tm;
+                            let saved_tlm = self.tlm;
+                            let saved_fonts = self.active_fonts;
+                            let saved_xobjects = self.active_xobjects;
+                            let m = Matrix {
+                                a: matrix[0],
+                                b: matrix[1],
+                                c: matrix[2],
+                                d: matrix[3],
+                                e: matrix[4],
+                                f: matrix[5],
+                            };
+                            self.gstate.ctm = m.mul(self.gstate.ctm);
+                            self.xobject_depth += 1;
+                            let mut merged_fonts = self.active_fonts.clone();
+                            for (k, v) in form_fonts {
+                                merged_fonts.insert(k, v);
+                            }
+                            let mut merged_xo = self.active_xobjects.clone();
+                            for (k, v) in form_xobjects {
+                                merged_xo.insert(k, v);
+                            }
+                            let mut child = Interpreter {
+                                page: self.page,
+                                painter: self.painter.take(),
+                                fonts: self.fonts.take(),
+                                gstate: self.gstate.clone(),
+                                gstack: Vec::new(),
+                                tm: self.tm,
+                                tlm: self.tlm,
+                                in_text: false,
+                                subpaths: Vec::new(),
+                                cur_pt: None,
+                                extracted: self.extracted.take(),
+                                last_text_y: self.last_text_y,
+                                xobject_depth: self.xobject_depth,
+                                active_fonts: &merged_fonts,
+                                active_xobjects: &merged_xo,
+                            };
+                            child.run(&contents);
+                            self.painter = child.painter;
+                            self.fonts = child.fonts;
+                            self.extracted = child.extracted;
+                            self.last_text_y = child.last_text_y;
+                            self.xobject_depth -= 1;
+                            self.gstate = saved_state;
+                            self.tm = saved_tm;
+                            self.tlm = saved_tlm;
+                            self.active_fonts = saved_fonts;
+                            self.active_xobjects = saved_xobjects;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 
+    fn draw_xobject_image(&mut self, img_w: u32, img_h: u32, rgba: &[u8]) {
+        let Some(painter) = self.painter.as_deref_mut() else {
+            return;
+        };
+        if img_w == 0 || img_h == 0 || rgba.len() < (img_w as usize) * (img_h as usize) * 4 {
+            return;
+        }
+        let p0 = self.gstate.ctm.apply(0.0, 0.0);
+        let p1 = self.gstate.ctm.apply(1.0, 0.0);
+        let p2 = self.gstate.ctm.apply(1.0, 1.0);
+        let p3 = self.gstate.ctm.apply(0.0, 1.0);
+        let min_x = p0.0.min(p1.0).min(p2.0).min(p3.0).floor().max(0.0) as i32;
+        let max_x = p0.0.max(p1.0).max(p2.0).max(p3.0).ceil().min(painter.width as f64 - 1.0) as i32;
+        let min_y = p0.1.min(p1.1).min(p2.1).min(p3.1).floor().max(0.0) as i32;
+        let max_y = p0.1.max(p1.1).max(p2.1).max(p3.1).ceil().min(painter.height as f64 - 1.0) as i32;
+        let span_x = (max_x - min_x + 1).max(1) as f64;
+        let span_y = (max_y - min_y + 1).max(1) as f64;
+        for py in min_y..=max_y {
+            let v = 1.0 - (((py - min_y) as f64 + 0.5) / span_y).clamp(0.0, 1.0);
+            let sy = ((v * (img_h - 1) as f64).round() as usize).min(img_h as usize - 1);
+            for px in min_x..=max_x {
+                let u = (((px - min_x) as f64 + 0.5) / span_x).clamp(0.0, 1.0);
+                let sx = ((u * (img_w - 1) as f64).round() as usize).min(img_w as usize - 1);
+                let si = (sy * (img_w as usize) + sx) * 4;
+                painter.blend_px(px, py, rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3]);
+            }
+        }
+    }
+
     fn active_font(&self) -> PdfFont {
-        self.page
-            .fonts
+        self.active_fonts
             .get(&self.gstate.font_name)
             .cloned()
             .unwrap_or_else(PdfFont::default_helvetica)
     }
 
     fn show_text_bytes(&mut self, bytes: &[u8]) {
-        let text = decode_pdf_string_bytes(bytes);
+        let font = self.active_font();
+        let text = font
+            .decode_bytes(bytes)
+            .unwrap_or_else(|| decode_pdf_string_bytes(bytes));
         if text.is_empty() {
             return;
         }
-        let font = self.active_font();
         let trm = self.tm.mul(self.gstate.ctm);
         let tz = self.gstate.horiz_scale / 100.0;
         let font_px = (self.gstate.font_size.abs() * trm.scale_factor()).clamp(1.0, 256.0) as f32;

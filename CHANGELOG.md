@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### Phase 3 Shell & App Parity (`APP-11`, `APP-14`, `APP-20`, `APP-21`, `APP-24`, `APP-27`)
+
+- **Вертикальные вкладки (`APP-27`)**: добавлено персистентное поле `BrowserSettings::vertical_tabs` (`src/storage.rs`, `src/storage/preferences.rs`), метод `ChromeLayout::apply_vertical_tabs` (`src/ui.rs`), отрисовка боковой панели (`src/ui/paint.rs`), `BrowserApp::toggle_vertical_tabs` (`src/app.rs`) и строка состояния в `about:settings`.
+- **DevTools Accessibility и opt-in CDP/RDP (`APP-11`)**: добавлена 7-я вкладка `DevToolsTab::Accessibility` (`src/ui/a11y_panel.rs`, `src/tab/inspector.rs`, `src/tab/worker/wire.rs`) поверх `ferrum_layout::build_a11y_tree`; добавлен opt-in loopback-сервер `--remote-debugging-port=<port>` (`src/remote_debug.rs`, строго `127.0.0.1`, проверка `Host:` от DNS rebinding, переиспользование `ferrum_net::realtime::websocket_accept`).
+- **PDF-просмотрщик (`APP-24`)**: добавлены `/ToUnicode` CMap (`beginbfchar`/`beginbfrange`), XObject `/Image` (DeviceRGB/DeviceGray/FlateDecode/JPEG `DCTDecode`) и `/Form` (`Do`), межстраничный поиск `search_text` и подсветка `<mark>` в `about:pdf?page=&zoom=&q=`.
+- **Ed25519 updater (`APP-14`)**: добавлен чистый Rust-верификатор RFC 8032 Ed25519 (`src/updater/ed25519.rs`, `ferrum_net::Sha2::Sha512`), поле `signature_alg` включено в каноническую подпись манифеста (защита от algorithm confusion), в `about:updates` добавлено переключение релиз-канала (`?channel=stable|beta|nightly`).
+- **Пароли и MV3 (`APP-20`/`FORM-19`, `APP-21`)**: добавлена страница `about:passwords` без вывода открытых паролей, методы `Tab::extract_password_prompt_for_form` / `Tab::autofill_saved_credentials`, мост `chrome.tabs.{query,create,update}` и `chrome.runtime.sendMessage` с запретом не-`http(s)` URL, а также инъекция на `DocumentStart`/`DocumentEnd`/`DocumentIdle`.
+- **Тесты**: добавлен `tests/phase3_shell_app.rs`, обновлены `tests/extensions_and_updater.rs` (`signature_alg`) и `tests/devtools_network_and_perf.rs` (7 вкладок DevTools).
+- **Проверка**: статический аудит пройден; сборка и `cargo test` делегируются `@pr-shepherd`.
+
 ### Оболочка браузера: загрузки, профили/инкогнито, вкладки, закладки, орфография и UIA (APP-03/06/12/15/23/26/27)
 
 - **APP-06 (менеджер загрузок)**: добавлен `src/downloads.rs` (`DownloadManager`, `DownloadTask`, `DownloadState`) и `HttpClient::send_streaming` (`crates/ferrum_net/src/progress.rs`) — потоковый прогресс (получено/всего/скорость/ETA), пауза и возобновление через HTTP `Range: bytes=N-` и `If-Range` (проверка `206 Partial Content` / перезапуск на `200 OK` / ошибка `416`), отмена, повтор, MotW-метка и атомарное переименование `.part`, расширенный совместимый формат `downloads.tsv` и отображение прогресс-баров на `about:downloads`.

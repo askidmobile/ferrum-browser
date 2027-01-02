@@ -81,11 +81,28 @@ impl PdfObj {
 }
 
 #[derive(Debug, Clone)]
+pub enum PdfXObject {
+    Image {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    Form {
+        bbox: [f64; 4],
+        matrix: [f64; 6],
+        contents: Vec<u8>,
+        fonts: HashMap<String, PdfFont>,
+        xobjects: HashMap<String, PdfXObject>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct PdfFont {
     pub base_font: String,
     pub subtype: String,
     pub first_char: u32,
     pub widths: Option<Vec<f32>>,
+    pub to_unicode: HashMap<u16, String>,
     pub is_bold: bool,
     pub is_italic: bool,
     pub is_mono: bool,
@@ -99,11 +116,41 @@ impl PdfFont {
             subtype: String::from("Type1"),
             first_char: 0,
             widths: None,
+            to_unicode: HashMap::new(),
             is_bold: false,
             is_italic: false,
             is_mono: false,
             is_serif: false,
         }
+    }
+
+    pub fn decode_bytes(&self, bytes: &[u8]) -> Option<String> {
+        if self.to_unicode.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        let mut i = 0usize;
+        let mut matched = false;
+        while i < bytes.len() {
+            if i + 1 < bytes.len() {
+                let code2 = u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+                if let Some(s) = self.to_unicode.get(&code2) {
+                    out.push_str(s);
+                    i += 2;
+                    matched = true;
+                    continue;
+                }
+            }
+            let code1 = bytes[i] as u16;
+            if let Some(s) = self.to_unicode.get(&code1) {
+                out.push_str(s);
+                matched = true;
+            } else {
+                out.push(bytes[i] as char);
+            }
+            i += 1;
+        }
+        matched.then_some(out)
     }
 
     /// Approximate horizontal advance in em units for one byte/code point.
@@ -141,6 +188,7 @@ pub struct PdfPage {
     pub crop_box: [f64; 4],
     pub rotate: i32,
     pub fonts: HashMap<String, PdfFont>,
+    pub xobjects: HashMap<String, PdfXObject>,
     pub contents: Vec<u8>,
 }
 
@@ -261,6 +309,7 @@ impl PdfDocument {
             default_mb,
             0,
             &HashMap::new(),
+            &HashMap::new(),
             &mut pages,
             &mut visited_nodes,
             0,
@@ -359,6 +408,7 @@ impl<'a> ObjLoader<'a> {
         inh_media_box: [f64; 4],
         inh_rotate: i32,
         inh_fonts: &HashMap<String, PdfFont>,
+        inh_xobjects: &HashMap<String, PdfXObject>,
         out: &mut Vec<PdfPage>,
         visited: &mut HashSet<u32>,
         depth: usize,
@@ -392,20 +442,12 @@ impl<'a> ObjLoader<'a> {
             .unwrap_or(inh_rotate);
 
         let mut fonts = inh_fonts.clone();
+        let mut xobjects = inh_xobjects.clone();
         if let Some(res_obj) = dict.get("Resources").cloned()
             && let Ok(res) = self.resolve_obj(&res_obj, 1)
-            && let Some(res_dict) = res.as_dict()
-            && let Some(font_map_obj) = res_dict.get("Font").cloned()
-            && let Ok(font_map) = self.resolve_obj(&font_map_obj, 2)
-            && let Some(fd) = font_map.as_dict()
+            && let Some(res_dict) = res.as_dict().cloned()
         {
-            for (fname, fref) in fd {
-                if let Ok(fobj) = self.resolve_obj(fref, 3)
-                    && let Some(fdict) = fobj.as_dict()
-                {
-                    fonts.insert(fname.clone(), self.parse_font_dict(fdict));
-                }
-            }
+            self.merge_resources(&res_dict, &mut fonts, &mut xobjects, 0);
         }
 
         let node_type = dict.get("Type").and_then(PdfObj::as_name).unwrap_or("");
@@ -418,7 +460,16 @@ impl<'a> ObjLoader<'a> {
                     if out.len() >= MAX_PAGES {
                         break;
                     }
-                    self.collect_pages(kid, media_box, rotate, &fonts, out, visited, depth + 1)?;
+                    self.collect_pages(
+                        kid,
+                        media_box,
+                        rotate,
+                        &fonts,
+                        &xobjects,
+                        out,
+                        visited,
+                        depth + 1,
+                    )?;
                 }
             }
             return Ok(());
@@ -456,6 +507,7 @@ impl<'a> ObjLoader<'a> {
                 crop_box,
                 rotate,
                 fonts,
+                xobjects,
                 contents,
             });
         }
@@ -503,6 +555,16 @@ impl<'a> ObjLoader<'a> {
                         .collect::<Vec<f32>>()
                 })
             });
+        let to_unicode = dict
+            .get("ToUnicode")
+            .cloned()
+            .and_then(|o| self.resolve_obj(&o, 2).ok())
+            .and_then(|o| match o {
+                PdfObj::Stream { dict: sd, data } => decode_stream(&sd, &data).ok(),
+                _ => None,
+            })
+            .map(|raw| parse_tounicode_cmap(&raw))
+            .unwrap_or_default();
         let lower = base_font.to_ascii_lowercase();
         let is_bold = lower.contains("bold") || lower.contains("black") || lower.contains("heavy");
         let is_italic = lower.contains("italic") || lower.contains("oblique");
@@ -513,12 +575,226 @@ impl<'a> ObjLoader<'a> {
             subtype,
             first_char,
             widths,
+            to_unicode,
             is_bold,
             is_italic,
             is_mono,
             is_serif,
         }
     }
+
+    fn merge_resources(
+        &mut self,
+        res_dict: &BTreeMap<String, PdfObj>,
+        fonts: &mut HashMap<String, PdfFont>,
+        xobjects: &mut HashMap<String, PdfXObject>,
+        depth: usize,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        if let Some(font_map_obj) = res_dict.get("Font").cloned()
+            && let Ok(font_map) = self.resolve_obj(&font_map_obj, 2)
+            && let Some(fd) = font_map.as_dict()
+        {
+            for (fname, fref) in fd {
+                if let Ok(fobj) = self.resolve_obj(fref, 3)
+                    && let Some(fdict) = fobj.as_dict()
+                {
+                    fonts.insert(fname.clone(), self.parse_font_dict(fdict));
+                }
+            }
+        }
+        if let Some(xo_map_obj) = res_dict.get("XObject").cloned()
+            && let Ok(xo_map) = self.resolve_obj(&xo_map_obj, 2)
+            && let Some(xd) = xo_map.as_dict()
+        {
+            for (name, xref) in xd.iter().take(64) {
+                if let Ok(PdfObj::Stream { dict: sdict, data }) = self.resolve_obj(xref, 3)
+                    && let Some(parsed) = self.parse_xobject(&sdict, &data, depth + 1)
+                {
+                    xobjects.insert(name.clone(), parsed);
+                }
+            }
+        }
+    }
+
+    fn parse_xobject(
+        &mut self,
+        dict: &BTreeMap<String, PdfObj>,
+        raw_data: &[u8],
+        depth: usize,
+    ) -> Option<PdfXObject> {
+        let subtype = dict.get("Subtype").and_then(PdfObj::as_name)?;
+        match subtype {
+            "Image" => {
+                let w = dict.get("Width").and_then(PdfObj::as_int)?.clamp(1, 4096) as u32;
+                let h = dict.get("Height").and_then(PdfObj::as_int)?.clamp(1, 4096) as u32;
+                let filter_name = match dict.get("Filter") {
+                    Some(PdfObj::Name(n)) => Some(n.as_str()),
+                    Some(PdfObj::Array(a)) if a.len() == 1 => a[0].as_name(),
+                    _ => None,
+                };
+                if matches!(filter_name, Some("DCTDecode" | "DCT")) {
+                    let img = ferrum_image::decode_image(raw_data).ok()?;
+                    return Some(PdfXObject::Image {
+                        width: img.width,
+                        height: img.height,
+                        rgba: img.data,
+                    });
+                }
+                let decoded = decode_stream(dict, raw_data).ok()?;
+                let cs = dict
+                    .get("ColorSpace")
+                    .and_then(|o| self.resolve_obj(o, 1).ok())
+                    .and_then(|o| o.as_name().map(str::to_owned))
+                    .unwrap_or_else(|| String::from("DeviceRGB"));
+                let px_count = (w as usize).saturating_mul(h as usize);
+                let mut rgba = Vec::with_capacity(px_count.saturating_mul(4));
+                if cs.contains("Gray") {
+                    if decoded.len() < px_count {
+                        return None;
+                    }
+                    for &g in &decoded[..px_count] {
+                        rgba.extend_from_slice(&[g, g, g, 255]);
+                    }
+                } else {
+                    let need = px_count.saturating_mul(3);
+                    if decoded.len() < need {
+                        return None;
+                    }
+                    for rgb in decoded[..need].chunks_exact(3) {
+                        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    }
+                }
+                Some(PdfXObject::Image {
+                    width: w,
+                    height: h,
+                    rgba,
+                })
+            }
+            "Form" if depth <= 6 => {
+                let bbox = dict
+                    .get("BBox")
+                    .and_then(|o| self.resolve_box(o))
+                    .unwrap_or([0.0, 0.0, 100.0, 100.0]);
+                let matrix = dict
+                    .get("Matrix")
+                    .and_then(|o| self.resolve_obj(o, 1).ok())
+                    .and_then(|o| {
+                        let a = o.as_array()?;
+                        if a.len() != 6 {
+                            return None;
+                        }
+                        Some([
+                            a[0].as_f64()?,
+                            a[1].as_f64()?,
+                            a[2].as_f64()?,
+                            a[3].as_f64()?,
+                            a[4].as_f64()?,
+                            a[5].as_f64()?,
+                        ])
+                    })
+                    .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                let contents = decode_stream(dict, raw_data).ok()?;
+                let mut f_fonts = HashMap::new();
+                let mut f_xobjects = HashMap::new();
+                if let Some(res_obj) = dict.get("Resources").cloned()
+                    && let Ok(res) = self.resolve_obj(&res_obj, 1)
+                    && let Some(rd) = res.as_dict().cloned()
+                {
+                    self.merge_resources(&rd, &mut f_fonts, &mut f_xobjects, depth + 1);
+                }
+                Some(PdfXObject::Form {
+                    bbox,
+                    matrix,
+                    contents,
+                    fonts: f_fonts,
+                    xobjects: f_xobjects,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Parses a PDF `/ToUnicode` CMap stream (`beginbfchar` / `beginbfrange`).
+pub fn parse_tounicode_cmap(cmap: &[u8]) -> HashMap<u16, String> {
+    let mut map = HashMap::new();
+    let text = String::from_utf8_lossy(cmap);
+    let mut mode = 0u8; // 0=none, 1=bfchar, 2=bfrange
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.ends_with("beginbfchar") {
+            mode = 1;
+            continue;
+        }
+        if line.ends_with("beginbfrange") {
+            mode = 2;
+            continue;
+        }
+        if line == "endbfchar" || line == "endbfrange" {
+            mode = 0;
+            continue;
+        }
+        if mode == 1 {
+            let hexes = extract_angle_hex_tokens(line);
+            if hexes.len() >= 2
+                && let Some(src) = parse_u16_hex(&hexes[0])
+            {
+                map.insert(src, decode_utf16be_hex(&hexes[1]));
+            }
+        } else if mode == 2 {
+            let hexes = extract_angle_hex_tokens(line);
+            if hexes.len() >= 3
+                && let (Some(lo), Some(hi), Some(dst_start)) = (
+                    parse_u16_hex(&hexes[0]),
+                    parse_u16_hex(&hexes[1]),
+                    parse_u16_hex(&hexes[2]),
+                )
+            {
+                let count = (hi.saturating_sub(lo)).min(512);
+                for delta in 0..=count {
+                    if let Some(ch) = char::from_u32(dst_start as u32 + delta as u32) {
+                        map.insert(lo + delta, ch.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn extract_angle_hex_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(s) = rest.find('<') {
+        let after = &rest[s + 1..];
+        let Some(e) = after.find('>') else { break };
+        out.push(after[..e].chars().filter(|c| !c.is_whitespace()).collect());
+        rest = &after[e + 1..];
+    }
+    out
+}
+
+fn parse_u16_hex(hex: &str) -> Option<u16> {
+    u16::from_str_radix(hex, 16).ok()
+}
+
+fn decode_utf16be_hex(hex: &str) -> String {
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let chars: Vec<char> = hex.chars().collect();
+    for pair in chars.chunks_exact(2) {
+        let s: String = pair.iter().collect();
+        if let Ok(b) = u8::from_str_radix(&s, 16) {
+            bytes.push(b);
+        }
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|p| u16::from_be_bytes([p[0], p[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 fn parse_header(bytes: &[u8]) -> Result<(u8, u8), String> {

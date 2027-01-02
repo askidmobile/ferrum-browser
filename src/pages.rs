@@ -28,6 +28,46 @@ fn host_label(url: &str) -> String {
         .to_owned()
 }
 
+fn format_passwords_page(storage: &BrowserStorage, dark_mode: bool) -> (String, String) {
+    let entries = if storage.incognito {
+        Vec::new()
+    } else {
+        storage.passwords.list_all()
+    };
+    let bg = if dark_mode { "#101114" } else { "#f3f4f6" };
+    let fg = if dark_mode { "#f5f6f8" } else { "#111827" };
+    let muted = if dark_mode { "#aeb3bd" } else { "#4b5563" };
+    let card = if dark_mode { "#1d1f24" } else { "#ffffff" };
+    let border = if dark_mode { "#343946" } else { "#d1d5db" };
+    let ks = if crate::storage::passwords::PasswordStore::is_keystore_supported() {
+        "Windows DPAPI (активен)"
+    } else {
+        "не поддерживается на этой платформе"
+    };
+    let mut rows = String::new();
+    if entries.is_empty() {
+        rows.push_str(r#"<p class="muted">Сохранённых паролей нет.</p>"#);
+    } else {
+        for e in &entries {
+            rows.push_str(&format!(
+                r#"<div class="card"><strong>{}</strong> <span class="muted">{}</span></div>"#,
+                escape_html(&e.origin),
+                escape_html(&e.username),
+            ));
+        }
+    }
+    let html = format!(
+        r#"<!doctype html><html lang="ru"><meta charset="utf-8"><title>Пароли — Ferrum</title>
+<style>body{{margin:5% auto;max-width:680px;padding:24px;background:{bg};color:{fg};font:14px/1.55 system-ui,sans-serif;}}
+.card{{background:{card};border:1px solid {border};border-radius:10px;padding:10px 14px;margin:8px 0;}}
+.muted{{color:{muted};}}</style>
+<h1>Менеджер паролей</h1>
+<p class="muted">Хранилище ключей: {ks}. Открытые пароли никогда не выводятся в HTML.</p>
+{rows}<p><a href="about:home">На главную</a></p></html>"#
+    );
+    (String::from("Пароли — Ferrum"), html)
+}
+
 pub fn generate_internal_page(
     url_str: &str,
     path: &str,
@@ -78,6 +118,7 @@ pub fn generate_internal_page(
         "pdf" => crate::pdf::build_welcome_html(dark_mode),
         "extensions" => crate::extensions::format_extensions_page(&BrowserStorage::data_dir(), dark_mode),
         "updates" => crate::updater::format_updates_page(&BrowserStorage::data_dir(), dark_mode),
+        "passwords" => format_passwords_page(storage, dark_mode),
         _ => {
             let _ = url_str;
             (
