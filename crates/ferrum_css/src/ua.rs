@@ -38,6 +38,7 @@ html {
     font-family: "Segoe UI", Arial, sans-serif;
     font-size: 16px;
     line-height: normal;
+    view-transition-name: root;
 }
 
 body {
@@ -252,5 +253,63 @@ input[type="file"] {
     border: none;
     border-radius: 0;
     background-color: transparent;
+}
+
+/* View Transitions pseudo-element tree (CSS View Transitions Level 1). */
+::view-transition {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background-color: transparent;
+    pointer-events: none;
+}
+::view-transition-group(*) {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+    animation-duration: 0.25s;
+    animation-timing-function: ease;
+    animation-fill-mode: both;
+}
+::view-transition-image-pair(*) {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+    animation-duration: 0.25s;
+    animation-timing-function: ease;
+    animation-fill-mode: both;
+}
+::view-transition-old(*),
+::view-transition-new(*) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: none;
+    animation-duration: 0.25s;
+    animation-timing-function: ease;
+    animation-fill-mode: both;
+}
+::view-transition-old(*) {
+    animation-name: -ua-view-transition-fade-out;
+}
+::view-transition-new(*) {
+    animation-name: -ua-view-transition-fade-in;
+}
+@keyframes -ua-view-transition-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+@keyframes -ua-view-transition-fade-out {
+    from { opacity: 1; }
+    to { opacity: 0; }
 }
 "#;

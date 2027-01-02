@@ -36,6 +36,18 @@ pub(crate) struct Layer {
     pub media: Option<String>,
 }
 
+/// A valid `@property` rule. Invalid rules (missing descriptors, bad syntax or
+/// initial value) are dropped at parse time like Chrome does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyRule {
+    pub name: String,
+    pub syntax: String,
+    pub inherits: bool,
+    pub initial_value: Option<String>,
+    pub css_text: String,
+    pub media: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontFace {
     /// Inclusive range in tenths of a percent, e.g. 625 = 62.5%.
@@ -292,6 +304,106 @@ impl ImportRule {
     }
 }
 
+/// Serializes a valid `@property` rule the same way Chrome's CSSOM does.
+pub fn serialize_property_rule(
+    name: &str,
+    syntax: &str,
+    inherits: bool,
+    initial_value: Option<&str>,
+) -> String {
+    let escaped = syntax.replace('\\', "\\\\").replace('"', "\\\"");
+    match initial_value {
+        Some(value) => format!(
+            "@property {name} {{ syntax: \"{escaped}\"; inherits: {inherits}; initial-value: {value}; }}"
+        ),
+        None => format!(
+            "@property {name} {{ syntax: \"{escaped}\"; inherits: {inherits}; }}"
+        ),
+    }
+}
+
+fn parse_property_rule(header: &str, block: &str, media: Option<&str>) -> Option<PropertyRule> {
+    let h = header.trim();
+    if !h.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("@property")) {
+        return None;
+    }
+    if h.as_bytes().get(9).is_some_and(|b| !b.is_ascii_whitespace()) {
+        return None;
+    }
+    let name = h[9..].trim().to_owned();
+    if !crate::registered::valid_custom_property_name(&name) || name.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut syntax: Option<String> = None;
+    let mut inherits: Option<bool> = None;
+    let mut initial: Option<String> = None;
+    let mut has_initial = false;
+    for d in parse_declarations_in(block, false) {
+        match d.property.as_str() {
+            "syntax" => {
+                let (value, rest) = crate::values::css_string(d.value.trim())?;
+                if !rest.trim().is_empty() {
+                    return None;
+                }
+                syntax = Some(crate::registered::canonical_syntax(&value)?);
+            }
+            "inherits" => {
+                let low = d.value.trim().to_ascii_lowercase();
+                inherits = Some(match low.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return None,
+                });
+            }
+            "initial-value" => {
+                has_initial = true;
+                initial = Some(d.value.trim().to_owned());
+            }
+            _ => {}
+        }
+    }
+    let syntax = syntax?;
+    let inherits = inherits?;
+    if !has_initial && syntax != "*" {
+        return None;
+    }
+    if let Some(value) = initial.as_deref()
+        && (!crate::registered::is_computationally_independent(&syntax, value)
+            || crate::registered::compute_value(
+                &syntax,
+                value,
+                crate::values::UnitContext::default(),
+            )
+            .is_none())
+    {
+        return None;
+    }
+    let initial_value = if has_initial { initial } else { None };
+    let css_text = serialize_property_rule(&name, &syntax, inherits, initial_value.as_deref());
+    Some(PropertyRule {
+        name,
+        syntax,
+        inherits,
+        initial_value,
+        css_text,
+        media: media.map(str::to_owned),
+    })
+}
+
+/// Parses a complete `@property` rule (header and balanced block).
+pub fn parse_property_rule_text(raw: &str) -> Option<PropertyRule> {
+    let s = raw.trim();
+    if !s.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("@property")) {
+        return None;
+    }
+    let open = s.find('{')?;
+    let (block, after) = read_balanced_braces(s, open);
+    if after != s.len() {
+        return None;
+    }
+    parse_property_rule(&s[..open], block, None)
+}
+
 fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(open_idx) != Some(&b'(') {
@@ -522,6 +634,10 @@ pub fn validate_and_canonicalize_inserted_rule(raw: &str) -> Option<String> {
             }
             return None;
         }
+        if low.starts_with("@property") {
+            let rule = parse_property_rule_text(s)?;
+            return Some(rule.css_text);
+        }
         if let Some(semi) = first_semi {
             return (semi + 1 == s.len() && low.starts_with("@namespace"))
                 .then(|| raw.trim().to_owned());
@@ -560,6 +676,7 @@ pub struct Stylesheet {
     pub import_rules: Vec<ImportRule>,
     pub font_faces: Vec<FontFace>,
     pub keyframes: Vec<crate::motion::Keyframes>,
+    pub property_rules: Vec<PropertyRule>,
 }
 
 impl Stylesheet {
@@ -613,6 +730,14 @@ impl Stylesheet {
         }
         for face in &self.font_faces {
             bytes = bytes.saturating_add(font_face_bytes(face));
+        }
+        for rule in &self.property_rules {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<PropertyRule>())
+                .saturating_add(text_len(&rule.name))
+                .saturating_add(text_len(&rule.syntax))
+                .saturating_add(rule.initial_value.as_ref().map_or(0, |s| text_len(s)))
+                .saturating_add(text_len(&rule.css_text));
         }
         for keyframes in &self.keyframes {
             bytes = bytes
@@ -1023,6 +1148,20 @@ fn parse_rules_into(
                     }
                 } else if lower_hdr.starts_with("@scope") {
                     parse_scoped_block(header, block_inner, None, media, sheet, depth + 1, budget);
+                } else if lower_hdr.starts_with("@property") {
+                    if let Some(rule) = parse_property_rule(&header, block_inner, media) {
+                        let cost = rule.name.len()
+                            + rule.syntax.len()
+                            + rule.initial_value.as_ref().map_or(0, String::len)
+                            + rule.css_text.len()
+                            + 64;
+                        if let Some(rem) = budget.materialized_bytes.checked_sub(cost) {
+                            budget.materialized_bytes = rem;
+                            sheet.property_rules.push(rule);
+                        } else {
+                            budget.materialized_bytes = 0;
+                        }
+                    }
                 } else if lower_hdr.starts_with("@font-face") {
                     if let Some(face) = FontFace::parse(block_inner, media) {
                         let cost = font_face_bytes(&face);

@@ -9,9 +9,11 @@ pub use font_features::{FontFeatures, FontVariations};
 pub mod matrix;
 pub mod motion;
 pub mod parser;
+pub mod registered;
 pub mod selector;
 pub mod shorthand;
 pub mod style;
+pub mod timeline;
 pub mod transform;
 pub mod ua;
 pub mod validate;
@@ -19,17 +21,20 @@ pub mod values;
 pub mod variables;
 
 pub use parser::{
-    Declaration, FontFace, ImportRule, MediaViewport, Stylesheet, parse_declarations,
-    parse_stylesheet,
+    Declaration, FontFace, ImportRule, MediaViewport, PropertyRule, Stylesheet,
+    parse_declarations, parse_property_rule_text, parse_stylesheet,
 };
 pub use selector::{
     element_matches_selector, query_selector, query_selector_all, InteractionState, Specificity,
 };
 pub use style::{
-    compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
+    compute_styles, compute_view_transition_styles, ViewTransitionPseudoStyles,
+    ViewTransitionStyles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
     BoxSizing, BorderStyle, ClearMode, ClipPath, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
     GridPlacement, GridTrack, IntrinsicSize, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
     ReadingFlow, SizingFunctions, TextAlign, TextTransform, UnicodeBidi, VerticalAlign, WhiteSpace,
+    WordBreak, OverflowWrap, Hyphens, LineBreak, WritingMode, TextOrientation,
+    ScrollSnapAxis, SnapStrictness, ScrollSnapType, ScrollSnapAlign, OverscrollBehavior,
 };
 pub use validate::{
     eval_supports_condition, eval_supports_declaration, eval_supports_single_arg,

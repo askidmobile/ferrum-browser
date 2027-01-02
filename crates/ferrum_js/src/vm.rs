@@ -312,6 +312,7 @@ pub struct JsRuntime {
     pub http_client: HttpClient,
     pub fonts: FontSystem,
     pub images: HashMap<String, ImageResource>,
+    pub frame_surfaces: HashMap<NodeId, ferrum_image::RgbaImage>,
     pub(crate) image_tasks: crate::images::ImageTasks,
     pub view: crate::view::View,
     pub(crate) dom_queries: crate::web_apis::selectors::Cache,
@@ -387,6 +388,7 @@ pub struct JsRuntime {
     pub(crate) custom: crate::components::Registry,
     pub(crate) queries:crate::media_query::Queries,
     pub(crate) animations: crate::animations::State,
+    pub(crate) view_transition: crate::view_transition::State,
     pub(crate) reads: VecDeque<crate::file_reader::Read>,
     pub node_listeners: FxHashMap<(NodeId, String), Vec<crate::events::Listener>>,
     pub doc_listeners: FxHashMap<String, Vec<crate::events::Listener>>,
@@ -869,6 +871,7 @@ impl JsRuntime {
             http_client,
             fonts: FontSystem::new(),
             images: HashMap::new(),
+            frame_surfaces: HashMap::new(),
             image_tasks: Default::default(),
             view: crate::view::View::default(),
             dom_queries: Default::default(),
@@ -925,6 +928,7 @@ impl JsRuntime {
             custom: Default::default(),
             queries:Default::default(),
             animations: Default::default(),
+            view_transition: Default::default(),
             reads: Default::default(),
             events: crate::events::State::default(),
             trusted: crate::trusted::State::default(),
@@ -2897,7 +2901,7 @@ impl JsRuntime {
             mark_obj(cb, &mut obj_marked, &mut obj_work);
         }
         if let Some(o) = self.history.object { mark_obj(o, &mut obj_marked, &mut obj_work); }
-        for id in self.timeline.roots().chain(self.view.observers.roots()).chain(self.animations.roots()){
+        for id in self.timeline.roots().chain(self.view.observers.roots()).chain(self.animations.roots()).chain(self.view_transition.roots()){
             mark_obj(id,&mut obj_marked,&mut obj_work);
         }
         for index in self.doc.mutations.roots() {
@@ -3163,6 +3167,11 @@ impl JsRuntime {
                     );
                 });
                 match &obj.kind {
+                    ObjectKind::TransformValue(items) => {
+                        for &item in items {
+                            mark_obj(item, &mut obj_marked, &mut obj_work);
+                        }
+                    }
                     ObjectKind::DerivedThis(d)=>{
                         for id in [Some(d.owner),Some(d.target),d.receiver,d.instance].into_iter().flatten(){
                             mark_obj(id,&mut obj_marked,&mut obj_work);
@@ -4746,6 +4755,7 @@ impl JsRuntime {
             //    guaranteed-progress slice (`0.5..=2.0ms`) so a slow rAF callback can
             //    never indefinitely starve observer-driven lazy loading during scroll.
             if self.page_visible && !crate::interrupt::yield_requested() {
+                dispatch!(crate::view_transition::tick(self));
                 dispatch!(crate::animations::tick(self, self.now_ms()));
                 if !crate::interrupt::yield_requested() {
                     let raf_budget = (frame_cap - self.now_ms()).clamp(0.5, 2.0);
@@ -5043,6 +5053,7 @@ impl JsRuntime {
         dispatch!(self.flush_toggle_events());
         dispatch!(self.flush_scroll_events());
         if self.page_visible {
+            dispatch!(crate::view_transition::tick(self));
             dispatch!(crate::animations::tick(self, self.now_ms()));
             if !crate::interrupt::yield_requested() {
                 // A visible frame shares its budget between timers, rAF and
@@ -5148,6 +5159,7 @@ impl JsRuntime {
             || !self.cleanups.is_empty()
             || self.scheduling.busy()
             || self.animations.busy()
+            || self.view_transition.busy()
             || self.waiters_ready()
             || self.workers.busy()
             || self.channels.busy()
@@ -7291,6 +7303,23 @@ impl JsRuntime {
                         let (node,pseudo)=(*node,*pseudo);
                         if let Some(v)=crate::declarations::get(self,node,Some(pseudo),key){return Ok(v);}
                     }
+                    ObjectKind::StyleValue(v) => {
+                        if let Some(i) = array::index(key) {
+                            let cloned = (**v).clone();
+                            if let Some(val) = crate::typed_om::indexed_get(self, &cloned, i) {
+                                return Ok(val);
+                            }
+                        }
+                    }
+                    ObjectKind::TransformValue(items) => {
+                        if let Some(i) = array::index(key) {
+                            return Ok(items
+                                .get(i)
+                                .copied()
+                                .map(JsVal::Object)
+                                .unwrap_or(JsVal::Undefined));
+                        }
+                    }
                     ObjectKind::TreeWalker(idx) => {
                         let tw_idx = *idx;
                         if let Some(res) =
@@ -7467,6 +7496,33 @@ impl JsRuntime {
             && crate::url_api::set(self, obj_id, key, &val)? { return Ok(()); }
         if let ObjectKind::Geometry(g) = &mut self.heap[obj_id.0].kind
             && g.set(key, &val) { return Ok(()); }
+        if let Some(i) = array::index(key) {
+            if let ObjectKind::TransformValue(items) = &self.heap[obj_id.0].kind {
+                let len = items.len();
+                if i < len {
+                    let cid = crate::typed_om::transform_component_id(
+                        self,
+                        &val,
+                        "TypeError: CSS transform component required",
+                    )?;
+                    if let ObjectKind::TransformValue(items) = &mut self.heap[obj_id.0].kind {
+                        items[i] = cid;
+                    }
+                }
+                return Ok(());
+            }
+            let cloned = match &self.heap[obj_id.0].kind {
+                ObjectKind::StyleValue(v) => Some((**v).clone()),
+                _ => None,
+            };
+            if let Some(v) = cloned
+                && let Some(updated) = crate::typed_om::set_index(self, &v, i, &val)?
+                && let ObjectKind::StyleValue(slot) = &mut self.heap[obj_id.0].kind
+            {
+                **slot = updated;
+                return Ok(());
+            }
+        }
         if matches!(self.heap[obj_id.0].kind,ObjectKind::ModuleNamespace{..}) {
             return if strict{Err(self.throw_str("TypeError: Module namespaces are read-only"))}else{Ok(())};
         }
@@ -11317,6 +11373,9 @@ impl JsRuntime {
                     ObjectKind::DomClassList(_) | ObjectKind::DomForList(_) => "DOMTokenList",
                     ObjectKind::Dataset(_) => "DOMStringMap",
                     ObjectKind::DomStyle(_) | ObjectKind::ResolvedStyle(..) => "CSSStyleDeclaration",
+                    ObjectKind::StyleMap { computed: true, .. } => "StylePropertyMapReadOnly",
+                    ObjectKind::StyleMap { computed: false, .. } => "StylePropertyMap",
+                    ObjectKind::StyleValue(_) | ObjectKind::TransformValue(_) => "CSSStyleValue",
                     ObjectKind::ValidityState(_) => "ValidityState",
                     ObjectKind::Boxed(JsVal::Str(_)) => "String",
                     ObjectKind::Boxed(JsVal::Bool(_)) => "Boolean",

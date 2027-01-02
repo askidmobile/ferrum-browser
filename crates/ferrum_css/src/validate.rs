@@ -643,6 +643,60 @@ pub(crate) fn canonical_gap_item(tok: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn canonical_scroll_padding_item(tok: &str) -> Option<String> {
+    let tok = tok.trim();
+    if tok.eq_ignore_ascii_case("auto") {
+        return Some("auto".to_owned());
+    }
+    let canon = canonical_length_or_pct(tok, false)?;
+    if is_math_fn(tok)
+        && let Some(value) = crate::values::parse_length(&canon, crate::UnitContext::default())
+    {
+        match value {
+            crate::LengthVal::Px(v) if v < 0.0 => return None,
+            crate::LengthVal::Percent(v) if v < 0.0 => return None,
+            crate::LengthVal::Calc { px, percent } if px < 0.0 || percent < 0.0 => return None,
+            _ => {}
+        }
+    }
+    Some(canon)
+}
+
+pub(crate) fn canonical_scroll_margin_item(tok: &str) -> Option<String> {
+    let tok = tok.trim();
+    if tok.is_empty() || tok.contains('%') || tok.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    canonical_length_or_pct(tok, true)
+}
+
+pub(crate) fn canonical_overscroll_behavior_item(tok: &str) -> Option<String> {
+    let low = tok.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "auto" | "contain" | "none").then_some(low)
+}
+
+fn canonical_scroll_snap_type(val: &str) -> Option<String> {
+    let parsed = crate::style::ScrollSnapType::parse(val)?;
+    Some(parsed.css_text())
+}
+
+fn canonical_scroll_snap_align(val: &str) -> Option<String> {
+    let toks = split_top_level_spaces(val);
+    match toks.as_slice() {
+        [only] => crate::style::ScrollSnapAlign::parse(*only).map(|v| v.css().to_owned()),
+        [block, inline] => {
+            let block = crate::style::ScrollSnapAlign::parse(*block)?;
+            let inline = crate::style::ScrollSnapAlign::parse(*inline)?;
+            Some(if block == inline {
+                block.css().to_owned()
+            } else {
+                format!("{} {}", block.css(), inline.css())
+            })
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn canonical_box_shorthand(
     val: &str,
     max_items: usize,
@@ -1412,6 +1466,71 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
             text_wrap(property, val).map(|_| val.to_ascii_lowercase())
         }
+        "word-break" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "normal" | "break-all" | "keep-all" | "break-word")
+                .then_some(low)
+        }
+        "overflow-wrap" | "word-wrap" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "normal" | "anywhere" | "break-word").then_some(low)
+        }
+        "hyphens" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "none" | "manual" | "auto").then_some(low)
+        }
+        "line-break" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "auto" | "loose" | "normal" | "strict" | "anywhere")
+                .then_some(low)
+        }
+        "writing-mode" => {
+            let low = val.to_ascii_lowercase();
+            crate::style::WritingMode::parse(&low).map(|_| low)
+        }
+        "text-orientation" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "mixed" | "upright" | "sideways").then_some(low)
+        }
+        "scroll-snap-type" => canonical_scroll_snap_type(val),
+        "scroll-snap-align" => canonical_scroll_snap_align(val),
+        "scroll-snap-stop" => {
+            let low = val.to_ascii_lowercase();
+            matches!(low.as_str(), "normal" | "always").then_some(low)
+        }
+        "scroll-padding" => {
+            canonical_box_shorthand(val, 4, canonical_scroll_padding_item)
+        }
+        "scroll-padding-top"
+        | "scroll-padding-right"
+        | "scroll-padding-bottom"
+        | "scroll-padding-left"
+        | "scroll-padding-block-start"
+        | "scroll-padding-block-end"
+        | "scroll-padding-inline-start"
+        | "scroll-padding-inline-end" => canonical_scroll_padding_item(val),
+        "scroll-padding-block" | "scroll-padding-inline" => {
+            canonical_box_shorthand(val, 2, canonical_scroll_padding_item)
+        }
+        "scroll-margin" => canonical_box_shorthand(val, 4, canonical_scroll_margin_item),
+        "scroll-margin-top"
+        | "scroll-margin-right"
+        | "scroll-margin-bottom"
+        | "scroll-margin-left"
+        | "scroll-margin-block-start"
+        | "scroll-margin-block-end"
+        | "scroll-margin-inline-start"
+        | "scroll-margin-inline-end" => canonical_scroll_margin_item(val),
+        "scroll-margin-block" | "scroll-margin-inline" => {
+            canonical_box_shorthand(val, 2, canonical_scroll_margin_item)
+        }
+        "overscroll-behavior" => {
+            canonical_box_shorthand(val, 2, canonical_overscroll_behavior_item)
+        }
+        "overscroll-behavior-x"
+        | "overscroll-behavior-y"
+        | "overscroll-behavior-block"
+        | "overscroll-behavior-inline" => canonical_overscroll_behavior_item(val),
         "accent-color" if val.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
         "color" | "background-color" | "accent-color" | "outline-color"
         | "border-top-color" | "border-right-color" | "border-bottom-color"
@@ -1568,6 +1687,29 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
             let low = val.to_ascii_lowercase();
             matches!(low.as_str(), "auto" | "thin" | "none").then_some(low)
         }
+        "scrollbar-color" => {
+            if val.eq_ignore_ascii_case("auto") {
+                Some("auto".to_owned())
+            } else {
+                let parts = split_top_level_spaces(val);
+                (parts.len() == 2
+                    && parts
+                        .iter()
+                        .all(|c| crate::values::parse_color(c, crate::CssColor::BLACK).is_some()))
+                .then(|| val.to_owned())
+            }
+        }
+        "scrollbar-gutter" => {
+            let low = val.to_ascii_lowercase();
+            match low.as_str() {
+                "auto" => Some("auto".to_owned()),
+                "stable" => Some("stable".to_owned()),
+                "stable both-edges" | "both-edges stable" => Some("stable both-edges".to_owned()),
+                _ => None,
+            }
+        }
+        "color-scheme" => crate::style::ColorScheme::parse(val)
+            .map(|scheme| scheme.css_text().to_owned()),
         "overflow-x" | "overflow-y" | "overflow-inline" | "overflow-block" => {
             let low = val.to_ascii_lowercase();
             matches!(
@@ -1844,6 +1986,120 @@ pub fn validate_property_value(property: &str, raw_value: &str) -> Option<String
             }
             Some(out.join(", "))
         }
+        "animation-timeline" => {
+            let items = crate::timeline::parse_timeline_list(val, crate::UnitContext::default())?;
+            Some(
+                items
+                    .iter()
+                    .map(|item| item.css_text())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+        "animation-range-start" | "animation-range-end" => {
+            let is_start = property == "animation-range-start";
+            let boundary = crate::timeline::parse_range_boundary_value(
+                val,
+                is_start,
+                crate::UnitContext::default(),
+            )?;
+            Some(boundary.css_text(is_start))
+        }
+        "animation-range" => {
+            let (start, end) =
+                crate::timeline::parse_range_pair(val, crate::UnitContext::default())?;
+            let mut out = start.css_text(true);
+            if let Some(end) = end {
+                out.push(' ');
+                out.push_str(&end.css_text(false));
+            }
+            Some(out)
+        }
+        "view-transition-name" => {
+            let s = val.trim();
+            if s.eq_ignore_ascii_case("none") {
+                Some("none".into())
+            } else if s.eq_ignore_ascii_case("auto") {
+                Some("auto".into())
+            } else if crate::timeline::is_css_ident(s) {
+                Some(s.to_owned())
+            } else {
+                None
+            }
+        }
+        "view-transition-class" => {
+            let tokens = split_top_level_spaces(val);
+            if tokens.is_empty() {
+                return None;
+            }
+            if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+                return Some("none".into());
+            }
+            if tokens
+                .iter()
+                .all(|token| crate::timeline::is_css_ident(*token))
+            {
+                Some(tokens.join(" "))
+            } else {
+                None
+            }
+        }
+        "scroll-timeline-name" | "view-timeline-name" => {
+            crate::timeline::validate_timeline_names(val)
+        }
+        "scroll-timeline-axis" | "view-timeline-axis" => {
+            crate::timeline::validate_axis_list(val)
+        }
+        "view-timeline-inset" => {
+            let insets = crate::timeline::parse_inset_list(val, crate::UnitContext::default())?;
+            Some(
+                insets
+                    .into_iter()
+                    .map(|inset| inset.css_text())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+        "scroll-timeline" => {
+            let (names, axes) = crate::timeline::parse_scroll_timeline_shorthand_list(val)?;
+            Some(
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| match name {
+                        Some(name) => format!("{name} {}", axes[i % axes.len()].css_text()),
+                        None => "none".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+        "view-timeline" => {
+            let (names, axes, insets) =
+                crate::timeline::parse_view_timeline_shorthand_list(
+                    val,
+                    crate::UnitContext::default(),
+                )?;
+            Some(
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| match name {
+                        Some(name) => {
+                            let mut out = format!("{name} {}", axes[i % axes.len()].css_text());
+                            let inset = &insets[i % insets.len()];
+                            if !inset.is_auto() {
+                                out.push(' ');
+                                out.push_str(&inset.css_text());
+                            }
+                            out
+                        }
+                        None => "none".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
         // Properties whose full grammar isn't yet restricted here pass through unchanged.
         _ => Some(val.to_owned()),
     }
@@ -2034,6 +2290,19 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "animation-direction"
             | "animation-fill-mode"
             | "animation-play-state"
+            | "animation-timeline"
+            | "animation-range"
+            | "animation-range-start"
+            | "animation-range-end"
+            | "scroll-timeline"
+            | "scroll-timeline-name"
+            | "scroll-timeline-axis"
+            | "view-timeline"
+            | "view-timeline-name"
+            | "view-timeline-axis"
+            | "view-timeline-inset"
+            | "view-transition-name"
+            | "view-transition-class"
             | "transition"
             | "transition-property"
             | "transition-duration"
@@ -2050,6 +2319,8 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "overflow-inline"
             | "overflow-block"
             | "scrollbar-width"
+            | "scrollbar-color"
+            | "scrollbar-gutter"
             | "font"
             | "font-family"
             | "font-size"
@@ -2069,7 +2340,44 @@ pub fn is_supported_css_property(prop: &str) -> bool {
             | "text-wrap"
             | "text-wrap-mode"
             | "text-wrap-style"
+            | "word-break"
+            | "overflow-wrap"
+            | "word-wrap"
+            | "hyphens"
+            | "line-break"
+            | "writing-mode"
+            | "text-orientation"
             | "white-space"
+            | "scroll-snap-type"
+            | "scroll-snap-align"
+            | "scroll-snap-stop"
+            | "scroll-padding"
+            | "scroll-padding-top"
+            | "scroll-padding-right"
+            | "scroll-padding-bottom"
+            | "scroll-padding-left"
+            | "scroll-padding-block"
+            | "scroll-padding-block-start"
+            | "scroll-padding-block-end"
+            | "scroll-padding-inline"
+            | "scroll-padding-inline-start"
+            | "scroll-padding-inline-end"
+            | "scroll-margin"
+            | "scroll-margin-top"
+            | "scroll-margin-right"
+            | "scroll-margin-bottom"
+            | "scroll-margin-left"
+            | "scroll-margin-block"
+            | "scroll-margin-block-start"
+            | "scroll-margin-block-end"
+            | "scroll-margin-inline"
+            | "scroll-margin-inline-start"
+            | "scroll-margin-inline-end"
+            | "overscroll-behavior"
+            | "overscroll-behavior-x"
+            | "overscroll-behavior-y"
+            | "overscroll-behavior-block"
+            | "overscroll-behavior-inline"
             | "vertical-align"
             | "list-style"
             | "list-style-type"

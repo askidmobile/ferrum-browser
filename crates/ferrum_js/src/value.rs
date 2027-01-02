@@ -462,12 +462,13 @@ pub enum ReactionTarget {
     Promise(ObjId),
     Callbacks(ObjId, ObjId),
     Stream(ObjId,crate::streams::Step),
+    ViewTransition(ObjId),
     Ignore,
 }
 impl ReactionTarget {
     pub(crate) fn roots(self) -> impl Iterator<Item=ObjId> {
         match self {
-            Self::Promise(id) | Self::Stream(id,_) => [Some(id),None],
+            Self::Promise(id) | Self::Stream(id,_) | Self::ViewTransition(id) => [Some(id),None],
             Self::Callbacks(resolve,reject) => [Some(resolve),Some(reject)],
             Self::Ignore => [None,None],
         }.into_iter().flatten()
@@ -625,6 +626,9 @@ pub enum ObjectKind {
     DomNode(NodeId),
     DomStyle(NodeId),
     ResolvedStyle(NodeId,i8),
+    StyleValue(Box<crate::typed_om::StyleValue>),
+    TransformValue(Vec<ObjId>),
+    StyleMap { node: NodeId, computed: bool },
     DomClassList(NodeId),
     DomForList(NodeId),
     Dataset(NodeId),

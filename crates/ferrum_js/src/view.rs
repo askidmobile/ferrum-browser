@@ -19,6 +19,7 @@ pub struct BoxMetrics {
     pub scroll_width: f32,
     pub scroll_left_min: f32,
     pub scroll_height: f32,
+    pub scroll_top_min: f32,
     pub left: f32,
     pub top: f32,
     pub margin: ferrum_layout::EdgeSizes,
@@ -228,7 +229,13 @@ impl BoxMetrics {
             } else {
                 (self.scroll_width - self.client_width).max(0.)
             },
-            if scrollable(s.overflow_y) { (self.scroll_height - self.client_height).max(0.) } else { 0. },
+            if !scrollable(s.overflow_y) {
+                0.
+            } else if self.scroll_top_min < 0. {
+                self.scroll_top_min
+            } else {
+                (self.scroll_height - self.client_height).max(0.)
+            },
         )
     }
 }
@@ -606,11 +613,31 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
         // Inline scripts can scroll before the first paint or immediately
         // after a resize. Clamp against the same snapshot as scrollHeight.
         rt.flush_element_layout(id);
-        let (limit_x, max_y) = rt.view.scroll_limits(id);
-        let moved_x = update_offset(&mut rt.view.offsets_x, id, x.clamp(limit_x.min(0.), limit_x.max(0.)));
-        let moved_y = update_offset(&mut rt.view.offsets, id, y.max(0.).min(max_y));
+        let (limit_x, limit_y) = rt.view.scroll_limits(id);
+        let mut tx = x.clamp(limit_x.min(0.), limit_x.max(0.));
+        let mut ty = y.clamp(limit_y.min(0.), limit_y.max(0.));
+        let snap_enabled = rt
+            .view
+            .styles
+            .get(&id)
+            .is_some_and(|st| st.scroll_snap_type.axis != ferrum_css::ScrollSnapAxis::None);
+        if snap_enabled
+            && let Some(layout) = rt.view.layout.clone()
+        {
+            let cur_x = rt.view.offsets_x.get(&id).copied().unwrap_or(0.);
+            let cur_y = rt.view.offsets.get(&id).copied().unwrap_or(0.);
+            tx = layout
+                .snap_scroll_offset(Some(id), 0, tx, cur_x, (tx - cur_x).signum(), false)
+                .clamp(limit_x.min(0.), limit_x.max(0.));
+            ty = layout
+                .snap_scroll_offset(Some(id), 1, ty, cur_y, (ty - cur_y).signum(), false)
+                .clamp(limit_y.min(0.), limit_y.max(0.));
+        }
+        let moved_x = update_offset(&mut rt.view.offsets_x, id, tx);
+        let moved_y = update_offset(&mut rt.view.offsets, id, ty);
         if moved_x || moved_y {
             rt.view.pending_elements.insert(id);
+            rt.notify_scroll_changed();
         }
     } else {
         let target_realm = id.map_or(rt.realms.current, |nid| node_realm(rt, nid));
@@ -629,10 +656,28 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
             x = x.min((content.0 - vp.0).max(0.));
             y = y.min((content.1 - vp.1).max(0.));
         }
+        if target_realm == 0
+            && let Some(layout) = rt.view.layout.clone()
+            && layout.root().style.scroll_snap_type.axis != ferrum_css::ScrollSnapAxis::None
+        {
+            let cur = position(rt, None);
+            let snap_x = layout.snap_scroll_offset(None, 0, x, cur.0, (x - cur.0).signum(), false);
+            let snap_y = layout.snap_scroll_offset(None, 1, y, cur.1, (y - cur.1).signum(), false);
+            x = snap_x.max(0.);
+            y = snap_y.max(0.);
+            if content.1 > 0. {
+                x = x.min((content.0 - vp.0).max(0.));
+                y = y.min((content.1 - vp.1).max(0.));
+            }
+        }
+        let previous = rt.realms.scroll_pos_for(target_realm, rt.scroll_pos);
         rt.realms
             .set_scroll_pos_for(target_realm, (x, y), &mut rt.scroll_pos);
         rt.realms
             .set_pending_scroll_for(target_realm, Some((x, y)), &mut rt.pending_scroll);
+        if previous != (x, y) {
+            rt.notify_scroll_changed();
+        }
     }
 }
 pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, v: &JsVal) -> bool {

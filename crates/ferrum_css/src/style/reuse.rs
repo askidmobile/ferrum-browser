@@ -1141,6 +1141,112 @@ impl StyleCache {
         self.line_height_epoch = Some(epoch);
     }
 
+    /// Looks up a registered custom property from the active `@property` rules.
+    pub fn registered_property(&self, name: &str) -> Option<ferrum_html::RegisteredProperty> {
+        self.index.registered.get(name).cloned()
+    }
+
+    /// Recomputes one element's style with animated custom-property values
+    /// pinned so dependent declarations (`width: var(--x)`, `calc(...)`, etc.)
+    /// reflect the sampled custom properties.
+    pub fn recompute_with_custom_props(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        parent_style: &ComputedStyle,
+        root_font_size: f32,
+        viewport: MediaViewport,
+        overrides: &[(String, String)],
+    ) -> ComputedStyle {
+        let sheets: Vec<_> = std::iter::once(ua_stylesheet())
+            .chain(self.sheets.iter().map(Rc::as_ref))
+            .collect();
+        let mut rfs = root_font_size.max(1.0);
+        let is_root_html = doc.document_element() == Some(node);
+        let compat_mode = self.last_compat_mode.unwrap_or_else(|| {
+            doc.compat_mode(doc.root(), doc.doc_content_type(doc.root()))
+        });
+        let default_interaction = InteractionState::default();
+        let interaction = self.last_interaction.as_ref().unwrap_or(&default_interaction);
+        let mut containers = crate::container::Context::new(&self.sizes, viewport);
+        let flat_parent = |id: NodeId| {
+            doc.assigned_slot(id)
+                .or_else(|| doc.nodes.get(id.0).and_then(|n| n.parent))
+                .or_else(|| doc.shadow(id).map(|r| r.host))
+        };
+        let mut ancestors = Vec::new();
+        let immediate_parent = flat_parent(node);
+        let mut cur = immediate_parent;
+        while let Some(anc) = cur {
+            if matches!(
+                doc.nodes.get(anc.0).map(|n| &n.kind),
+                Some(NodeKind::Element(_))
+            ) {
+                ancestors.push(anc);
+            }
+            if ancestors.len() > 512 {
+                break;
+            }
+            cur = flat_parent(anc);
+        }
+        ancestors.reverse();
+        for anc in ancestors {
+            if let Some(st) = self
+                .nodes
+                .entries
+                .get(&anc)
+                .and_then(|e| e.style.as_ref())
+                .or_else(|| (Some(anc) == immediate_parent).then_some(parent_style))
+            {
+                containers.enter(anc, st);
+            }
+        }
+        let mut cand_buf = Vec::with_capacity(64);
+        let mut style = super::compute_node_ex(
+            doc,
+            node,
+            parent_style,
+            &mut rfs,
+            is_root_html,
+            &self.index,
+            viewport,
+            interaction,
+            Filter::unrestricted(),
+            &mut cand_buf,
+            &sheets,
+            &containers,
+            compat_mode,
+            (!overrides.is_empty()).then_some(overrides),
+        );
+        let parent_is_flex_or_grid = matches!(
+            parent_style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        );
+        let parent_is_ruby = parent_style.display.is_ruby_container();
+        adjust_box(
+            doc,
+            node,
+            is_root_html,
+            parent_is_flex_or_grid,
+            parent_is_ruby,
+            viewport,
+            &mut style,
+        );
+        style
+    }
+
+    /// Drops cached cascade entries after `CSS.registerProperty` changed the
+    /// document-wide registration table.
+    pub fn invalidate_property_registry(&mut self) {
+        if !self.nodes.entries.is_empty() {
+            self.nodes.invalidate_all(&self.siblings);
+        }
+        self.summary = StyleSummary::default();
+        self.summary_valid = false;
+        self.line_height_epoch = None;
+        self.last_fresh.clear();
+    }
+
     pub fn covers(&self, sheets: &[Rc<Stylesheet>], viewport: MediaViewport) -> bool {
         self.viewport == Some((viewport.width, viewport.height, viewport.dark_mode, viewport.reduced_motion))
             && self.sheets.len() == sheets.len()
@@ -2422,9 +2528,16 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.vector != new.vector
         || old.opacity != new.opacity
         || old.filters != new.filters
+        || old.backdrop_filters != new.backdrop_filters
+        || old.has_backdrop_filter != new.has_backdrop_filter
         || old.visibility_hidden != new.visibility_hidden
         || old.overflow_x != new.overflow_x
         || old.overflow_y != new.overflow_y
+        || old.scrollbar_width != new.scrollbar_width
+        || old.scrollbar_color != new.scrollbar_color
+        || old.scrollbar_gutter != new.scrollbar_gutter
+        || old.webkit_scrollbar != new.webkit_scrollbar
+        || old.color_scheme != new.color_scheme
         || old.font_family != new.font_family
         || old.font_size != new.font_size
         || old.font_weight != new.font_weight
@@ -2441,6 +2554,12 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.text_transform != new.text_transform
         || old.white_space != new.white_space
         || old.text_wrap_balance != new.text_wrap_balance
+        || old.word_break != new.word_break
+        || old.overflow_wrap != new.overflow_wrap
+        || old.hyphens != new.hyphens
+        || old.line_break != new.line_break
+        || old.writing_mode != new.writing_mode
+        || old.text_orientation != new.text_orientation
         || old.list_style_type != new.list_style_type
         || old.border_collapse != new.border_collapse
         || old.border_spacing != new.border_spacing
@@ -3772,6 +3891,12 @@ fn inherited_props_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.text_transform != b.text_transform
         || a.white_space != b.white_space
         || a.text_wrap_balance != b.text_wrap_balance
+        || a.word_break != b.word_break
+        || a.overflow_wrap != b.overflow_wrap
+        || a.hyphens != b.hyphens
+        || a.line_break != b.line_break
+        || a.writing_mode != b.writing_mode
+        || a.text_orientation != b.text_orientation
         || a.list_style_type != b.list_style_type
         || a.border_collapse != b.border_collapse
         || a.border_spacing != b.border_spacing
@@ -3783,6 +3908,13 @@ fn inherited_props_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.pointer_events != b.pointer_events
         || a.accent_color != b.accent_color
         || a.dark_color_scheme != b.dark_color_scheme
+        || a.color_scheme != b.color_scheme
+        || a.scrollbar_color != b.scrollbar_color
+        || a.scrollbar_width != b.scrollbar_width
+        || a.scrollbar_gutter != b.scrollbar_gutter
+        || a.webkit_scrollbar != b.webkit_scrollbar
+        || a.backdrop_filters != b.backdrop_filters
+        || a.has_backdrop_filter != b.has_backdrop_filter
 }
 
 fn basic_compound_may_match(part: &CompoundSelector, el: &ElementData) -> bool {

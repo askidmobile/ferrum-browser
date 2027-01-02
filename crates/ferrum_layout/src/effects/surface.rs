@@ -5,7 +5,7 @@ use ferrum_css::matrix::Affine;
 use ferrum_render::{ClipRect, Painter, canvas::ClipShape};
 
 #[inline]
-fn lerp(a: u32, b: u32, t: u32) -> u32 {
+pub(super) fn lerp(a: u32, b: u32, t: u32) -> u32 {
     let f = |a: u32, b: u32| {
         (((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t + 0x800080) >> 8) & 0xff00ff
     };

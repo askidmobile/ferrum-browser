@@ -104,6 +104,89 @@ pub enum ScrollbarWidth {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollbarGutter {
+    #[default]
+    Auto,
+    Stable,
+    BothEdges,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorScheme {
+    #[default]
+    Normal,
+    Light,
+    Dark,
+    LightDark,
+}
+
+impl ColorScheme {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut light = false;
+        let mut dark = false;
+        let mut any = false;
+        for tok in raw.split_ascii_whitespace() {
+            match tok.to_ascii_lowercase().as_str() {
+                "normal" => {
+                    if any {
+                        return None;
+                    }
+                    return Some(Self::Normal);
+                }
+                "only" => {}
+                "light" => {
+                    light = true;
+                    any = true;
+                }
+                "dark" => {
+                    dark = true;
+                    any = true;
+                }
+                _ => return None,
+            }
+        }
+        if !any {
+            return None;
+        }
+        Some(match (light, dark) {
+            (true, true) => Self::LightDark,
+            (false, true) => Self::Dark,
+            _ => Self::Light,
+        })
+    }
+
+    pub fn css_text(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::LightDark => "light dark",
+        }
+    }
+
+    pub fn effective_dark(self, viewport_dark: bool) -> bool {
+        match self {
+            Self::Dark => true,
+            Self::LightDark => viewport_dark,
+            Self::Normal | Self::Light => false,
+        }
+    }
+}
+
+/// Computed values of the legacy `::-webkit-scrollbar*` pseudo-elements.
+/// Only the properties that the scrollbar painter understands are retained.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WebkitScrollbarStyle {
+    pub hide_x: bool,
+    pub hide_y: bool,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub thumb_color: Option<CssColor>,
+    pub track_color: Option<CssColor>,
+    pub corner_color: Option<CssColor>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
 impl Overflow {
@@ -392,6 +475,353 @@ impl WhiteSpace {
             (true, false) => Self::Pre,
             (false, true) => Self::Normal,
             (false, false) => Self::Nowrap,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WordBreak {
+    #[default]
+    Normal,
+    BreakAll,
+    KeepAll,
+    /// Legacy Chrome alias accepted by `word-break`; behaves like
+    /// `overflow-wrap: anywhere` for line breaking without changing min-content.
+    BreakWord,
+}
+
+impl WordBreak {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "normal" => Some(Self::Normal),
+            "break-all" => Some(Self::BreakAll),
+            "keep-all" => Some(Self::KeepAll),
+            "break-word" => Some(Self::BreakWord),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::BreakAll => "break-all",
+            Self::KeepAll => "keep-all",
+            Self::BreakWord => "break-word",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowWrap {
+    #[default]
+    Normal,
+    Anywhere,
+    BreakWord,
+}
+
+impl OverflowWrap {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "normal" => Some(Self::Normal),
+            "anywhere" => Some(Self::Anywhere),
+            "break-word" => Some(Self::BreakWord),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Anywhere => "anywhere",
+            Self::BreakWord => "break-word",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hyphens {
+    None,
+    #[default]
+    Manual,
+    Auto,
+}
+
+impl Hyphens {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "none" => Some(Self::None),
+            "manual" => Some(Self::Manual),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineBreak {
+    #[default]
+    Auto,
+    Loose,
+    Normal,
+    Strict,
+    Anywhere,
+}
+
+impl LineBreak {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "auto" => Some(Self::Auto),
+            "loose" => Some(Self::Loose),
+            "normal" => Some(Self::Normal),
+            "strict" => Some(Self::Strict),
+            "anywhere" => Some(Self::Anywhere),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Loose => "loose",
+            Self::Normal => "normal",
+            Self::Strict => "strict",
+            Self::Anywhere => "anywhere",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+    SidewaysRl,
+    SidewaysLr,
+}
+
+impl WritingMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb" => Some(Self::HorizontalTb),
+            "vertical-rl" | "tb" | "tb-rl" => Some(Self::VerticalRl),
+            "vertical-lr" => Some(Self::VerticalLr),
+            "sideways-rl" => Some(Self::SidewaysRl),
+            "sideways-lr" => Some(Self::SidewaysLr),
+            _ => None,
+        }
+    }
+
+    pub fn css_text(self) -> &'static str {
+        match self {
+            Self::HorizontalTb => "horizontal-tb",
+            Self::VerticalRl => "vertical-rl",
+            Self::VerticalLr => "vertical-lr",
+            Self::SidewaysRl => "sideways-rl",
+            Self::SidewaysLr => "sideways-lr",
+        }
+    }
+
+    pub fn is_vertical(self) -> bool {
+        !matches!(self, Self::HorizontalTb)
+    }
+
+    pub fn is_sideways(self) -> bool {
+        matches!(self, Self::SidewaysRl | Self::SidewaysLr)
+    }
+
+    /// Block flow of vertical writing modes runs right-to-left for `*-rl`.
+    pub fn block_rtl(self) -> bool {
+        matches!(self, Self::VerticalRl | Self::SidewaysRl)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextOrientation {
+    #[default]
+    Mixed,
+    Upright,
+    Sideways,
+}
+
+impl TextOrientation {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "mixed" => Some(Self::Mixed),
+            "upright" => Some(Self::Upright),
+            "sideways" => Some(Self::Sideways),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::Upright => "upright",
+            Self::Sideways => "sideways",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollSnapAxis {
+    #[default]
+    None,
+    X,
+    Y,
+    Both,
+    Block,
+    Inline,
+}
+
+impl ScrollSnapAxis {
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::X => "x",
+            Self::Y => "y",
+            Self::Both => "both",
+            Self::Block => "block",
+            Self::Inline => "inline",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnapStrictness {
+    #[default]
+    Proximity,
+    Mandatory,
+}
+
+impl SnapStrictness {
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Proximity => "proximity",
+            Self::Mandatory => "mandatory",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrollSnapType {
+    pub axis: ScrollSnapAxis,
+    pub strictness: SnapStrictness,
+}
+
+impl ScrollSnapType {
+    pub const NONE: Self = Self {
+        axis: ScrollSnapAxis::None,
+        strictness: SnapStrictness::Proximity,
+    };
+
+    pub fn css_text(self) -> String {
+        match self.axis {
+            ScrollSnapAxis::None => "none".to_owned(),
+            axis => {
+                let base = axis.css();
+                if self.strictness == SnapStrictness::Mandatory {
+                    format!("{base} mandatory")
+                } else {
+                    base.to_owned()
+                }
+            }
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut words = value.split_ascii_whitespace();
+        let first = words.next()?;
+        let axis = match ascii_lower(first).as_ref() {
+            "none" => {
+                if words.next().is_some() {
+                    return None;
+                }
+                return Some(Self::NONE);
+            }
+            "x" => ScrollSnapAxis::X,
+            "y" => ScrollSnapAxis::Y,
+            "both" => ScrollSnapAxis::Both,
+            "block" => ScrollSnapAxis::Block,
+            "inline" => ScrollSnapAxis::Inline,
+            _ => return None,
+        };
+        let strictness = match words.next() {
+            None => SnapStrictness::Proximity,
+            Some(word) => match ascii_lower(word).as_ref() {
+                "mandatory" => SnapStrictness::Mandatory,
+                "proximity" => SnapStrictness::Proximity,
+                _ => return None,
+            },
+        };
+        if words.next().is_some() {
+            return None;
+        }
+        Some(Self { axis, strictness })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollSnapAlign {
+    #[default]
+    None,
+    Start,
+    End,
+    Center,
+}
+
+impl ScrollSnapAlign {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "none" => Some(Self::None),
+            "start" => Some(Self::Start),
+            "end" => Some(Self::End),
+            "center" => Some(Self::Center),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Start => "start",
+            Self::End => "end",
+            Self::Center => "center",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverscrollBehavior {
+    #[default]
+    Auto,
+    Contain,
+    None,
+}
+
+impl OverscrollBehavior {
+    pub fn parse(value: &str) -> Option<Self> {
+        match ascii_lower(value.trim()).as_ref() {
+            "auto" => Some(Self::Auto),
+            "contain" => Some(Self::Contain),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Contain => "contain",
+            Self::None => "none",
         }
     }
 }
@@ -840,6 +1270,16 @@ pub struct StyleData {
     pub has_z_index: bool,
     pub transforms: crate::transform::Transforms,
     pub motion: Option<std::sync::Arc<crate::motion::Declarations>>,
+    /// `view-transition-name` (`None` = none; `Some("auto")` resolves from id).
+    pub view_transition_name: Option<String>,
+    /// Space-separated `view-transition-class` identifiers.
+    pub view_transition_class: Vec<String>,
+    /// Named scroll/view timelines declared on this scroll container.
+    pub scroll_timeline_names: Vec<Option<String>>,
+    pub scroll_timeline_axes: Vec<crate::timeline::TimelineAxis>,
+    pub view_timeline_names: Vec<Option<String>>,
+    pub view_timeline_axes: Vec<crate::timeline::TimelineAxis>,
+    pub view_timeline_insets: Vec<crate::timeline::ViewTimelineInset>,
     pub isolate: bool,
     pub has_backdrop_filter: bool,
     pub has_clip_path: bool,
@@ -927,15 +1367,32 @@ pub struct StyleData {
     pub vector: Option<std::sync::Arc<VectorStyle>>,
     pub opacity: f32,
     pub filters: Option<crate::effects::Filters>,
+    pub backdrop_filters: Option<crate::effects::Filters>,
     pub visibility_hidden: bool,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
     pub overflow_hidden: bool,
+    pub scroll_snap_type: ScrollSnapType,
+    pub scroll_snap_align_block: ScrollSnapAlign,
+    pub scroll_snap_align_inline: ScrollSnapAlign,
+    pub scroll_snap_stop_always: bool,
+    pub scroll_padding_top: LengthVal,
+    pub scroll_padding_right: LengthVal,
+    pub scroll_padding_bottom: LengthVal,
+    pub scroll_padding_left: LengthVal,
+    pub scroll_margin_top: f32,
+    pub scroll_margin_right: f32,
+    pub scroll_margin_bottom: f32,
+    pub scroll_margin_left: f32,
+    pub overscroll_behavior_x: OverscrollBehavior,
+    pub overscroll_behavior_y: OverscrollBehavior,
     pub line_clamp: Option<usize>,
     pub text_overflow_ellipsis: bool,
     pub overflow_y_scrollable: bool,
     pub scrollbar_width: ScrollbarWidth,
-    webkit_scrollbar_hidden: (bool, bool),
+    pub scrollbar_color: Option<(CssColor, CssColor)>,
+    pub scrollbar_gutter: ScrollbarGutter,
+    pub webkit_scrollbar: WebkitScrollbarStyle,
 
     pub font_family: String,
     pub font_size: f32,
@@ -954,6 +1411,12 @@ pub struct StyleData {
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
     pub text_wrap_balance: bool,
+    pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
+    pub hyphens: Hyphens,
+    pub line_break: LineBreak,
+    pub writing_mode: WritingMode,
+    pub text_orientation: TextOrientation,
 
     pub container_type: crate::ContainerType,
     pub container_name: String,
@@ -988,6 +1451,7 @@ pub struct StyleData {
     pub grid_column: GridPlacement,
     pub grid_row: GridPlacement,
     pub dark_color_scheme: bool,
+    pub color_scheme: ColorScheme,
 
     pub list_style_type: ListStyleType,
     pub border_collapse: bool,
@@ -1055,6 +1519,13 @@ impl Default for StyleData {
             has_z_index: false,
             transforms: Default::default(),
             motion: None,
+            view_transition_name: None,
+            view_transition_class: Vec::new(),
+            scroll_timeline_names: Vec::new(),
+            scroll_timeline_axes: Vec::new(),
+            view_timeline_names: Vec::new(),
+            view_timeline_axes: Vec::new(),
+            view_timeline_insets: Vec::new(),
             isolate: false,
             has_backdrop_filter: false,
             has_clip_path: false,
@@ -1135,15 +1606,32 @@ impl Default for StyleData {
             vector: None,
             opacity: 1.0,
             filters: None,
+            backdrop_filters: None,
             visibility_hidden: false,
             overflow_x:Overflow::Visible,
             overflow_y:Overflow::Visible,
             overflow_hidden: false,
+            scroll_snap_type: ScrollSnapType::NONE,
+            scroll_snap_align_block: ScrollSnapAlign::None,
+            scroll_snap_align_inline: ScrollSnapAlign::None,
+            scroll_snap_stop_always: false,
+            scroll_padding_top: LengthVal::Auto,
+            scroll_padding_right: LengthVal::Auto,
+            scroll_padding_bottom: LengthVal::Auto,
+            scroll_padding_left: LengthVal::Auto,
+            scroll_margin_top: 0.0,
+            scroll_margin_right: 0.0,
+            scroll_margin_bottom: 0.0,
+            scroll_margin_left: 0.0,
+            overscroll_behavior_x: OverscrollBehavior::Auto,
+            overscroll_behavior_y: OverscrollBehavior::Auto,
             line_clamp: None,
             text_overflow_ellipsis: false,
             overflow_y_scrollable: false,
             scrollbar_width: ScrollbarWidth::Auto,
-            webkit_scrollbar_hidden: (false, false),
+            scrollbar_color: None,
+            scrollbar_gutter: ScrollbarGutter::Auto,
+            webkit_scrollbar: WebkitScrollbarStyle::default(),
 
             font_family: String::from("Segoe UI"),
             font_size: 16.0,
@@ -1162,6 +1650,12 @@ impl Default for StyleData {
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
             text_wrap_balance: false,
+            word_break: WordBreak::Normal,
+            overflow_wrap: OverflowWrap::Normal,
+            hyphens: Hyphens::Manual,
+            line_break: LineBreak::Auto,
+            writing_mode: WritingMode::HorizontalTb,
+            text_orientation: TextOrientation::Mixed,
 
             container_type: crate::ContainerType::Normal,
             container_name: String::new(),
@@ -1196,6 +1690,7 @@ impl Default for StyleData {
             grid_column: GridPlacement::default(),
             grid_row: GridPlacement::default(),
             dark_color_scheme: false,
+            color_scheme: ColorScheme::Normal,
 
             list_style_type: ListStyleType::Disc,
             border_collapse: false,
@@ -1251,12 +1746,146 @@ impl StyleData {
         let (hide_x, hide_y) = match self.scrollbar_width {
             ScrollbarWidth::None => return (false, false),
             ScrollbarWidth::Thin => (false, false),
-            ScrollbarWidth::Auto => self.webkit_scrollbar_hidden,
+            ScrollbarWidth::Auto => (
+                self.webkit_scrollbar.hide_x,
+                self.webkit_scrollbar.hide_y,
+            ),
         };
         (
             !hide_x && matches!(self.overflow_x, Overflow::Auto | Overflow::Scroll),
             !hide_y && self.overflow_y_scrollable,
         )
+    }
+
+    /// Whether `scroll-snap-type` applies on physical axis `0 = x`, `1 = y`.
+    pub fn scroll_snap_enabled_on_axis(&self, axis: usize) -> bool {
+        let vertical = self.writing_mode.is_vertical();
+        match self.scroll_snap_type.axis {
+            ScrollSnapAxis::None => false,
+            ScrollSnapAxis::X => axis == 0,
+            ScrollSnapAxis::Y => axis == 1,
+            ScrollSnapAxis::Both => true,
+            ScrollSnapAxis::Block => axis == usize::from(!vertical),
+            ScrollSnapAxis::Inline => axis == usize::from(vertical),
+        }
+    }
+
+    /// `scroll-snap-align` for physical axis `0 = x`, `1 = y` mapped against
+    /// the snap container's writing-mode orientation.
+    pub fn scroll_snap_align_on_axis(
+        &self,
+        axis: usize,
+        container_vertical: bool,
+    ) -> ScrollSnapAlign {
+        if (axis == 0) ^ container_vertical {
+            self.scroll_snap_align_inline
+        } else {
+            self.scroll_snap_align_block
+        }
+    }
+
+    /// Physical overscroll behavior for axis `0 = x`, `1 = y`.
+    pub fn overscroll_behavior_on_axis(&self, axis: usize) -> OverscrollBehavior {
+        if axis == 0 {
+            self.overscroll_behavior_x
+        } else {
+            self.overscroll_behavior_y
+        }
+    }
+
+    /// Whether the legacy `::-webkit-scrollbar*` or `scrollbar-gutter`
+    /// properties ask for a classic, space-reserving scrollbar.
+    pub fn classic_scrollbar_active(&self) -> bool {
+        self.scrollbar_width != ScrollbarWidth::None
+            && (self.scrollbar_gutter != ScrollbarGutter::Auto
+                || self.webkit_scrollbar.width.is_some_and(|w| w > 0.)
+                || self.webkit_scrollbar.height.is_some_and(|h| h > 0.))
+    }
+
+    /// Classic scrollbar thickness in CSS pixels (Chrome 159 on Windows:
+    /// 15 px for `auto`, 10 px for `thin`, overridden by an explicit
+    /// `::-webkit-scrollbar { width/height }`).
+    pub fn classic_scrollbar_thickness(&self, horizontal: bool) -> f32 {
+        let explicit = if horizontal {
+            self.webkit_scrollbar.height
+        } else {
+            self.webkit_scrollbar.width
+        };
+        explicit.unwrap_or(if self.scrollbar_width == ScrollbarWidth::Thin {
+            10.
+        } else {
+            15.
+        })
+    }
+
+    /// Layout reserves classic scrollbar gutters inside the border box on
+    /// these edges: `(left, top, right, bottom)` in CSS pixels.
+    pub fn scrollbar_gutter_insets(&self) -> (f32, f32, f32, f32) {
+        if !self.classic_scrollbar_active() {
+            return (0., 0., 0., 0.);
+        }
+        let gutter = self.scrollbar_gutter != ScrollbarGutter::Auto;
+        let scroll_container = matches!(
+            self.overflow_y,
+            Overflow::Auto | Overflow::Scroll | Overflow::Hidden
+        ) || matches!(
+            self.overflow_x,
+            Overflow::Auto | Overflow::Scroll | Overflow::Hidden
+        );
+        let v_reserve = if gutter {
+            scroll_container
+        } else {
+            matches!(self.overflow_y, Overflow::Scroll)
+        };
+        let mut left = 0.;
+        let mut right = 0.;
+        let mut bottom = 0.;
+        if v_reserve {
+            let t = self.classic_scrollbar_thickness(false);
+            if self.scrollbar_gutter == ScrollbarGutter::BothEdges {
+                left = t;
+                right = t;
+            } else if self.direction_rtl {
+                left = t;
+            } else {
+                right = t;
+            }
+        }
+        if matches!(self.overflow_x, Overflow::Scroll) {
+            bottom = self.classic_scrollbar_thickness(true);
+        }
+        (left, 0., right, bottom)
+    }
+
+    /// Resolved `(thumb, track)` scrollbar colors (RGBA). Standard
+    /// `scrollbar-color` overrides `::-webkit-scrollbar*` colors; otherwise
+    /// the defaults follow the element's effective `color-scheme`.
+    pub fn scrollbar_colors(&self) -> ([u8; 4], [u8; 4]) {
+        let (mut thumb, mut track) = if self.dark_color_scheme {
+            ([159, 159, 159, 255], [44, 44, 44, 255])
+        } else {
+            ([139, 139, 139, 255], [252, 252, 252, 255])
+        };
+        if let Some((t, tr)) = self.scrollbar_color {
+            thumb = t.to_rgba_array();
+            track = tr.to_rgba_array();
+        } else {
+            if let Some(c) = self.webkit_scrollbar.thumb_color {
+                thumb = c.to_rgba_array();
+            }
+            if let Some(c) = self.webkit_scrollbar.track_color {
+                track = c.to_rgba_array();
+            }
+        }
+        (thumb, track)
+    }
+
+    pub fn scrollbar_corner_color(&self) -> [u8; 4] {
+        if let Some(c) = self.webkit_scrollbar.corner_color {
+            c.to_rgba_array()
+        } else {
+            self.scrollbar_colors().1
+        }
     }
 
     pub fn has_own_fixed_background(&self) -> bool {
@@ -1559,6 +2188,12 @@ impl ComputedStyle {
             text_transform: parent.text_transform,
             white_space: parent.white_space,
             text_wrap_balance: parent.text_wrap_balance,
+            word_break: parent.word_break,
+            overflow_wrap: parent.overflow_wrap,
+            hyphens: parent.hyphens,
+            line_break: parent.line_break,
+            writing_mode: parent.writing_mode,
+            text_orientation: parent.text_orientation,
             list_style_type: parent.list_style_type,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
@@ -1570,6 +2205,8 @@ impl ComputedStyle {
             pointer_events: parent.pointer_events,
             accent_color: parent.accent_color,
             dark_color_scheme: parent.dark_color_scheme,
+            color_scheme: parent.color_scheme,
+            scrollbar_color: parent.scrollbar_color,
             custom_props: parent.custom_props.clone(),
             ..StyleData::default()
         }))
@@ -1605,6 +2242,8 @@ struct RuleIndex {
     document: TreeRules,
     shadows: HashMap<NodeId, TreeRules>,
     relational: Vec<filter::Relation>,
+    /// Valid `@property` registrations from the parsed stylesheets.
+    registered: HashMap<String, ferrum_html::RegisteredProperty>,
 }
 #[derive(Default)]
 struct TreeRules {
@@ -1628,6 +2267,26 @@ impl RuleIndex {
         let mut order = 0u32;
         let mut media = HashMap::new();
         let layer_ranks = layers::ranks(sheets, viewport);
+        for sheet in sheets {
+            for rule in &sheet.property_rules {
+                if let Some(cond) = &rule.media
+                    && !*media
+                        .entry(cond)
+                        .or_insert_with(|| matches_media_query(cond, viewport))
+                {
+                    continue;
+                }
+                idx.registered.insert(
+                    rule.name.clone(),
+                    ferrum_html::RegisteredProperty {
+                        name: rule.name.clone(),
+                        syntax: rule.syntax.clone(),
+                        inherits: rule.inherits,
+                        initial_value: rule.initial_value.clone(),
+                    },
+                );
+            }
+        }
         for (s, sheet) in sheets.iter().enumerate() {
             for selector in sheet.scope_selectors() {
                 filter::Relation::collect(selector, &mut idx.relational);
@@ -1642,6 +2301,9 @@ impl RuleIndex {
                 }
                 for (i, sel) in rule.selectors.iter().enumerate() {
                     order += 1;
+                    if sel.pseudo_element.is_some_and(PseudoElement::is_view_transition) {
+                        continue;
+                    }
                     let Some(last) = sel.parts.last() else {continue};
                     let item=IndexedRule {
                         filter: Filter::selector(sel),
@@ -2332,6 +2994,12 @@ pub(crate) fn inherited_only_color_diff(old: &ComputedStyle, new: &ComputedStyle
         && old.text_transform == new.text_transform
         && old.white_space == new.white_space
         && old.text_wrap_balance == new.text_wrap_balance
+        && old.word_break == new.word_break
+        && old.overflow_wrap == new.overflow_wrap
+        && old.hyphens == new.hyphens
+        && old.line_break == new.line_break
+        && old.writing_mode == new.writing_mode
+        && old.text_orientation == new.text_orientation
         && old.list_style_type == new.list_style_type
         && old.border_collapse == new.border_collapse
         && old.border_spacing == new.border_spacing
@@ -2343,6 +3011,8 @@ pub(crate) fn inherited_only_color_diff(old: &ComputedStyle, new: &ComputedStyle
         && old.pointer_events == new.pointer_events
         && old.accent_color == new.accent_color
         && old.dark_color_scheme == new.dark_color_scheme
+        && old.color_scheme == new.color_scheme
+        && old.scrollbar_color == new.scrollbar_color
         && old.progress_webkit == new.progress_webkit
         && old.meter_webkit == new.meter_webkit
 }
@@ -2360,6 +3030,7 @@ pub(crate) fn can_patch_inherited_color(st: &ComputedStyle) -> bool {
         && st.first_letter.is_none()
         && st.first_line.is_none()
         && st.filters.is_none()
+        && st.backdrop_filters.is_none()
         && st.text_shadow.is_none()
         && st.box_shadows.is_empty()
         && st.background_gradient.is_none()
@@ -2399,6 +3070,9 @@ fn append_rule_candidates<'s, 'm>(
         let sheet: &'s Stylesheet = sheets[ir.sheet as usize];
         let rule = &sheet.rules[ir.rule as usize];
         let selector = &rule.selectors[ir.selector as usize];
+        if selector.pseudo_element.is_some_and(PseudoElement::is_view_transition) {
+            continue;
+        }
         let matches = if let Some(limit) = rule.scope_limit {
             crate::selector::matches_limited_scope(
                 doc, selector_node, selector, interaction, host, projected,
@@ -2427,6 +3101,54 @@ fn append_rule_candidates<'s, 'm>(
     }
 }
 
+/// Merges `@property` rules from the active stylesheets with the document's
+/// `CSS.registerProperty` registry; the script registry wins on conflicts.
+fn merged_registered<'a>(
+    doc: &'a Document,
+    doc_root: NodeId,
+    index: &'a RuleIndex,
+) -> Vec<&'a ferrum_html::RegisteredProperty> {
+    let script = doc.css_property_registry.get(&doc_root);
+    if index.registered.is_empty() && script.is_none_or(HashMap::is_empty) {
+        return Vec::new();
+    }
+    let mut out: Vec<&ferrum_html::RegisteredProperty> = Vec::new();
+    for reg in index.registered.values() {
+        if !script.is_some_and(|map| map.contains_key(&reg.name)) {
+            out.push(reg);
+        }
+    }
+    if let Some(map) = script {
+        out.extend(map.values());
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn prepare_registered_vars(
+    props: &mut crate::variables::CustomProperties,
+    registered: &[&ferrum_html::RegisteredProperty],
+    ctx: UnitContext,
+) {
+    if !registered.is_empty() {
+        props.apply_registered_inheritance(registered, ctx);
+    }
+}
+
+fn cascade_vars<'d>(
+    props: &mut crate::variables::CustomProperties,
+    declarations: impl Iterator<Item = (&'d str, &'d str)>,
+    registered: &[&ferrum_html::RegisteredProperty],
+    parent: &crate::variables::CustomProperties,
+    ctx: UnitContext,
+) {
+    if registered.is_empty() {
+        props.cascade(declarations);
+    } else {
+        props.cascade_registered(declarations, registered, parent, ctx);
+    }
+}
+
 /// Computes the cascaded style for a single element from the rule index.
 fn compute_node<'a, 'b>(
     doc: &Document,
@@ -2442,6 +3164,41 @@ fn compute_node<'a, 'b>(
     sheets: &[&'a Stylesheet],
     containers: &crate::container::Context<'_>,
     compat_mode: CompatMode,
+) -> ComputedStyle {
+    compute_node_ex(
+        doc,
+        node,
+        parent_style,
+        root_font_size,
+        is_root_html,
+        rule_index,
+        viewport,
+        interaction,
+        filter,
+        cand_buf,
+        sheets,
+        containers,
+        compat_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_node_ex<'a, 'b>(
+    doc: &Document,
+    node: NodeId,
+    parent_style: &ComputedStyle,
+    root_font_size: &mut f32,
+    is_root_html: bool,
+    rule_index: &'b RuleIndex,
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+    filter: Filter,
+    cand_buf: &mut Vec<&'b IndexedRule>,
+    sheets: &[&'a Stylesheet],
+    containers: &crate::container::Context<'_>,
+    compat_mode: CompatMode,
+    custom_overrides: Option<&[(String, String)]>,
 ) -> ComputedStyle {
     let Some(el) = doc.as_element(node) else {
         return ComputedStyle::inherit_from(parent_style);
@@ -2594,12 +3351,6 @@ fn compute_node<'a, 'b>(
 
     // Resolve this element's custom properties before processing other
     // declarations. Descendants inherit the computed values.
-    style.custom_props.cascade(matched.iter()
-        .filter(|m| m.pseudo_el.is_none() && m.decl.property.starts_with("--"))
-        .map(|m| (m.decl.property.as_str(),m.decl.value.as_str())));
-
-    // Pass B: Resolve `color-scheme` and `font-size` (including `font` shorthand) early so
-    // `em`/`rem` units and `light-dark(...)` colors use this element's resolved context.
     let parent_unit_ctx = UnitContext {
         font_size: parent_style.font_size,
         root_font_size: *root_font_size,
@@ -2607,6 +3358,25 @@ fn compute_node<'a, 'b>(
         viewport_h: viewport.height,
         container: Some(containers.units()),
     };
+    let doc_root = doc.nodes.get(node.0).map_or(doc.root(), |n| n.owner_doc);
+    let registered = merged_registered(doc, doc_root, rule_index);
+    prepare_registered_vars(&mut style.custom_props, &registered, parent_unit_ctx);
+    cascade_vars(
+        &mut style.custom_props,
+        matched
+            .iter()
+            .filter(|m| m.pseudo_el.is_none() && m.decl.property.starts_with("--"))
+            .map(|m| (m.decl.property.as_str(), m.decl.value.as_str())),
+        &registered,
+        &parent_style.custom_props,
+        parent_unit_ctx,
+    );
+    if let Some(ov) = custom_overrides {
+        style.custom_props.apply_overrides(ov);
+    }
+
+    // Pass B: Resolve `color-scheme` and `font-size` (including `font` shorthand) early so
+    // `em`/`rem` units and `light-dark(...)` colors use this element's resolved context.
     let has_revert = matched.iter().any(|m| {
         m.pseudo_el.is_none()
             && (m.decl.value.eq_ignore_ascii_case("revert")
@@ -2643,24 +3413,47 @@ fn compute_node<'a, 'b>(
         rollback_levels.sort_unstable();
         rollback_levels.dedup();
     }
-    let mut ua_b: Option<(f32, bool, bool)> = None;
+    let mut ua_b: Option<(f32, bool, bool, ColorScheme)> = None;
     let mut sheet_b = layers::Rollback::new(&rollback_levels);
+    let mut font_size_vars: Vec<String> = Vec::new();
     for m in &matched {
         if m.pseudo_el.is_some() {
             continue;
         }
         if has_revert {
             if ua_b.is_none() && m.key.0 >= 1 {
-                ua_b = Some((style.font_size, style.dark_color_scheme, style.direction_rtl));
+                ua_b = Some((
+                    style.font_size,
+                    style.dark_color_scheme,
+                    style.direction_rtl,
+                    style.color_scheme,
+                ));
             }
-            sheet_b.enter(m, || (style.font_size, style.dark_color_scheme, style.direction_rtl));
+            sheet_b.enter(m, || {
+                (
+                    style.font_size,
+                    style.dark_color_scheme,
+                    style.direction_rtl,
+                    style.color_scheme,
+                )
+            });
         }
-        let revert_target = |v: &str| -> Option<(f32, bool, bool)> {
+        let revert_target = |v: &str| -> Option<(f32, bool, bool, ColorScheme)> {
             if v.eq_ignore_ascii_case("revert") {
-                Some(ua_b.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
+                Some(ua_b.unwrap_or((
+                    parent_style.font_size,
+                    parent_style.dark_color_scheme,
+                    parent_style.direction_rtl,
+                    parent_style.color_scheme,
+                )))
             } else if v.eq_ignore_ascii_case("revert-layer") {
                 let snap = sheet_b.before(m).copied().or(ua_b);
-                Some(snap.unwrap_or((parent_style.font_size, parent_style.dark_color_scheme, parent_style.direction_rtl)))
+                Some(snap.unwrap_or((
+                    parent_style.font_size,
+                    parent_style.dark_color_scheme,
+                    parent_style.direction_rtl,
+                    parent_style.color_scheme,
+                )))
             } else {
                 None
             }
@@ -2670,7 +3463,7 @@ fn compute_node<'a, 'b>(
             // even if direction comes last in the declaration list.
             let value = style.custom_props.substitute(&m.decl.value);
             let trimmed = value.trim();
-            if let Some((_, _, rtl)) = revert_target(trimmed) {
+            if let Some((_, _, rtl, _)) = revert_target(trimmed) {
                 style.direction_rtl = rtl;
             } else {
                 style.direction_rtl = match trimmed.to_ascii_lowercase().as_str() {
@@ -2683,50 +3476,81 @@ fn compute_node<'a, 'b>(
         } else if m.decl.property == "all" {
             let value = style.custom_props.substitute(&m.decl.value);
             let value = value.trim();
-            if let Some((fs, dark, _)) = revert_target(value) {
+            if let Some((fs, dark, _, scheme)) = revert_target(value) {
                 style.font_size = fs;
                 style.dark_color_scheme = dark;
+                style.writing_mode = parent_style.writing_mode;
+                style.color_scheme = scheme;
             } else if value.eq_ignore_ascii_case("initial") {
                 style.font_size = 16.0;
                 style.dark_color_scheme = false;
+                style.writing_mode = WritingMode::HorizontalTb;
+                style.color_scheme = ColorScheme::Normal;
             } else if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
                 style.font_size = parent_style.font_size;
                 style.dark_color_scheme = parent_style.dark_color_scheme;
+                style.writing_mode = parent_style.writing_mode;
+                style.color_scheme = parent_style.color_scheme;
+            }
+        } else if m.decl.property == "writing-mode" {
+            // Logical sizing and edges map against this element's own final
+            // writing mode, even when `writing-mode` is declared last.
+            let value = style.custom_props.substitute(&m.decl.value);
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("initial") {
+                style.writing_mode = WritingMode::HorizontalTb;
+            } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
+                style.writing_mode = parent_style.writing_mode;
+            } else if let Some(wm) = WritingMode::parse(trimmed) {
+                style.writing_mode = wm;
             }
         } else if m.decl.property == "color-scheme" {
             let val = style.custom_props.substitute(&m.decl.value);
             let trimmed = val.trim();
-            if let Some((_, dark, _)) = revert_target(trimmed) {
+            if let Some((_, dark, _, scheme)) = revert_target(trimmed) {
                 style.dark_color_scheme = dark;
-            } else {
-                let low = trimmed.to_ascii_lowercase();
-                if low == "dark" || (low.contains("dark") && viewport.dark_mode) {
-                    style.dark_color_scheme = true;
-                } else if low == "inherit" || low == "unset" {
-                    style.dark_color_scheme = parent_style.dark_color_scheme;
-                } else if low == "light" || low == "normal" || low == "initial" {
-                    style.dark_color_scheme = false;
-                }
+                style.color_scheme = scheme;
+            } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
+                style.dark_color_scheme = parent_style.dark_color_scheme;
+                style.color_scheme = parent_style.color_scheme;
+            } else if trimmed.eq_ignore_ascii_case("initial") {
+                style.dark_color_scheme = false;
+                style.color_scheme = ColorScheme::Normal;
+            } else if let Some(scheme) = ColorScheme::parse(trimmed) {
+                style.color_scheme = scheme;
+                style.dark_color_scheme = scheme.effective_dark(viewport.dark_mode);
             }
         } else if m.decl.property == "font-size" {
             let val = style.custom_props.substitute(&m.decl.value);
             let trimmed = val.trim();
-            if let Some((fs, _, _)) = revert_target(trimmed) {
+            if let Some((fs, _, _, _)) = revert_target(trimmed) {
                 style.font_size = fs;
+                font_size_vars.clear();
             } else if let Some(fs) = resolve_font_size(trimmed, parent_unit_ctx) {
                 style.font_size = fs.clamp(0.0, 400.0);
+                font_size_vars.clear();
+                if !registered.is_empty() && contains_ascii_ci_var(&m.decl.value) {
+                    crate::variables::collect_var_refs(&m.decl.value, &mut font_size_vars);
+                }
             }
         } else if m.decl.property == "font" {
             let val = style.custom_props.substitute(&m.decl.value);
             let trimmed = val.trim();
-            if let Some((fs, _, _)) = revert_target(trimmed) {
+            if let Some((fs, _, _, _)) = revert_target(trimmed) {
                 style.font_size = fs;
+                font_size_vars.clear();
             } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
                 style.font_size = parent_style.font_size;
+                font_size_vars.clear();
             } else if trimmed.eq_ignore_ascii_case("initial") {
                 style.font_size = 16.0;
+                font_size_vars.clear();
             } else if let Some(parsed) = parse_font_shorthand(trimmed, parent_style.font_weight, parent_unit_ctx) {
                 style.font_size = parsed.font_size.clamp(0.0, 400.0);
+                font_size_vars.clear();
+                if !registered.is_empty() && contains_ascii_ci_var(&m.decl.value) {
+                    crate::variables::collect_var_refs(&m.decl.value, &mut font_size_vars);
+                }
             }
         }
     }
@@ -2741,6 +3565,44 @@ fn compute_node<'a, 'b>(
         viewport_h: viewport.height,
         container: Some(containers.units()),
     };
+
+    // Re-resolve font-dependent registered custom properties (e.g. `2em`, `2rem`)
+    // against this element's own computed font context, preserving any custom
+    // properties already referenced by `font-size`/`font` to avoid cycles.
+    if !registered.is_empty()
+        && ((style.font_size - parent_style.font_size).abs() > f32::EPSILON || is_root_html)
+    {
+        let pass_a_props = style.custom_props.clone();
+        let mut recomputed = parent_style.custom_props.clone();
+        prepare_registered_vars(&mut recomputed, &registered, unit_ctx);
+        cascade_vars(
+            &mut recomputed,
+            matched
+                .iter()
+                .filter(|m| m.pseudo_el.is_none() && m.decl.property.starts_with("--"))
+                .map(|m| (m.decl.property.as_str(), m.decl.value.as_str())),
+            &registered,
+            &parent_style.custom_props,
+            unit_ctx,
+        );
+        if !font_size_vars.is_empty() {
+            let keep: Vec<(String, String)> = font_size_vars
+                .iter()
+                .filter_map(|name| {
+                    pass_a_props
+                        .get(name)
+                        .map(|val| (name.clone(), val.to_owned()))
+                })
+                .collect();
+            if !keep.is_empty() {
+                recomputed.apply_overrides(&keep);
+            }
+        }
+        if let Some(ov) = custom_overrides {
+            recomputed.apply_overrides(ov);
+        }
+        style.custom_props = recomputed;
+    }
 
     // Resolve currentColor after custom properties and color-scheme, before
     // parsing dependent paint values in physical, logical or shorthand form.
@@ -2760,7 +3622,7 @@ fn compute_node<'a, 'b>(
     let mut legacy_clamp = false;
     let mut after_pos_decl: Option<PositionedPseudo> = None;
     let mut placeholder_decls = Vec::new();
-    let mut scrollbar_decls = Vec::new();
+    let mut scrollbar_decls: Vec<(PseudoElement, &Declaration)> = Vec::new();
     let mut before_decls: Vec<&Declaration> = Vec::new();
     let mut after_decls: Vec<&Declaration> = Vec::new();
     let mut first_letter_decls: Vec<&Declaration> = Vec::new();
@@ -2790,8 +3652,11 @@ fn compute_node<'a, 'b>(
         if let Some(pe) = m.pseudo_el {
             match pe {
                 PseudoElement::Placeholder => continue,
-                PseudoElement::WebkitScrollbar => {
-                    scrollbar_decls.push(m.decl);
+                PseudoElement::WebkitScrollbar
+                | PseudoElement::WebkitScrollbarThumb
+                | PseudoElement::WebkitScrollbarTrack
+                | PseudoElement::WebkitScrollbarCorner => {
+                    scrollbar_decls.push((pe, m.decl));
                     continue;
                 }
                 PseudoElement::WebkitProgressBar => {
@@ -2828,6 +3693,11 @@ fn compute_node<'a, 'b>(
                     first_line_decls.push(m.decl);
                     continue;
                 }
+                PseudoElement::ViewTransitionRoot
+                | PseudoElement::ViewTransitionGroup
+                | PseudoElement::ViewTransitionImagePair
+                | PseudoElement::ViewTransitionOld
+                | PseudoElement::ViewTransitionNew => continue,
             }
             if m.decl.property.starts_with("--") {
                 continue;
@@ -2863,7 +3733,7 @@ fn compute_node<'a, 'b>(
                 };
                 if let Some(owned) = inline_owned {
                     for &lh in owned {
-                        let prop = map_logical_prop(lh, style.direction_rtl);
+                        let prop = map_logical_prop(lh, style.writing_mode, style.direction_rtl);
                         wide::copy(&mut style, target_style, prop);
                         if prop == "display" {
                             legacy_box = false;
@@ -2873,7 +3743,7 @@ fn compute_node<'a, 'b>(
                     wide::copy_all(&mut style, target_style);
                     legacy_box = false;
                 } else {
-                    let prop = map_logical_prop(&m.decl.property, style.direction_rtl);
+                    let prop = map_logical_prop(&m.decl.property, style.writing_mode, style.direction_rtl);
                     wide::copy(&mut style, target_style, prop);
                     if prop == "display" {
                         legacy_box = false;
@@ -2922,6 +3792,9 @@ fn compute_node<'a, 'b>(
                 match pe {
                     PseudoElement::Placeholder
                     | PseudoElement::WebkitScrollbar
+                    | PseudoElement::WebkitScrollbarThumb
+                    | PseudoElement::WebkitScrollbarTrack
+                    | PseudoElement::WebkitScrollbarCorner
                     | PseudoElement::WebkitProgressBar
                     | PseudoElement::WebkitProgressValue
                     | PseudoElement::WebkitMeterBar
@@ -2929,7 +3802,12 @@ fn compute_node<'a, 'b>(
                     | PseudoElement::WebkitMeterSuboptimumValue
                     | PseudoElement::WebkitMeterEvenLessGoodValue
                     | PseudoElement::FirstLetter
-                    | PseudoElement::FirstLine => continue,
+                    | PseudoElement::FirstLine
+                    | PseudoElement::ViewTransitionRoot
+                    | PseudoElement::ViewTransitionGroup
+                    | PseudoElement::ViewTransitionImagePair
+                    | PseudoElement::ViewTransitionOld
+                    | PseudoElement::ViewTransitionNew => continue,
                     PseudoElement::Before => {
                         before_content_url = url_opt;
                         style.before_content = parsed;
@@ -3139,28 +4017,106 @@ fn compute_node<'a, 'b>(
     finish_text_decoration(&mut style, parent_style);
     finalize_box_paint(&mut style);
     // The pseudo-element has its own cascade, even when the host uses all:inherit.
-    style.webkit_scrollbar_hidden = if scrollbar_decls.is_empty() {
-        (false, false)
-    } else {
-        let mut bar = ComputedStyle::inherit_from(&style);
-        bar.custom_props.cascade(scrollbar_decls.iter()
-            .filter(|d| d.property.starts_with("--"))
-            .map(|d| (d.property.as_str(), d.value.as_str())));
-        let bar_ctx = resolve_pseudo_unit_ctx(
-            &mut bar, &style, &scrollbar_decls, unit_ctx, viewport.dark_mode,
-        );
-        for decl in scrollbar_decls {
-            let prop = decl.property.as_str();
-            if matches!(prop, "all" | "display" | "width" | "height" | "inline-size" | "block-size") {
-                let value = bar.custom_props.substitute(&decl.value);
-                apply_declaration(&mut bar, &style, prop, value.trim(), bar_ctx, unit_ctx);
+    if !scrollbar_decls.is_empty() {
+        let mut webkit = WebkitScrollbarStyle::default();
+        for pe in [
+            PseudoElement::WebkitScrollbar,
+            PseudoElement::WebkitScrollbarThumb,
+            PseudoElement::WebkitScrollbarTrack,
+            PseudoElement::WebkitScrollbarCorner,
+        ] {
+            let decls: Vec<&Declaration> = scrollbar_decls
+                .iter()
+                .filter(|(part, _)| *part == pe)
+                .map(|(_, decl)| *decl)
+                .collect();
+            if decls.is_empty() {
+                continue;
+            }
+            let mut pseudo = ComputedStyle::inherit_from(&style);
+            prepare_registered_vars(&mut pseudo.custom_props, &registered, unit_ctx);
+            cascade_vars(
+                &mut pseudo.custom_props,
+                decls
+                    .iter()
+                    .filter(|d| d.property.starts_with("--"))
+                    .map(|d| (d.property.as_str(), d.value.as_str())),
+                &registered,
+                &style.custom_props,
+                unit_ctx,
+            );
+            let pseudo_ctx = resolve_pseudo_unit_ctx(
+                &mut pseudo,
+                &style,
+                &decls,
+                unit_ctx,
+                viewport.dark_mode,
+            );
+            for decl in decls {
+                let prop = decl.property.as_str();
+                if prop.starts_with("--") {
+                    continue;
+                }
+                if !matches!(
+                    prop,
+                    "all"
+                        | "display"
+                        | "width"
+                        | "height"
+                        | "inline-size"
+                        | "block-size"
+                        | "background"
+                        | "background-color"
+                        | "border-radius"
+                        | "border-top-left-radius"
+                        | "border-top-right-radius"
+                        | "border-bottom-right-radius"
+                        | "border-bottom-left-radius"
+                ) {
+                    continue;
+                }
+                let value = pseudo.custom_props.substitute(&decl.value);
+                apply_declaration(&mut pseudo, &style, prop, value.trim(), pseudo_ctx, unit_ctx);
+            }
+            style.parent_dependent |= pseudo.parent_dependent;
+            match pe {
+                PseudoElement::WebkitScrollbar => {
+                    let hidden = pseudo.display == Display::None;
+                    // The horizontal bar's thickness is its height,
+                    // the vertical one's its width.
+                    webkit.hide_x = hidden || pseudo.height == LengthVal::zero();
+                    webkit.hide_y = hidden || pseudo.width == LengthVal::zero();
+                    if let LengthVal::Px(w) = pseudo.width
+                        && w > 0.
+                    {
+                        webkit.width = Some(w);
+                    }
+                    if let LengthVal::Px(h) = pseudo.height
+                        && h > 0.
+                    {
+                        webkit.height = Some(h);
+                    }
+                }
+                PseudoElement::WebkitScrollbarThumb => {
+                    if pseudo.background_color.a > 0 {
+                        webkit.thumb_color = Some(pseudo.background_color);
+                    }
+                }
+                PseudoElement::WebkitScrollbarTrack => {
+                    if pseudo.background_color.a > 0 {
+                        webkit.track_color = Some(pseudo.background_color);
+                    }
+                }
+                PseudoElement::WebkitScrollbarCorner => {
+                    if pseudo.background_color.a > 0 {
+                        webkit.corner_color = Some(pseudo.background_color);
+                    }
+                }
+                _ => {}
             }
         }
-        style.parent_dependent |= bar.parent_dependent;
-        let hidden = bar.display == Display::None;
-        // The horizontal bar's thickness is its height, the vertical one's its width.
-        (hidden || bar.height == LengthVal::zero(), hidden || bar.width == LengthVal::zero())
-    };
+        style.webkit_scrollbar = webkit;
+    }
     if style.after_out_of_flow
         && let Some(ap) = after_pos_decl
         && !ap.content.is_empty()
@@ -3171,9 +4127,17 @@ fn compute_node<'a, 'b>(
         // A hint inherits from its control. Keep its declarations off the
         // input itself, including custom properties and !important values.
         let mut hint = ComputedStyle::inherit_from(&style);
-        hint.custom_props.cascade(placeholder_decls.iter()
-            .filter(|d| d.property.starts_with("--"))
-            .map(|d| (d.property.as_str(), d.value.as_str())));
+        prepare_registered_vars(&mut hint.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut hint.custom_props,
+            placeholder_decls
+                .iter()
+                .filter(|d| d.property.starts_with("--"))
+                .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
+        );
         let hint_ctx = resolve_pseudo_unit_ctx(
             &mut hint,
             &style,
@@ -3203,11 +4167,16 @@ fn compute_node<'a, 'b>(
             || before_decls.iter().any(|d| d.property == "content"))
     {
         let mut bst = ComputedStyle::inherit_from(&style);
-        bst.custom_props.cascade(
+        prepare_registered_vars(&mut bst.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut bst.custom_props,
             before_decls
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
         );
         let b_ctx = resolve_pseudo_unit_ctx(
             &mut bst,
@@ -3270,11 +4239,16 @@ fn compute_node<'a, 'b>(
             || after_decls.iter().any(|d| d.property == "content"))
     {
         let mut ast = ComputedStyle::inherit_from(&style);
-        ast.custom_props.cascade(
+        prepare_registered_vars(&mut ast.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut ast.custom_props,
             after_decls
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
         );
         let a_ctx = resolve_pseudo_unit_ctx(
             &mut ast,
@@ -3366,11 +4340,16 @@ fn compute_node<'a, 'b>(
     if !first_letter_decls.is_empty() {
         let mut fl = ComputedStyle::inherit_from(&style);
         fl.display = Display::Inline;
-        fl.custom_props.cascade(
+        prepare_registered_vars(&mut fl.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut fl.custom_props,
             first_letter_decls
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
         );
         let fl_ctx = resolve_pseudo_unit_ctx(
             &mut fl,
@@ -3400,11 +4379,16 @@ fn compute_node<'a, 'b>(
     if !first_line_decls.is_empty() {
         let mut fl = ComputedStyle::inherit_from(&style);
         fl.display = Display::Inline;
-        fl.custom_props.cascade(
+        prepare_registered_vars(&mut fl.custom_props, &registered, unit_ctx);
+        cascade_vars(
+            &mut fl.custom_props,
             first_line_decls
                 .iter()
                 .filter(|d| d.property.starts_with("--"))
                 .map(|d| (d.property.as_str(), d.value.as_str())),
+            &registered,
+            &style.custom_props,
+            unit_ctx,
         );
         let fl_ctx = resolve_pseudo_unit_ctx(
             &mut fl,
@@ -3793,6 +4777,7 @@ fn resolve_pseudo_unit_ctx(
                 if trimmed.eq_ignore_ascii_case("initial") {
                     pseudo.font_size = 16.0;
                     pseudo.dark_color_scheme = false;
+                    pseudo.color_scheme = ColorScheme::Normal;
                 } else if trimmed.eq_ignore_ascii_case("inherit")
                     || trimmed.eq_ignore_ascii_case("unset")
                     || trimmed.eq_ignore_ascii_case("revert")
@@ -3800,17 +4785,25 @@ fn resolve_pseudo_unit_ctx(
                 {
                     pseudo.font_size = parent.font_size;
                     pseudo.dark_color_scheme = parent.dark_color_scheme;
+                    pseudo.color_scheme = parent.color_scheme;
                 }
             }
             "color-scheme" => {
                 let val = pseudo.custom_props.substitute(&decl.value);
-                let low = val.trim().to_ascii_lowercase();
-                if low == "dark" || (low.contains("dark") && viewport_dark_mode) {
-                    pseudo.dark_color_scheme = true;
-                } else if matches!(low.as_str(), "inherit" | "unset" | "revert" | "revert-layer") {
+                let trimmed = val.trim();
+                if trimmed.eq_ignore_ascii_case("inherit")
+                    || trimmed.eq_ignore_ascii_case("unset")
+                    || trimmed.eq_ignore_ascii_case("revert")
+                    || trimmed.eq_ignore_ascii_case("revert-layer")
+                {
                     pseudo.dark_color_scheme = parent.dark_color_scheme;
-                } else if matches!(low.as_str(), "light" | "normal" | "initial") {
+                    pseudo.color_scheme = parent.color_scheme;
+                } else if trimmed.eq_ignore_ascii_case("initial") {
                     pseudo.dark_color_scheme = false;
+                    pseudo.color_scheme = ColorScheme::Normal;
+                } else if let Some(scheme) = ColorScheme::parse(trimmed) {
+                    pseudo.color_scheme = scheme;
+                    pseudo.dark_color_scheme = scheme.effective_dark(viewport_dark_mode);
                 }
             }
             "font-size" => {
@@ -3918,31 +4911,261 @@ pub(crate) fn box_lengths(val: &str, ctx: UnitContext, max: usize, padding: bool
     }).collect()
 }
 
-fn map_logical_prop(prop: &str, rtl: bool) -> &str {
-    if rtl {
-        match prop {
-            "inset-inline-start" => "right",
-            "inset-inline-end" => "left",
-            "margin-inline-start" => "margin-right",
-            "margin-inline-end" => "margin-left",
-            "padding-inline-start" => "padding-right",
-            "padding-inline-end" => "padding-left",
-            "border-inline-start" => "border-right",
-            "border-inline-end" => "border-left",
-            "border-inline-start-width" => "border-right-width",
-            "border-inline-end-width" => "border-left-width",
-            "border-inline-start-color" => "border-right-color",
-            "border-inline-end-color" => "border-left-color",
-            _ => prop,
+/// Physical side (`top`/`right`/`bottom`/`left`) of a logical block/inline
+/// start/end edge for the element's writing mode and direction.
+fn physical_side(block: bool, start: bool, wm: WritingMode, rtl: bool) -> &'static str {
+    let vertical = wm.is_vertical();
+    match (block, vertical) {
+        // Inline axis is horizontal.
+        (false, false) => match (rtl, start) {
+            (false, true) => "left",
+            (false, false) => "right",
+            (true, true) => "right",
+            (true, false) => "left",
+        },
+        // Inline axis is vertical; `direction: rtl` reverses it.
+        (false, true) => match (rtl, start) {
+            (false, true) => "top",
+            (false, false) => "bottom",
+            (true, true) => "bottom",
+            (true, false) => "top",
+        },
+        // Block axis is vertical.
+        (true, false) => {
+            if start { "top" } else { "bottom" }
         }
-    } else {
-        match prop {
-            "border-inline-start-width" => "border-left-width",
-            "border-inline-end-width" => "border-right-width",
-            "border-inline-start-color" => "border-left-color",
-            "border-inline-end-color" => "border-right-color",
-            _ => prop,
+        // Block axis is horizontal; `vertical-rl` flows right-to-left.
+        (true, true) => {
+            if wm.block_rtl() {
+                if start { "right" } else { "left" }
+            } else if start {
+                "left"
+            } else {
+                "right"
+            }
         }
+    }
+}
+
+fn margin_side_prop(side: &str) -> &'static str {
+    match side {
+        "top" => "margin-top",
+        "right" => "margin-right",
+        "bottom" => "margin-bottom",
+        _ => "margin-left",
+    }
+}
+
+fn padding_side_prop(side: &str) -> &'static str {
+    match side {
+        "top" => "padding-top",
+        "right" => "padding-right",
+        "bottom" => "padding-bottom",
+        _ => "padding-left",
+    }
+}
+
+fn scroll_padding_side_prop(side: &str) -> &'static str {
+    match side {
+        "top" => "scroll-padding-top",
+        "right" => "scroll-padding-right",
+        "bottom" => "scroll-padding-bottom",
+        _ => "scroll-padding-left",
+    }
+}
+
+fn scroll_margin_side_prop(side: &str) -> &'static str {
+    match side {
+        "top" => "scroll-margin-top",
+        "right" => "scroll-margin-right",
+        "bottom" => "scroll-margin-bottom",
+        _ => "scroll-margin-left",
+    }
+}
+
+fn border_side_prop(side: &str, suffix: &str) -> &'static str {
+    match (side, suffix) {
+        ("top", "") => "border-top",
+        ("right", "") => "border-right",
+        ("bottom", "") => "border-bottom",
+        ("left", "") => "border-left",
+        ("top", "width") => "border-top-width",
+        ("right", "width") => "border-right-width",
+        ("bottom", "width") => "border-bottom-width",
+        ("left", "width") => "border-left-width",
+        ("top", "style") => "border-top-style",
+        ("right", "style") => "border-right-style",
+        ("bottom", "style") => "border-bottom-style",
+        ("left", "style") => "border-left-style",
+        ("top", "color") => "border-top-color",
+        ("right", "color") => "border-right-color",
+        ("bottom", "color") => "border-bottom-color",
+        _ => "border-left-color",
+    }
+}
+
+fn map_logical_prop(prop: &str, wm: WritingMode, rtl: bool) -> &str {
+    let vertical = wm.is_vertical();
+    match prop {
+        "inline-size" => if vertical { "height" } else { "width" },
+        "min-inline-size" => if vertical { "min-height" } else { "min-width" },
+        "max-inline-size" => if vertical { "max-height" } else { "max-width" },
+        "block-size" => if vertical { "width" } else { "height" },
+        "min-block-size" => if vertical { "min-width" } else { "min-height" },
+        "max-block-size" => if vertical { "max-width" } else { "max-height" },
+        "margin-inline-start" => margin_side_prop(physical_side(false, true, wm, rtl)),
+        "margin-inline-end" => margin_side_prop(physical_side(false, false, wm, rtl)),
+        "margin-block-start" => margin_side_prop(physical_side(true, true, wm, rtl)),
+        "margin-block-end" => margin_side_prop(physical_side(true, false, wm, rtl)),
+        "padding-inline-start" => padding_side_prop(physical_side(false, true, wm, rtl)),
+        "padding-inline-end" => padding_side_prop(physical_side(false, false, wm, rtl)),
+        "padding-block-start" => padding_side_prop(physical_side(true, true, wm, rtl)),
+        "padding-block-end" => padding_side_prop(physical_side(true, false, wm, rtl)),
+        "inset-inline-start" => physical_side(false, true, wm, rtl),
+        "inset-inline-end" => physical_side(false, false, wm, rtl),
+        "inset-block-start" => physical_side(true, true, wm, rtl),
+        "inset-block-end" => physical_side(true, false, wm, rtl),
+        "scroll-padding-inline-start" => scroll_padding_side_prop(physical_side(false, true, wm, rtl)),
+        "scroll-padding-inline-end" => scroll_padding_side_prop(physical_side(false, false, wm, rtl)),
+        "scroll-padding-block-start" => scroll_padding_side_prop(physical_side(true, true, wm, rtl)),
+        "scroll-padding-block-end" => scroll_padding_side_prop(physical_side(true, false, wm, rtl)),
+        "scroll-margin-inline-start" => scroll_margin_side_prop(physical_side(false, true, wm, rtl)),
+        "scroll-margin-inline-end" => scroll_margin_side_prop(physical_side(false, false, wm, rtl)),
+        "scroll-margin-block-start" => scroll_margin_side_prop(physical_side(true, true, wm, rtl)),
+        "scroll-margin-block-end" => scroll_margin_side_prop(physical_side(true, false, wm, rtl)),
+        "border-inline-start" => border_side_prop(physical_side(false, true, wm, rtl), ""),
+        "border-inline-end" => border_side_prop(physical_side(false, false, wm, rtl), ""),
+        "border-block-start" => border_side_prop(physical_side(true, true, wm, rtl), ""),
+        "border-block-end" => border_side_prop(physical_side(true, false, wm, rtl), ""),
+        "border-inline-start-width" => border_side_prop(physical_side(false, true, wm, rtl), "width"),
+        "border-inline-end-width" => border_side_prop(physical_side(false, false, wm, rtl), "width"),
+        "border-block-start-width" => border_side_prop(physical_side(true, true, wm, rtl), "width"),
+        "border-block-end-width" => border_side_prop(physical_side(true, false, wm, rtl), "width"),
+        "border-inline-start-style" => border_side_prop(physical_side(false, true, wm, rtl), "style"),
+        "border-inline-end-style" => border_side_prop(physical_side(false, false, wm, rtl), "style"),
+        "border-block-start-style" => border_side_prop(physical_side(true, true, wm, rtl), "style"),
+        "border-block-end-style" => border_side_prop(physical_side(true, false, wm, rtl), "style"),
+        "border-inline-start-color" => border_side_prop(physical_side(false, true, wm, rtl), "color"),
+        "border-inline-end-color" => border_side_prop(physical_side(false, false, wm, rtl), "color"),
+        "border-block-start-color" => border_side_prop(physical_side(true, true, wm, rtl), "color"),
+        "border-block-end-color" => border_side_prop(physical_side(true, false, wm, rtl), "color"),
+        "overscroll-behavior-block" => if vertical { "overscroll-behavior-x" } else { "overscroll-behavior-y" },
+        "overscroll-behavior-inline" => if vertical { "overscroll-behavior-y" } else { "overscroll-behavior-x" },
+        _ => prop,
+    }
+}
+
+/// Two-value logical shorthands expanded to their physical longhands.
+/// The first item is the start side, the second the end side.
+fn logical_shorthand_props(
+    prop: &str,
+    wm: WritingMode,
+    rtl: bool,
+) -> Option<(&'static str, &'static str)> {
+    let vertical = wm.is_vertical();
+    match prop {
+        "margin-inline" => Some(if vertical {
+            if rtl { ("margin-bottom", "margin-top") } else { ("margin-top", "margin-bottom") }
+        } else if rtl {
+            ("margin-right", "margin-left")
+        } else {
+            ("margin-left", "margin-right")
+        }),
+        "margin-block" => Some(if vertical {
+            if wm.block_rtl() { ("margin-right", "margin-left") } else { ("margin-left", "margin-right") }
+        } else {
+            ("margin-top", "margin-bottom")
+        }),
+        "padding-inline" => Some(if vertical {
+            if rtl { ("padding-bottom", "padding-top") } else { ("padding-top", "padding-bottom") }
+        } else if rtl {
+            ("padding-right", "padding-left")
+        } else {
+            ("padding-left", "padding-right")
+        }),
+        "padding-block" => Some(if vertical {
+            if wm.block_rtl() { ("padding-right", "padding-left") } else { ("padding-left", "padding-right") }
+        } else {
+            ("padding-top", "padding-bottom")
+        }),
+        "inset-inline" => Some(if vertical {
+            if rtl { ("bottom", "top") } else { ("top", "bottom") }
+        } else if rtl {
+            ("right", "left")
+        } else {
+            ("left", "right")
+        }),
+        "inset-block" => Some(if vertical {
+            if wm.block_rtl() { ("right", "left") } else { ("left", "right") }
+        } else {
+            ("top", "bottom")
+        }),
+        "scroll-padding-inline" => Some(if vertical {
+            if rtl {
+                ("scroll-padding-bottom", "scroll-padding-top")
+            } else {
+                ("scroll-padding-top", "scroll-padding-bottom")
+            }
+        } else if rtl {
+            ("scroll-padding-right", "scroll-padding-left")
+        } else {
+            ("scroll-padding-left", "scroll-padding-right")
+        }),
+        "scroll-padding-block" => Some(if vertical {
+            if wm.block_rtl() {
+                ("scroll-padding-right", "scroll-padding-left")
+            } else {
+                ("scroll-padding-left", "scroll-padding-right")
+            }
+        } else {
+            ("scroll-padding-top", "scroll-padding-bottom")
+        }),
+        "scroll-margin-inline" => Some(if vertical {
+            if rtl {
+                ("scroll-margin-bottom", "scroll-margin-top")
+            } else {
+                ("scroll-margin-top", "scroll-margin-bottom")
+            }
+        } else if rtl {
+            ("scroll-margin-right", "scroll-margin-left")
+        } else {
+            ("scroll-margin-left", "scroll-margin-right")
+        }),
+        "scroll-margin-block" => Some(if vertical {
+            if wm.block_rtl() {
+                ("scroll-margin-right", "scroll-margin-left")
+            } else {
+                ("scroll-margin-left", "scroll-margin-right")
+            }
+        } else {
+            ("scroll-margin-top", "scroll-margin-bottom")
+        }),
+        _ => None,
+    }
+}
+
+fn parse_scroll_padding_len(val: &str, ctx: UnitContext) -> Option<LengthVal> {
+    if val.trim().eq_ignore_ascii_case("auto") {
+        return Some(LengthVal::Auto);
+    }
+    let len = parse_length(val, ctx)?;
+    match len {
+        LengthVal::None => None,
+        LengthVal::Auto => Some(LengthVal::Auto),
+        LengthVal::Px(v) if v < 0.0 => None,
+        LengthVal::Percent(v) if v < 0.0 => None,
+        LengthVal::Calc { px, percent } if px < 0.0 || percent < 0.0 => None,
+        other => Some(other),
+    }
+}
+
+fn parse_scroll_margin_len(val: &str, ctx: UnitContext) -> Option<f32> {
+    match parse_length(val, ctx)? {
+        LengthVal::Px(v) => Some(v),
+        LengthVal::Calc { px, percent } if percent == 0.0 => Some(px),
+        LengthVal::Math(m) => m.resolve(0.0),
+        LengthVal::Ch { fallback, .. } => Some(fallback),
+        _ => None,
     }
 }
 
@@ -3980,7 +5203,21 @@ fn apply_declaration(
     context: DeclarationContext,
     parent_ctx: UnitContext,
 ) {
-    let prop = crate::shorthand::canonical_property_alias(map_logical_prop(prop, st.direction_rtl));
+    let mapped_prop = map_logical_prop(prop, st.writing_mode, st.direction_rtl);
+    if let Some((first, second)) =
+        logical_shorthand_props(mapped_prop, st.writing_mode, st.direction_rtl)
+    {
+        let parts = split_top_level_spaces(val);
+        let (a, b) = match parts.as_slice() {
+            [only] => (*only, *only),
+            [first_val, second_val] => (*first_val, *second_val),
+            _ => return,
+        };
+        apply_declaration(st, parent, first, a, context, parent_ctx);
+        apply_declaration(st, parent, second, b, context, parent_ctx);
+        return;
+    }
+    let prop = crate::shorthand::canonical_property_alias(mapped_prop);
     if val.eq_ignore_ascii_case("inherit")
         || val.eq_ignore_ascii_case("initial")
         || val.eq_ignore_ascii_case("unset")
@@ -4005,6 +5242,69 @@ fn apply_declaration(
     let dark = st.dark_color_scheme;
 
     match prop {
+        "view-transition-name" => {
+            let s = val.trim();
+            st.view_transition_name = if s.eq_ignore_ascii_case("none") {
+                None
+            } else if s.eq_ignore_ascii_case("auto") {
+                Some("auto".into())
+            } else if crate::timeline::is_css_ident(s) {
+                Some(s.to_owned())
+            } else {
+                st.view_transition_name.clone()
+            };
+        }
+        "view-transition-class" => {
+            let s = val.trim();
+            st.view_transition_class = if s.eq_ignore_ascii_case("none") {
+                Vec::new()
+            } else {
+                split_top_level_spaces(s)
+                    .into_iter()
+                    .filter(|t| crate::timeline::is_css_ident(*t))
+                    .map(str::to_owned)
+                    .collect()
+            };
+        }
+        "scroll-timeline-name" | "view-timeline-name" => {
+            if let Some(names) = crate::timeline::parse_timeline_name_list(val) {
+                if prop == "scroll-timeline-name" {
+                    st.scroll_timeline_names = names;
+                } else {
+                    st.view_timeline_names = names;
+                }
+            }
+        }
+        "scroll-timeline-axis" | "view-timeline-axis" => {
+            if let Some(axes) = crate::timeline::parse_axis_list(val) {
+                if prop == "scroll-timeline-axis" {
+                    st.scroll_timeline_axes = axes;
+                } else {
+                    st.view_timeline_axes = axes;
+                }
+            }
+        }
+        "view-timeline-inset" => {
+            if let Some(insets) = crate::timeline::parse_inset_list(val, ctx) {
+                st.view_timeline_insets = insets;
+            }
+        }
+        "scroll-timeline" => {
+            if let Some((names, axes)) = crate::timeline::parse_scroll_timeline_shorthand_list(val)
+            {
+                st.scroll_timeline_names = names;
+                st.scroll_timeline_axes = axes;
+            }
+        }
+        "view-timeline" => {
+            if let Some((names, axes, insets)) =
+                crate::timeline::parse_view_timeline_shorthand_list(val, ctx)
+            {
+                st.view_timeline_names = names;
+                st.view_timeline_axes = axes;
+                st.view_timeline_insets = insets;
+            }
+        }
         "container" | "container-type" | "container-name" => crate::container::apply(st, prop, val),
         "content" => {
             let trimmed = val.trim();
@@ -4102,8 +5402,15 @@ fn apply_declaration(
             let low = ascii_lower(val.trim());
             if low == "none" {
                 st.has_backdrop_filter = false;
-            } else if crate::effects::parse(val, cc, ctx).is_some() || extract_css_url(val).is_some() {
+                st.backdrop_filters = None;
+            } else if let Some(filters) = crate::effects::parse(val, cc, ctx) {
                 st.has_backdrop_filter = true;
+                st.backdrop_filters = Some(filters);
+            } else if extract_css_url(val).is_some() {
+                // `url()` references are not resolved yet; keep the stacking
+                // context flag without painting a filter chain.
+                st.has_backdrop_filter = true;
+                st.backdrop_filters = None;
             }
         }
         "clip" => {
@@ -5235,6 +6542,51 @@ fn apply_declaration(
                 _ => ScrollbarWidth::Auto,
             };
         }
+        "scrollbar-color" => {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                st.scrollbar_color = None;
+            } else {
+                let parts = split_top_level_spaces(trimmed);
+                if parts.len() == 2
+                    && let (Some(thumb), Some(track)) = (
+                        parse_color_themed(parts[0], cc, dark),
+                        parse_color_themed(parts[1], cc, dark),
+                    )
+                {
+                    st.scrollbar_color = Some((thumb, track));
+                }
+            }
+        }
+        "scrollbar-gutter" => {
+            let low = ascii_lower(val.trim());
+            let mut stable = false;
+            let mut both = false;
+            let mut valid = true;
+            for tok in low.split_ascii_whitespace() {
+                match tok {
+                    "auto" => {
+                        stable = false;
+                        both = false;
+                    }
+                    "stable" => stable = true,
+                    "both-edges" => both = true,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid {
+                st.scrollbar_gutter = if stable && both {
+                    ScrollbarGutter::BothEdges
+                } else if stable {
+                    ScrollbarGutter::Stable
+                } else {
+                    ScrollbarGutter::Auto
+                };
+            }
+        }
         "overflow" | "overflow-x" | "overflow-y" => {
             let lower=ascii_lower(val);
             let mut tokens=lower.split_ascii_whitespace();
@@ -5394,6 +6746,162 @@ fn apply_declaration(
                 "pre-wrap" | "pre-line" | "break-spaces" => WhiteSpace::PreWrap,
                 _ => st.white_space,
             };
+        }
+        "word-break" => {
+            if let Some(v) = WordBreak::parse(val) {
+                st.word_break = v;
+            }
+        }
+        "overflow-wrap" => {
+            if let Some(v) = OverflowWrap::parse(val) {
+                st.overflow_wrap = v;
+            }
+        }
+        "hyphens" => {
+            if let Some(v) = Hyphens::parse(val) {
+                st.hyphens = v;
+            }
+        }
+        "line-break" => {
+            if let Some(v) = LineBreak::parse(val) {
+                st.line_break = v;
+            }
+        }
+        "writing-mode" => {
+            if let Some(v) = WritingMode::parse(val) {
+                st.writing_mode = v;
+            }
+        }
+        "text-orientation" => {
+            if let Some(v) = TextOrientation::parse(val) {
+                st.text_orientation = v;
+            }
+        }
+        "scroll-snap-type" => {
+            if let Some(v) = ScrollSnapType::parse(val) {
+                st.scroll_snap_type = v;
+            }
+        }
+        "scroll-snap-align" => {
+            let parts = split_top_level_spaces(val);
+            match parts.as_slice() {
+                [only] => {
+                    if let Some(align) = ScrollSnapAlign::parse(*only) {
+                        st.scroll_snap_align_block = align;
+                        st.scroll_snap_align_inline = align;
+                    }
+                }
+                [block, inline] => {
+                    if let (Some(block), Some(inline)) = (
+                        ScrollSnapAlign::parse(*block),
+                        ScrollSnapAlign::parse(*inline),
+                    ) {
+                        st.scroll_snap_align_block = block;
+                        st.scroll_snap_align_inline = inline;
+                    }
+                }
+                _ => {}
+            }
+        }
+        "scroll-snap-stop" => match ascii_lower(val.trim()).as_ref() {
+            "normal" => st.scroll_snap_stop_always = false,
+            "always" => st.scroll_snap_stop_always = true,
+            _ => {}
+        },
+        "scroll-padding" => {
+            let parts: Option<Vec<LengthVal>> = split_top_level_spaces(val)
+                .into_iter()
+                .map(|part| parse_scroll_padding_len(part, ctx))
+                .collect();
+            let Some(parts) = parts else { return };
+            let Some([top, right, bottom, left]) = expand_box_4(&parts) else { return };
+            st.scroll_padding_top = top;
+            st.scroll_padding_right = right;
+            st.scroll_padding_bottom = bottom;
+            st.scroll_padding_left = left;
+        }
+        "scroll-padding-top" => {
+            if let Some(v) = parse_scroll_padding_len(val, ctx) {
+                st.scroll_padding_top = v;
+            }
+        }
+        "scroll-padding-right" => {
+            if let Some(v) = parse_scroll_padding_len(val, ctx) {
+                st.scroll_padding_right = v;
+            }
+        }
+        "scroll-padding-bottom" => {
+            if let Some(v) = parse_scroll_padding_len(val, ctx) {
+                st.scroll_padding_bottom = v;
+            }
+        }
+        "scroll-padding-left" => {
+            if let Some(v) = parse_scroll_padding_len(val, ctx) {
+                st.scroll_padding_left = v;
+            }
+        }
+        "scroll-margin" => {
+            let parts: Option<Vec<f32>> = split_top_level_spaces(val)
+                .into_iter()
+                .map(|part| parse_scroll_margin_len(part, ctx))
+                .collect();
+            let Some(parts) = parts else { return };
+            let Some([top, right, bottom, left]) = expand_box_4(&parts) else { return };
+            st.scroll_margin_top = top;
+            st.scroll_margin_right = right;
+            st.scroll_margin_bottom = bottom;
+            st.scroll_margin_left = left;
+        }
+        "scroll-margin-top" => {
+            if let Some(v) = parse_scroll_margin_len(val, ctx) {
+                st.scroll_margin_top = v;
+            }
+        }
+        "scroll-margin-right" => {
+            if let Some(v) = parse_scroll_margin_len(val, ctx) {
+                st.scroll_margin_right = v;
+            }
+        }
+        "scroll-margin-bottom" => {
+            if let Some(v) = parse_scroll_margin_len(val, ctx) {
+                st.scroll_margin_bottom = v;
+            }
+        }
+        "scroll-margin-left" => {
+            if let Some(v) = parse_scroll_margin_len(val, ctx) {
+                st.scroll_margin_left = v;
+            }
+        }
+        "overscroll-behavior" => {
+            let parts = split_top_level_spaces(val);
+            match parts.as_slice() {
+                [only] => {
+                    if let Some(v) = OverscrollBehavior::parse(only) {
+                        st.overscroll_behavior_x = v;
+                        st.overscroll_behavior_y = v;
+                    }
+                }
+                [x, y] => {
+                    if let (Some(x), Some(y)) = (
+                        OverscrollBehavior::parse(x),
+                        OverscrollBehavior::parse(y),
+                    ) {
+                        st.overscroll_behavior_x = x;
+                        st.overscroll_behavior_y = y;
+                    }
+                }
+                _ => {}
+            }
+        }
+        "overscroll-behavior-x" => {
+            if let Some(v) = OverscrollBehavior::parse(val) {
+                st.overscroll_behavior_x = v;
+            }
+        }
+        "overscroll-behavior-y" => {
+            if let Some(v) = OverscrollBehavior::parse(val) {
+                st.overscroll_behavior_y = v;
+            }
         }
         "flex-direction" => {
             if let Some(direction) = flex_direction(&ascii_lower(val)) {
@@ -7155,6 +8663,239 @@ fn parse_grid_tracks(val: &str, ctx: UnitContext, depth: usize)
     (tracks, line_names, auto_min)
 }
 
+/// Computed styles for the generated view-transition pseudo-element tree of
+/// one named participant.
+#[derive(Clone, Debug, Default)]
+pub struct ViewTransitionPseudoStyles {
+    pub group: ComputedStyle,
+    pub image_pair: ComputedStyle,
+    pub old: ComputedStyle,
+    pub new: ComputedStyle,
+}
+
+/// Computed styles for `::view-transition` plus every captured participant,
+/// along with the `@keyframes` definitions visible to the document.
+#[derive(Clone, Debug, Default)]
+pub struct ViewTransitionStyles {
+    pub root: ComputedStyle,
+    pub groups: HashMap<String, ViewTransitionPseudoStyles>,
+    pub keyframes: HashMap<String, std::sync::Arc<[crate::motion::Frame]>>,
+}
+
+struct VtCandidate<'a> {
+    important: bool,
+    origin: u8,
+    layer: u32,
+    specificity: Specificity,
+    order: u32,
+    decl: &'a Declaration,
+}
+
+fn vt_selector_matches(
+    selector: &crate::selector::ComplexSelector,
+    want: PseudoElement,
+    name: &str,
+) -> bool {
+    if selector.pseudo_element != Some(want) {
+        return false;
+    }
+    if selector.parts.len() != 1 || !selector.combinators.is_empty() {
+        return false;
+    }
+    let part = &selector.parts[0];
+    if part.id.is_some() || !part.classes.is_empty() || !part.attrs.is_empty() {
+        return false;
+    }
+    if part
+        .tag
+        .as_deref()
+        .is_some_and(|tag| !tag.eq_ignore_ascii_case("html"))
+    {
+        return false;
+    }
+    if part
+        .pseudos
+        .iter()
+        .any(|p| !matches!(p, crate::selector::PseudoClass::Root))
+    {
+        return false;
+    }
+    match want {
+        PseudoElement::ViewTransitionRoot => selector.view_transition_arg.is_none(),
+        _ => selector
+            .view_transition_arg
+            .as_deref()
+            .is_some_and(|arg| arg == "*" || arg == name),
+    }
+}
+
+fn compute_vt_pseudo(
+    sheets: &[&Stylesheet],
+    viewport: MediaViewport,
+    root_style: &ComputedStyle,
+    want: PseudoElement,
+    name: &str,
+) -> ComputedStyle {
+    let mut candidates: Vec<VtCandidate<'_>> = Vec::new();
+    let mut order = 0u32;
+    let mut media_cache: HashMap<&str, bool> = HashMap::new();
+    for (sheet_index, sheet) in sheets.iter().enumerate() {
+        for rule in &sheet.rules {
+            if let Some(cond) = &rule.media_condition {
+                let matched = *media_cache
+                    .entry(cond.as_str())
+                    .or_insert_with(|| matches_media_query(cond, viewport));
+                if !matched {
+                    continue;
+                }
+            }
+            if !rule.containers.is_empty() {
+                continue;
+            }
+            for selector in &rule.selectors {
+                order = order.wrapping_add(1);
+                if !vt_selector_matches(selector, want, name) {
+                    continue;
+                }
+                let layer = rule.layer.map_or(u32::MAX, |l| l as u32);
+                for decl in &rule.declarations {
+                    candidates.push(VtCandidate {
+                        important: decl.important,
+                        origin: sheet_index as u8,
+                        layer,
+                        specificity: selector.specificity,
+                        order,
+                        decl,
+                    });
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|c| {
+        (
+            u8::from(c.important),
+            if c.important { u8::from(c.origin == 0) } else { c.origin },
+            if c.important { u32::MAX - c.layer } else { c.layer },
+            c.specificity,
+            c.order,
+        )
+    });
+    let mut style = ComputedStyle::inherit_from(root_style);
+    let custom: Vec<(&str, &str)> = candidates
+        .iter()
+        .filter(|c| c.decl.property.starts_with("--"))
+        .map(|c| (c.decl.property.as_str(), c.decl.value.trim()))
+        .collect();
+    if !custom.is_empty() {
+        style.custom_props.cascade(custom.into_iter());
+    }
+    for candidate in candidates {
+        let prop = candidate.decl.property.as_str();
+        if prop.starts_with("--") {
+            continue;
+        }
+        let value = style
+            .custom_props
+            .substitute(&candidate.decl.value)
+            .into_owned();
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ctx = UnitContext {
+            font_size: style.font_size,
+            root_font_size: 16.0,
+            viewport_w: viewport.width,
+            viewport_h: viewport.height,
+            container: None,
+        };
+        let decl_ctx = DeclarationContext {
+            units: ctx,
+            color: style.color,
+        };
+        apply_declaration(&mut style, root_style, prop, trimmed, decl_ctx, ctx);
+    }
+    style
+}
+
+/// Computes the UA + author styles of the view-transition pseudo tree for the
+/// given participant names. Matching ignores element selectors before the
+/// pseudo-element and honours the argument (`*` or an exact name).
+pub fn compute_view_transition_styles(
+    author_sheets: &[&Stylesheet],
+    viewport: MediaViewport,
+    root_style: &ComputedStyle,
+    names: &[String],
+) -> ViewTransitionStyles {
+    let mut sheets: Vec<&Stylesheet> = Vec::with_capacity(author_sheets.len() + 1);
+    sheets.push(ua_stylesheet());
+    sheets.extend_from_slice(author_sheets);
+    let mut keyframes = HashMap::new();
+    for sheet in &sheets {
+        for kf in &sheet.keyframes {
+            if kf
+                .media
+                .as_ref()
+                .is_none_or(|q| matches_media_query(q, viewport))
+            {
+                keyframes.insert(kf.name.clone(), kf.frames.clone());
+            }
+        }
+    }
+    let root = compute_vt_pseudo(
+        &sheets,
+        viewport,
+        root_style,
+        PseudoElement::ViewTransitionRoot,
+        "",
+    );
+    let mut groups = HashMap::new();
+    for name in names {
+        let group = compute_vt_pseudo(
+            &sheets,
+            viewport,
+            &root,
+            PseudoElement::ViewTransitionGroup,
+            name,
+        );
+        let image_pair = compute_vt_pseudo(
+            &sheets,
+            viewport,
+            &group,
+            PseudoElement::ViewTransitionImagePair,
+            name,
+        );
+        let old = compute_vt_pseudo(
+            &sheets,
+            viewport,
+            &image_pair,
+            PseudoElement::ViewTransitionOld,
+            name,
+        );
+        let new = compute_vt_pseudo(
+            &sheets,
+            viewport,
+            &image_pair,
+            PseudoElement::ViewTransitionNew,
+            name,
+        );
+        groups.insert(
+            name.clone(),
+            ViewTransitionPseudoStyles {
+                group,
+                image_pair,
+                old,
+                new,
+            },
+        );
+    }
+    ViewTransitionStyles {
+        root,
+        groups,
+        keyframes,
+    }
+}
+
 #[cfg(test)]
 mod stacking_and_bg_tests {
     use super::*;
@@ -7908,5 +9649,206 @@ mod stacking_and_bg_tests {
             &InteractionState::default(),
         );
         assert_eq!(doctype_styles[&table].text_align, TextAlign::Center);
+    }
+}
+
+#[cfg(test)]
+mod writing_modes_and_scroll_tests {
+    use super::*;
+    use ferrum_html::parse_html;
+
+    fn styles_for(html: &str, css: &str) -> (Document, HashMap<NodeId, ComputedStyle>) {
+        let doc = parse_html(html);
+        let sheet = parse_stylesheet(css);
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 800.0,
+                height: 600.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        (doc, styles)
+    }
+
+    #[test]
+    fn text_wrapping_properties_parse_inherit_and_default() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <div id="default"></div>
+                <div id="set">
+                    <div id="child"></div>
+                </div>
+                <div id="alias"></div>
+                <div id="bad"></div>
+            </body></html>"#,
+            r#"
+            #set {
+                word-break: break-all;
+                overflow-wrap: anywhere;
+                hyphens: auto;
+                line-break: strict;
+            }
+            #alias { word-wrap: break-word; }
+            #bad {
+                word-break: bogus;
+                overflow-wrap: bogus;
+                hyphens: bogus;
+                line-break: bogus;
+            }
+            "#,
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(st("default").word_break, WordBreak::Normal);
+        assert_eq!(st("default").overflow_wrap, OverflowWrap::Normal);
+        assert_eq!(st("default").hyphens, Hyphens::Manual);
+        assert_eq!(st("default").line_break, LineBreak::Auto);
+
+        assert_eq!(st("set").word_break, WordBreak::BreakAll);
+        assert_eq!(st("set").overflow_wrap, OverflowWrap::Anywhere);
+        assert_eq!(st("set").hyphens, Hyphens::Auto);
+        assert_eq!(st("set").line_break, LineBreak::Strict);
+        let child = st("child");
+        assert_eq!(child.word_break, WordBreak::BreakAll);
+        assert_eq!(child.overflow_wrap, OverflowWrap::Anywhere);
+        assert_eq!(child.hyphens, Hyphens::Auto);
+        assert_eq!(child.line_break, LineBreak::Strict);
+
+        assert_eq!(st("alias").overflow_wrap, OverflowWrap::BreakWord);
+        assert_eq!(st("bad").word_break, WordBreak::Normal);
+        assert_eq!(st("bad").overflow_wrap, OverflowWrap::Normal);
+        assert_eq!(st("bad").hyphens, Hyphens::Manual);
+        assert_eq!(st("bad").line_break, LineBreak::Auto);
+    }
+
+    #[test]
+    fn writing_mode_maps_logical_sizes_and_edges() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <div id="rl"></div>
+                <div id="lr"></div>
+                <div id="rtl"></div>
+                <div id="legacy"></div>
+            </body></html>"#,
+            r#"
+            #rl {
+                writing-mode: vertical-rl;
+                text-orientation: upright;
+                width: 120px;
+                height: 40px;
+                inline-size: 60px;
+                block-size: 70px;
+                margin-inline-start: 9px;
+                margin-block-start: 7px;
+                padding-inline-start: 5px;
+            }
+            #lr {
+                writing-mode: vertical-lr;
+                margin-block-start: 4px;
+                margin-inline-end: 3px;
+            }
+            #rtl {
+                writing-mode: vertical-rl;
+                direction: rtl;
+                margin-inline-start: 11px;
+            }
+            #legacy { writing-mode: tb-rl; }
+            "#,
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        let rl = st("rl");
+        assert_eq!(rl.writing_mode, WritingMode::VerticalRl);
+        assert_eq!(rl.text_orientation, TextOrientation::Upright);
+        assert_eq!(rl.width, LengthVal::Px(70.0));
+        assert_eq!(rl.height, LengthVal::Px(60.0));
+        assert_eq!(rl.margin_top, LengthVal::Px(9.0));
+        assert_eq!(rl.margin_right, LengthVal::Px(7.0));
+        assert_eq!(rl.padding_top, LengthVal::Px(5.0));
+
+        let lr = st("lr");
+        assert_eq!(lr.writing_mode, WritingMode::VerticalLr);
+        assert_eq!(lr.margin_left, LengthVal::Px(4.0));
+        assert_eq!(lr.margin_bottom, LengthVal::Px(3.0));
+
+        assert_eq!(st("rtl").writing_mode, WritingMode::VerticalRl);
+        assert_eq!(st("rtl").margin_bottom, LengthVal::Px(11.0));
+        assert_eq!(st("legacy").writing_mode, WritingMode::VerticalRl);
+    }
+
+    #[test]
+    fn scroll_snap_and_overscroll_properties_parse_and_map_logical_axes() {
+        let (doc, styles) = styles_for(
+            r#"<html><body>
+                <div id="snap"></div>
+                <div id="align"></div>
+                <div id="padding"></div>
+                <div id="margin"></div>
+                <div id="vertical"></div>
+                <div id="bad"></div>
+            </body></html>"#,
+            r#"
+            #snap {
+                scroll-snap-type: y mandatory;
+                scroll-snap-stop: always;
+            }
+            #align { scroll-snap-align: start end; }
+            #padding {
+                scroll-padding: 1px 2px 3px 4px;
+                scroll-padding-inline-start: 12px;
+            }
+            #margin { scroll-margin: 5px 6px 7px 8px; }
+            #vertical {
+                writing-mode: vertical-rl;
+                scroll-snap-type: block proximity;
+                scroll-snap-align: center;
+                scroll-padding-block-start: 3px;
+                scroll-margin-inline-start: 9px;
+                overscroll-behavior-block: contain;
+                overscroll-behavior-inline: none;
+            }
+            #bad {
+                scroll-snap-type: none mandatory;
+                scroll-snap-align: start end center;
+                scroll-snap-stop: bogus;
+            }
+            "#,
+        );
+        let st = |id: &str| &styles[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(
+            st("snap").scroll_snap_type,
+            ScrollSnapType {
+                axis: ScrollSnapAxis::Y,
+                strictness: SnapStrictness::Mandatory,
+            }
+        );
+        assert!(st("snap").scroll_snap_stop_always);
+        assert_eq!(st("align").scroll_snap_align_block, ScrollSnapAlign::Start);
+        assert_eq!(st("align").scroll_snap_align_inline, ScrollSnapAlign::End);
+        assert_eq!(st("padding").scroll_padding_top, LengthVal::Px(1.0));
+        assert_eq!(st("padding").scroll_padding_right, LengthVal::Px(2.0));
+        assert_eq!(st("padding").scroll_padding_bottom, LengthVal::Px(3.0));
+        assert_eq!(st("padding").scroll_padding_left, LengthVal::Px(12.0));
+        assert_eq!(st("margin").scroll_margin_top, 5.0);
+        assert_eq!(st("margin").scroll_margin_right, 6.0);
+        assert_eq!(st("margin").scroll_margin_bottom, 7.0);
+        assert_eq!(st("margin").scroll_margin_left, 8.0);
+
+        let v = st("vertical");
+        assert_eq!(v.scroll_snap_type.axis, ScrollSnapAxis::Block);
+        assert_eq!(v.scroll_snap_type.strictness, SnapStrictness::Proximity);
+        assert_eq!(v.scroll_snap_align_block, ScrollSnapAlign::Center);
+        assert_eq!(v.scroll_snap_align_inline, ScrollSnapAlign::Center);
+        assert_eq!(v.scroll_padding_right, LengthVal::Px(3.0));
+        assert_eq!(v.scroll_margin_top, 9.0);
+        assert_eq!(v.overscroll_behavior_x, OverscrollBehavior::Contain);
+        assert_eq!(v.overscroll_behavior_y, OverscrollBehavior::None);
+
+        let bad = st("bad");
+        assert_eq!(bad.scroll_snap_type, ScrollSnapType::NONE);
+        assert_eq!(bad.scroll_snap_align_block, ScrollSnapAlign::None);
+        assert!(!bad.scroll_snap_stop_always);
     }
 }

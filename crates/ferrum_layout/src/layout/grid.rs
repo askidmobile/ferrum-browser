@@ -6,6 +6,7 @@ mod intrinsic;
 mod lines;
 mod placement;
 mod sizing;
+mod vertical;
 use placement::{Cell, Extent};
 pub(super) use intrinsic::intrinsic_columns;
 const LIMIT: usize = 1024;
@@ -553,6 +554,9 @@ pub(super) fn layout_grid_children(
     pos_cb: Rect,
     height: Option<f32>,
 ) -> f32 {
+    if ln.style.writing_mode.is_vertical() {
+        return vertical::layout(ctx, ln, pos_cb, height);
+    }
     let Some(dom_id) = ln.dom_node else { return 0. };
     // A standalone grid without a corresponding parent grid axis falls back
     // to an implicit grid, as if its template were none.

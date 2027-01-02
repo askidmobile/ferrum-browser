@@ -234,6 +234,7 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     interface(rt, "HTMLOptionsCollection", coll);
     let rule = interface(rt, "CSSRule", rt.object_proto);
     interface(rt, "CSSStyleRule", rule);
+    interface(rt, "CSSPropertyRule", rule);
     let style = interface(rt, "StyleSheet", rt.object_proto);
     let css_sheet = interface(rt, "CSSStyleSheet", style);
     rt.set_native_method(css_sheet, "insertRule", crate::web_apis::stylesheet_insert_rule);
@@ -309,6 +310,7 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     }
     let svg = interface(rt, "SVGElement", element);
     let svg_svg = interface(rt, "SVGSVGElement", svg);
+    interface(rt, "MathMLElement", element);
     let svg_rect = interface(rt, "SVGRect", rt.object_proto);
     crate::web_apis::install_svg_rect_interface(rt, svg_svg, svg_rect);
     let document = interface(rt, "Document", node);
@@ -604,6 +606,7 @@ pub(crate) fn prototype_for(rt: &JsRuntime, node: NodeId) -> ObjId {
                     "SVGElement"
                 }
             }
+            Some("http://www.w3.org/1998/Math/MathML") => "MathMLElement",
             Some("http://www.w3.org/1999/xhtml") => {
                 let local = el.local_name();
                 if let Some(&(_, iface)) = HTML.iter().find(|(tag, _)| *tag == local) {
@@ -623,6 +626,8 @@ pub(crate) fn prototype_for(rt: &JsRuntime, node: NodeId) -> ObjId {
                     } else {
                         "SVGElement"
                     }
+                } else if el.namespace == Namespace::MathMl {
+                    "MathMLElement"
                 } else {
                     "Element"
                 }

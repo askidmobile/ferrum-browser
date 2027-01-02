@@ -170,6 +170,20 @@ fn alloc(rt: &mut JsRuntime, value: Value, readonly: bool) -> JsVal {
         ObjectKind::Geometry(Box::new(Geometry { readonly, value })),
     ))
 }
+pub(crate) fn matrix_obj(rt: &mut JsRuntime, m: Matrix, readonly: bool) -> JsVal {
+    alloc(rt, Value::Matrix(m), readonly)
+}
+
+pub(crate) fn matrix_value(rt: &JsRuntime, v: &JsVal) -> Option<Matrix> {
+    if let JsVal::Object(id) = v
+        && let ObjectKind::Geometry(g) = &rt.heap[id.0].kind
+        && let Value::Matrix(m) = &g.value
+    {
+        return Some(*m);
+    }
+    None
+}
+
 pub(crate) fn readonly_rect(rt: &mut JsRuntime, r: [f64; 4]) -> JsVal {
     alloc(rt, Value::Rect(r), true)
 }

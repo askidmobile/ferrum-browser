@@ -1069,6 +1069,7 @@ impl Tab {
                 retired_children.push((prev_child.tab, was_mirror));
             }
             self.frames.surfaces.remove(&id);
+            js.frame_surfaces.remove(&id);
             if self.frames.focus == Some(id) {
                 self.frames.focus = None;
                 self.frames.mirror_focus_realm = None;
@@ -2784,6 +2785,10 @@ impl Tab {
             }
             tab.needs_repaint = false;
             self.frames.surfaces.insert(id, image);
+        }
+        // Pass 2 completed: keep JsRuntime frame surfaces synced for View Transition captures.
+        if let Some(js) = self.js.as_mut() {
+            js.frame_surfaces = self.frames.surfaces.clone();
         }
         // Publish painted mirror layout metrics and settled scroll offsets back
         // to the live child realms so JS geometry & scroll queries match the mirror.

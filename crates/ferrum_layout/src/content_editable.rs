@@ -344,6 +344,32 @@ fn run_window(
     (0, 0)
 }
 
+fn is_vertical_rtl(run: &TextRun) -> bool {
+    run.vertical_ccw
+        || (run.style.direction_rtl
+            && !matches!(run.style.writing_mode, ferrum_css::WritingMode::SidewaysLr)
+            && run.text.chars().any(|c| {
+                matches!(
+                    c as u32,
+                    0x0590..=0x08FF
+                        | 0x200F
+                        | 0xFB1D..=0xFDFF
+                        | 0xFE70..=0xFEFF
+                        | 0x10800..=0x10FFF
+                        | 0x1E800..=0x1EFFF
+                )
+            }))
+}
+
+fn run_inline_positions(fonts: &mut FontSystem, run: &TextRun, zoom: f32) -> Vec<f32> {
+    if run.vertical && !run.vertical_rotated {
+        let step = (run.style.font_size + run.style.letter_spacing).max(0.0) * zoom;
+        let count = run.text.chars().count();
+        return (0..=count).map(|i| i as f32 * step).collect();
+    }
+    fonts.styled_positions(&run.text, &run.style, zoom)
+}
+
 /// Maps a page-space point inside `host` to the nearest `(Text node, UTF-16 offset)`.
 pub fn content_editable_offset(
     tree: &LayoutTree,
@@ -371,19 +397,31 @@ pub fn content_editable_offset(
         } else {
             0.0
         };
-        let score = dy * 8.0 + dx;
+        let score = if run.vertical {
+            dx * 8.0 + dy
+        } else {
+            dy * 8.0 + dx
+        };
         if best.is_none_or(|(_, _, best_score)| score < best_score) {
             best = Some((run, text_node, score));
         }
     }
     let (run, text_node, _) = best?;
     let text = run.text.as_str();
-    let positions = fonts.styled_positions(text, &run.style, zoom);
-    let local_x = point.0 - run.rect.x;
+    let positions = run_inline_positions(fonts, run, zoom);
+    let local_inline = if run.vertical {
+        if is_vertical_rtl(run) {
+            (run.rect.y + run.rect.height) - point.1
+        } else {
+            point.1 - run.rect.y
+        }
+    } else {
+        point.0 - run.rect.x
+    };
     let mut best_col = 0usize;
     let mut best_dist = f32::INFINITY;
     for (col, x) in positions.iter().enumerate() {
-        let dist = (local_x - *x).abs();
+        let dist = (local_inline - *x).abs();
         if dist < best_dist {
             best_dist = dist;
             best_col = col;
@@ -432,14 +470,27 @@ fn caret_in_run(fonts: &mut FontSystem, run: &TextRun, local_u16: usize, zoom: f
     let byte = utf16_to_byte(&run.text, local_u16).min(run.text.len());
     let byte = floor_char_boundary(&run.text, byte);
     let col = run.text[..byte].chars().count();
-    let xs = fonts.styled_positions(&run.text, &run.style, zoom);
-    let x = xs
+    let xs = run_inline_positions(fonts, run, zoom);
+    let advance = xs
         .get(col)
         .copied()
         .or_else(|| xs.last().copied())
         .unwrap_or(0.0);
+    if run.vertical {
+        let pos = if is_vertical_rtl(run) {
+            (run.rect.height - advance).max(0.0)
+        } else {
+            advance
+        };
+        return Some(Rect {
+            x: run.rect.x,
+            y: run.rect.y + pos,
+            width: run.rect.width,
+            height: 1.6,
+        });
+    }
     Some(Rect {
-        x: run.rect.x + x,
+        x: run.rect.x + advance,
         y: run.rect.y,
         width: 1.6,
         height: run.rect.height,

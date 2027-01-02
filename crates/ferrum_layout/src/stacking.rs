@@ -43,6 +43,7 @@ pub(crate) struct StaticNode {
     pub is_sticky_or_fixed_subtree: bool,
     pub has_transform: bool,
     pub has_filter: bool,
+    pub has_backdrop_filter: bool,
     pub has_deferred_replaced: bool,
     pub has_overflow_hidden: bool,
     pub clips_both_axes: bool,
@@ -148,6 +149,7 @@ impl Planner<'_> {
         let opacity = (inherited_opacity * style.opacity).clamp(0., 1.);
         let has_transform = style.transforms.active();
         let has_filter = style.filters.is_some();
+        let has_backdrop_filter = style.has_backdrop_filter;
         let has_overflow_hidden = style.overflow_hidden;
         let clips_both_axes = has_overflow_hidden && !single_axis_clip(style);
         let has_curved_overflow = clips_both_axes && style.has_border_radius();
@@ -244,6 +246,7 @@ impl Planner<'_> {
             is_sticky_or_fixed_subtree,
             has_transform,
             has_filter,
+            has_backdrop_filter,
             has_deferred_replaced,
             has_overflow_hidden,
             clips_both_axes,
@@ -272,6 +275,7 @@ impl Planner<'_> {
             || matches!(style.position, Position::Fixed | Position::Sticky)
             || has_transform
             || has_filter
+            || has_backdrop_filter
             || style.overflow_y_scrollable;
         let step_cull = if non_cullable {
             StepCullInfo {
@@ -383,7 +387,7 @@ impl Planner<'_> {
         if let Some(first) = scroll_after {
             self.static_nodes[index].scroll_limits = (
                 node.horizontal_scroll_limit(extent),
-                (extent.bottom - padding_box.bottom()).max(0.),
+                node.vertical_scroll_limit(extent),
             );
             let (group, layer) = self.scrollbar_slot(index, flow, outer, first);
             self.paint(group, index, Phase::Scrollbar, layer);
@@ -1014,6 +1018,7 @@ impl LayoutTree {
                 && !sn.is_top_layer
                 && !sn.has_transform
                 && !sn.has_filter
+                && !sn.has_backdrop_filter
                 && !sn.has_outset_paint
                 && !sn.has_curved_overflow
                 && item.local_x == 0.0
@@ -1686,6 +1691,27 @@ impl LayoutTree {
             width: x1 - x0,
             height: y1 - y0,
         })
+    }
+
+    /// Returns the first paint-plan index of each requested DOM node so callers
+    /// such as View Transitions preserve actual stacking/`z-index` paint order.
+    pub fn paint_order_map(
+        &self,
+        ids: &std::collections::HashSet<NodeId>,
+    ) -> std::collections::HashMap<NodeId, usize> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        let mut idx_to_dom = std::collections::HashMap::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(&ni) = self.dom_to_index.get(&id) {
+                idx_to_dom.insert(ni, id);
+            }
+        }
+        for (pos, step) in self.plan.iter().enumerate() {
+            if let Some(&dom) = idx_to_dom.get(&step.index) {
+                out.entry(dom).or_insert(pos);
+            }
+        }
+        out
     }
 
     /// Exact viewport CSS-pixel border box of `node_id` (no padding expansion,

@@ -289,6 +289,9 @@ struct RecordedGlyph {
     gx1: i32,
     gy1: i32,
     glyph: Arc<RasterizedGlyph>,
+    /// True when the source glyph bitmap is blitted rotated 90° clockwise
+    /// 0 = upright, 1 = 90° clockwise, 2 = 90° counterclockwise (`sideways-lr`).
+    rotate: u8,
 }
 
 pub(crate) enum PaintOp {
@@ -447,6 +450,7 @@ pub(crate) enum PaintOp {
     Custom {
         y0: i32,
         y1: i32,
+        halo: i32,
         op: CustomBandOp,
     },
 }
@@ -464,6 +468,7 @@ pub struct PaintDisplayList {
     ops: Vec<PaintOp>,
     shaded_arena: Vec<u8>,
     glyph_arena: Vec<RecordedGlyph>,
+    height: u32,
 }
 
 thread_local! {
@@ -488,6 +493,13 @@ impl PaintDisplayList {
         matches!(self.ops.first(), Some(PaintOp::Clear { .. }))
     }
 
+    #[inline]
+    pub fn has_custom_halo(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, PaintOp::Custom { halo, .. } if *halo > 0))
+    }
+
     /// Replays all recorded commands overlapping `[band_y0, band_y0 + band_h)` into `band_pixels`.
     /// When `preserve_backdrop` is true and the display list does not begin with `clear()`,
     /// existing pixels in `band_pixels` are preserved before compositing partial damage rects.
@@ -509,12 +521,31 @@ impl PaintDisplayList {
         let band_y1 = band_y0 + band_h;
         let band_len = (band_h as usize) * stride;
         let need_seed = preserve_backdrop && !self.starts_with_clear();
+        let max_halo = if need_seed {
+            0
+        } else {
+            self.ops
+                .iter()
+                .filter_map(|op| match op {
+                    PaintOp::Custom { y0, y1, halo, .. }
+                        if *halo > 0 && *y1 > band_y0 && *y0 < band_y1 =>
+                    {
+                        Some(*halo)
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let render_y0 = band_y0.saturating_sub(max_halo).max(0);
+        let render_y1 = band_y1.saturating_add(max_halo).min(self.height.max(band_y1 as u32) as i32);
+        let render_len = (render_y1 - render_y0) as usize * stride;
 
         BAND_REPLAY_PAINTER.with(|cell| {
             let mut p = cell.borrow_mut();
             p.width = width;
-            p.height = band_y1.max(1) as u32;
-            p.base_y = band_y0;
+            p.height = render_y1.max(1) as u32;
+            p.base_y = render_y0;
             p.recorder = None;
             p.curves.clear();
             p.curve_base = 0;
@@ -522,12 +553,12 @@ impl PaintDisplayList {
             p.clip_stack.clear();
             p.clip_stack.push(ClipRect {
                 x0: 0,
-                y0: band_y0,
+                y0: render_y0,
                 x1: width as i32,
-                y1: band_y1,
+                y1: render_y1,
             });
-            if p.pixels.len() != band_len {
-                p.pixels.resize(band_len, 0);
+            if p.pixels.len() != render_len {
+                p.pixels.resize(render_len, 0);
             }
             if need_seed {
                 p.pixels.copy_from_slice(&band_pixels[..band_len]);
@@ -536,7 +567,7 @@ impl PaintDisplayList {
             for op in &self.ops {
                 match op {
                     PaintOp::Clear { packed } => {
-                        ferrum_platform::pixels::fill_solid(&mut p.pixels[..band_len], *packed);
+                        ferrum_platform::pixels::fill_solid(&mut p.pixels[..render_len], *packed);
                     }
                     PaintOp::PushClip { x, y, w, h } => {
                         p.push_clip(*x, *y, *w, *h);
@@ -562,7 +593,7 @@ impl PaintDisplayList {
                         h,
                         radii,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.punch_transparent_rounded_rect(*x, *y, *w, *h, *radii);
                         }
                     }
@@ -575,7 +606,7 @@ impl PaintDisplayList {
                         h,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.fill_rect(*x, *y, *w, *h, *rgba);
                         }
                     }
@@ -589,7 +620,7 @@ impl PaintDisplayList {
                         radii,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.fill_rounded_rect(*x, *y, *w, *h, *radii, *rgba);
                         }
                     }
@@ -608,7 +639,7 @@ impl PaintDisplayList {
                         data_off,
                         row_stride_bytes,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.replay_shaded_rounded(
                                 *x,
                                 *y,
@@ -639,7 +670,7 @@ impl PaintDisplayList {
                         spread,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_box_shadow(
                                 *x, *y, *w, *h, *radii, *offset_x, *offset_y, *blur, *spread,
                                 *rgba,
@@ -657,7 +688,7 @@ impl PaintDisplayList {
                         widths,
                         colors,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.stroke_rounded_border(*x, *y, *w, *h, *radii, *widths, *colors);
                         }
                     }
@@ -671,7 +702,7 @@ impl PaintDisplayList {
                         thickness,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_line(*lx0, *ly0, *lx1, *ly1, *thickness, *rgba);
                         }
                     }
@@ -686,7 +717,7 @@ impl PaintDisplayList {
                         resource,
                         opacity,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_image_resource(*x, *y, *dst_w, *dst_h, *radii, resource, *opacity);
                         }
                     }
@@ -704,7 +735,7 @@ impl PaintDisplayList {
                         src_opaque,
                         opacity,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_rgba_buffer_with_opacity(
                                 *x,
                                 *y,
@@ -731,7 +762,7 @@ impl PaintDisplayList {
                         src_h,
                         tint_rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.draw_masked_rgba_slice(
                                 *x, *y, *dst_w, *dst_h, data, *src_w, *src_h, *tint_rgba,
                             );
@@ -744,22 +775,23 @@ impl PaintDisplayList {
                         len,
                         rgba,
                     } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
+                        if *y1 > render_y0 && *y0 < render_y1 {
                             p.replay_glyph_run(
                                 &self.glyph_arena[*start..*start + *len],
                                 *rgba,
                             );
                         }
                     }
-                    PaintOp::Custom { y0, y1, op } => {
-                        if *y1 > band_y0 && *y0 < band_y1 {
-                            op(&mut p, band_y0, band_y1);
+                    PaintOp::Custom { y0, y1, op, .. } => {
+                        if *y1 > render_y0 && *y0 < render_y1 {
+                            op(&mut p, render_y0, render_y1);
                         }
                     }
                 }
             }
 
-            band_pixels[..band_len].copy_from_slice(&p.pixels[..band_len]);
+            let copy_off = (band_y0 - render_y0) as usize * stride;
+            band_pixels[..band_len].copy_from_slice(&p.pixels[copy_off..copy_off + band_len]);
         });
     }
 }
@@ -856,10 +888,12 @@ impl Painter {
     }
 
     pub fn finish_recording(&mut self) -> Option<PaintDisplayList> {
+        let height = self.height;
         self.recorder.take().map(|rec| PaintDisplayList {
             ops: rec.ops,
             shaded_arena: rec.shaded_arena,
             glyph_arena: rec.glyph_arena,
+            height,
         })
     }
 
@@ -869,12 +903,23 @@ impl Painter {
         y1: i32,
         op: impl Fn(&mut Painter, i32, i32) + Send + Sync + 'static,
     ) {
+        self.record_custom_with_halo(y0, y1, 0, op);
+    }
+
+    pub fn record_custom_with_halo(
+        &mut self,
+        y0: i32,
+        y1: i32,
+        halo: i32,
+        op: impl Fn(&mut Painter, i32, i32) + Send + Sync + 'static,
+    ) {
         if y0 < y1
             && let Some(rec) = &mut self.recorder
         {
             rec.ops.push(PaintOp::Custom {
                 y0,
                 y1,
+                halo: halo.max(0),
                 op: Arc::new(op),
             });
         }
@@ -905,6 +950,23 @@ impl Painter {
     #[inline]
     pub fn current_clip(&self) -> ClipRect {
         *self.clip_stack.last().unwrap()
+    }
+
+    /// Anti-aliased coverage of the active clip stack (rectangular clips plus
+    /// rounded/shape curves) at a device-space pixel centre.
+    pub fn clip_coverage(&self, x: f32, y: f32) -> f32 {
+        let clip = self.current_clip();
+        if x < clip.x0 as f32 || x >= clip.x1 as f32 || y < clip.y0 as f32 || y >= clip.y1 as f32 {
+            return 0.;
+        }
+        let mut cov = 1.0f32;
+        for (_, shape) in &self.curves[self.curve_base..] {
+            cov = cov.min(shape.coverage(x, y));
+            if cov <= 0. {
+                return 0.;
+            }
+        }
+        cov
     }
 
     #[inline]
@@ -2634,6 +2696,7 @@ impl Painter {
                             gx1,
                             gy1,
                             glyph: g,
+                            rotate: 0,
                         });
                         glyphs_count += 1;
                         min_y = min_y.min(cy0);
@@ -2713,6 +2776,225 @@ impl Painter {
         })
     }
 
+    /// Draws one vertical writing-mode text run inside `[x, x + col_width)`.
+    /// Rotated runs are shaped horizontally and blitted 90° clockwise so the
+    /// glyph tops face right (or 90° counterclockwise for `sideways-lr` so the
+    /// tops face left); upright runs stack grapheme clusters vertically
+    /// centered in the column. Returns the total inline advance in device px.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_vertical_styled_text(
+        &mut self,
+        fonts: &mut FontSystem,
+        x: f32,
+        y: f32,
+        col_width: f32,
+        text: &str,
+        style: &ferrum_css::ComputedStyle,
+        zoom: f32,
+        rgba: [u8; 4],
+        rotated: bool,
+        counterclockwise: bool,
+    ) -> f32 {
+        let size = style.font_size * zoom;
+        if rgba[3] == 0 || text.is_empty() || size <= 0.1 {
+            return 0.0;
+        }
+        let clip = self.current_clip();
+        if clip.is_empty() {
+            return 0.0;
+        }
+        let (asc, _desc) = fonts.font_vertical_metrics(
+            &style.font_family,
+            size,
+            style.font_weight,
+            style.italic,
+        );
+        if !rotated {
+            let advances = (style.font_size + style.letter_spacing).max(0.0) * zoom;
+            let bounds: Vec<usize> = crate::text::grapheme_boundaries(text).collect();
+            let mut pen_y = y;
+            let mut total = 0.0;
+            for w in bounds.windows(2) {
+                let cluster = &text[w[0]..w[1]];
+                if cluster.is_empty() {
+                    continue;
+                }
+                let cw = fonts.measure_text(
+                    cluster,
+                    &style.font_family,
+                    size,
+                    style.font_weight,
+                    style.italic,
+                    style.letter_spacing * zoom,
+                );
+                let cx = x + (col_width - cw) * 0.5;
+                self.draw_styled_text(fonts, cx, pen_y + asc, cluster, style, zoom, rgba);
+                pen_y += advances;
+                total += advances;
+            }
+            return total;
+        }
+        let run = crate::text::shape::Run {
+            family: &style.font_family,
+            size,
+            weight: style.font_weight,
+            italic: style.italic,
+            spacing: style.letter_spacing * zoom,
+            features: style.font_features,
+            rtl: Some(style.direction_rtl),
+            visual: style.unicode_bidi.is_override(),
+        };
+        // Mirror the horizontal row range `[0, col_width)` into pixel indices
+        // `[x, x + col_width - 1]` so rotated glyphs stay inside the column box.
+        let base_x_i = if counterclockwise {
+            (x + asc).round() as i32
+        } else {
+            (x + col_width - asc - 1.0).round() as i32
+        };
+        let rot_mode = if counterclockwise { 2u8 } else { 1u8 };
+        if self.recorder.is_some() {
+            let mut glyphs_start = 0usize;
+            let mut glyphs_count = 0usize;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            let width = fonts.place(text, run, |store, place| {
+                if !place.visible {
+                    return;
+                }
+                let g = place.raster_arc(store);
+                if g.width == 0 || g.height == 0 {
+                    return;
+                }
+                let py = place.y.round() as i32;
+                let gh = g.height as i32;
+                let gw = g.width as i32;
+                let (gx0, gy0) = if counterclockwise {
+                    let pen_y_rel = place.x.round() as i32;
+                    (
+                        base_x_i + py + g.ymin,
+                        -pen_y_rel - g.xmin - gw + 1,
+                    )
+                } else {
+                    let pen_y_i = (y + place.x).round() as i32;
+                    (
+                        base_x_i - (py + g.ymin + gh - 1),
+                        pen_y_i + g.xmin,
+                    )
+                };
+                let gx1 = gx0 + gh;
+                let gy1 = gy0 + gw;
+                let cx0 = gx0.max(clip.x0);
+                let cx1 = gx1.min(clip.x1);
+                if cx1 <= cx0 {
+                    return;
+                }
+                let rec = self.recorder.as_mut().unwrap();
+                if glyphs_count == 0 {
+                    glyphs_start = rec.glyph_arena.len();
+                }
+                rec.glyph_arena.push(RecordedGlyph {
+                    gx0,
+                    gy0,
+                    gx1,
+                    gy1,
+                    glyph: g,
+                    rotate: rot_mode,
+                });
+                glyphs_count += 1;
+                if !counterclockwise {
+                    let cy0 = gy0.max(clip.y0);
+                    let cy1 = gy1.min(clip.y1);
+                    if cy1 > cy0 {
+                        min_y = min_y.min(cy0);
+                        max_y = max_y.max(cy1);
+                    }
+                }
+            });
+            if glyphs_count > 0 {
+                let rec = self.recorder.as_mut().unwrap();
+                if counterclockwise {
+                    let end_y_i = (y + width).round() as i32;
+                    let mut write_idx = glyphs_start;
+                    for read_idx in glyphs_start..glyphs_start + glyphs_count {
+                        let (cy0, cy1) = {
+                            let rg = &mut rec.glyph_arena[read_idx];
+                            rg.gy0 += end_y_i;
+                            rg.gy1 += end_y_i;
+                            (rg.gy0.max(clip.y0), rg.gy1.min(clip.y1))
+                        };
+                        if cy1 > cy0 {
+                            min_y = min_y.min(cy0);
+                            max_y = max_y.max(cy1);
+                            if write_idx != read_idx {
+                                rec.glyph_arena.swap(write_idx, read_idx);
+                            }
+                            write_idx += 1;
+                        }
+                    }
+                    rec.glyph_arena.truncate(write_idx);
+                    glyphs_count = write_idx - glyphs_start;
+                }
+                if glyphs_count > 0 {
+                    rec.ops.push(PaintOp::GlyphRun {
+                        y0: min_y,
+                        y1: max_y,
+                        start: glyphs_start,
+                        len: glyphs_count,
+                        rgba,
+                    });
+                }
+            }
+            return width;
+        }
+        let end_y_i = if counterclockwise {
+            (y + fonts.measure_run_width(text, run)).round() as i32
+        } else {
+            0
+        };
+        fonts.place(text, run, |store, place| {
+            if !place.visible {
+                return;
+            }
+            let pen_y_i = (y + place.x).round() as i32;
+            let pen_y_rel = place.x.round() as i32;
+            let py = place.y.round() as i32;
+            place.with_raster(store, |g| {
+                if g.width == 0 || g.height == 0 {
+                    return;
+                }
+                let gw = g.width as i32;
+                let gh = g.height as i32;
+                let src_w = gw as usize;
+                for sy in 0..gh {
+                    let dest_x = if counterclockwise {
+                        base_x_i + (py + g.ymin + sy)
+                    } else {
+                        base_x_i - (py + g.ymin + sy)
+                    };
+                    if dest_x < clip.x0 || dest_x >= clip.x1 {
+                        continue;
+                    }
+                    let row = sy as usize * src_w;
+                    for sx in 0..gw {
+                        let dest_y = if counterclockwise {
+                            end_y_i - (pen_y_rel + g.xmin + sx)
+                        } else {
+                            pen_y_i + g.xmin + sx
+                        };
+                        if dest_y < clip.y0 || dest_y >= clip.y1 {
+                            continue;
+                        }
+                        let cov = g.bitmap[row + sx as usize];
+                        if cov > 0 {
+                            let a = (((rgba[3] as u32) * (cov as u32) + 127) / 255) as u8;
+                            self.blend_px(dest_x, dest_y, rgba[0], rgba[1], rgba[2], a);
+                        }
+                    }
+                }
+            });
+        })
+    }
+
     fn replay_glyph_run(&mut self, glyphs: &[RecordedGlyph], rgba: [u8; 4]) {
         let clip = self.current_clip();
         if clip.is_empty() || rgba[3] == 0 {
@@ -2728,6 +3010,36 @@ impl Painter {
             if cx1 > cx0 && cy1 > cy0 {
                 let g = &rg.glyph;
                 let gw = g.width as usize;
+                let gh = g.height as usize;
+                if rg.rotate != 0 {
+                    if gw == 0 || gh == 0 {
+                        continue;
+                    }
+                    let ccw = rg.rotate == 2;
+                    for py in cy0..cy1 {
+                        let dy = (py - rg.gy0) as usize;
+                        if dy >= gw {
+                            continue;
+                        }
+                        for px in cx0..cx1 {
+                            let dx = (px - rg.gx0) as usize;
+                            if dx >= gh {
+                                continue;
+                            }
+                            let (sx, sy) = if ccw {
+                                (gw - 1 - dy, dx)
+                            } else {
+                                (dy, gh - 1 - dx)
+                            };
+                            let cov = g.bitmap[sy * gw + sx];
+                            if cov > 0 {
+                                let a = (((rgba[3] as u32) * (cov as u32) + 127) / 255) as u8;
+                                self.blend_px(px, py, rgba[0], rgba[1], rgba[2], a);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if no_curves
                     || (self.full_span(cx0, cx1, cy0) && self.full_span(cx0, cx1, cy1 - 1))
                 {
