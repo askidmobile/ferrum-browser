@@ -185,12 +185,15 @@ impl LayoutTree {
                     ^ matches!(style.writing_mode, ferrum_css::WritingMode::SidewaysLr))
         };
 
+        let container_vertical = style.writing_mode.is_vertical();
         let mut areas = Vec::new();
         collect_snap_areas(container_node, &mut areas);
         let mut candidates: Vec<(f32, bool)> = Vec::with_capacity(areas.len());
         let mut cover_ranges: Vec<(f32, f32)> = Vec::new();
         for area in areas {
-            let align = area.style.scroll_snap_align_on_axis(axis);
+            let align = area
+                .style
+                .scroll_snap_align_on_axis(axis, container_vertical);
             if align == ScrollSnapAlign::None {
                 continue;
             }

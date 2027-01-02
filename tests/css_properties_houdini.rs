@@ -453,3 +453,28 @@ fn registered_currentcolor_and_container_queries_survive_custom_prop_animation()
     );
     assert_eq!(result, "currentcolor|rgb(255, 0, 0)|rgb(0, 128, 0)|30px|77px");
 }
+
+#[test]
+fn custom_property_css_transition_recomputes_dependent_declarations() {
+    let mut rt = make_rt(
+        r#"<!doctype html><html><head><style>
+          @property --w { syntax: '<length>'; inherits: false; initial-value: 10px; }
+          #box { --w: 10px; width: var(--w); transition: --w 1000ms linear; }
+        </style></head><body><div id="box"></div></body></html>"#,
+    );
+    let initial = eval_str(&mut rt, "getComputedStyle(document.getElementById('box')).width");
+    assert_eq!(initial, "10px");
+    let mid = eval_str(
+        &mut rt,
+        r#"
+        const box = document.getElementById('box');
+        box.style.setProperty('--w', '110px');
+        const cs0 = getComputedStyle(box).width;
+        const anim = box.getAnimations()[0];
+        anim.pause();
+        anim.currentTime = 500;
+        [cs0, getComputedStyle(box).getPropertyValue('--w').trim(), getComputedStyle(box).width].join('|')
+        "#,
+    );
+    assert_eq!(mid, "10px|60px|60px");
+}

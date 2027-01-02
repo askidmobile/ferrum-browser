@@ -588,3 +588,29 @@ fn style_property_map_set_and_append_are_variadic() {
         "fade, slide|fade|fade, slide, a, b|fade,slide,a,b|TypeError|TypeError|fade, slide, a, b|"
     );
 }
+
+#[test]
+fn numeric_to_reduces_convertible_math_expressions() {
+    let mut rt = make_rt("<!doctype html><body></body>");
+    let result = eval_str(
+        &mut rt,
+        r#"
+        const errName = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };
+        const sumPx = new CSSMathSum(CSS.px(1), CSS.px(2)).to('px').value;
+        const addCm = CSS.px(1).add(CSS.cm(1)).to('px').value;
+        const negPx = new CSSMathNegate(CSS.px(5)).to('px').value;
+        const prodPx = new CSS.px(5).mul(2).to('px').value;
+        const badMix = errName(() => new CSSMathSum(CSS.px(1), CSS.percent(50)).to('px'));
+        const badDim = errName(() => CSS.px(5).mul(CSS.px(2)).to('px'));
+        [
+            sumPx,
+            Math.abs(addCm - (1 + 96 / 2.54)) < 1e-6,
+            negPx,
+            prodPx,
+            badMix,
+            badDim,
+        ].join('|')
+        "#,
+    );
+    assert_eq!(result, "3|true|-5|10|TypeError|TypeError");
+}

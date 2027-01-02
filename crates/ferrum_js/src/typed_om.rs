@@ -2330,6 +2330,73 @@ fn numeric_equals(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsV
     Ok(JsVal::Bool(equal))
 }
 
+fn reduce_to_unit(value: &StyleValue, target: &str) -> Option<f64> {
+    match value {
+        StyleValue::Unit { value: n, unit } => convert_unit(*n, unit, target),
+        StyleValue::Math { kind, values } => match kind {
+            MathKind::Sum => {
+                let mut acc = 0.0;
+                for v in values {
+                    acc += reduce_to_unit(v, target)?;
+                }
+                Some(acc)
+            }
+            MathKind::Negate => {
+                let [inner] = values.as_slice() else {
+                    return None;
+                };
+                Some(-reduce_to_unit(inner, target)?)
+            }
+            MathKind::Min => {
+                let mut iter = values.iter();
+                let mut acc = reduce_to_unit(iter.next()?, target)?;
+                for v in iter {
+                    acc = acc.min(reduce_to_unit(v, target)?);
+                }
+                Some(acc)
+            }
+            MathKind::Max => {
+                let mut iter = values.iter();
+                let mut acc = reduce_to_unit(iter.next()?, target)?;
+                for v in iter {
+                    acc = acc.max(reduce_to_unit(v, target)?);
+                }
+                Some(acc)
+            }
+            MathKind::Product => {
+                let mut scaled = None;
+                let mut scalar = 1.0;
+                for v in values {
+                    if let Some(n) = reduce_to_unit(v, "number") {
+                        scalar *= n;
+                    } else if scaled.is_none() {
+                        scaled = Some(reduce_to_unit(v, target)?);
+                    } else {
+                        return None;
+                    }
+                }
+                if target == "number" {
+                    Some(scalar)
+                } else {
+                    scaled.map(|base| base * scalar)
+                }
+            }
+            MathKind::Invert => {
+                let [inner] = values.as_slice() else {
+                    return None;
+                };
+                if target == "number" {
+                    let n = reduce_to_unit(inner, "number")?;
+                    (n != 0.0 && n.is_finite()).then_some(1.0 / n)
+                } else {
+                    None
+                }
+            }
+        },
+        _ => None,
+    }
+}
+
 fn numeric_to(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let value = take_numeric(rt, &this)?;
     let Some(raw) = args.first() else {
@@ -2341,12 +2408,7 @@ fn numeric_to(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, 
             "TypeError: Failed to execute 'to' on 'CSSNumericValue': Cannot convert to {unit_name}"
         )));
     };
-    let StyleValue::Unit { value: number, unit } = value else {
-        return Err(rt.throw_str(format!(
-            "TypeError: Failed to execute 'to' on 'CSSNumericValue': Cannot convert to {target}"
-        )));
-    };
-    let Some(converted) = convert_unit(number, &unit, &target) else {
+    let Some(converted) = reduce_to_unit(&value, &target).filter(|n| n.is_finite()) else {
         return Err(rt.throw_str(format!(
             "TypeError: Failed to execute 'to' on 'CSSNumericValue': Cannot convert to {target}"
         )));

@@ -2688,61 +2688,62 @@ impl JsRuntime {
             let resolver = |name: &str, raw: &str, uctx: UnitContext| {
                 self.resolve_registered_custom(name, raw, uctx)
             };
-            if let Some((key, from, to)) = &e.transition {
-                from.clone()
-                    .interpolate(to.clone(), progress as f32)
-                    .apply(key, dst);
+            let sampled = if let Some((key, from, to)) = &e.transition {
+                vec![(
+                    key.clone(),
+                    from.clone().interpolate(to.clone(), progress as f32),
+                )]
             } else {
-                let sampled = ferrum_css::motion::sample_with_registry(
+                ferrum_css::motion::sample_with_registry(
                     &e.frames,
                     progress,
                     dst,
                     ctx,
                     e.interval_easing.as_deref(),
                     Some(&resolver),
-                );
-                let mut custom_ov = Vec::new();
-                let mut non_custom = Vec::new();
-                for (key, val) in sampled {
-                    if key.starts_with("--") {
-                        if let ferrum_css::motion::Value::Custom(ref text) = val {
-                            custom_ov.push((key.clone(), text.clone()));
-                        }
-                        val.apply(&key, dst);
-                    } else {
-                        non_custom.push((key, val));
+                )
+            };
+            let mut custom_ov = Vec::new();
+            let mut non_custom = Vec::new();
+            for (key, val) in sampled {
+                if key.starts_with("--") {
+                    if let ferrum_css::motion::Value::Custom(ref text) = val {
+                        custom_ov.push((key.clone(), text.clone()));
                     }
-                }
-                if want_pseudo == PseudoTarget::None
-                    && !custom_ov.is_empty()
-                    && Self::custom_deps_hit(dst, &custom_ov)
-                {
-                    let parent_style = self
-                        .doc
-                        .nodes
-                        .get(node.0)
-                        .and_then(|n| n.parent)
-                        .and_then(|p| self.view.styles.get(&p))
-                        .cloned()
-                        .unwrap_or_default();
-                    let vp = ferrum_css::MediaViewport {
-                        width: self.viewport_size.0,
-                        height: self.viewport_size.1,
-                        dark_mode: self.dark_mode,
-                        reduced_motion: self.reduced_motion,
-                    };
-                    *dst = self.view.cascade.recompute_with_custom_props(
-                        &self.doc,
-                        node,
-                        &parent_style,
-                        root_fs,
-                        vp,
-                        &custom_ov,
-                    );
-                }
-                for (key, val) in non_custom {
                     val.apply(&key, dst);
+                } else {
+                    non_custom.push((key, val));
                 }
+            }
+            if want_pseudo == PseudoTarget::None
+                && !custom_ov.is_empty()
+                && Self::custom_deps_hit(dst, &custom_ov)
+            {
+                let parent_style = self
+                    .doc
+                    .nodes
+                    .get(node.0)
+                    .and_then(|n| n.parent)
+                    .and_then(|p| self.view.styles.get(&p))
+                    .cloned()
+                    .unwrap_or_default();
+                let vp = ferrum_css::MediaViewport {
+                    width: self.viewport_size.0,
+                    height: self.viewport_size.1,
+                    dark_mode: self.dark_mode,
+                    reduced_motion: self.reduced_motion,
+                };
+                *dst = self.view.cascade.recompute_with_custom_props(
+                    &self.doc,
+                    node,
+                    &parent_style,
+                    root_fs,
+                    vp,
+                    &custom_ov,
+                );
+            }
+            for (key, val) in non_custom {
+                val.apply(&key, dst);
             }
         }
         if require_match && !matched {
@@ -2866,31 +2867,31 @@ impl JsRuntime {
                 viewport_h: self.viewport_size.1,
                 ..Default::default()
             };
-            if let Some((key, from, to)) = &e.transition {
-                deferred_non_custom.push((
-                    e.pseudo,
+            let sampled = if let Some((key, from, to)) = &e.transition {
+                vec![(
                     key.clone(),
                     from.clone().interpolate(to.clone(), progress as f32),
-                ));
+                )]
             } else {
-                for (key, val) in ferrum_css::motion::sample_with_registry(
+                ferrum_css::motion::sample_with_registry(
                     &e.frames,
                     progress,
                     style,
                     ctx,
                     e.interval_easing.as_deref(),
                     Some(&resolver),
-                ) {
-                    if key.starts_with("--") {
-                        if e.pseudo == PseudoTarget::None
-                            && let ferrum_css::motion::Value::Custom(ref text) = val
-                        {
-                            custom_ov.push((key.clone(), text.clone()));
-                        }
-                        val.apply(&key, style);
-                    } else {
-                        deferred_non_custom.push((e.pseudo, key, val));
+                )
+            };
+            for (key, val) in sampled {
+                if key.starts_with("--") {
+                    if e.pseudo == PseudoTarget::None
+                        && let ferrum_css::motion::Value::Custom(ref text) = val
+                    {
+                        custom_ov.push((key.clone(), text.clone()));
                     }
+                    val.apply(&key, style);
+                } else {
+                    deferred_non_custom.push((e.pseudo, key, val));
                 }
             }
         }
@@ -2987,43 +2988,41 @@ impl JsRuntime {
                 viewport_h: self.viewport_size.1,
                 ..Default::default()
             };
-            if let Some((key, from, to)) = &e.transition {
-                layers &= is_paint_only_property(key);
-                non_custom.push((
-                    target,
-                    e.pseudo,
+            let sampled = if let Some((key, from, to)) = &e.transition {
+                vec![(
                     key.clone(),
                     from.clone().interpolate(to.clone(), progress as f32),
-                ));
+                )]
             } else {
-                for (key, val) in ferrum_css::motion::sample_with_registry(
+                ferrum_css::motion::sample_with_registry(
                     &e.frames,
                     progress,
                     style,
                     ctx,
                     e.interval_easing.as_deref(),
                     Some(&resolver),
-                ) {
-                    if key.starts_with("--") {
-                        if e.pseudo == PseudoTarget::None
-                            && let ferrum_css::motion::Value::Custom(ref text) = val
-                        {
-                            old_prop_values
-                                .entry((target, key.clone()))
-                                .or_insert_with(|| style.custom_props.get(&key).map(str::to_owned));
-                            let entry = node_overrides.entry(target).or_default();
-                            if let Some(slot) = entry.iter_mut().find(|(k, _)| k == &key) {
-                                slot.1 = text.clone();
-                            } else {
-                                entry.push((key.clone(), text.clone()));
-                            }
+                )
+            };
+            for (key, val) in sampled {
+                if key.starts_with("--") {
+                    if e.pseudo == PseudoTarget::None
+                        && let ferrum_css::motion::Value::Custom(ref text) = val
+                    {
+                        old_prop_values
+                            .entry((target, key.clone()))
+                            .or_insert_with(|| style.custom_props.get(&key).map(str::to_owned));
+                        let entry = node_overrides.entry(target).or_default();
+                        if let Some(slot) = entry.iter_mut().find(|(k, _)| k == &key) {
+                            slot.1 = text.clone();
+                        } else {
+                            entry.push((key.clone(), text.clone()));
                         }
-                        layers = false;
-                        val.apply(&key, style);
-                    } else {
-                        layers &= is_paint_only_property(&key);
-                        non_custom.push((target, e.pseudo, key, val));
                     }
+                    layers = false;
+                    val.apply(&key, style);
+                } else {
+                    layers &= is_paint_only_property(&key);
+                    non_custom.push((target, e.pseudo, key, val));
                 }
             }
         }

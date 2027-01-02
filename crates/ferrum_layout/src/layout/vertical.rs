@@ -264,6 +264,7 @@ fn layout_vertical_atoms(
     let mut lines: Vec<VLine> = Vec::new();
     let mut current: Vec<VPlaced> = Vec::new();
     let mut col_len = 0.0f32;
+    let mut col_thickness = thickness;
     let mut pending_space = 0.0f32;
     let mut pending_space_wrappable = false;
     // (anchor, line_idx, item_idx, pen, lead_gap, follows_content)
@@ -324,11 +325,12 @@ fn layout_vertical_atoms(
                 lines.push(VLine {
                     items: std::mem::take(&mut current),
                     inline_len: col_len,
-                    thickness,
+                    thickness: col_thickness,
                     y_origin: content.y,
                     x_col: content.x,
                 });
                 col_len = 0.0;
+                col_thickness = thickness;
                 pending_space = 0.0;
                 pending_space_wrappable = false;
             }
@@ -376,11 +378,12 @@ fn layout_vertical_atoms(
                     lines.push(VLine {
                         items: std::mem::take(&mut current),
                         inline_len: col_len,
-                        thickness,
+                        thickness: col_thickness,
                         y_origin: content.y,
                         x_col: content.x,
                     });
                     col_len = 0.0;
+                    col_thickness = thickness;
                 }
                 let sp = if current.is_empty() {
                     0.0
@@ -416,11 +419,12 @@ fn layout_vertical_atoms(
                     lines.push(VLine {
                         items: std::mem::take(&mut current),
                         inline_len: col_len,
-                        thickness,
+                        thickness: col_thickness,
                         y_origin: content.y,
                         x_col: content.x,
                     });
                     col_len = 0.0;
+                    col_thickness = thickness;
                 }
                 let y_rel = col_len;
                 current.push(VPlaced {
@@ -431,6 +435,7 @@ fn layout_vertical_atoms(
                     },
                 });
                 col_len = y_rel + *advance;
+                col_thickness = col_thickness.max(*width);
                 pending_space = 0.0;
                 pending_space_wrappable = false;
             }
@@ -440,7 +445,7 @@ fn layout_vertical_atoms(
         lines.push(VLine {
             items: current,
             inline_len: col_len,
-            thickness,
+            thickness: col_thickness,
             y_origin: content.y,
             x_col: content.x,
         });

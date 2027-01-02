@@ -638,3 +638,26 @@ fn sideways_lr_rotates_glyphs_counterclockwise() {
     list.replay_band(0, &mut replay, 80, false);
     assert_eq!(replay, ccw.pixels, "recorded CCW glyph replay must match direct rasterization");
 }
+
+#[test]
+fn vertical_line_box_expands_for_wide_inline_blocks() {
+    let (doc, tree) = layout(
+        r#"<div id="wrap"><span id="a"></span><span id="b"></span></div>"#,
+        "body { margin: 0; } \
+         #wrap { writing-mode: vertical-rl; width: 240px; height: 40px; line-height: 20px; font-size: 16px; } \
+         #a, #b { display: inline-block; width: 80px; height: 30px; }",
+        300.0,
+        200.0,
+    );
+    let a = node_of(&tree, &doc, "a").dims.border_box();
+    let b = node_of(&tree, &doc, "b").dims.border_box();
+    let overlap_x = a.right().min(b.right()) - a.x.max(b.x);
+    assert!(
+        overlap_x <= 0.5,
+        "80px-wide inline-blocks wrapping across vertical-rl lines must not overlap: a={}..{}, b={}..{}",
+        a.x,
+        a.right(),
+        b.x,
+        b.right()
+    );
+}

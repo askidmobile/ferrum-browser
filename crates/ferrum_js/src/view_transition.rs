@@ -277,9 +277,20 @@ fn capture(rt: &mut JsRuntime) -> Captured {
     };
     let animation_time_ms = rt.now_ms();
     let document_element = rt.doc.document_element();
+    let root_is_named_root = document_element
+        .and_then(|id| {
+            let st = rt.view.styles.get(&id)?;
+            if matches!(st.display, Display::None | Display::Contents) {
+                return None;
+            }
+            resolve_transition_name(rt, id, st.view_transition_name.as_deref()?)
+        })
+        .is_some_and(|name| name == "root");
     let mut raw: Vec<(String, NodeId)> = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
-    counts.insert("root".to_owned(), 1);
+    if root_is_named_root {
+        counts.insert("root".to_owned(), 1);
+    }
     for (&node, style) in rt.view.styles.iter() {
         if matches!(style.display, Display::None | Display::Contents) {
             continue;
@@ -299,13 +310,12 @@ fn capture(rt: &mut JsRuntime) -> Captured {
     let duplicate = counts.values().any(|&count| count > 1);
     let named_nodes: HashSet<NodeId> = raw
         .iter()
-        .filter(|(name, _)| name != "root")
         .map(|(_, node)| *node)
         .collect();
 
     let mut painter = Painter::new(w, h);
     painter.clear([255, 255, 255, 255]);
-    {
+    if root_is_named_root {
         let params = PaintWebpageParams {
             doc: &rt.doc,
             layout: &tree,
@@ -339,31 +349,41 @@ fn capture(rt: &mut JsRuntime) -> Captured {
         }
     }
     let mut participants = HashMap::new();
-    let root_image = full_viewport_image(&painter);
-    let root_rect = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: w as f32,
-        height: h as f32,
-    };
-    participants.insert(
-        "root".to_owned(),
-        Participant {
-            rect: root_rect,
-            image_rect: root_rect,
-            image: root_image,
-        },
-    );
+    let mut order = Vec::with_capacity(raw.len() + usize::from(root_is_named_root));
+    if root_is_named_root {
+        let root_image = full_viewport_image(&painter);
+        let root_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: w as f32,
+            height: h as f32,
+        };
+        participants.insert(
+            "root".to_owned(),
+            Participant {
+                rect: root_rect,
+                image_rect: root_rect,
+                image: root_image,
+            },
+        );
+        order.push("root".to_owned());
+    }
     let paint_orders = tree.paint_order_map(&named_nodes);
     raw.sort_by(|(na, ida), (nb, idb)| {
-        let oa = if na == "root" { 0 } else { paint_orders.get(ida).copied().unwrap_or(usize::MAX) };
-        let ob = if nb == "root" { 0 } else { paint_orders.get(idb).copied().unwrap_or(usize::MAX) };
-        (na != "root", oa, na.as_str()).cmp(&(nb != "root", ob, nb.as_str()))
+        let oa = if root_is_named_root && na == "root" {
+            0
+        } else {
+            paint_orders.get(ida).copied().unwrap_or(usize::MAX)
+        };
+        let ob = if root_is_named_root && nb == "root" {
+            0
+        } else {
+            paint_orders.get(idb).copied().unwrap_or(usize::MAX)
+        };
+        (oa, na.as_str()).cmp(&(ob, nb.as_str()))
     });
-    let mut order = Vec::with_capacity(raw.len() + 1);
-    order.push("root".to_owned());
     for (name, node) in raw {
-        if name == "root" {
+        if root_is_named_root && name == "root" {
             continue;
         }
         let Some(border) = tree.node_border_box_in_viewport(
@@ -1122,33 +1142,36 @@ fn run_update_callback(
         Ok(JsVal::Undefined)
     };
     let result = match result {
-        Ok(JsVal::Object(pid)) if matches!(rt.heap.get(pid.0).map(|o| &o.kind), Some(ObjectKind::Promise(_))) => {
-            let state = match &rt.heap[pid.0].kind {
-                ObjectKind::Promise(p) => match &p.state {
-                    PromiseState::Fulfilled(v) => Some(Ok(v.clone())),
-                    PromiseState::Rejected(e) => Some(Err(e.clone())),
-                    PromiseState::Pending => None,
-                },
-                _ => None,
-            };
-            if let Some(outcome) = state {
-                if let Some(t) = rt.view_transition.transitions.remove(&id) {
-                    post_callback(rt, id, t, outcome);
+        Ok(value @ JsVal::Object(_)) => match rt.promise_resolve_checked(value) {
+            Ok(pid) => {
+                let state = match &rt.heap[pid.0].kind {
+                    ObjectKind::Promise(p) => match &p.state {
+                        PromiseState::Fulfilled(v) => Some(Ok(v.clone())),
+                        PromiseState::Rejected(e) => Some(Err(e.clone())),
+                        PromiseState::Pending => None,
+                    },
+                    _ => None,
+                };
+                if let Some(outcome) = state {
+                    if let Some(t) = rt.view_transition.transitions.remove(&id) {
+                        post_callback(rt, id, t, outcome);
+                    }
+                    return Ok(JsVal::Undefined);
                 }
+                if let Some(t) = rt.view_transition.transitions.get_mut(&id) {
+                    t.phase = Phase::WaitingAsync;
+                    t.waiting_promise = Some(pid);
+                }
+                rt.attach_reaction(
+                    pid,
+                    None,
+                    None,
+                    ReactionTarget::ViewTransition(id),
+                );
                 return Ok(JsVal::Undefined);
             }
-            if let Some(t) = rt.view_transition.transitions.get_mut(&id) {
-                t.phase = Phase::WaitingAsync;
-                t.waiting_promise = Some(pid);
-            }
-            rt.attach_reaction(
-                pid,
-                None,
-                None,
-                ReactionTarget::ViewTransition(id),
-            );
-            return Ok(JsVal::Undefined);
-        }
+            Err(err) => Err(err),
+        },
         other => other,
     };
     if let Some(t) = rt.view_transition.transitions.remove(&id) {
@@ -1204,10 +1227,7 @@ fn post_callback(
         rt.animations.mark_scroll_dirty();
         return;
     }
-    let mut names = ordered_participant_names(&t.old, &new);
-    if !names.iter().any(|n| n == "root") {
-        names.insert(0, "root".to_owned());
-    }
+    let names = ordered_participant_names(&t.old, &new);
     let vp = MediaViewport {
         width: t.viewport.0,
         height: t.viewport.1,
@@ -1232,10 +1252,8 @@ fn post_callback(
     t.styles = Some(styles);
     t.new = Some(new);
     let has_visuals = !rt.reduced_motion
-        && t.old.participants.contains_key("root")
-        && t.new
-            .as_ref()
-            .is_some_and(|n| n.participants.contains_key("root"));
+        && (!t.old.participants.is_empty()
+            || t.new.as_ref().is_some_and(|n| !n.participants.is_empty()));
     t.visuals = has_visuals;
     if !has_visuals || duration <= 0.0 {
         rt.settle_promise(t.ready, JsVal::Undefined, false);

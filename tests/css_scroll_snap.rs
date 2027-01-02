@@ -626,3 +626,57 @@ fn smooth_wheel_impulse_advances_mandatory_snap_section() {
         "smooth 40px wheel impulse on 200px mandatory snap container must advance to 200, got {top}"
     );
 }
+
+#[test]
+fn snap_align_uses_container_writing_mode_not_area_writing_mode() {
+    let css = r#"
+        body { margin: 0; }
+        #sc {
+            position: absolute; left: 0; top: 0; width: 200px; height: 200px;
+            overflow: auto; scroll-snap-type: y mandatory;
+        }
+        #spacer { height: 200px; }
+        #area {
+            writing-mode: vertical-rl;
+            width: 200px; height: 100px;
+            scroll-snap-align: start none;
+        }
+        #tail { height: 400px; }
+    "#;
+    let html = format!(
+        r#"<!doctype html><html><head><style>{css}</style></head><body>
+        <div id="sc"><div id="spacer"></div><div id="area"></div><div id="tail"></div></div>
+        </body></html>"#
+    );
+    let doc = parse_html(&html);
+    let sheet = parse_stylesheet(css);
+    let styles = compute_styles(
+        &doc,
+        &[sheet],
+        MediaViewport {
+            width: 400.0,
+            height: 400.0,
+            dark_mode: false,
+            reduced_motion: false,
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let images = HashMap::new();
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &images,
+        viewport_w: 400.0,
+        viewport_h: 400.0,
+    });
+    let sc = doc.get_element_by_id("sc").unwrap();
+    // Container is horizontal-tb, so `scroll-snap-align: start none` maps
+    // `start` to the container's block (Y) axis even though #area is vertical-rl.
+    let snapped = tree.snap_scroll_offset(Some(sc), 1, 20.0, 0.0, 1.0, false);
+    assert!(
+        (snapped - 200.0).abs() < 0.5,
+        "vertical-rl child with 'start none' in horizontal y-mandatory scroller must snap to 200, got {snapped}"
+    );
+}

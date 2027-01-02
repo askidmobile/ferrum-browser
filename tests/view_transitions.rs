@@ -580,3 +580,76 @@ fn view_transition_snapshot_preserves_ink_overflow() {
         "old participant snapshot must preserve outer box-shadow ink overflow at (100,50), got ({r}, {g}, {b})"
     );
 }
+
+#[test]
+fn view_transition_respects_root_name_none_and_thenable_callback() {
+    let html = r#"<!doctype html><style>
+        :root { view-transition-name: none; background: rgb(255, 255, 255); }
+        body { margin: 0; }
+        #alias {
+            position: absolute; left: 20px; top: 20px; width: 80px; height: 80px;
+            background: rgb(220, 30, 30);
+            view-transition-name: root;
+        }
+        ::view-transition-group(*), ::view-transition-image-pair(*) {
+            animation-duration: 4000ms; animation-timing-function: linear;
+        }
+        ::view-transition-old(*), ::view-transition-new(*) { animation-name: none; }
+        ::view-transition-old(root) { opacity: 1; }
+        ::view-transition-new(root) { opacity: 0; }
+    </style><div id="alias"></div>"#;
+    let mut h = Harness::open(html);
+    h.eval(
+        r#"
+        window.__vtLog = [];
+        window.__vt = document.startViewTransition(() => ({
+            then(resolve) {
+                window.__vtLog.push('then');
+                window.__resolve = resolve;
+            }
+        }));
+        window.__vt.updateCallbackDone.then(() => window.__vtLog.push('done'), e => window.__vtLog.push('doneErr:' + e.name));
+        window.__vt.ready.then(() => window.__vtLog.push('ready'), e => window.__vtLog.push('readyErr:' + e.name));
+        0"#,
+    );
+    assert_eq!(
+        h.eval("window.__vtLog.join('|')"),
+        "then",
+        "thenable update callback must hold view transition before resolving"
+    );
+    h.eval(
+        "document.documentElement.style.background = 'rgb(20, 180, 40)'; \
+         document.getElementById('alias').style.background = 'rgb(30, 60, 220)'; \
+         window.__resolve(); 0",
+    );
+    assert_eq!(
+        h.eval("window.__vtLog.join('|')"),
+        "then|done|ready",
+        ":root { view-transition-name: none } must allow #alias to take name 'root' without InvalidStateError"
+    );
+    h.render();
+    let (ar, ag, ab) = h.rgb_at(60.0, 60.0);
+    assert!(
+        ar > 170 && ag < 90 && ab < 90,
+        "#alias old 'root' snapshot must paint red at (60,60), got ({ar}, {ag}, {ab})"
+    );
+    let (br, bg, bb) = h.rgb_at(200.0, 200.0);
+    assert!(
+        bg > 140 && br < 90 && bb < 90,
+        "with :root view-transition-name: none, live background outside #alias must show green, got ({br}, {bg}, {bb})"
+    );
+
+    let mut h2 = Harness::open("<!doctype html><body></body>");
+    h2.eval(
+        r#"
+        window.__rej = [];
+        const t = document.startViewTransition(() => ({
+            then(_, reject) { reject(new Error('nope')); }
+        }));
+        t.updateCallbackDone.catch(e => window.__rej.push('done:' + e.name));
+        t.ready.catch(e => window.__rej.push('ready:' + e.name));
+        t.finished.catch(e => window.__rej.push('fin:' + e.name));
+        0"#,
+    );
+    assert_eq!(h2.eval("window.__rej.join('|')"), "done:Error|ready:Error|fin:Error");
+}

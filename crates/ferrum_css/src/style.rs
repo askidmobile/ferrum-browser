@@ -1770,10 +1770,14 @@ impl StyleData {
         }
     }
 
-    /// `scroll-snap-align` for physical axis `0 = x`, `1 = y`.
-    pub fn scroll_snap_align_on_axis(&self, axis: usize) -> ScrollSnapAlign {
-        let vertical = self.writing_mode.is_vertical();
-        if (axis == 0) ^ vertical {
+    /// `scroll-snap-align` for physical axis `0 = x`, `1 = y` mapped against
+    /// the snap container's writing-mode orientation.
+    pub fn scroll_snap_align_on_axis(
+        &self,
+        axis: usize,
+        container_vertical: bool,
+    ) -> ScrollSnapAlign {
+        if (axis == 0) ^ container_vertical {
             self.scroll_snap_align_inline
         } else {
             self.scroll_snap_align_block

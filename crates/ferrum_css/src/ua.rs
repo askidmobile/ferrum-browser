@@ -38,6 +38,7 @@ html {
     font-family: "Segoe UI", Arial, sans-serif;
     font-size: 16px;
     line-height: normal;
+    view-transition-name: root;
 }
 
 body {
