@@ -619,8 +619,29 @@ impl WasmTag {
 pub struct WasmException {
     pub tag: Rc<WasmTag>,
     pub payload: Vec<WasmVal>,
+    /// Ownership-aware backing entries for GC objects, tagged extern/func refs,
+    /// and instance-local `exnref` handles carried across instance boundaries.
+    pub gc_payload: Vec<Option<GcFieldVal>>,
     /// Index into embedder JS exception slot list when wrapping a non-Wasm JS exception.
     pub js_handle: Option<u32>,
+}
+
+impl WasmException {
+    /// Trace any embedder externref handles retained inside ownership-aware
+    /// GC objects carried by this exception's payload.
+    pub fn trace_extern_refs(&self, mut mark: impl FnMut(u32)) {
+        let mut work = Vec::new();
+        for entry in self.gc_payload.iter().flatten() {
+            match entry {
+                GcFieldVal::Extern { slot, .. } => mark(*slot),
+                GcFieldVal::Gc(rc) => work.push(Rc::clone(rc)),
+                GcFieldVal::Scalar(_) | GcFieldVal::LocalExn { .. } => {}
+            }
+        }
+        if !work.is_empty() {
+            trace_gc_graph(work, None, mark);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

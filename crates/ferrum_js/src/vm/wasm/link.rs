@@ -69,6 +69,7 @@ pub(in crate::vm) fn trace(kind: &ObjectKind, mut mark: impl FnMut(ObjId)) {
                     reference(r, &mut mark);
                 }
             }
+            exn.trace_extern_refs(|slot| reference(Some(slot), &mut mark));
         }
         ObjectKind::WasmExtern(JsVal::Object(o)) => mark(*o),
         ObjectKind::WasmGcRef { instance, .. } => mark(*instance),
@@ -330,23 +331,131 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
     Ok(JsVal::Object(instance))
 }
 
+fn record_js_exception(store: &Rc<Instance>, err: JsVal) -> Result<u32, WasmExecError> {
+    let h = store.next_js_exn.get();
+    let Some(next) = h.checked_add(1) else {
+        return Err(WasmExecError::Trap(String::from(
+            "JS exception handle space exhausted",
+        )));
+    };
+    store.next_js_exn.set(next);
+    store.js_exceptions.borrow_mut().insert(h, err);
+    Ok(h)
+}
+
+fn prune_js_exns(store: &Rc<Instance>) {
+    if store.invoke_depth.get() == 0 {
+        let live = store.vm.retained_js_handles();
+        store
+            .js_exceptions
+            .borrow_mut()
+            .retain(|h, _| live.contains(h));
+    }
+}
+
+fn wrap_js_error(rt: &JsRuntime, store: &Rc<Instance>, e: JsVal) -> WasmExecError {
+    let handle = match record_js_exception(store, e.clone()) {
+        Ok(h) => h,
+        Err(trap) => return trap,
+    };
+    if let JsVal::Object(oid) = &e
+        && let ObjectKind::WasmException(exn) = &rt.heap[oid.0].kind
+    {
+        let mut wrapped = (**exn).clone();
+        wrapped.js_handle = Some(handle);
+        return WasmExecError::Exception(Rc::new(wrapped));
+    }
+    WasmExecError::Exception(Rc::new(WasmException {
+        tag: Rc::new(WasmTag::js_sentinel()),
+        payload: Vec::new(),
+        gc_payload: Vec::new(),
+        js_handle: Some(handle),
+    }))
+}
+
 fn host(
     rt: &mut JsRuntime,
     instance: ObjId,
+    caller_store: &Rc<Instance>,
     func: ObjId,
     exp_tidx: u32,
     sig: &FuncType,
     args: &[WasmVal],
-) -> Result<Vec<WasmVal>, JsVal> {
-    if let Some((actual_tidx, actual_defs)) = wasm_signature(rt, func) {
-        let expected_defs = match &rt.heap[instance.0].kind {
-            ObjectKind::WasmInstance(store) => store.vm.type_defs(),
-            _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+) -> Result<Vec<WasmVal>, WasmExecError> {
+    // Direct cross-instance Wasm -> Wasm dispatch preserves native `v128`, GC refs,
+    // `exnref`, and ownership-aware exception payloads without crossing JS.
+    if let ObjectKind::Function(JsFunction::WasmExport(w)) = &rt.heap[func.0].kind {
+        let callee_inst = w.instance;
+        let callee_idx = w.index;
+        let callee_store = match &rt.heap[callee_inst.0].kind {
+            ObjectKind::WasmInstance(cs) => cs.clone(),
+            _ => {
+                return Err(WasmExecError::Trap(String::from(
+                    "invalid WebAssembly instance",
+                )));
+            }
         };
-        if !ferrum_wasm::is_type_subtype_across(actual_tidx, actual_defs, exp_tidx, expected_defs)
-        {
-            return Err(rt.throw_str("RuntimeError: WebAssembly indirect call signature mismatch"));
+        let Some(actual_tidx) = callee_store.vm.func_type_idx(callee_idx) else {
+            return Err(WasmExecError::Trap(String::from(
+                "invalid WebAssembly callee function",
+            )));
+        };
+        if !ferrum_wasm::is_type_subtype_across(
+            actual_tidx,
+            callee_store.vm.type_defs(),
+            exp_tidx,
+            caller_store.vm.type_defs(),
+        ) {
+            return Err(WasmExecError::Trap(String::from(
+                "WebAssembly indirect call signature mismatch",
+            )));
         }
+        let callee_sig = callee_store.vm.func_type(callee_idx).ok_or_else(|| {
+            WasmExecError::Trap(String::from("invalid WebAssembly callee signature"))
+        })?;
+        let mut translated = Vec::with_capacity(args.len());
+        for (&val, &expected_ty) in args.iter().zip(&callee_sig.params) {
+            translated.push(
+                callee_store
+                    .vm
+                    .translate_val_from(&caller_store.vm, val, expected_ty)
+                    .map_err(WasmExecError::Trap)?,
+            );
+        }
+        let res = invoke_raw(rt, callee_inst, &callee_store, callee_idx, &translated);
+        let ret = match res {
+            Ok(vals) => {
+                prune_js_exns(&callee_store);
+                vals
+            }
+            Err(WasmExecError::Exception(exn)) => {
+                let forwarded = if let Some(callee_h) = exn.js_handle
+                    && let Some(orig) = callee_store.js_exceptions.borrow().get(&callee_h).cloned()
+                {
+                    let mut wrapped = (*exn).clone();
+                    wrapped.js_handle = Some(record_js_exception(caller_store, orig)?);
+                    Rc::new(wrapped)
+                } else {
+                    exn
+                };
+                prune_js_exns(&callee_store);
+                return Err(WasmExecError::Exception(forwarded));
+            }
+            Err(err) => {
+                prune_js_exns(&callee_store);
+                return Err(err);
+            }
+        };
+        let mut out = Vec::with_capacity(ret.len());
+        for (&val, &expected_ty) in ret.iter().zip(&sig.results) {
+            out.push(
+                caller_store
+                    .vm
+                    .translate_val_from(&callee_store.vm, val, expected_ty)
+                    .map_err(WasmExecError::Trap)?,
+            );
+        }
+        return Ok(out);
     }
     if sig
         .params
@@ -354,28 +463,67 @@ fn host(
         .chain(&sig.results)
         .any(|&ty| ty == ValType::V128)
     {
-        return Err(rt.throw_str("TypeError: v128 values cannot be converted at JS boundary"));
+        return Err(WasmExecError::Trap(String::from(
+            "TypeError: v128 values cannot be converted at JS boundary",
+        )));
     }
     let mut js_args = Vec::with_capacity(args.len());
     for &v in args {
-        js_args.push(from_wasm_in(rt, Some(instance), v)?);
+        js_args.push(from_wasm_in(rt, Some(instance), v).map_err(|e| wrap_js_error(rt, caller_store, e))?);
     }
-    let ret = rt.call_function(func, JsVal::Undefined, &js_args)?;
+    let ret = rt
+        .call_function(func, JsVal::Undefined, &js_args)
+        .map_err(|e| wrap_js_error(rt, caller_store, e))?;
     match sig.results.as_slice() {
         [] => Ok(Vec::new()),
-        [ty] => Ok(vec![to_wasm_in(rt, Some(instance), *ty, &ret)?]),
+        [ty] => Ok(vec![
+            to_wasm_in(rt, Some(instance), *ty, &ret)
+                .map_err(|e| wrap_js_error(rt, caller_store, e))?,
+        ]),
         types => {
-            let items = rt.iterable_to_vec(&ret)?;
+            let items = rt
+                .iterable_to_vec(&ret)
+                .map_err(|e| wrap_js_error(rt, caller_store, e))?;
             if items.len() != types.len() {
-                return Err(rt.throw_str("TypeError: wrong number of WebAssembly results"));
+                let err = rt.throw_str("TypeError: wrong number of WebAssembly results");
+                return Err(wrap_js_error(rt, caller_store, err));
             }
             types
                 .iter()
                 .zip(&items)
-                .map(|(&ty, v)| to_wasm_in(rt, Some(instance), ty, v))
+                .map(|(&ty, v)| {
+                    to_wasm_in(rt, Some(instance), ty, v)
+                        .map_err(|e| wrap_js_error(rt, caller_store, e))
+                })
                 .collect()
         }
     }
+}
+
+fn invoke_raw(
+    rt: &mut JsRuntime,
+    instance: ObjId,
+    store: &Rc<Instance>,
+    index: u32,
+    input: &[WasmVal],
+) -> Result<Vec<WasmVal>, WasmExecError> {
+    let can_block = rt.workers.dedicated();
+    #[cfg(feature = "conformance")]
+    let can_block = can_block || rt.test_agent.as_ref().is_some_and(|a| a.can_block);
+    // Retain exact thrown JS values (including WebAssembly.Exception tags & JS object identity)
+    // on the owning Instance so `exnref` globals survive across invocations and GC cycles.
+    let prev_depth = store.invoke_depth.get();
+    store.invoke_depth.set(prev_depth.saturating_add(1));
+    let result = store.vm.call_with_eh(
+        index,
+        input,
+        50_000_000,
+        can_block,
+        crate::interrupt::requested,
+        |slot, exp_tidx, ty, vals| host(rt, instance, store, ObjId::new(slot), exp_tidx, ty, vals),
+    );
+    store.invoke_depth.set(prev_depth);
+    result
 }
 
 pub(in crate::vm) fn invoke(
@@ -409,58 +557,10 @@ pub(in crate::vm) fn invoke(
             args.get(n).unwrap_or(&JsVal::Undefined),
         )?);
     }
-    let can_block = rt.workers.dedicated();
-    #[cfg(feature = "conformance")]
-    let can_block = can_block || rt.test_agent.as_ref().is_some_and(|a| a.can_block);
-    // Retain exact thrown JS values (including WebAssembly.Exception tags & JS object identity)
-    // on the owning Instance so `exnref` globals survive across invocations and GC cycles.
-    let prev_depth = store.invoke_depth.get();
-    store.invoke_depth.set(prev_depth.saturating_add(1));
-    let result = store.vm.call_with_eh(
-        index,
-        &input,
-        50_000_000,
-        can_block,
-        crate::interrupt::requested,
-        |slot, exp_tidx, ty, vals| {
-            host(rt, instance, ObjId::new(slot), exp_tidx, ty, vals).map_err(|e| {
-                let handle = {
-                    let h = store.next_js_exn.get();
-                    let Some(next) = h.checked_add(1) else {
-                        return WasmExecError::Trap(String::from(
-                            "JS exception handle space exhausted",
-                        ));
-                    };
-                    store.next_js_exn.set(next);
-                    store.js_exceptions.borrow_mut().insert(h, e.clone());
-                    h
-                };
-                if let JsVal::Object(oid) = &e
-                    && let ObjectKind::WasmException(exn) = &rt.heap[oid.0].kind
-                {
-                    let mut wrapped = (**exn).clone();
-                    wrapped.js_handle = Some(handle);
-                    return WasmExecError::Exception(Rc::new(wrapped));
-                }
-                WasmExecError::Exception(Rc::new(WasmException {
-                    tag: Rc::new(WasmTag::js_sentinel()),
-                    payload: Vec::new(),
-                    js_handle: Some(handle),
-                }))
-            })
-        },
-    );
-    store.invoke_depth.set(prev_depth);
-    let results = match result {
+    let results = match invoke_raw(rt, instance, &store, index, &input) {
         Ok(vals) => vals,
         Err(WasmExecError::Trap(e)) => {
-            if prev_depth == 0 {
-                let live = store.vm.retained_js_handles();
-                store
-                    .js_exceptions
-                    .borrow_mut()
-                    .retain(|h, _| live.contains(h));
-            }
+            prune_js_exns(&store);
             return Err(rt.throw_str(format!("RuntimeError: {e}")));
         }
         Err(WasmExecError::Exception(exn)) => {
@@ -471,23 +571,11 @@ pub(in crate::vm) fn invoke(
             } else {
                 JsVal::Object(objects::alloc_exception(rt, exn, None, Some(instance)))
             };
-            if prev_depth == 0 {
-                let live = store.vm.retained_js_handles();
-                store
-                    .js_exceptions
-                    .borrow_mut()
-                    .retain(|h, _| live.contains(h));
-            }
+            prune_js_exns(&store);
             return Err(out_err);
         }
     };
-    if prev_depth == 0 {
-        let live = store.vm.retained_js_handles();
-        store
-            .js_exceptions
-            .borrow_mut()
-            .retain(|h, _| live.contains(h));
-    }
+    prune_js_exns(&store);
     Ok(match results.as_slice() {
         [] => JsVal::Undefined,
         [v] => from_wasm_in(rt, Some(instance), *v)?,

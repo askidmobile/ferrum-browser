@@ -900,6 +900,7 @@ fn make_exception(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Value {
     let exn = Rc::new(WasmException {
         tag,
         payload,
+        gc_payload: Vec::new(),
         js_handle: None,
     });
     Ok(JsVal::Object(alloc_exception(rt, exn, stack, None)))
@@ -929,10 +930,22 @@ fn exn_get_arg(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> Value {
         ));
     }
     let idx = u32_index(rt, args.get(1))? as usize;
-    let Some(&val) = exn.payload.get(idx) else {
+    if idx >= exn.payload.len() {
         return Err(rt.throw_str("RangeError: WebAssembly.Exception argument index out of range"));
-    };
+    }
     let owner = owner_instance(rt, oid);
+    let val = if let Some(inst) = owner {
+        let store = match &rt.heap[inst.0].kind {
+            ObjectKind::WasmInstance(store) => store.clone(),
+            _ => return Err(rt.throw_str("RuntimeError: invalid WebAssembly instance")),
+        };
+        store
+            .vm
+            .exn_get_arg_val(&exn, idx)
+            .map_err(|e| rt.throw_str(format!("RuntimeError: {e}")))?
+    } else {
+        exn.payload[idx]
+    };
     from_wasm_in(rt, owner, val)
 }
 

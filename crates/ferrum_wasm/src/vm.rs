@@ -721,6 +721,7 @@ impl WasmInstance {
                     mark(slot);
                 }
             }
+            exn.trace_extern_refs(&mut mark);
         }
         let dropped = self.dropped_elements.borrow();
         for (idx, seg) in self.evaluated_elements.iter().enumerate() {
@@ -884,6 +885,66 @@ impl WasmInstance {
         *g.value.borrow_mut() = val;
         *g.gc_entry.borrow_mut() = fv;
         Ok(())
+    }
+
+    pub fn exn_get_arg_val(&self, exn: &WasmException, idx: usize) -> Result<WasmVal, String> {
+        let &fallback = exn
+            .payload
+            .get(idx)
+            .ok_or("Exception argument index out of range")?;
+        if let Some(Some(fv)) = exn.gc_payload.get(idx) {
+            self.unpack_field_val(fv)
+        } else {
+            Ok(fallback)
+        }
+    }
+
+    fn push_exn_payload(
+        &self,
+        exn: &WasmException,
+        stack: &mut Vec<WasmVal>,
+    ) -> Result<(), String> {
+        for (i, &fallback) in exn.payload.iter().enumerate() {
+            let v = if let Some(Some(fv)) = exn.gc_payload.get(i) {
+                self.unpack_field_val(fv)?
+            } else {
+                fallback
+            };
+            stack.push(v);
+        }
+        Ok(())
+    }
+
+    /// Translate a native `WasmVal` produced by `source` into `self`'s GC/exn
+    /// ownership space, preserving exact `Rc<GcObject>` identity and leaving
+    /// scalars, `v128`, `i31`, and function/extern slots intact.
+    pub fn translate_val_from(
+        &self,
+        source: &WasmInstance,
+        val: WasmVal,
+        expected: ValType,
+    ) -> Result<WasmVal, String> {
+        match val {
+            WasmVal::GcRef(Some(id)) => {
+                let ht = expected
+                    .as_ref_type()
+                    .map(|(h, _)| h)
+                    .ok_or("WebAssembly GC reference type mismatch")?;
+                let local_id = self.import_gc_ref(source, id, ht)?;
+                Ok(WasmVal::GcRef(Some(local_id)))
+            }
+            WasmVal::ExnRef(Some(id)) => {
+                let exn = source
+                    .exn_heap
+                    .borrow()
+                    .get(id as usize)
+                    .cloned()
+                    .ok_or("Invalid WebAssembly exception reference")?;
+                let local_id = self.store_exn(exn)?;
+                Ok(WasmVal::ExnRef(Some(local_id)))
+            }
+            other => Ok(other),
+        }
     }
 
     fn unpack_field_val(&self, fv: &GcFieldVal) -> Result<WasmVal, String> {
@@ -1078,7 +1139,7 @@ impl WasmInstance {
                             }
                             let frame = labels[target_idx];
                             if push_payload {
-                                stack.extend_from_slice(&exn.payload);
+                                self.push_exn_payload(&exn, stack)?;
                             }
                             if push_ref {
                                 let exn_id = self.store_exn(exn.clone())?;
@@ -1135,7 +1196,7 @@ impl WasmInstance {
                             labels.truncate(label_height + 1);
                             stack.truncate(stack_height);
                             if lc.tag_idx.is_some() {
-                                stack.extend_from_slice(&exn.payload);
+                                self.push_exn_payload(&exn, stack)?;
                             }
                             trim_handlers(handlers, active_depth, labels.len());
                             handlers.push(HandlerFrame {
@@ -1449,9 +1510,14 @@ impl WasmInstance {
                         .checked_sub(n)
                         .ok_or("Throw operand stack underflow")?;
                     let payload = stack.split_off(base);
+                    let mut gc_payload = Vec::with_capacity(payload.len());
+                    for &val in &payload {
+                        gc_payload.push(self.pack_field_val_opt(val)?);
+                    }
                     let exn = Rc::new(WasmException {
                         tag,
                         payload,
+                        gc_payload,
                         js_handle: None,
                     });
                     self.unwind_exception(
