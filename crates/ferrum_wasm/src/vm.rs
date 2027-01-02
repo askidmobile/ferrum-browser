@@ -1875,13 +1875,29 @@ impl WasmInstance {
                             }
                         }
                     };
-                    let actual_tidx = self.func_type_idx(callee).ok_or("Invalid call_ref target")?;
-                    if !is_heap_subtype(
-                        HeapType::TypeIdx(actual_tidx),
-                        HeapType::TypeIdx(*type_idx),
-                        &self.module.type_defs,
-                    ) {
-                        return Err(WasmExecError::Trap("Wasm trap: call_ref signature mismatch".into()));
+                    let sig_ok = if let Some((src_defs, src_tidx)) =
+                        self.foreign_funcs.borrow().get(&callee_addr).cloned()
+                    {
+                        is_type_subtype_across(
+                            src_tidx,
+                            &src_defs,
+                            *type_idx,
+                            &self.module.type_defs,
+                        )
+                    } else {
+                        let actual_tidx = self
+                            .func_type_idx(callee)
+                            .ok_or("Invalid call_ref target")?;
+                        is_heap_subtype(
+                            HeapType::TypeIdx(actual_tidx),
+                            HeapType::TypeIdx(*type_idx),
+                            &self.module.type_defs,
+                        )
+                    };
+                    if !sig_ok {
+                        return Err(WasmExecError::Trap(
+                            "Wasm trap: call_ref signature mismatch".into(),
+                        ));
                     }
                     next = Some(callee);
                 }
