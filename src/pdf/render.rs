@@ -317,7 +317,7 @@ fn build_page_transform(page: &PdfPage, scale: f64) -> Matrix {
     translate.mul(rot).mul(to_screen)
 }
 
-struct Interpreter<'a> {
+struct Interpreter<'a, 'b> {
     page: &'a PdfPage,
     painter: Option<&'a mut Painter>,
     fonts: Option<&'a mut FontSystem>,
@@ -331,11 +331,11 @@ struct Interpreter<'a> {
     extracted: Option<&'a mut String>,
     last_text_y: Option<f64>,
     xobject_depth: usize,
-    active_fonts: &'a std::collections::HashMap<String, PdfFont>,
-    active_xobjects: &'a std::collections::HashMap<String, PdfXObject>,
+    active_fonts: &'b std::collections::HashMap<String, PdfFont>,
+    active_xobjects: &'b std::collections::HashMap<String, PdfXObject>,
 }
 
-impl<'a> Interpreter<'a> {
+impl<'a, 'b> Interpreter<'a, 'b> {
     fn run(&mut self, contents: &[u8]) {
         let tokens = tokenize_content(contents);
         let mut operands: Vec<PdfObj> = Vec::new();

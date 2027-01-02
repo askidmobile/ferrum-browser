@@ -228,15 +228,16 @@ impl DownloadManager {
 
     pub fn pause(&self, id: u64) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(task) = inner.tasks.iter_mut().find(|t| t.id == id) else {
+        let Some(idx) = inner.tasks.iter().position(|t| t.id == id) else {
             return false;
         };
-        if !task.can_pause() {
+        if !inner.tasks[idx].can_pause() {
             return false;
         }
         if let Some(flags) = inner.controls.get(&id) {
             flags.pause.store(true, Ordering::Release);
         }
+        let task = &mut inner.tasks[idx];
         task.state = DownloadState::Paused;
         task.speed_bps = 0;
         task.eta_secs = None;
@@ -276,15 +277,16 @@ impl DownloadManager {
     pub fn cancel(&self, id: u64, downloads_dir: PathBuf) -> bool {
         let part_path = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(task) = inner.tasks.iter_mut().find(|t| t.id == id) else {
+            let Some(idx) = inner.tasks.iter().position(|t| t.id == id) else {
                 return false;
             };
-            if !task.can_cancel() {
+            if !inner.tasks[idx].can_cancel() {
                 return false;
             }
             if let Some(flags) = inner.controls.get(&id) {
                 flags.cancel.store(true, Ordering::Release);
             }
+            let task = &mut inner.tasks[idx];
             task.state = DownloadState::Canceled;
             task.speed_bps = 0;
             task.eta_secs = None;
@@ -647,7 +649,7 @@ fn unique_target_path(dir: &PathBuf, safe_name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write as _};
+    use std::io::Read;
     use std::net::TcpListener;
     use std::time::Duration;
 

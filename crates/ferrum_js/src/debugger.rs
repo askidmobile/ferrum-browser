@@ -23,9 +23,6 @@ const MAX_VALUE_CHARS: usize = 120;
 // Base64 VLQ & Source Map v3
 // ---------------------------------------------------------------------------
 
-const B64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 fn b64_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
@@ -337,15 +334,10 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-// Keep alphabet referenced for symmetry / sanity in unit tests.
-pub(crate) fn _b64_digit(idx: usize) -> u8 {
-    B64_ALPHABET[idx & 63]
-}
-
 // Minimal pure-Rust JSON parser used exclusively for Source Map v3 payloads.
 enum JsonVal {
     Null,
-    Bool(bool),
+    Bool,
     Num(f64),
     Str(String),
     Array(Vec<JsonVal>),
@@ -409,8 +401,8 @@ impl<'a> JsonParser<'a> {
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),
             b'"' => self.parse_string().map(JsonVal::Str),
-            b't' => self.expect(b"true").map(|_| JsonVal::Bool(true)),
-            b'f' => self.expect(b"false").map(|_| JsonVal::Bool(false)),
+            b't' => self.expect(b"true").map(|_| JsonVal::Bool),
+            b'f' => self.expect(b"false").map(|_| JsonVal::Bool),
             b'n' => self.expect(b"null").map(|_| JsonVal::Null),
             b'-' | b'0'..=b'9' => self.parse_number().map(JsonVal::Num),
             _ => Err(format!("Unexpected JSON byte 0x{b:02X}")),

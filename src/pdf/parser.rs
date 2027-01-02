@@ -169,16 +169,17 @@ impl PdfFont {
         if self.is_mono {
             return 0.6;
         }
-        match code {
-            0x20 => 0.278,
-            b'i' as u32 | b'l' as u32 | b'I' as u32 | b'.' as u32 | b',' as u32 | b':' as u32
-            | b';' as u32 | b'!' as u32 | b'|' as u32 => 0.278,
-            b'f' as u32 | b'j' as u32 | b'r' as u32 | b't' as u32 => 0.35,
-            b'm' as u32 | b'w' as u32 | b'M' as u32 | b'W' as u32 => 0.833,
-            b'A'..=b'Z' => 0.667,
-            b'0'..=b'9' => 0.556,
-            _ => 0.52,
+        if let Ok(b) = u8::try_from(code) {
+            return match b {
+                b' ' | b'i' | b'l' | b'I' | b'.' | b',' | b':' | b';' | b'!' | b'|' => 0.278,
+                b'f' | b'j' | b'r' | b't' => 0.35,
+                b'm' | b'w' | b'M' | b'W' => 0.833,
+                b'A'..=b'Z' => 0.667,
+                b'0'..=b'9' => 0.556,
+                _ => 0.52,
+            };
         }
+        0.52
     }
 }
 

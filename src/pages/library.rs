@@ -761,12 +761,17 @@ fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
     out.push_str(r#"<section id="items" class="panel">"#);
     let mut n = 0;
     // Bound the generated document even for a manually imported profile.
-    let mut add = |url: &str, title: &str, size: Option<usize>, kind: &str| {
-        if out.len() > 4 * 1024 * 1024 || n >= 1000 {
+    let add = |out: &mut String,
+               n: &mut usize,
+               url: &str,
+               title: &str,
+               size: Option<usize>,
+               kind: &str| {
+        if out.len() > 4 * 1024 * 1024 || *n >= 1000 {
             return false;
         }
-        entry(&mut out, url, title, size, kind, lang);
-        n += 1;
+        entry(out, url, title, size, kind, lang);
+        *n += 1;
         true
     };
     match name {
@@ -798,14 +803,14 @@ fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
                         );
                     }
                     for b in items {
-                        if !add(&b.url, &b.title, None, "bookmarks") {
+                        if !add(&mut out, &mut n, &b.url, &b.title, None, "bookmarks") {
                             break;
                         }
                     }
                 }
             } else {
                 for b in &storage.bookmarks {
-                    if !add(&b.url, &b.title, None, "bookmarks") {
+                    if !add(&mut out, &mut n, &b.url, &b.title, None, "bookmarks") {
                         break;
                     }
                 }
@@ -813,7 +818,7 @@ fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
         }
         "history" => {
             for h in storage.history.iter().rev() {
-                if !add(&h.url, &h.title, None, "history") {
+                if !add(&mut out, &mut n, &h.url, &h.title, None, "history") {
                     break;
                 }
             }
@@ -827,7 +832,14 @@ fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
                 n += 1;
             }
             for d in storage.downloads.iter().rev() {
-                if !add(&d.url, &d.filename, Some(d.size_bytes), "downloads") {
+                if !add(
+                    &mut out,
+                    &mut n,
+                    &d.url,
+                    &d.filename,
+                    Some(d.size_bytes),
+                    "downloads",
+                ) {
                     break;
                 }
             }
